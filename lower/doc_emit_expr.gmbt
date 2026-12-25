@@ -1,0 +1,1363 @@
+///|
+fn render_inline_match_pat_env(pat : @sema.MatchTyPat) using (
+  env : NameEnv,
+) -> String {
+  match pat {
+    Wildcard => "_"
+    Var(name~, bound=None) => name
+    Var(name~, bound=Some(b)) => "\{name} : \{b}"
+    Prim(p) => p.to_display_name()
+    Nominal(def~, args~) => {
+      let head = qual_type_env(def)
+      if args.is_empty() {
+        head
+      } else {
+        let rendered = args.map(fn(a) { render_inline_match_pat_env(a) }).join(
+          ", ",
+        )
+        "\{head}[\{rendered}]"
+      }
+    }
+    Option(inner) => {
+      let s = render_inline_match_pat_env(inner)
+      match inner {
+        Var(bound=Some(_), ..) => "(\{s})?"
+        _ => "\{s}?"
+      }
+    }
+    Label(k) => @quote.escape_string(k)
+    ConstBool(b) => if b { "true" } else { "false" }
+    ConstInt(n) => n.to_string()
+    TupleEmpty => "()"
+    TupleExact(elems) =>
+      if elems.is_empty() {
+        "()"
+      } else if elems.length() == 1 {
+        "(\{render_inline_match_pat_env(elems[0])},)"
+      } else {
+        let rendered = elems.map(fn(e) { render_inline_match_pat_env(e) }).join(
+          ", ",
+        )
+        "(\{rendered})"
+      }
+    TupleCons(head~, tail~) =>
+      "(\{render_inline_match_pat_env(head)}, ..\{render_inline_match_pat_env(tail)})"
+    NamedEmpty => "#()"
+    NamedExact(fields) => {
+      let rendered = fields.map(
+        fn(f) { "\{f.0} : \{render_inline_match_pat_env(f.1)}" },
+      ).join(", ")
+      "#(\{rendered})"
+    }
+    NamedCons(key~, val~, rest~) => {
+      let ks = match key {
+        Label(k) => @quote.escape_string(k)
+        Var(name~, ..) => name
+        _ => render_inline_match_pat_env(key)
+      }
+      "#(\{ks} : \{render_inline_match_pat_env(val)}, ..\{render_inline_match_pat_env(rest)})"
+    }
+  }
+}
+
+///|
+fn wrap_parens(doc : @emit.Doc) -> @emit.Doc {
+  doc_concat([.Text("("), doc, .Text(")")])
+}
+
+///|
+/// Flattens a `Doc` onto a single line (for string interpolation `\{...}` inside
+/// MoonBit `"..."` literals, which forbid embedded newlines) while preserving all
+/// `Mark` nodes so `SourceMap` spans survive intact.
+fn flatten_doc_single_line(doc : @emit.Doc) -> @emit.Doc {
+  match doc {
+    Empty | Text(_) | Verbatim(_) => doc
+    HardLine | SoftLine => .Text(" ")
+    SoftLineOrEmpty => .Empty
+    IfBreak(_, flat) => flatten_doc_single_line(flat)
+    Indent(_, inner) => flatten_doc_single_line(inner)
+    Group(inner) => flatten_doc_single_line(inner)
+    Concat(parts) => .Concat(parts.map(flatten_doc_single_line))
+    Mark(id, inner) => .Mark(id, flatten_doc_single_line(inner))
+  }
+}
+
+///|
+fn extract_lambda_effect_sig(ty : @sema.Ty) -> #(
+  err : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+) {
+  match normalize_spine_for_lower(ty) {
+    Arrow(err~, is_async~, is_nocancel~, ..) => #(err~, is_async~, is_nocancel~)
+    FnFromTuple(err~, is_async~, is_nocancel~, ..) =>
+      #(err~, is_async~, is_nocancel~)
+    _ => #(err = None, is_async = false, is_nocancel = false)
+  }
+}
+
+///|
+fn emit_expr_doc(
+  expr : @elab.CoreExpr,
+  parent_prec : Int32,
+  in_defer : Bool,
+) using (b : DocBuilder, env : NameEnv, mode : EmitMode) -> @emit.Doc {
+  match expr {
+    Lit(l, ..) => .Text(render_lit(l))
+    Local(id, ..) => .Text(env.lookup(id))
+    Global(name~, ..) => .Text(name)
+    MethodRef(owner~, name~, ..) => .Text("\{qual_type_env(owner)}::\{name}")
+    Unary(op~, expr=inner, ..) => {
+      let inner_doc = if inner is Unary(..) ||
+        inner is IsPat(..) ||
+        inner is Binary(..) {
+        wrap_parens(emit_expr_doc(inner, 0, false))
+      } else {
+        emit_expr_doc(inner, 11, false)
+      }
+      let doc = doc_concat([.Text(op), inner_doc])
+      if 11 < parent_prec {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Binary(op~, lhs~, rhs~, ..) => {
+      let p = bin_prec(op)
+      let doc : @emit.Doc = if op == "&&" || op == "||" {
+        let chain : Array[@elab.CoreExpr] = []
+        collect_logical_chain(expr, op, chain)
+        let op_docs : Array[@emit.Doc] = []
+        for item in chain {
+          let needs_w0028 = match item {
+            Binary(op=cop, ..) =>
+              needs_w0028_paren(op, cop) && !(bin_prec(cop) < p)
+            _ => false
+          }
+          let d = emit_expr_doc(item, p, false)
+          op_docs.push(if needs_w0028 { wrap_parens(d) } else { d })
+        }
+        let tail_parts : Array[@emit.Doc] = []
+        for i in 1..<op_docs.length() {
+          push_doc(tail_parts, .Text(" \{op}"))
+          push_doc(tail_parts, .SoftLine)
+          tail_parts.push(op_docs[i])
+        }
+        Group(doc_concat([op_docs[0], .Indent(2, doc_concat(tail_parts))]))
+      } else if op == "+" ||
+        op == "-" ||
+        op == "*" ||
+        op == "|" ||
+        op == "&" ||
+        op == "^" {
+        let chain : Array[@elab.CoreExpr] = []
+        collect_left_arith_chain(expr, op, chain)
+        let op_docs : Array[@emit.Doc] = []
+        for i, item in chain {
+          let min_p = if i == 0 { p } else { p + 1 }
+          let needs_w0028 = match item {
+            Binary(op=cop, ..) =>
+              needs_w0028_paren(op, cop) && !(bin_prec(cop) < min_p)
+            _ => false
+          }
+          let d = emit_expr_doc(item, min_p, false)
+          op_docs.push(if needs_w0028 { wrap_parens(d) } else { d })
+        }
+        let tail_parts : Array[@emit.Doc] = []
+        for i in 1..<op_docs.length() {
+          let item_is_blocky = match chain[i] {
+            Match(..)
+            | If(..)
+            | Try(..)
+            | Block(..)
+            | Seq(..)
+            | Binary(lhs=Match(..) | If(..) | Try(..), ..) => true
+            _ => false
+          }
+          if item_is_blocky && chain.length() == 2 {
+            push_doc(tail_parts, .Text(" \{op} "))
+            tail_parts.push(op_docs[i])
+          } else {
+            push_doc(tail_parts, .Text(" \{op}"))
+            push_doc(tail_parts, .SoftLine)
+            tail_parts.push(op_docs[i])
+          }
+        }
+        Group(doc_concat([op_docs[0], .Indent(2, doc_concat(tail_parts))]))
+      } else {
+        let l_needs_w0028 = match lhs {
+          Binary(op=lop, ..) =>
+            needs_w0028_paren(op, lop) && !(bin_prec(lop) < p)
+          _ => false
+        }
+        let both_none = (op == "==" || op == "!=") &&
+          is_bare_option_none(lhs) is Some(_) &&
+          is_bare_option_none(rhs) is Some(_)
+        let lhs_doc = {
+          let d = if both_none {
+            emit_constrained_expr_doc(lhs, p)
+          } else {
+            emit_expr_doc(lhs, p, false)
+          }
+          if l_needs_w0028 {
+            wrap_parens(d)
+          } else {
+            d
+          }
+        }
+        let r_prec = p + 1
+        let r_needs_w0028 = match rhs {
+          Binary(op=rop, ..) =>
+            needs_w0028_paren(op, rop) && !(bin_prec(rop) < r_prec)
+          _ => false
+        }
+        let rhs_doc = {
+          let d = emit_expr_doc(rhs, r_prec, false)
+          if r_needs_w0028 {
+            wrap_parens(d)
+          } else {
+            d
+          }
+        }
+        if op == "..<" ||
+          op == "..=" ||
+          op == "..<=" ||
+          op == ">=.." ||
+          op == ">.." {
+          doc_concat([lhs_doc, .Text(op), rhs_doc])
+        } else {
+          doc_concat([lhs_doc, .Text(" \{op} "), rhs_doc])
+        }
+      }
+      if p < parent_prec {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Field(record~, name~, span~, ..) => {
+      let rec_doc = if needs_dot_receiver_parens(record, env) {
+        wrap_parens(emit_expr_doc(record, 0, false))
+      } else {
+        emit_expr_doc(record, 12, false)
+      }
+      b.mark_expr(
+        span,
+        1 + count_postfix_chain_steps(record, span),
+        doc_concat([rec_doc, .Text(".\{name}")]),
+      )
+    }
+    TupleIndex(tuple~, index~, ..) => {
+      let tup_doc = if needs_dot_receiver_parens(tuple, env) {
+        wrap_parens(emit_expr_doc(tuple, 0, false))
+      } else {
+        emit_expr_doc(tuple, 12, false)
+      }
+      doc_concat([tup_doc, .Text(".\{index}")])
+    }
+    Index(target~, index~, ..) =>
+      doc_concat(
+        [
+          emit_expr_doc(target, 12, false),
+          .Text("["),
+          emit_expr_doc(index, 0, false),
+          .Text("]"),
+        ],
+      )
+    Slice(target~, start~, end~, ..) => {
+      let parts : Array[@emit.Doc] = [
+        emit_expr_doc(target, 12, false),
+        .Text("["),
+      ]
+      if start is Some(se) {
+        parts.push(emit_expr_doc(se, 0, false))
+      }
+      push_doc(parts, .Text(":"))
+      if end is Some(ee) {
+        parts.push(emit_expr_doc(ee, 0, false))
+      }
+      push_doc(parts, .Text("]"))
+      doc_concat(parts)
+    }
+    Call(callee~, args~, span~, ..) => {
+      let raw_callee_doc = emit_expr_doc(callee, 12, false)
+      let callee_doc = match callee {
+        Field(..) | TupleIndex(..) | NamedTupleField(..) =>
+          wrap_parens(raw_callee_doc)
+        _ => raw_callee_doc
+      }
+      let arg_docs = emit_args_doc(args)
+      let mut trailing_span = @syn.Span::empty()
+      for a in args {
+        if a.1 is Lambda(span=lsp, ..) && lsp.is_valid() {
+          trailing_span = lsp
+        }
+      }
+      b.mark_call_expr(
+        span,
+        1 + count_postfix_chain_steps(callee, span),
+        trailing_span,
+        doc_concat(
+          [
+            callee_doc,
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              arg_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+        ),
+      )
+    }
+    MethodCall(receiver~, name~, args~, cascade~, span~, ..) => {
+      let rec_doc = if needs_dot_receiver_parens(receiver, env) {
+        wrap_parens(emit_expr_doc(receiver, 0, false))
+      } else {
+        emit_expr_doc(receiver, 12, false)
+      }
+      let sep = if cascade { ".." } else { "." }
+      let arg_docs = emit_args_doc(args)
+      let mut trailing_span = @syn.Span::empty()
+      for a in args {
+        if a.1 is Lambda(span=lsp, ..) && lsp.is_valid() {
+          trailing_span = lsp
+        }
+      }
+      b.mark_call_expr(
+        span,
+        2 + count_postfix_chain_steps(receiver, span),
+        trailing_span,
+        doc_concat(
+          [
+            rec_doc,
+            .Text("\{sep}\{name}"),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              arg_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+        ),
+      )
+    }
+    Record(def~, fields~, ..) => {
+      let head = if def.name.is_empty() {
+        ""
+      } else {
+        "\{qual_type_env(def)}::"
+      }
+      if fields.is_empty() {
+        .Text("\{head}{ }")
+      } else {
+        let fdocs : Array[@emit.Doc] = []
+        for pair in fields {
+          let (fname, fval) = pair
+          if can_pun_local(env, fname, fval) {
+            push_doc(fdocs, .Text(fname))
+          } else {
+            fdocs.push(
+              doc_concat([.Text("\{fname}: "), emit_value_expr_doc(fval)]),
+            )
+          }
+        }
+        doc_concat([.Text(head), emit_record_braces(fdocs)])
+      }
+    }
+    RecordUpdate(base~, def~, fields~, ..) => {
+      let head = if def.name.is_empty() {
+        ""
+      } else {
+        "\{qual_type_env(def)}::"
+      }
+      let base_item = doc_concat([.Text(".."), emit_expr_doc(base, 0, false)])
+      if fields.is_empty() {
+        doc_concat([.Text("\{head}{ "), base_item, .Text(" }")])
+      } else {
+        let items : Array[@emit.Doc] = [base_item]
+        for pair in fields {
+          let (fname, fval) = pair
+          if can_pun_local(env, fname, fval) {
+            push_doc(items, .Text(fname))
+          } else {
+            items.push(
+              doc_concat([.Text("\{fname}: "), emit_value_expr_doc(fval)]),
+            )
+          }
+        }
+        doc_concat([.Text(head), emit_record_braces(items)])
+      }
+    }
+    Ctor(def~, name~, args~, ..) => {
+      let head = render_ctor_head(def, name)
+      if !args.is_empty() || (name.is_empty() && !def.name.is_empty()) {
+        let arg_docs = emit_args_doc(args)
+        doc_concat(
+          [
+            .Text(head),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              arg_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+        )
+      } else {
+        .Text(head)
+      }
+    }
+    Tuple(elems~, ..) =>
+      if elems.is_empty() {
+        .Text("()")
+      } else if elems.length() == 1 {
+        if mode.is_gmbti() {
+          @emit.Doc::delimited(
+            "(",
+            ")",
+            [emit_expr_doc(elems[0], 0, false)],
+            space_inside=false,
+            trailing_comma=true,
+          )
+        } else {
+          emit_expr_doc(elems[0], parent_prec, false)
+        }
+      } else {
+        let items = elems.map(fn(e) { emit_expr_doc(e, 0, false) })
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        )
+      }
+    NamedTuple(fields~, ..) =>
+      if mode.is_gmbti() {
+        if fields.is_empty() {
+          .Text("#()")
+        } else {
+          let items = fields.map(
+            fn(pair) {
+              doc_concat(
+                [.Text("\{pair.0} = "), emit_expr_doc(pair.1, 0, false)],
+              )
+            },
+          )
+          @emit.Doc::delimited(
+            "#(",
+            ")",
+            items,
+            space_inside=false,
+            trailing_comma=false,
+          )
+        }
+      } else if fields.is_empty() {
+        .Text("()")
+      } else if fields.length() == 1 {
+        emit_expr_doc(fields[0].1, parent_prec, false)
+      } else {
+        let items = fields.map(fn(pair) { emit_expr_doc(pair.1, 0, false) })
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        )
+      }
+    NamedTupleUpdate(base~, updates~, ty~, ..) => {
+      if mode.is_gmbti() {
+        let items : Array[@emit.Doc] = [
+          doc_concat([.Text(".."), emit_expr_doc(base, 0, false)]),
+        ]
+        for pair in updates {
+          items.push(
+            doc_concat(
+              [.Text("\{pair.0} = "), emit_expr_doc(pair.1, 0, false)],
+            ),
+          )
+        }
+        return @emit.Doc::delimited(
+          "#(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=false,
+        )
+      }
+      let norm_ty = normalize_spine_for_lower(ty)
+      match norm_ty {
+        NamedTuple(fields) => {
+          let base_is_immut_atom = is_immut_simple_atom(base)
+          let needs_anf = !base_is_immut_atom ||
+            updates.any(fn(u) { !is_immut_simple_atom(u.1) })
+          if !needs_anf {
+            let upd_map : Map[String, @elab.CoreExpr] = Map([])
+            for pair in updates {
+              upd_map[pair.0] = pair.1
+            }
+            if fields.is_empty() {
+              .Text("()")
+            } else if fields.length() == 1 {
+              match upd_map.get(fields[0].0) {
+                Some(ue) => emit_expr_doc(ue, parent_prec, false)
+                None => emit_expr_doc(base, parent_prec, false)
+              }
+            } else {
+              let items : Array[@emit.Doc] = []
+              for i, f in fields {
+                match upd_map.get(f.0) {
+                  Some(ue) => items.push(emit_expr_doc(ue, 0, false))
+                  None =>
+                    items.push(
+                      doc_concat([emit_dot_receiver_doc(base), .Text(".\{i}")]),
+                    )
+                }
+              }
+              @emit.Doc::delimited(
+                "(",
+                ")",
+                items,
+                space_inside=false,
+                trailing_comma=true,
+              )
+            }
+          } else {
+            env.push()
+            defer env.pop()
+            let stmts : Array[@emit.Doc] = []
+            let last_upd_idx : Map[String, Int32] = Map([])
+            for idx, pair in updates {
+              last_upd_idx[pair.0] = idx
+            }
+            let base_is_used = fields.any(fn(f) { !last_upd_idx.contains(f.0) })
+            let base_tmp : String? = if base_is_immut_atom {
+              None
+            } else if base_is_used {
+              let bname = env.fresh_tmp("__t_base")
+              stmts.push(
+                doc_concat(
+                  [.Text("let \{bname} = "), emit_expr_doc(base, 0, false)],
+                ),
+              )
+              Some(bname)
+            } else {
+              // All fields of `base` are overwritten (e.g. 0-field or 1-field update):
+              // evaluate `base` first for side effects without creating an unused temp.
+              if stmt_is_known_unit_expr(base) {
+                stmts.push(emit_expr_doc(base, 0, false))
+              } else {
+                stmts.push(
+                  doc_concat(
+                    [.Text("let _ = "), emit_expr_doc(base, 0, false)],
+                  ),
+                )
+              }
+              None
+            }
+            let field_set : Map[String, Bool] = Map([])
+            for f in fields {
+              field_set[f.0] = true
+            }
+            let upd_tmps : Map[String, String] = Map([])
+            let upd_atoms : Map[String, @elab.CoreExpr] = Map([])
+            for idx, pair in updates {
+              let is_kept = field_set.contains(pair.0) &&
+                last_upd_idx.get(pair.0) == Some(idx)
+              if is_immut_simple_atom(pair.1) {
+                if is_kept {
+                  upd_atoms[pair.0] = pair.1
+                }
+              } else if is_kept {
+                let uname = env.fresh_tmp("__t_upd")
+                stmts.push(
+                  doc_concat(
+                    [.Text("let \{uname} = "), emit_expr_doc(pair.1, 0, false)],
+                  ),
+                )
+                upd_tmps[pair.0] = uname
+              } else if stmt_is_known_unit_expr(pair.1) {
+                stmts.push(emit_expr_doc(pair.1, 0, false))
+              } else {
+                stmts.push(
+                  doc_concat(
+                    [.Text("let _ = "), emit_expr_doc(pair.1, 0, false)],
+                  ),
+                )
+              }
+            }
+            let res_doc : @emit.Doc = if fields.is_empty() {
+              .Text("()")
+            } else if fields.length() == 1 {
+              match upd_tmps.get(fields[0].0) {
+                Some(ur) => .Text(ur)
+                None =>
+                  match upd_atoms.get(fields[0].0) {
+                    Some(ae) => emit_expr_doc(ae, 0, false)
+                    None =>
+                      match base_tmp {
+                        Some(bn) => .Text(bn)
+                        None => emit_expr_doc(base, 0, false)
+                      }
+                  }
+              }
+            } else {
+              let items : Array[@emit.Doc] = []
+              for i, f in fields {
+                match upd_tmps.get(f.0) {
+                  Some(ur) => push_doc(items, .Text(ur))
+                  None =>
+                    match upd_atoms.get(f.0) {
+                      Some(ae) => items.push(emit_expr_doc(ae, 0, false))
+                      None =>
+                        match base_tmp {
+                          Some(bn) => push_doc(items, .Text("\{bn}.\{i}"))
+                          None =>
+                            items.push(
+                              doc_concat(
+                                [emit_dot_receiver_doc(base), .Text(".\{i}")],
+                              ),
+                            )
+                        }
+                    }
+                }
+              }
+              @emit.Doc::delimited(
+                "(",
+                ")",
+                items,
+                space_inside=false,
+                trailing_comma=true,
+              )
+            }
+            stmts.push(res_doc)
+            @emit.Doc::block(stmts, allow_single_line=false)
+          }
+        }
+        _ => {
+          b.record_error(
+            "E-LOWER-NAMED-UPDATE: cannot lower `#(..base, ...)` for non-concrete type '\{ty.to_gmbt_source()}'",
+          )
+          Empty
+        }
+      }
+    }
+    NamedTupleField(record~, name~, index~, arity~, span~, ..) =>
+      if mode.is_gmbti() {
+        b.mark_expr(
+          span,
+          1 + count_postfix_chain_steps(record, span),
+          doc_concat([emit_dot_receiver_doc(record), .Text(".\{name}")]),
+        )
+      } else if arity <= 1 {
+        b.mark_expr(
+          span,
+          1 + count_postfix_chain_steps(record, span),
+          emit_expr_doc(record, parent_prec, false),
+        )
+      } else {
+        b.mark_expr(
+          span,
+          1 + count_postfix_chain_steps(record, span),
+          doc_concat([emit_dot_receiver_doc(record), .Text(".\{index}")]),
+        )
+      }
+    InlineMatch(scrutinee~, arms~, ..) =>
+      if mode.is_gmbti() {
+        let kw = "#" + "inline match"
+        let scrut_s = scrutinee.to_gmbt_source()
+        let arm_docs : Array[@emit.Doc] = []
+        for arm in arms {
+          let pat_s = render_inline_match_pat_env(arm.pat)
+          let body_doc = emit_expr_doc(arm.body, 0, false)
+          arm_docs.push(doc_concat([.Text("\{pat_s} => "), body_doc]))
+        }
+        let doc = doc_concat(
+          [
+            .Text("\{kw} \{scrut_s} "),
+            @emit.Doc::block(arm_docs, allow_single_line=false),
+          ],
+        )
+        if parent_prec > 0 {
+          wrap_parens(doc)
+        } else {
+          doc
+        }
+      } else {
+        let kw = "#" + "inline match"
+        let attr = "#" + "@graft.monomorph"
+        b.record_error(
+          "E-LOWER-INLINE-MATCH: unlowered `\{kw}` on '\{scrutinee.to_gmbt_source()}' reached `.mbt` emission (mark enclosing function `\{attr}`)",
+        )
+        Empty
+      }
+    TuplePrim(op~, ty~, ..) =>
+      match op {
+        LabelName(label=Label(k)) => .Text(@quote.escape_string(k))
+        LabelName(label=other) =>
+          if mode.is_gmbti() {
+            .Text("label_name[\{render_ty_safe_env(other)}]()")
+          } else {
+            b.record_error(
+              "E-LOWER-LABEL-NAME: cannot lower `label_name` for non-concrete label '\{other.to_gmbt_source()}'",
+            )
+            Empty
+          }
+        FieldGet(expr=e, label~) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [
+                .Text("field_get[\{render_ty_safe_env(label)}]("),
+                emit_expr_doc(e, 0, false),
+                .Text(")"),
+              ],
+            )
+          } else {
+            b.record_error(
+              "E-LOWER-FIELD-GET: cannot lower `field_get` for non-concrete label '\{label.to_gmbt_source()}'",
+            )
+            Empty
+          }
+        CompileError(message~) =>
+          if mode.is_gmbti() {
+            .Text("@graft.compile_error!(\{@quote.escape_string(message)})")
+          } else {
+            b.record_error(message)
+            Empty
+          }
+        ToTuple(expr=e) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [.Text("to_tuple("), emit_expr_doc(e, 0, false), .Text(")")],
+            )
+          } else {
+            emit_expr_doc(e, parent_prec, false)
+          }
+        FromTuple(names~, values=e) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [
+                .Text(
+                  "from_tuple[\{render_ty_safe_env(names)}, \{render_ty_safe_env(e.ty())}](",
+                ),
+                emit_expr_doc(e, 0, false),
+                .Text(")"),
+              ],
+            )
+          } else {
+            emit_expr_doc(e, parent_prec, false)
+          }
+        FromStruct(expr=s, ..) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [.Text("from_struct("), emit_expr_doc(s, 0, false), .Text(")")],
+            )
+          } else {
+            emit_from_struct_doc(s, normalize_spine_for_lower(ty))
+          }
+        ToStruct(struct_ty~, expr=r) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [
+                .Text("to_struct[\{render_ty_safe_env(struct_ty)}]("),
+                emit_expr_doc(r, 0, false),
+                .Text(")"),
+              ],
+            )
+          } else {
+            emit_to_struct_doc(struct_ty, r, normalize_spine_for_lower(r.ty()))
+          }
+        CallTupled(callee=f, args=a) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [
+                .Text("call_tupled("),
+                emit_expr_doc(f, 0, false),
+                .Text(", "),
+                emit_expr_doc(a, 0, false),
+                .Text(")"),
+              ],
+            )
+          } else {
+            emit_call_tupled_doc(f, a)
+          }
+        Untuple(callee=f) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [.Text("untuple("), emit_expr_doc(f, 0, false), .Text(")")],
+            )
+          } else {
+            emit_untuple_doc(f, ty)
+          }
+        SplitHead(expr=e) =>
+          if mode.is_gmbti() {
+            doc_concat(
+              [.Text("split_head("), emit_expr_doc(e, 0, false), .Text(")")],
+            )
+          } else {
+            emit_split_head_doc(e, expr.span())
+          }
+        ConsHead(head~, tail~, label~) =>
+          if mode.is_gmbti() {
+            let head_fn = match label {
+              Some(lbl) => "cons_named[\{render_ty_safe_env(lbl)}]("
+              None => "cons_head("
+            }
+            doc_concat(
+              [
+                .Text(head_fn),
+                emit_expr_doc(head, 0, false),
+                .Text(", "),
+                emit_expr_doc(tail, 0, false),
+                .Text(")"),
+              ],
+            )
+          } else {
+            emit_cons_head_doc(head, tail, parent_prec)
+          }
+      }
+    Array(elems~, ty~, ..) =>
+      if elems.is_empty() && !is_omittable_ty_env(ty) {
+        .Text("([] : \{render_ty_safe_env(ty)})")
+      } else {
+        let items = elems.map(fn(e) { emit_expr_doc(e, 0, false) })
+        @emit.Doc::delimited(
+          "[",
+          "]",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        )
+      }
+    MapLit(entries~, ..) =>
+      if entries.is_empty() {
+        .Text("{}")
+      } else {
+        let items = entries.map(
+          fn(pair) {
+            doc_concat(
+              [
+                .Text("\{render_lit(pair.0)}: "),
+                emit_expr_doc(pair.1, 0, false),
+              ],
+            )
+          },
+        )
+        @emit.Doc::delimited(
+          "{",
+          "}",
+          items,
+          space_inside=true,
+          trailing_comma=true,
+        )
+      }
+    Interp(parts~, ..) => {
+      let docs : Array[@emit.Doc] = [.Text("\"")]
+      for part in parts {
+        match part {
+          Text(s) => push_doc(docs, .Text(s))
+          Expr(Lit(String(s), ..)) => {
+            let esc = @quote.escape_string(s)
+            if esc.length() >= 2 {
+              push_doc(
+                docs,
+                .Text(
+                  esc.clamped_view(start=1, end=esc.length() - 1).to_owned(),
+                ),
+              )
+            }
+          }
+          Expr(e) => {
+            push_doc(docs, .Text("\\{"))
+            // Splice `inner_doc` directly as a flattened single-line `Doc` node
+            // so `Mark`s survive into the outer `SourceMap` AND `Pretty` mode
+            // never inserts an illegal newline inside a `"..."` string literal.
+            let inner_doc = flatten_doc_single_line(
+              emit_expr_doc(
+                e,
+                0,
+                false,
+                using mode = if mode.is_gmbti() {
+                  EmitMode::Gmbti
+                } else {
+                  EmitMode::Compact
+                },
+              ),
+            )
+            docs.push(inner_doc)
+            push_doc(docs, .Text("}"))
+          }
+        }
+      }
+      push_doc(docs, .Text("\""))
+      doc_concat(docs)
+    }
+    Lambda(params~, body~, is_nocancel~, ty~, span~) => {
+      env.push()
+      let #(
+        err = ty_err,
+        is_async = lam_is_async,
+        is_nocancel = ty_is_nocancel,
+      ) = extract_lambda_effect_sig(ty)
+      let eff_is_nocancel = is_nocancel || ty_is_nocancel
+      let must_use_fn_kw = lam_is_async ||
+        eff_is_nocancel ||
+        !(ty_err is None) ||
+        params.any(fn(p) { !(p.kind is Positional) })
+      let eff_err : @sema.ErrTy = match ty_err {
+        None =>
+          if must_use_fn_kw && expr_has_unhandled_raise(body) {
+            match infer_expr_err_ty(body, env.sema_env) {
+              Typed(et) => Typed(et)
+              MaybeError(_) => None
+              _ => DefaultError
+            }
+          } else {
+            None
+          }
+        MaybeError(_) =>
+          // MoonBit 1.0 forbids `raise?` on anonymous `fn(...)` lambdas (`E4168`),
+          // and infers `?Error` polymorphism automatically when `raise` is omitted.
+          match infer_expr_err_ty(body, env.sema_env) {
+            Typed(et) => Typed(et)
+            DefaultError => DefaultError
+            _ => None
+          }
+        other => other
+      }
+      if lam_is_async && eff_err is MaybeError(_) {
+        b.record_error(
+          "E-ASYNC-RAISE-POLY: MoonBit does not allow `async` lambda with error-polymorphic `raise?`",
+        )
+      }
+      let has_effect = lam_is_async || eff_is_nocancel || !(eff_err is None)
+      let use_fn_kw = has_effect ||
+        params.any(fn(p) { !(p.kind is Positional) })
+      let eff_params : Array[@elab.CoreParam] = params.map(
+        fn(p) {
+          if is_unit_erased_ty(p.ty) &&
+            !expr_uses_local(body, p.id.id()) &&
+            !p.id.hint().has_prefix("_") {
+            {
+              ..p,
+              id: @elab.LocalId::synthetic(
+                id=p.id.id(),
+                hint="_\{p.id.hint()}",
+              ),
+            }
+          } else {
+            p
+          }
+        },
+      )
+      let doc = if use_fn_kw {
+        let pdocs = eff_params.map(fn(p) { emit_param_doc(p, true) })
+        let async_prefix = if lam_is_async { "async " } else { "" }
+        let effect_suffix = format_effect_suffix_env(
+          eff_err,
+          lam_is_async,
+          eff_is_nocancel,
+        )
+        let body_doc = emit_block_doc(body)
+        doc_concat(
+          [
+            .Text("\{async_prefix}fn"),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              pdocs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+            .Text("\{effect_suffix} "),
+            body_doc,
+          ],
+        )
+      } else {
+        let single_untyped = eff_params.length() == 1 &&
+          is_omittable_ty_env(eff_params[0].ty)
+        let head_doc : @emit.Doc = if single_untyped {
+          .Text(env.bind(eff_params[0].id))
+        } else {
+          let pdocs = eff_params.map(fn(p) { emit_param_doc(p, true) })
+          @emit.Doc::delimited(
+            "(",
+            ")",
+            pdocs,
+            space_inside=false,
+            trailing_comma=true,
+          )
+        }
+        if is_concise_lambda_body(body) {
+          let body_doc = emit_expr_doc(body, 0, false)
+          // Match `moonfmt`: keep `(params) => body` flat when it fits, and wrap
+          // in `(params) => {\n  body\n}` when breaking across lines.
+          Group(
+            doc_concat(
+              [
+                head_doc,
+                .Text(" => "),
+                .IfBreak(.Text("{"), .Empty),
+                .Indent(2, doc_concat([.IfBreak(.HardLine, .Empty), body_doc])),
+                .IfBreak(doc_concat([.HardLine, .Text("}")]), .Empty),
+              ],
+            ),
+          )
+        } else {
+          doc_concat([head_doc, .Text(" => "), emit_block_doc(body)])
+        }
+      }
+      env.pop()
+      let marked = b.mark_lambda(span, doc)
+      if parent_prec > 0 {
+        wrap_parens(marked)
+      } else {
+        marked
+      }
+    }
+    Let(..)
+    | LetPat(..)
+    | LetFn(..)
+    | Guard(..)
+    | Defer(..)
+    | Seq(..)
+    | Block(..) => {
+      let bdoc = emit_block_doc(expr)
+      if parent_prec > 0 {
+        wrap_parens(bdoc)
+      } else {
+        bdoc
+      }
+    }
+    Ascribe(expr=inner, target_ty~, ..) =>
+      if is_omittable_ty_env(target_ty) {
+        emit_expr_doc(inner, parent_prec, false)
+      } else {
+        let inner_doc : @emit.Doc = match inner {
+          Array(elems=[], ..) => .Text("[]")
+          _ => emit_expr_doc(inner, 0, false)
+        }
+        doc_concat(
+          [
+            .Text("("),
+            inner_doc,
+            .Text(" : \{render_ty_safe_env(target_ty)})"),
+          ],
+        )
+      }
+    AsTrait(expr=inner, trait_id~, ..) =>
+      doc_concat(
+        [
+          .Text("("),
+          emit_expr_doc(inner, 0, false),
+          .Text(" as &\{qual_trait_env(trait_id)})"),
+        ],
+      )
+    IsPat(expr=inner, pat~, ..) => {
+      let doc = doc_concat(
+        [
+          emit_constrained_expr_doc(inner, 6),
+          .Text(" is \{render_pat_with_builder(pat)}"),
+        ],
+      )
+      if parent_prec > 3 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Assign(target~, op~, value~, ..) =>
+      doc_concat(
+        [
+          emit_expr_doc(target, 0, false),
+          if op == "..<" || op == "..=" || op == "..<=" {
+            .Text(op)
+          } else {
+            .Text(" \{op} ")
+          },
+          emit_value_expr_doc(value),
+        ],
+      )
+    If(cond~, then_~, else_~, ..) => {
+      let cond_doc = if needs_control_head_parens(cond, env) {
+        wrap_parens(emit_expr_doc(cond, 0, false))
+      } else {
+        emit_expr_doc(cond, 0, false)
+      }
+      let parts : Array[@emit.Doc] = [
+        .Text("if "),
+        cond_doc,
+        .Text(" "),
+        emit_block_doc(then_),
+      ]
+      match else_ {
+        Some(If(..) as elif) => {
+          push_doc(parts, .Text(" else "))
+          parts.push(emit_expr_doc(elif, 0, false))
+        }
+        Some(el) => {
+          push_doc(parts, .Text(" else "))
+          parts.push(emit_block_doc(el))
+        }
+        None => ()
+      }
+      let doc = doc_concat(parts)
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Match(scrut~, arms~, ..) => {
+      let ctrl_parens = needs_control_head_parens(scrut, env)
+      let scrut_doc = if ctrl_parens {
+        wrap_parens(emit_expr_doc(scrut, 0, false))
+      } else {
+        emit_constrained_expr_doc(scrut, 0)
+      }
+      let head_doc : @emit.Doc = if ctrl_parens {
+        doc_concat([.Text("match "), scrut_doc, .Text(" ")])
+      } else {
+        .Group(
+          doc_concat(
+            [
+              .Text("match"),
+              .Indent(2, doc_concat([.SoftLine, scrut_doc])),
+              .Text(" "),
+            ],
+          ),
+        )
+      }
+      let doc = doc_concat([head_doc, emit_arms_block_doc(arms, false)])
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    While(cond~, body~, ..) => {
+      let cond_doc = if needs_control_head_parens(cond, env) {
+        wrap_parens(emit_expr_doc(cond, 0, false))
+      } else {
+        emit_expr_doc(cond, 0, false)
+      }
+      let doc = doc_concat(
+        [.Text("while "), cond_doc, .Text(" "), emit_block_doc(body)],
+      )
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    For(inits~, cond~, steps~, body~, else_~, ..) => {
+      env.push()
+      defer env.pop()
+      let parts : Array[@emit.Doc] = [.Text("for ")]
+      for i, item in inits {
+        if i > 0 {
+          push_doc(parts, .Text(", "))
+        }
+        let name = env.bind(item.0)
+        push_doc(parts, .Text("\{name} = "))
+        parts.push(emit_expr_doc(item.2, 0, false))
+      }
+      push_doc(parts, .Text("; "))
+      if cond is Some(c) {
+        parts.push(emit_expr_doc(c, 0, false))
+      }
+      push_doc(parts, .Text("; "))
+      for i, st in steps {
+        if i > 0 {
+          push_doc(parts, .Text(", "))
+        }
+        push_doc(parts, .Text("\{env.lookup(st.0)} = "))
+        parts.push(emit_expr_doc(st.1, 0, false))
+      }
+      push_doc(parts, .Text(" "))
+      parts.push(emit_block_doc(body))
+      if else_ is Some(e) {
+        push_doc(parts, .Text(" else "))
+        parts.push(emit_block_doc(e))
+      }
+      let doc = doc_concat(parts)
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    ForEach(pats~, iter~, body~, else_~, ..) => {
+      env.push()
+      defer env.pop()
+      let pat_parts = pats.map(fn(p) { render_pat_with_builder(p) })
+      let parts : Array[@emit.Doc] = [
+        .Text("for \{pat_parts.join(", ")} in "),
+        emit_expr_doc(iter, 0, false),
+        .Text(" "),
+        emit_block_doc(body),
+      ]
+      if else_ is Some(e) {
+        push_doc(parts, .Text(" else "))
+        parts.push(emit_block_doc(e))
+      }
+      let doc = doc_concat(parts)
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Try(body~, catch_~, noraise_~, ..) => {
+      let use_concise = !in_defer &&
+        noraise_ is None &&
+        is_concise_catch_body(body)
+      let parts : Array[@emit.Doc] = if use_concise {
+        [
+          emit_expr_doc(body, 12, false),
+          .Text(" catch "),
+          emit_arms_block_doc(catch_, true),
+        ]
+      } else {
+        let p : Array[@emit.Doc] = [
+          .Text("try "),
+          emit_block_doc(body),
+          .Text(" catch "),
+          emit_arms_block_doc(catch_, !in_defer),
+        ]
+        if noraise_ is Some(nr) {
+          push_doc(p, .Text(" noraise "))
+          p.push(emit_arms_block_doc(nr, false))
+        }
+        p
+      }
+      let doc = doc_concat(parts)
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    TryBang(body~, ..) => {
+      let doc = doc_concat([.Text("try! "), emit_expr_doc(body, 11, false)])
+      if parent_prec > 0 {
+        wrap_parens(doc)
+      } else {
+        doc
+      }
+    }
+    Return(value~, ..) =>
+      match value {
+        Some(v) => doc_concat([.Text("return "), emit_value_expr_doc(v)])
+        None => .Text("return")
+      }
+    Raise(value~, ..) =>
+      doc_concat([.Text("raise "), emit_value_expr_doc(value)])
+    Break(value~, ..) =>
+      match value {
+        Some(v) => doc_concat([.Text("break "), emit_value_expr_doc(v)])
+        None => .Text("break")
+      }
+    Continue(args~, ..) =>
+      if args.is_empty() {
+        .Text("continue")
+      } else {
+        let items = args.map(fn(a) { emit_expr_doc(a, 0, false) })
+        doc_concat([.Text("continue "), doc_join(items, .Text(", "))])
+      }
+    DotVariant(name~, args~, expected_enum~, ..) =>
+      match expected_enum {
+        Some(def) => {
+          let head = render_ctor_head(def, name)
+          if args.is_empty() {
+            .Text(head)
+          } else {
+            let arg_docs = emit_args_doc(args)
+            doc_concat(
+              [
+                .Text(head),
+                @emit.Doc::delimited(
+                  "(",
+                  ")",
+                  arg_docs,
+                  space_inside=false,
+                  trailing_comma=true,
+                ),
+              ],
+            )
+          }
+        }
+        None =>
+          if mode.is_gmbti() {
+            if args.is_empty() {
+              .Text(".\{name}")
+            } else {
+              let arg_docs = emit_args_doc(args)
+              doc_concat(
+                [
+                  .Text(".\{name}"),
+                  @emit.Doc::delimited(
+                    "(",
+                    ")",
+                    arg_docs,
+                    space_inside=false,
+                    trailing_comma=true,
+                  ),
+                ],
+              )
+            }
+          } else if args.is_empty() {
+            // Borrow `moonc`'s bidirectional enum inference for generic HOFs
+            // (e.g. `segs.map(fn(s) { match s { Elem(t) => .Elem(...) } })`).
+            .Text(name)
+          } else {
+            let arg_docs = emit_args_doc(args)
+            doc_concat(
+              [
+                .Text(name),
+                @emit.Doc::delimited(
+                  "(",
+                  ")",
+                  arg_docs,
+                  space_inside=false,
+                  trailing_comma=true,
+                ),
+              ],
+            )
+          }
+      }
+    ConstValue(ty~, kind~, result_ty~, ..) =>
+      match (kind, normalize_spine_for_lower(ty)) {
+        (Int64Val, ConstInt(n)) => .Text("\{n}L")
+        (IntVal, ConstInt(n)) =>
+          if normalize_spine_for_lower(result_ty) is Prim(Int64) {
+            .Text("\{n}L")
+          } else {
+            .Text("\{n}")
+          }
+        (BoolVal, ConstBool(bv)) => .Text(if bv { "true" } else { "false" })
+        _ =>
+          if mode.is_gmbti() {
+            let fn_name = match kind {
+              IntVal => "const_int"
+              Int64Val => "const_int64"
+              BoolVal => "const_bool"
+            }
+            @emit.Doc::Text("\{fn_name}[\{render_ty_safe_env(ty)}]()")
+          } else {
+            b.record_error(
+              "E-LOWER-CONST-VALUE: cannot lower `ConstValue` for non-concrete type '\{ty.to_gmbt_source()}'",
+            )
+            Empty
+          }
+      }
+    Hole(id~, ..) => .Text("abort(\"graft: unfilled hole \{id}\")")
+    Passthrough(code~, span~, ..) => b.mark_exact(span, code, .Verbatim(code))
+    Raw(code~, ..) => .Verbatim(code)
+  }
+}

@@ -1,0 +1,790 @@
+///|
+/// Regression tests for Frontend CST -> Elab P0 silent miscompilation fixes,
+/// full `scope_for_node` / `scope_for_token` macro hygiene, and `DotVariantExpr`
+/// bidirectional expected-type resolution.
+
+///|
+fn fp0_find_func_decl(
+  decls : Array[@elab.CoreDecl],
+  name : String,
+) -> @elab.CoreDecl? {
+  for d in decls {
+    if d is Func(name=n, ..) && n == name {
+      return Some(d)
+    }
+  }
+  None
+}
+
+///|
+fn fp0_find_for_expr(expr : @elab.CoreExpr) -> @elab.CoreExpr? {
+  match expr {
+    For(..) as f => Some(f)
+    Let(val~, body~, ..) =>
+      match fp0_find_for_expr(val) {
+        Some(f) => Some(f)
+        None => fp0_find_for_expr(body)
+      }
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+      for s in stmts {
+        if fp0_find_for_expr(s) is Some(f) {
+          return Some(f)
+        }
+      }
+      fp0_find_for_expr(last)
+    }
+    _ => None
+  }
+}
+
+///|
+fn fp0_collect_binaries(
+  expr : @elab.CoreExpr,
+  out : Array[String],
+) -> Unit {
+  match expr {
+    Binary(op~, lhs~, rhs~, ..) => {
+      out.push(op)
+      fp0_collect_binaries(lhs, out)
+      fp0_collect_binaries(rhs, out)
+    }
+    Let(val~, body~, ..) | LetPat(val~, body~, ..) => {
+      fp0_collect_binaries(val, out)
+      fp0_collect_binaries(body, out)
+    }
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+      for s in stmts {
+        fp0_collect_binaries(s, out)
+      }
+      fp0_collect_binaries(last, out)
+    }
+    ForEach(iter~, body~, else_~, ..) => {
+      fp0_collect_binaries(iter, out)
+      fp0_collect_binaries(body, out)
+      if else_ is Some(e) {
+        fp0_collect_binaries(e, out)
+      }
+    }
+    Tuple(elems~, ..) | Array(elems~, ..) =>
+      for e in elems {
+        fp0_collect_binaries(e, out)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn fp0_collect_dot_variants(
+  expr : @elab.CoreExpr,
+  out : Array[(String, @sema.TypeId?, @sema.Ty)],
+) -> Unit {
+  match expr {
+    DotVariant(name~, args~, expected_enum~, ty~, ..) => {
+      out.push((name, expected_enum, ty))
+      for a in args {
+        fp0_collect_dot_variants(a.1, out)
+      }
+    }
+    Let(val~, body~, ..) | LetPat(val~, body~, ..) => {
+      fp0_collect_dot_variants(val, out)
+      fp0_collect_dot_variants(body, out)
+    }
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+      for s in stmts {
+        fp0_collect_dot_variants(s, out)
+      }
+      fp0_collect_dot_variants(last, out)
+    }
+    Match(scrut~, arms~, ..) => {
+      fp0_collect_dot_variants(scrut, out)
+      for arm in arms {
+        if arm.guard_ is Some(g) {
+          fp0_collect_dot_variants(g, out)
+        }
+        fp0_collect_dot_variants(arm.body, out)
+      }
+    }
+    If(cond~, then_~, else_~, ..) => {
+      fp0_collect_dot_variants(cond, out)
+      fp0_collect_dot_variants(then_, out)
+      if else_ is Some(e) {
+        fp0_collect_dot_variants(e, out)
+      }
+    }
+    Tuple(elems~, ..) | Array(elems~, ..) =>
+      for e in elems {
+        fp0_collect_dot_variants(e, out)
+      }
+    Record(fields~, ..) | NamedTuple(fields~, ..) =>
+      for f in fields {
+        fp0_collect_dot_variants(f.1, out)
+      }
+    Return(value~, ..) =>
+      if value is Some(v) {
+        fp0_collect_dot_variants(v, out)
+      }
+    _ => ()
+  }
+}
+
+///|
+test "p0: for compound step desugars +=, -=, *=, /=, %= into Binary(Local, rhs)" {
+  let src =
+    #|pub fn sum_steps(n : Int) -> Int {
+    #|  let mut acc = 0
+    #|  for i = 0, j = 10, k = 1, m = 64, r = 99; i < n; i += 1, j -= 2, k *= 3, m /= 2, r %= 7 {
+    #|    acc += i + j + k + m + r
+    #|  }
+    #|  acc
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/for_step",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "sum_steps") is Some(
+    Func(body~, ..)
+  ) else {
+    fail("expected sum_steps Func decl")
+  }
+  guard fp0_find_for_expr(body) is Some(For(inits~, steps~, ..)) else {
+    fail("expected For expr in sum_steps")
+  }
+  assert_eq(inits.length(), 5)
+  assert_eq(steps.length(), 5)
+  let want_ops = ["+", "-", "*", "/", "%"]
+  let want_rhs = ["1", "2", "3", "2", "7"]
+  for idx in 0..<5 {
+    let init_id = inits[idx].0
+    let (step_id, step_expr) = steps[idx]
+    assert_eq(step_id, init_id)
+    match step_expr {
+      Binary(op~, lhs=Local(lid, ..), rhs=Lit(Int(rv), ..), ty~, ..) => {
+        assert_eq(op, want_ops[idx])
+        assert_eq(lid, init_id)
+        assert_eq(rv, want_rhs[idx])
+        assert_eq(ty, @sema.Ty::Prim(Int32))
+      }
+      _ => fail("expected compound step desugared to Binary(Local, Lit)")
+    }
+  }
+}
+
+///|
+test "p0: descending ranges >=.. and >.. preserve operator instead of becoming ..<" {
+  let src =
+    #|pub fn ranges() -> Unit {
+    #|  for a in 10>=..0 { let _ = a }
+    #|  for b in 10>..0 { let _ = b }
+    #|  for c in 0..<=5 { let _ = c }
+    #|  for d in 0..=5 { let _ = d }
+    #|  for e in 0..<5 { let _ = e }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/ranges",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "ranges") is Some(
+    Func(body~, ..)
+  ) else {
+    fail("expected ranges Func decl")
+  }
+  let ops : Array[String] = []
+  fp0_collect_binaries(body, ops)
+  assert_eq(ops, [">=..", ">..", "..<=", "..=", "..<"])
+}
+
+///|
+test "p0: labeled loops and break/continue outer~ never strip labels" {
+  let src =
+    #|pub fn labeled_loops(n : Int) -> Int {
+    #|  let mut sum = 0
+    #|  outer~: for i in 0..<n {
+    #|    for j in 0..<n {
+    #|      if i + j > 4 {
+    #|        break outer~
+    #|      }
+    #|      sum += 1
+    #|    }
+    #|  }
+    #|  let mut k = 0
+    #|  wloop~: while k < n {
+    #|    k += 1
+    #|    if k == 2 {
+    #|      continue wloop~
+    #|    }
+    #|  }
+    #|  let v : Int = blk~: {
+    #|    if n > 0 {
+    #|      break blk~ 42
+    #|    }
+    #|    0
+    #|  }
+    #|  sum + v
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/labels",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "labeled_loops") is Some(
+    Func(body~, ..)
+  ) else {
+    fail("expected labeled_loops Func decl")
+  }
+  let passthroughs : Array[String] = []
+  fn walk(e : @elab.CoreExpr) -> Unit {
+    match e {
+      Passthrough(code~, ..) => passthroughs.push(code)
+      Let(val~, body~, ..) | LetPat(val~, body~, ..) => {
+        walk(val)
+        walk(body)
+      }
+      Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+        for s in stmts {
+          walk(s)
+        }
+        walk(last)
+      }
+      _ => ()
+    }
+  }
+  walk(body)
+  assert_true(passthroughs.any(fn(c) { c.contains("outer~:") && c.contains("break outer~") }))
+  assert_true(passthroughs.any(fn(c) { c.contains("wloop~:") && c.contains("continue wloop~") }))
+  assert_true(passthroughs.any(fn(c) { c.contains("blk~:") && c.contains("break blk~ 42") }))
+}
+
+///|
+test "p0: array spread [1, ..xs, 2] preserves '..' and infers Array[Int]" {
+  let src =
+    #|pub fn concat_arr(xs : Array[Int]) -> Array[Int] {
+    #|  let a = [1, ..xs, 2]
+    #|  let b = [..xs]
+    #|  let _ = b
+    #|  a
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/arr_spread",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "concat_arr") is Some(
+    Func(body~, ..)
+  ) else {
+    fail("expected concat_arr Func decl")
+  }
+  let arr_int : @sema.Ty = .Named(
+    def={ pkg: "", name: "Array", },
+    args=[Prim(Int32)],
+  )
+  guard body is Let(val=Passthrough(code=c1, ty=t1, ..), body=Let(val=Passthrough(code=c2, ty=t2, ..), ..), ..) else {
+    fail("expected Passthrough preserving array spread syntax")
+  }
+  assert_true(c1.contains("..xs"))
+  assert_eq(t1, arr_int)
+  assert_true(c2.contains("..xs"))
+  assert_eq(t2, arr_int)
+}
+
+///|
+test "p0: array slice patterns preserve ..\"abc\", ..b\"xy\", ..CONST, and ..@pkg.C without binding pkg" {
+  let src =
+    #|const PREFIX : String = "hi"
+    #|pub fn match_slices(s : StringView, bs : BytesView) -> Int {
+    #|  let a = match s {
+    #|    [.."abc", x] => { let _ = x; 1 }
+    #|    [..PREFIX, ..rest] => { let _ = rest; 2 }
+    #|    [..@other.C, y] => { let _ = y; 3 }
+    #|    _ => 0
+    #|  }
+    #|  let b = match bs {
+    #|    [..b"xy", ..tail] => { let _ = tail; 4 }
+    #|    _ => 0
+    #|  }
+    #|  a + b
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/arr_pat",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "match_slices") is Some(
+    Func(body=Let(val=Match(arms=s_arms, ..), body=Let(val=Match(arms=b_arms, ..), ..), ..), ..)
+  ) else {
+    fail("expected match_slices with two Match exprs")
+  }
+  // Arm 0: `[.."abc", x]` -> prefix has slice literal Ctor `.."abc"` and Bind `x`, rest is None!
+  guard s_arms[0].pat is Array(prefix=p0, rest=None, suffix=[]) else {
+    fail("expected [..\"abc\", x] to have rest=None and suffix=[]")
+  }
+  assert_eq(p0.length(), 2)
+  guard p0[0] is Ctor(name="..\"abc\"", args=[], ..) else {
+    fail("expected prefix[0] to be slice literal ..\"abc\"")
+  }
+  guard p0[1] is Bind(xid, ..) && xid.hint() == "x" else {
+    fail("expected prefix[1] to bind x")
+  }
+  // Arm 1: `[..PREFIX, ..rest]` -> prefix has `..PREFIX`, rest binds `rest`
+  guard s_arms[1].pat is Array(prefix=p1, rest=Some(rid), suffix=[]) else {
+    fail("expected [..PREFIX, ..rest] to preserve ..PREFIX and bind rest")
+  }
+  assert_eq(rid.hint(), "rest")
+  guard p1.length() == 1 && p1[0] is Ctor(name="..PREFIX", args=[], ..) else {
+    fail("expected prefix[0] to be ..PREFIX")
+  }
+  // Arm 2: `[..@other.C, y]` -> prefix has `..@other.C` and `y`, rest is None (never binds `other`)!
+  guard s_arms[2].pat is Array(prefix=p2, rest=None, suffix=[]) else {
+    fail("expected [..@other.C, y] to have rest=None without binding pkg")
+  }
+  assert_eq(p2.length(), 2)
+  guard p2[0] is Ctor(name="..@other.C", args=[], ..) else {
+    fail("expected prefix[0] to be ..@other.C")
+  }
+  guard p2[1] is Bind(yid, ..) && yid.hint() == "y" else {
+    fail("expected prefix[1] to bind y")
+  }
+  // Bytes arm 0: `[..b"xy", ..tail]`
+  guard b_arms[0].pat is Array(prefix=bp0, rest=Some(tid), suffix=[]) else {
+    fail("expected [..b\"xy\", ..tail] to preserve ..b\"xy\" and bind tail")
+  }
+  assert_eq(tid.hint(), "tail")
+  guard bp0.length() == 1 && bp0[0] is Ctor(name="..b\"xy\"", args=[], ..) else {
+    fail("expected prefix[0] to be ..b\"xy\"")
+  }
+}
+
+///|
+test "p0: enum discriminant tags (= 0, = -1, = 0x10) are preserved" {
+  let src =
+    #|pub enum Status {
+    #|  Ok = 0
+    #|  Err = -1
+    #|  Hex = 0x10
+    #|  Plain
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/enum_tag",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard res.files[0].decls[0] is Enum(name="Status", variants~, ..) else {
+    fail("expected Enum Status decl")
+  }
+  assert_eq(variants.length(), 4)
+  assert_eq(variants[0].tag, Some("0"))
+  assert_eq(variants[1].tag, Some("-1"))
+  assert_eq(variants[2].tag, Some("0x10"))
+  assert_eq(variants[3].tag, None)
+}
+
+///|
+test "p0: FFI fn f(...) -> T = \"sym\" is preserved as RawBlock instead of empty body" {
+  let src =
+    #|pub fn c_add(a : Int, b : Int) -> Int = "c_add"
+    #|fn i32_mul(a : Int, b : Int) -> Int = "%i32_mul"
+    #|pub fn use_ffi(x : Int) -> Int {
+    #|  c_add(x, i32_mul(x, 2))
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/ffi_sym",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  assert_eq(res.files[0].decls.length(), 3)
+  guard res.files[0].decls[0] is RawBlock(code=c0, ..) else {
+    fail("expected c_add FFI decl to be preserved as RawBlock")
+  }
+  assert_true(c0.contains("= \"c_add\""))
+  guard res.files[0].decls[1] is RawBlock(code=c1, ..) else {
+    fail("expected i32_mul FFI decl to be preserved as RawBlock")
+  }
+  assert_true(c1.contains("= \"%i32_mul\""))
+  guard res.files[0].decls[2] is Func(name="use_ffi", ..) else {
+    fail("expected use_ffi Func decl")
+  }
+}
+
+///|
+test "p0: cross-package method fn @pkg.Type::m preserves @pkg, Type, and type params" {
+  let src =
+    #|pub fn @dep.Widget::ping(self : Int) -> Int { self }
+    #|pub fn @org/sub.Widget::pong(self : Int) -> Int { self }
+    #|pub fn[T] @dep.Box::get(self : T) -> T { self }
+    #|pub fn @dep.Box[T]::put(self : Int) -> Int { self }
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/xpkg_method",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  assert_eq(res.files[0].decls.length(), 4)
+  guard res.files[0].decls[0] is Func(owner=Some("@dep.Widget"), name="ping", ..) else {
+    fail("expected owner @dep.Widget and name ping")
+  }
+  guard res.files[0].decls[1] is Func(owner=Some("@org/sub.Widget"), name="pong", ..) else {
+    fail("expected owner @org/sub.Widget and name pong")
+  }
+  guard res.files[0].decls[2] is Func(owner=Some("@dep.Box"), name="get", type_params=tps2, ..) else {
+    fail("expected owner @dep.Box and name get")
+  }
+  assert_eq(tps2.length(), 1)
+  assert_eq(tps2[0].name, "T")
+  guard res.files[0].decls[3] is Func(owner=Some("@dep.Box[T]"), name="put", ..) else {
+    fail("expected owner @dep.Box[T] and name put")
+  }
+}
+
+///|
+test "p0: multi-pattern match arm 1, 2 => body does not miscompile as guard" {
+  let src =
+    #|pub fn multi_pat(x : Int, flag : Bool, p : (Int, Int)) -> Int {
+    #|  let a = match x {
+    #|    1, 2 => 10
+    #|    3, 4 if flag => 20
+    #|    _ => 0
+    #|  }
+    #|  let b = match p {
+    #|    1, 2 => 99
+    #|    _, _ => 0
+    #|  }
+    #|  a + b
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/multi_pat",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  guard fp0_find_func_decl(res.files[0].decls, "multi_pat") is Some(
+    Func(body=Let(val=Match(arms=a_arms, ..), body=Let(val=Match(arms=b_arms, ..), ..), ..), ..)
+  ) else {
+    fail("expected multi_pat with two Match exprs")
+  }
+  // `1, 2 => 10`: NO guard, Or(1, 2), body = 10
+  assert_eq(a_arms[0].guard_, None)
+  guard a_arms[0].pat is Or(Lit(Int("1")), Lit(Int("2"))) else {
+    fail("expected Or(1, 2) for 1, 2 => 10")
+  }
+  guard a_arms[0].body is Lit(Int("10"), ..) else {
+    fail("expected body 10 for 1, 2 => 10")
+  }
+  // `3, 4 if flag => 20`: guard = flag, Or(3, 4), body = 20
+  guard a_arms[1].guard_ is Some(Local(fid, ..)) && fid.hint() == "flag" else {
+    fail("expected guard flag for 3, 4 if flag => 20")
+  }
+  guard a_arms[1].pat is Or(Lit(Int("3")), Lit(Int("4"))) else {
+    fail("expected Or(3, 4) for 3, 4 if flag => 20")
+  }
+  guard a_arms[1].body is Lit(Int("20"), ..) else {
+    fail("expected body 20 for 3, 4 if flag => 20")
+  }
+  // Tuple scrutinee `1, 2 => 99`: NO guard, Tuple([1, 2]), body = 99
+  assert_eq(b_arms[0].guard_, None)
+  guard b_arms[0].pat is Tuple([Lit(Int("1")), Lit(Int("2"))]) else {
+    fail("expected Tuple([1, 2]) for tuple scrutinee")
+  }
+  guard b_arms[0].body is Lit(Int("99"), ..) else {
+    fail("expected body 99 for tuple scrutinee")
+  }
+}
+
+///|
+test "p0: SendExpr only matches send[T] { ... } and never hijacks send[T](x) or send[i]" {
+  let src =
+    #|pub fn test_send(send : Array[Int], i : Int) -> Int {
+    #|  let a = send[i]
+    #|  let b = send[Int](a)
+    #|  let c = send[Int] { a + b }
+    #|  let d = if send[i] > 0 { 1 } else { 2 }
+    #|  c + d
+    #|}
+    #|pub fn test_send_cond(send : Array[Bool], i : Int) -> Int {
+    #|  if send[i] { 1 } else { 2 }
+    #|}
+  let parsed = @cst.parse_cst(src)
+  assert_eq(parsed.errors, [])
+  let mut send_count : Int32 = 0
+  let mut index_count : Int32 = 0
+  let mut type_app_call = false
+  for n in parsed.root.descendants() {
+    match @cst.GKind::from_raw(n.kind()) {
+      SendExpr => {
+        send_count += 1
+        assert_eq(n.text().trim().to_owned(), "send[Int] { a + b }")
+      }
+      IndexExpr => index_count += 1
+      CallExpr =>
+        if n.text().trim().to_owned() == "send[Int](a)" {
+          type_app_call = true
+        }
+      _ => ()
+    }
+  }
+  assert_eq(send_count, 1)
+  assert_eq(index_count, 3)
+  assert_true(type_app_call)
+}
+
+///|
+test "p0: RaiseExpr emits G0226 outside raising fn or try, and succeeds inside raising fn or try" {
+  let bad_src =
+    #|pub suberror Boom { Boom }
+    #|pub fn non_raising() -> Int {
+    #|  raise Boom
+    #|}
+  let bad_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/bad_raise",
+    files=[("a.gmbt", bad_src)],
+    tolerant=true,
+  )
+  assert_true(bad_res.diagnostics.any(fn(d) { d.code == "G0226" }))
+
+  let nested_bad_src =
+    #|pub suberror Boom { Boom }
+    #|pub fn outer_try_inner_non_raising() -> Int {
+    #|  try {
+    #|    fn inner() -> Int {
+    #|      raise Boom
+    #|    }
+    #|    inner()
+    #|  } catch {
+    #|    _ => 0
+    #|  }
+    #|}
+  let nested_bad_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/nested_bad_raise",
+    files=[("a.gmbt", nested_bad_src)],
+    tolerant=true,
+  )
+  assert_true(nested_bad_res.diagnostics.any(fn(d) { d.code == "G0226" }))
+
+  let ok_src =
+    #|pub suberror Boom { Boom }
+    #|pub fn raising_fn() -> Int raise Boom {
+    #|  raise Boom
+    #|}
+    #|pub fn caught_in_try() -> Int {
+    #|  try {
+    #|    raise Boom
+    #|  } catch {
+    #|    _ => 1
+    #|  }
+    #|}
+    #|pub fn caught_in_try_bang() -> Int {
+    #|  try! {
+    #|    raise Boom
+    #|  }
+    #|}
+  let ok_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/ok_raise",
+    files=[("a.gmbt", ok_src)],
+    tolerant=false,
+  )
+  assert_eq(ok_res.diagnostics, [])
+}
+
+///|
+test "p0: full scope_for_node/token hygiene across for-in, 3-clause for, lambda, local fn, patterns, and punning" {
+  let plugin_src =
+    #|#graft.decl_elab("emit_hyg_suite")
+    #|pub fn elab_hyg_suite(ctx, _site) -> DeclOut {
+    #|  let s = (ctx.fresh_scope_fn)()
+    #|  let hx : Ident = { name: "x", scope: s, pkg: None, span: empty_span() }
+    #|  let hi : Ident = { name: "i", scope: s, pkg: None, span: empty_span() }
+    #|  let hf : Ident = { name: "f", scope: s, pkg: None, span: empty_span() }
+    #|  let hr : Ident = { name: "r", scope: s, pkg: None, span: empty_span() }
+    #|  decl_ok(
+    #|    [
+    #|      // 1. for-in hygienic binder vs outer user `x`
+    #|      Tokens("pub fn hyg_for_in(xs : Array[Int]) -> Int { let x = 100\n let mut sum = 0\n for "),
+    #|      Ident(hx),
+    #|      Tokens(" in xs { sum += "),
+    #|      Ident(hx),
+    #|      Tokens(" + x }\n sum }"),
+    #|      ItemSep,
+    #|      // 2. 3-clause for hygienic init + compound step vs outer user `i`
+    #|      Tokens("pub fn hyg_for_3clause(n : Int) -> Int { let i = 50\n let mut acc = 0\n for "),
+    #|      Ident(hi),
+    #|      Tokens(" = 0; "),
+    #|      Ident(hi),
+    #|      Tokens(" < n; "),
+    #|      Ident(hi),
+    #|      Tokens(" += 1 { acc += "),
+    #|      Ident(hi),
+    #|      Tokens(" + i }\n acc }"),
+    #|      ItemSep,
+    #|      // 3. arrow lambda + local fn hygienic params/name vs outer user `x`, `f`
+    #|      Tokens("pub fn hyg_lam_and_local_fn() -> Int { let x = 7\n let f = 11\n let g : (Int) -> Int = "),
+    #|      Ident(hx),
+    #|      Tokens(" => "),
+    #|      Ident(hx),
+    #|      Tokens(" + x\n fn "),
+    #|      Ident(hf),
+    #|      Tokens("("),
+    #|      Ident(hx),
+    #|      Tokens(" : Int) -> Int { "),
+    #|      Ident(hx),
+    #|      Tokens(" + x + f }\n g(1) + "),
+    #|      Ident(hf),
+    #|      Tokens("(2) }"),
+    #|      ItemSep,
+    #|      // 4. array rest, as-pat, record punning, and named-tuple punning hygiene
+    #|      Tokens("pub struct Pair { x : Int }"),
+    #|      ItemSep,
+    #|      Tokens("pub fn hyg_pats(xs : Array[Int]) -> Int { let x = 5\n let r = 9\n let a = match xs { [.."),
+    #|      Ident(hr),
+    #|      Tokens("] => { let _v = "),
+    #|      Ident(hr),
+    #|      Tokens("\n r } }\n let b = match 3 { _ as "),
+    #|      Ident(hx),
+    #|      Tokens(" => "),
+    #|      Ident(hx),
+    #|      Tokens(" + x }\n let "),
+    #|      Ident(hx),
+    #|      Tokens(" = 42\n let p_user : Pair = Pair::{ x }\n let p_hyg : Pair = Pair::{ "),
+    #|      Ident(hx),
+    #|      Tokens(" }\n let nt_hyg : #(x : Int) = #("),
+    #|      Ident(hx),
+    #|      Tokens("~)\n a + b + p_user.x + p_hyg.x + nt_hyg.x }"),
+    #|    ],
+    #|    [],
+    #|  )
+    #|}
+  let plugin = build_test_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("p", plugin)]))
+  let app_src =
+    #|#@p.emit_hyg_suite("go")
+    #|pub struct Anchor { k : Int }
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/hyg_suite",
+    files=[("a.gmbt", app_src)],
+    macro_expander=expander,
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  // Verify `hyg_for_in`: loop body `hx + x` uses TWO DISTINCT LocalIds (loop binder != outer x).
+  guard fp0_find_func_decl(res.files[0].decls, "hyg_for_in") is Some(
+    Func(body=Let(binder=user_x, body=Let(body=Seq(stmts=[ForEach(pats=[Bind(loop_x, ..)], body=Assign(value=Binary(lhs=Local(lhs_id, ..), rhs=Local(rhs_id, ..), ..), ..), ..)], ..), ..), ..), ..)
+  ) else {
+    fail("expected hyg_for_in structure with ForEach")
+  }
+  assert_not_eq(loop_x, user_x)
+  assert_eq(lhs_id, loop_x)
+  assert_eq(rhs_id, user_x)
+
+  // Verify `hyg_for_3clause`: 3-clause for init/step/body uses `loop_i` != `user_i`.
+  guard fp0_find_func_decl(res.files[0].decls, "hyg_for_3clause") is Some(
+    Func(body=Let(binder=user_i, body=Let(body=Seq(stmts=[For(inits=[(loop_i, _, _)], steps=[(step_i, Binary(lhs=Local(step_lhs, ..), ..))], body=Assign(value=Binary(lhs=Local(body_lhs, ..), rhs=Local(body_rhs, ..), ..), ..), ..)], ..), ..), ..), ..)
+  ) else {
+    fail("expected hyg_for_3clause structure with For")
+  }
+  assert_not_eq(loop_i, user_i)
+  assert_eq(step_i, loop_i)
+  assert_eq(step_lhs, loop_i)
+  assert_eq(body_lhs, loop_i)
+  assert_eq(body_rhs, user_i)
+
+  // Verify `hyg_lam_and_local_fn`: lambda param & local fn binder/param never collide with outer `x` / `f`.
+  guard fp0_find_func_decl(res.files[0].decls, "hyg_lam_and_local_fn") is Some(
+    Func(body=Let(binder=outer_x, body=Let(binder=outer_f, body=Let(val=Lambda(params=[lam_p], body=Binary(lhs=Local(lam_lhs, ..), rhs=Local(lam_rhs, ..), ..), ..), body=LetFn(binder=hyg_fn_id, params=[fn_p], fn_body=Binary(lhs=Binary(lhs=Local(fn_lhs, ..), rhs=Local(fn_mid, ..), ..), rhs=Local(fn_rhs, ..), ..), body=Binary(rhs=Call(callee=Local(call_fn_id, ..), ..), ..), ..), ..), ..), ..), ..)
+  ) else {
+    fail("expected hyg_lam_and_local_fn structure")
+  }
+  assert_not_eq(lam_p.id, outer_x)
+  assert_eq(lam_lhs, lam_p.id)
+  assert_eq(lam_rhs, outer_x)
+  assert_not_eq(hyg_fn_id, outer_f)
+  assert_eq(call_fn_id, hyg_fn_id)
+  assert_not_eq(fn_p.id, outer_x)
+  assert_eq(fn_lhs, fn_p.id)
+  assert_eq(fn_mid, outer_x)
+  assert_eq(fn_rhs, outer_f)
+
+  // Verify `hyg_pats`: array rest `hr` != outer `r`, `as hx` != outer `x`, and record/named-tuple punning distinguish `hx` vs user `x`.
+  guard fp0_find_func_decl(res.files[0].decls, "hyg_pats") is Some(
+    Func(body=Let(binder=p_outer_x, body=Let(binder=p_outer_r, body=Let(val=Match(arms=[{ pat: Array(rest=Some(hyg_r_id), ..), body: Let(val=Local(r_val_id, ..), body=Local(r_rhs_id, ..), ..), .. }], ..), body=Let(val=Match(arms=[{ pat: Alias(binder=hyg_as_x, ..), body: Binary(lhs=Local(as_lhs, ..), rhs=Local(as_rhs, ..), ..), .. }], ..), body=Let(binder=hyg_let_x, body=Let(val=Record(fields=[("x", Local(p_user_x, ..))], ..), body=Let(val=Record(fields=[("x", Local(p_hyg_x, ..))], ..), body=Let(val=NamedTuple(fields=[("x", Local(nt_hyg_x, ..))], ..), ..), ..), ..), ..), ..), ..), ..), ..), ..)
+  ) else {
+    fail("expected hyg_pats structure with array rest, as-pat, and punning")
+  }
+  assert_not_eq(hyg_r_id, p_outer_r)
+  assert_eq(r_val_id, hyg_r_id)
+  assert_eq(r_rhs_id, p_outer_r)
+  assert_not_eq(hyg_as_x, p_outer_x)
+  assert_eq(as_lhs, hyg_as_x)
+  assert_eq(as_rhs, p_outer_x)
+  assert_not_eq(hyg_let_x, p_outer_x)
+  assert_eq(p_user_x, p_outer_x)
+  assert_eq(p_hyg_x, hyg_let_x)
+  assert_eq(nt_hyg_x, hyg_let_x)
+}
+
+///|
+test "p0: DotVariantExpr bidirectional expected-type resolution across match, tuple, record, block, return, and aliases" {
+  let src =
+    #|pub enum Color {
+    #|  Red
+    #|  Rgb(Int)
+    #|}
+    #|pub type ColorAlias = Color
+    #|pub type ColorPair = (Color, ColorAlias)
+    #|pub struct Palette {
+    #|  primary : Color
+    #|  secondary : ColorAlias
+    #|}
+    #|pub type PaletteAlias = Palette
+    #|
+    #|pub fn dot_in_match(flag : Bool) -> Color {
+    #|  match flag {
+    #|    true => .Red
+    #|    false => .Rgb(255)
+    #|  }
+    #|}
+    #|
+    #|pub fn dot_in_tuple() -> ColorPair {
+    #|  (.Red, .Rgb(128))
+    #|}
+    #|
+    #|pub fn dot_in_record() -> PaletteAlias {
+    #|  { primary: .Red, secondary: .Rgb(64) }
+    #|}
+    #|
+    #|pub fn dot_in_block_and_return(flag : Bool) -> ColorAlias {
+    #|  if flag {
+    #|    return .Rgb(1)
+    #|  }
+    #|  let k = 2;
+    #|  .Rgb(k)
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/dot_bidir",
+    files=[("a.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let color_tid : @sema.TypeId = { pkg: "acme/dot_bidir", name: "Color", }
+  for fname in [
+    "dot_in_match", "dot_in_tuple", "dot_in_record", "dot_in_block_and_return",
+  ] {
+    guard fp0_find_func_decl(res.files[0].decls, fname) is Some(
+      Func(body~, ..)
+    ) else {
+      fail("expected func " + fname)
+    }
+    let dvs : Array[(String, @sema.TypeId?, @sema.Ty)] = []
+    fp0_collect_dot_variants(body, dvs)
+    assert_eq(dvs.length(), 2)
+    for dv in dvs {
+      assert_eq(dv.1, Some(color_tid))
+      assert_eq(dv.2, @sema.Ty::Named(def=color_tid, args=[]))
+    }
+  }
+}

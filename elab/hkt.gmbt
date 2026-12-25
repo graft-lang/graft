@@ -1,0 +1,176 @@
+///|
+/// Resolved Rank-1 HKT trait call result pairing the matched `HktImplRule` with
+/// concrete free-parameter bindings (`E -> String`) and extracted hole arguments (`A -> Int`).
+#derive(Eq, Debug)
+pub(all) struct HktCallResolution {
+  rule : @sema.HktImplRule
+  free_bindings : Array[(String, @sema.Ty)]
+  hole_args : Array[@sema.Ty]
+}
+
+///|
+pub extend HktCallResolution with Eq::{equal, not_equal}
+
+///|
+pub extend HktCallResolution with Debug::{to_repr}
+
+///|
+fn instantiate_hkt_rule(rule : @sema.HktImplRule, span : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> #(
+  instantiated : @sema.Ty,
+  free_metas : Array[(String, @sema.Ty)],
+  free_map : Map[String, @sema.Ty],
+  hole_metas : Array[@sema.Ty],
+) {
+  let free_metas : Array[(String, @sema.Ty)] = []
+  let free_map : Map[String, @sema.Ty] = Map([])
+  for tp in rule.type_params {
+    let m = ctx.fresh_meta(span~, hint=tp.name)
+    free_metas.push((tp.name, m))
+    free_map[tp.name] = m
+  }
+  let hole_metas : Array[@sema.Ty] = []
+  for i in 0..<rule.arity {
+    hole_metas.push(ctx.fresh_meta(span~, hint="hkt_hole_\{i}"))
+  }
+  let instantiated = @sema.instantiate_hkt_template(
+    rule.template,
+    hole_metas,
+    free_subst=free_map,
+  )
+  #(instantiated~, free_metas~, free_map~, hole_metas~)
+}
+
+///|
+fn hkt_free_bounds_ok(
+  rule : @sema.HktImplRule,
+  free_map : Map[String, @sema.Ty],
+) using (ctx : BodyElabCtx) -> Bool {
+  for tp in rule.type_params {
+    if free_map.get(tp.name) is Some(bound_ty) {
+      let zb = ctx.meta_ctx.zonk(bound_ty)
+      for cname in tp.constraints {
+        match @sema.sealed_intrinsic_trait_by_name(cname) {
+          Some(st) =>
+            if !(@sema.satisfies_sealed_trait(
+              zb,
+              st,
+              local_bounds=ctx.local_bounds,
+            ) is Satisfied) {
+              return false
+            }
+          None => {
+            let req_trait = ctx.sema_env.resolve_trait(cname, pkg=rule.pkg)
+            let has_local = ctx.local_bounds.any(
+              fn(lb) { lb.0 == zb && @sema.same_trait_id(lb.1, req_trait) },
+            )
+            if !has_local &&
+              !(ctx.sema_env.search_instance(
+                req_trait,
+                zb,
+                local_bounds=ctx.local_bounds,
+              ) is Unique(_)) {
+              return false
+            }
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+///|
+/// Returns the package implementation & Rank-1 HKT coherence index attached to this context.
+pub fn BodyElabCtx::impl_index(self : BodyElabCtx) -> @sema.PkgImplIndex {
+  self.impl_index
+}
+
+///|
+/// Registers a Rank-1 HKT trait declaration (e.g. `trait Functor where Self[_]`,
+/// `trait Bifunctor where Self[_, _]`) in this context's coherence index.
+pub fn BodyElabCtx::register_hkt_trait(
+  self : BodyElabCtx,
+  decl : @sema.HktTraitDecl,
+  vis~ : @syn.Visibility = PubOpen,
+) -> Unit {
+  self.impl_index.register_hkt_trait(decl, vis~)
+}
+
+///|
+/// Registers a Rank-1 HKT trait implementation (e.g. `impl Functor for Option[_]`,
+/// `impl[E] Functor for Result[_, E]`), enforcing orphan rules, kind arity, and
+/// unification-based overlap coherence at definition site.
+pub fn BodyElabCtx::register_hkt_impl(
+  self : BodyElabCtx,
+  rule : @sema.HktImplRule,
+) -> Unit raise ElabError {
+  self.impl_index.register_hkt_impl(rule, env=self.sema_env) catch {
+    e => raise SemaFailed(e)
+  }
+}
+
+///|
+/// Resolves a Rank-1 HKT trait constraint for an applied argument type `applied_ty`
+/// using transactional metavariable unification (`MetaCtx::checkpoint`/`rollback_to_depth`).
+pub fn BodyElabCtx::resolve_hkt_applied(
+  self : BodyElabCtx,
+  trait_id : @sema.TraitId,
+  applied_ty : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> HktCallResolution raise ElabError {
+  given cur_ctx : BodyElabCtx = self
+  let zty = self.refine_ty(applied_ty, span~)
+  let candidates = self.impl_index.hkt_impls_for(trait_id)
+  let matches : Array[HktCallResolution] = []
+  for rule in candidates {
+    let entry_depth = self.meta_ctx.open_depth()
+    ignore(self.meta_ctx.checkpoint())
+    defer self.meta_ctx.rollback_to_depth(entry_depth)
+    let #(
+      instantiated~,
+      free_metas~,
+      free_map~,
+      hole_metas~,
+    ) = instantiate_hkt_rule(rule, span)
+    if self.try_unify(instantiated, zty, span~) &&
+      hkt_free_bounds_ok(rule, free_map) {
+      let zfree = free_metas.map(fn(p) { (p.0, self.meta_ctx.zonk(p.1)) })
+      let zholes = hole_metas.map(fn(h) { self.meta_ctx.zonk(h) })
+      matches.push({ rule, free_bindings: zfree, hole_args: zholes, })
+    }
+  }
+  match matches {
+    [] => raise UnsatisfiedHktBound(ty_ctor=zty, trait_id~, span~)
+    [only] => {
+      let #(instantiated~, free_metas~, hole_metas~, ..) = instantiate_hkt_rule(
+        only.rule,
+        span,
+      )
+      self.unify(instantiated, zty, span~)
+      let zfree = free_metas.map(fn(p) { (p.0, self.meta_ctx.zonk(p.1)) })
+      let zholes = hole_metas.map(fn(h) { self.meta_ctx.zonk(h) })
+      { rule: only.rule, free_bindings: zfree, hole_args: zholes, }
+    }
+    _ => raise AmbiguousHktImpl(ty_ctor=zty, trait_id~, span~)
+  }
+}
+
+///|
+/// Computes the concrete return type of an HKT operation (e.g. `fmap : (Self[A], (A) -> B) -> Self[B]`)
+/// by substituting `new_hole_args` into the matched `HktCallResolution`'s constructor template.
+pub fn HktCallResolution::apply_ctor(
+  self : HktCallResolution,
+  new_hole_args : Array[@sema.Ty],
+) -> @sema.Ty {
+  let free_map : Map[String, @sema.Ty] = Map([])
+  for pair in self.free_bindings {
+    free_map[pair.0] = pair.1
+  }
+  @sema.instantiate_hkt_template(
+    self.rule.template,
+    new_hole_args,
+    free_subst=free_map,
+  )
+}

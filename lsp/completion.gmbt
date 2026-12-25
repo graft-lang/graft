@@ -1,0 +1,1279 @@
+///|
+/// Graft-native completion (`#@graft.*`, `#@pkg/sub.*`, `@pkg/sub.*`, NamedTuple
+/// `.field`, `#@graft.monomorph` inherent methods, `.Variant` shorthand, `#( | )`
+/// field keys, `using`/`given` witnesses) and `moon lsp` completion merging/filtering.
+
+///|
+fn make_graft_completion(
+  label : String,
+  detail : String,
+  kind : Int32,
+  sort_text? : String,
+  insert_text? : String,
+  is_snippet~ : Bool = false,
+  edit_range? : Json,
+  documentation? : Json,
+) -> Json {
+  let obj : Map[String, Json] = Map(
+    [
+      ("label", Json::string(label)),
+      ("kind", Json::number(kind.to_double())),
+      ("detail", Json::string(detail)),
+    ],
+  )
+  if sort_text is Some(st) { obj.set("sortText", Json::string(st)) }
+  if documentation is Some(doc) { obj.set("documentation", doc) }
+  if is_snippet { obj.set("insertTextFormat", Json::number(2.0)) }
+  let text_val = insert_text.unwrap_or(label)
+  match edit_range {
+    Some(r_j) => obj.set("textEdit", lsp_text_edit_json(r_j, text_val))
+    None =>
+      if insert_text is Some(it) { obj.set("insertText", Json::string(it)) }
+  }
+  Json::object(obj)
+}
+
+///|
+fn is_path_completion_token(kind : @cst.GKind) -> Bool {
+  kind == Hash ||
+  kind == At ||
+  kind == Dot ||
+  kind == Slash ||
+  kind == Minus ||
+  kind == Ident ||
+  kind == UpperIdent ||
+  kind.is_keyword()
+}
+
+///|
+fn is_non_code_completion_token(kind : @cst.GKind) -> Bool {
+  kind.is_comment() ||
+  kind == StringLit ||
+  kind == InterpStringLit ||
+  kind == MultilineStrLine ||
+  kind == BytesLit ||
+  kind == CharLit ||
+  kind == ByteCharLit
+}
+
+///|
+fn partial_edit_range_json(
+  st : DocState,
+  pos : Pos[Src, Zero],
+  partial_len : Int32,
+  enc : PositionEncoding,
+) -> Json {
+  let sc = if pos.col >= partial_len { pos.col - partial_len } else { 0 }
+  src_range_to_client_json(
+    st.text,
+    st.src_coppice_index,
+    src_range_zero(pos.line, sc, pos.line, pos.col),
+    enc,
+  )
+}
+
+///|
+fn slice_token_prefix(
+  tok : @coppice.SyntaxToken,
+  offset : @coppice.TextSize,
+) -> String {
+  let tr = tok.text_range()
+  if offset < tr.end() {
+    let cut = offset.to_int() - tr.start().to_int()
+    if cut <= 0 {
+      ""
+    } else {
+      tok.text().clamped_view(start=0, end=cut).to_owned()
+    }
+  } else {
+    tok.text()
+  }
+}
+
+///|
+fn collect_completion_path_tokens(
+  parsed : @cst.CstParseResult,
+  pos : Pos[Src, Zero],
+) -> (ByteOff[Src], Array[(@cst.GKind, String)])? {
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  let anchor_tok : @coppice.SyntaxToken = match parsed.root.token_at_offset(
+    offset,
+  ) {
+    None => return None
+    Single(tok) => tok
+    Between(left, _) => left
+  }
+  let ak = @cst.GKind::from_raw(anchor_tok.kind())
+  if is_non_code_completion_token(ak) || !is_path_completion_token(ak) {
+    return None
+  }
+  let anchor_line = parsed.line_index.line_col(
+    anchor_tok.text_range().start(),
+  ).line
+  let rev : Array[(@cst.GKind, String)] = []
+  let mut cur : @coppice.SyntaxToken? = Some(anchor_tok)
+  let mut first = true
+  while cur is Some(tok) {
+    let tk = @cst.GKind::from_raw(tok.kind())
+    let tr = tok.text_range()
+    if !is_path_completion_token(tk) ||
+      parsed.line_index.line_col(tr.start()).line != anchor_line { break }
+    let text = if first { slice_token_prefix(tok, offset) } else { tok.text() }
+    first = false
+    rev.push((tk, text))
+    if tk == Hash { break }
+    cur = tok.prev_token()
+  }
+  if rev.is_empty() { return None }
+  let tokens = rev.rev()
+  let is_at_path = tokens[0].0 == At ||
+    (tokens.length() >= 2 && tokens[0].0 == Hash && tokens[1].0 == At)
+  if !is_at_path {
+    let mut cut : Int32 = -1
+    for i in 0..<tokens.length() {
+      if tokens[i].0 == Minus || tokens[i].0 == Slash {
+        cut = i
+      }
+    }
+    if cut >= 0 {
+      let trimmed : Array[(@cst.GKind, String)] = []
+      for i in (cut + 1)..<tokens.length() {
+        trimmed.push(tokens[i])
+      }
+      if trimmed.is_empty() { return None }
+      return Some((src_off(offset.to_int()), trimmed))
+    }
+  }
+  Some((src_off(offset.to_int()), tokens))
+}
+
+///|
+fn parse_completion_at_ns(
+  tokens : Array[(@cst.GKind, String)],
+  start_idx : Int32,
+) -> (String, Int32, Int32, Bool) {
+  let buf = StringBuilder()
+  let mut raw_len : Int32 = 0
+  let mut i = start_idx
+  while i < tokens.length() {
+    let (tk, txt) = tokens[i]
+    if tk == Dot {
+      let s = buf.to_string()
+      let clean = if s.has_suffix("/") {
+        s.clamped_view(start=0, end=s.length() - 1).to_owned()
+      } else {
+        s
+      }
+      return (clean, raw_len, i, true)
+    }
+    if tk == Ident ||
+      tk == UpperIdent ||
+      tk.is_keyword() ||
+      tk == Slash ||
+      tk == Minus {
+      buf.write_string(txt)
+      raw_len += txt.length()
+    } else {
+      break
+    }
+    i += 1
+  }
+  let s = buf.to_string()
+  let clean = if s.has_suffix("/") {
+    s.clamped_view(start=0, end=s.length() - 1).to_owned()
+  } else {
+    s
+  }
+  (clean, raw_len, i, false)
+}
+
+///|
+fn macro_completion_detail_and_doc(
+  macro_defs : Array[MacroDefLocation],
+  kind : String,
+  alias_ : String,
+  name : String,
+  fallback_detail : String,
+) -> (String, Json?) {
+  match find_macro_def(macro_defs, kind, alias_, name) {
+    Some(md) => {
+      let detail = if md.signature.is_empty() {
+        fallback_detail
+      } else {
+        md.signature
+      }
+      let doc_opt = if md.doc.is_empty() {
+        None
+      } else {
+        Some(lsp_markup_json(md.doc))
+      }
+      (detail, doc_opt)
+    }
+    None => (fallback_detail, None)
+  }
+}
+
+///|
+/// Merges 0-VM dependency `.gmbti` `export_macros` metadata (highest priority)
+/// with loaded VM `MacroCompletionInfo` entries.
+fn effective_macro_completions(
+  db : LspDb,
+  st : DocState,
+) -> Array[MacroCompletionInfo] {
+  let pkg_dir = path_parent_dir(st.path)
+  let from_gmbti = db.dep_export_macro_completions(pkg_dir)
+  if from_gmbti.is_empty() {
+    return st.loaded_macros
+  }
+  if st.loaded_macros.is_empty() {
+    return from_gmbti
+  }
+  let out : Array[MacroCompletionInfo] = []
+  let idx_by_alias : Map[String, Int32] = Map([])
+  for m in from_gmbti {
+    match idx_by_alias.get(m.alias_) {
+      Some(idx) => {
+        let cur = out[idx]
+        for a in m.attrs {
+          if !cur.attrs.contains(a) { cur.attrs.push(a) }
+        }
+        for t in m.tags {
+          if !cur.tags.contains(t) { cur.tags.push(t) }
+        }
+        for e in m.exprs {
+          if !cur.exprs.contains(e) { cur.exprs.push(e) }
+        }
+      }
+      None => {
+        idx_by_alias[m.alias_] = out.length()
+        out.push(
+          {
+            alias_: m.alias_,
+            attrs: m.attrs.copy(),
+            tags: m.tags.copy(),
+            exprs: m.exprs.copy(),
+          },
+        )
+      }
+    }
+  }
+  for m in st.loaded_macros {
+    match idx_by_alias.get(m.alias_) {
+      Some(idx) => {
+        let cur = out[idx]
+        for a in m.attrs {
+          if !cur.attrs.contains(a) { cur.attrs.push(a) }
+        }
+        for t in m.tags {
+          if !cur.tags.contains(t) { cur.tags.push(t) }
+        }
+        for e in m.exprs {
+          if !cur.exprs.contains(e) { cur.exprs.push(e) }
+        }
+      }
+      None => {
+        idx_by_alias[m.alias_] = out.length()
+        out.push(m)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn collect_graft_directive_completions(
+  partial : String,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let dirs = builtin_graft_directives()
+  let out : Array[Json] = []
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  for spec in dirs {
+    if partial.is_empty() || spec.name.has_prefix(partial) {
+      out.push(
+        make_graft_completion(
+          spec.name,
+          spec.short_detail,
+          14,
+          sort_text="00_\{spec.name}",
+          edit_range=er,
+          documentation=lsp_markup_json(spec.summary),
+        ),
+      )
+    }
+  }
+  out
+}
+
+///|
+fn collect_hash_graft_completions(
+  tokens : Array[(@cst.GKind, String)],
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  if tokens.length() == 1 {
+    let er = partial_edit_range_json(st, pos, 0, db.client_encoding)
+    return [
+      make_graft_completion(
+        "graft",
+        "built-in directives",
+        9,
+        sort_text="00_graft",
+        edit_range=er,
+      ),
+    ]
+  }
+  let (ns, ns_raw_len, dot_i, has_dot) = parse_completion_at_ns(tokens, 1)
+  if !has_dot {
+    if !ns.is_empty() && "graft".has_prefix(ns) {
+      let er = partial_edit_range_json(st, pos, ns_raw_len, db.client_encoding)
+      return [
+        make_graft_completion(
+          "graft",
+          "built-in directives",
+          9,
+          sort_text="00_graft",
+          edit_range=er,
+        ),
+      ]
+    }
+    return []
+  }
+  if ns == "graft" {
+    let partial = if dot_i + 1 < tokens.length() {
+      tokens[dot_i + 1].1
+    } else {
+      ""
+    }
+    return collect_graft_directive_completions(partial, pos)
+  }
+  []
+}
+
+///|
+fn collect_attr_path_completions(
+  loaded : Array[MacroCompletionInfo],
+  tokens : Array[(@cst.GKind, String)],
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let out : Array[Json] = []
+  let (ns, ns_raw_len, dot_i, has_dot) = parse_completion_at_ns(tokens, 2)
+  if !has_dot {
+    let er = partial_edit_range_json(st, pos, ns_raw_len, db.client_encoding)
+    let raw_ns = if ns_raw_len > ns.length() { "\{ns}/" } else { ns }
+    if raw_ns.is_empty() || "graft".has_prefix(raw_ns) {
+      out.push(
+        make_graft_completion(
+          "graft",
+          "built-in directives (prefer #graft.*)",
+          9,
+          sort_text="02_graft",
+          edit_range=er,
+        ),
+      )
+    }
+    let seen_aliases : Map[String, Bool] = Map([])
+    for m in loaded {
+      if !seen_aliases.contains(m.alias_) &&
+        (raw_ns.is_empty() || m.alias_.has_prefix(raw_ns)) {
+        seen_aliases[m.alias_] = true
+        out.push(
+          make_graft_completion(
+            m.alias_,
+            "macro namespace",
+            9,
+            sort_text="01_\{m.alias_}",
+            edit_range=er,
+          ),
+        )
+      }
+    }
+    return out
+  }
+  let partial = if dot_i + 1 < tokens.length() {
+    tokens[dot_i + 1].1
+  } else {
+    ""
+  }
+  if ns == "graft" {
+    return collect_graft_directive_completions(partial, pos)
+  }
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  let seen_attrs : Map[String, Bool] = Map([])
+  for m in loaded {
+    if alias_matches_def(m.alias_, ns) {
+      for attr in m.attrs {
+        if !seen_attrs.contains(attr) &&
+          (partial.is_empty() || attr.has_prefix(partial)) {
+          seen_attrs[attr] = true
+          let (det, doc_opt) = macro_completion_detail_and_doc(
+            st.macro_defs,
+            "attr",
+            ns,
+            attr,
+            "macro attr",
+          )
+          out.push(
+            make_graft_completion(
+              attr,
+              det,
+              14,
+              sort_text="00_\{attr}",
+              edit_range=er,
+              documentation?=doc_opt,
+            ),
+          )
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn collect_namespace_macro_completions(
+  loaded : Array[MacroCompletionInfo],
+  ns : String,
+  partial : String,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let out : Array[Json] = []
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  if ns == "graft" {
+    for spec in builtin_graft_expr_macros() {
+      if partial.is_empty() || spec.name.has_prefix(partial) {
+        let insert_text = if spec.name == "quote" {
+          "quote! { $0 }"
+        } else {
+          "\{spec.name}!($0)"
+        }
+        out.push(
+          make_graft_completion(
+            "\{spec.name}!",
+            spec.short_detail,
+            3,
+            sort_text="00_\{spec.name}",
+            insert_text~,
+            is_snippet=true,
+            edit_range=er,
+            documentation=lsp_markup_json(spec.summary),
+          ),
+        )
+      }
+    }
+    return out
+  }
+  let seen_tags : Map[String, Bool] = Map([])
+  let seen_exprs : Map[String, Bool] = Map([])
+  for m in loaded {
+    if alias_matches_def(m.alias_, ns) {
+      for tag in m.tags {
+        if !seen_tags.contains(tag) &&
+          (partial.is_empty() || tag.has_prefix(partial)) {
+          seen_tags[tag] = true
+          let (det, doc_opt) = macro_completion_detail_and_doc(
+            st.macro_defs,
+            "tag",
+            ns,
+            tag,
+            "tag macro",
+          )
+          out.push(
+            make_graft_completion(
+              tag,
+              det,
+              15,
+              sort_text="00_\{tag}",
+              insert_text="\{tag}$|$0|",
+              is_snippet=true,
+              edit_range=er,
+              documentation?=doc_opt,
+            ),
+          )
+        }
+      }
+      for expr in m.exprs {
+        if !seen_exprs.contains(expr) &&
+          (partial.is_empty() || expr.has_prefix(partial)) {
+          seen_exprs[expr] = true
+          let (det, doc_opt) = macro_completion_detail_and_doc(
+            st.macro_defs,
+            "expr",
+            ns,
+            expr,
+            "expr macro",
+          )
+          out.push(
+            make_graft_completion(
+              "\{expr}!",
+              det,
+              3,
+              sort_text="00_\{expr}",
+              insert_text="\{expr}! { $0 }",
+              is_snippet=true,
+              edit_range=er,
+              documentation?=doc_opt,
+            ),
+          )
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn named_tuple_fields_to_completions(
+  fields : Array[(String, String)],
+  partial : String,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  let out : Array[Json] = []
+  for f in fields {
+    if partial.is_empty() || f.0.has_prefix(partial) {
+      out.push(
+        make_graft_completion(
+          f.0,
+          f.1,
+          5,
+          sort_text="00_\{f.0}",
+          edit_range=er,
+        ),
+      )
+    }
+  }
+  out
+}
+
+///|
+fn collect_monomorph_method_completions(
+  macro_defs : Array[MacroDefLocation],
+  owner_name : String,
+  partial : String,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let prefix = "\{owner_name}::"
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[Json] = []
+  for md in macro_defs {
+    if md.kind != "monomorph" || !md.name.has_prefix(prefix) { continue }
+    let mname = md.name.clamped_view(start=prefix.length()).to_owned()
+    if mname.is_empty() ||
+      seen.contains(mname) ||
+      (!partial.is_empty() && !mname.has_prefix(partial)) { continue }
+    seen[mname] = true
+    let detail = if !md.signature.is_empty() {
+      md.signature
+    } else {
+      "#graft.monomorph fn \{md.name}"
+    }
+    let doc_opt = if md.doc.is_empty() {
+      None
+    } else {
+      Some(lsp_markup_json(md.doc))
+    }
+    out.push(
+      make_graft_completion(
+        mname,
+        detail,
+        2,
+        sort_text="00_\{mname}",
+        edit_range=er,
+        documentation?=doc_opt,
+      ),
+    )
+  }
+  out
+}
+
+///|
+fn find_dot_receiver_for_completion(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) -> (@coppice.SyntaxNode, String)? {
+  let anchor : @coppice.SyntaxToken = match parsed.root.token_at_offset(
+    offset,
+  ) {
+    None => return None
+    Single(tok) => tok
+    Between(left, _) => left
+  }
+  let ak = @cst.GKind::from_raw(anchor.kind())
+  if is_non_code_completion_token(ak) { return None }
+  let (dot_tok, partial) = if ak == Dot {
+    (anchor, "")
+  } else if ak == Ident || ak == UpperIdent || ak.is_keyword() {
+    guard prev_non_trivia_token(anchor) is Some(dt) &&
+      @cst.GKind::from_raw(dt.kind()) == Dot else { return None }
+    let p_txt = slice_token_prefix(anchor, offset)
+    (dt, p_txt)
+  } else { return None }
+  match find_dot_receiver_before_dot(dot_tok) {
+    Some(rn) => Some((rn, partial))
+    None => None
+  }
+}
+
+///|
+fn collect_dot_variant_completions(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  partial : String,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  let out : Array[Json] = []
+  let seen : Map[String, Bool] = Map([])
+  // Prefer `expected_ty` variants (incl. `Option` and cross-file enums) first.
+  if find_hole_context_at(offset.to_int()) is Some((_, _, expected_ty, _, _)) {
+    let (ename, variants) = collect_expected_enum_variants(parsed, expected_ty)
+    for vn in variants {
+      if !seen.contains(vn) && (partial.is_empty() || vn.has_prefix(partial)) {
+        seen[vn] = true
+        out.push(
+          make_graft_completion(
+            vn,
+            "\{ename}::\{vn}",
+            20,
+            sort_text="00_\{vn}",
+            edit_range=er,
+          ),
+        )
+      }
+    }
+    if !out.is_empty() {
+      return out
+    }
+  }
+  for child in parsed.root.children() {
+    if @cst.GKind::from_raw(child.kind()) != EnumItem { continue }
+    let mut ename = ""
+    for el in child.children_with_tokens() {
+      if el is Token(t) && @cst.GKind::from_raw(t.kind()) == UpperIdent {
+        ename = t.text()
+        break
+      }
+    }
+    for sub in child.children() {
+      if @cst.GKind::from_raw(sub.kind()) == VariantDecl {
+        for vel in sub.children_with_tokens() {
+          if vel is Token(vt) && @cst.GKind::from_raw(vt.kind()) == UpperIdent {
+            let vn = vt.text()
+            if !seen.contains(vn) &&
+              (partial.is_empty() || vn.has_prefix(partial)) {
+              seen[vn] = true
+              let det = if ename.is_empty() {
+                "variant"
+              } else {
+                "\{ename}::\{vn}"
+              }
+              out.push(
+                make_graft_completion(
+                  vn,
+                  det,
+                  20,
+                  sort_text="00_\{vn}",
+                  edit_range=er,
+                ),
+              )
+            }
+            break
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn is_in_named_tuple_value_position(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  nt : @coppice.SyntaxNode,
+) -> Bool {
+  let tok_opt : @coppice.SyntaxToken? = match parsed.root.token_at_offset(
+    offset,
+  ) {
+    None => None
+    Single(t) => Some(t)
+    Between(left, _) => Some(left)
+  }
+  guard tok_opt is Some(tok) else { return false }
+  let tk = @cst.GKind::from_raw(tok.kind())
+  if tk == Eq || tk == Colon {
+    return true
+  }
+  if tk.is_trivia() && prev_non_trivia_token(tok) is Some(prev) {
+    let pk = @cst.GKind::from_raw(prev.kind())
+    if pk == Eq || pk == Colon {
+      return true
+    }
+  }
+  if prev_non_trivia_token(tok) is Some(prev) {
+    let pk = @cst.GKind::from_raw(prev.kind())
+    if pk == Eq || pk == Colon {
+      return true
+    }
+  }
+  for anc in tok.ancestors() {
+    if anc == nt {
+      break
+    }
+    let ak = @cst.GKind::from_raw(anc.kind())
+    if ak == RecordField || ak == FieldPat {
+      for el in anc.children_with_tokens() {
+        if el is Token(ct) {
+          let ctk = @cst.GKind::from_raw(ct.kind())
+          if (ctk == Eq || ctk == Colon) && ct.text_range().end() <= offset {
+            return true
+          }
+        }
+      }
+      break
+    }
+  }
+  false
+}
+
+///|
+fn named_tuple_node_is_closed_before(
+  nt : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+) -> Bool {
+  for el in nt.children_with_tokens() {
+    if el is Token(t) &&
+      @cst.GKind::from_raw(t.kind()) == RParen &&
+      t.text_range().end() <= offset {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn collect_named_tuple_literal_completions(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  guard pick_ident_or_right_token(parsed, offset) is Some(tok) else {
+    return []
+  }
+  let mut nt_node : @coppice.SyntaxNode? = None
+  for anc in tok.ancestors() {
+    let ak = @cst.GKind::from_raw(anc.kind())
+    if ak == NamedTupleExpr || ak == NamedTuplePat {
+      nt_node = Some(anc)
+      break
+    }
+  }
+  if nt_node is None {
+    let tk = @cst.GKind::from_raw(tok.kind())
+    if (tk.is_trivia() || tk == RBrace || tk == Semi) &&
+      prev_non_trivia_token(tok) is Some(prev) &&
+      @cst.GKind::from_raw(prev.kind()) != RParen {
+      for anc in prev.ancestors() {
+        let ak = @cst.GKind::from_raw(anc.kind())
+        if (ak == NamedTupleExpr || ak == NamedTuplePat) &&
+          !named_tuple_node_is_closed_before(anc, offset) {
+          nt_node = Some(anc)
+          break
+        }
+      }
+    }
+  }
+  guard nt_node is Some(nt) else { return [] }
+  if is_in_named_tuple_value_position(parsed, offset, nt) {
+    return []
+  }
+  let existing : Map[String, Bool] = Map([])
+  let cands : Array[(String, String)] = []
+  if @cst.GKind::from_raw(nt.kind()) == NamedTupleExpr {
+    for f in @cst.extract_named_tuple_expr_fields(nt) {
+      if f.is_splice && f.value_node is Some(vn) {
+        for bf in resolve_named_tuple_fields_for_node(parsed, vn) {
+          if !cands.any(fn(e) { e.0 == bf.0 }) { cands.push(bf) }
+        }
+      } else if !f.name.is_empty() { existing[f.name] = true }
+    }
+  }
+  for item in st.info_index.query_at(
+    nt.text_range().start().to_int(),
+    inclusive=true,
+  ) {
+    if info_entry_matches_doc(item.entry, st.path) &&
+      item.entry.kind is TermTy(ty) {
+      for f in extract_named_tuple_fields_from_ty(ty) {
+        if !cands.any(fn(e) { e.0 == f.0 }) { cands.push(f) }
+      }
+    }
+  }
+  if cands.is_empty() { return [] }
+  let partial = if @cst.GKind::from_raw(tok.kind()) == Ident {
+    slice_token_prefix(tok, offset)
+  } else {
+    ""
+  }
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  let out : Array[Json] = []
+  for f in cands {
+    if (existing.contains(f.0) && f.0 != partial) ||
+      (!partial.is_empty() && !f.0.has_prefix(partial)) { continue }
+    out.push(
+      make_graft_completion(
+        f.0,
+        f.1,
+        5,
+        sort_text="00_\{f.0}",
+        insert_text="\{f.0} = $0",
+        is_snippet=true,
+        edit_range=er,
+      ),
+    )
+  }
+  out
+}
+
+///|
+fn collect_using_given_completions(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let tok_opt : @coppice.SyntaxToken? = match parsed.root.token_at_offset(
+    offset,
+  ) {
+    None => None
+    Single(t) => Some(t)
+    Between(l, _) => Some(l)
+  }
+  let mut in_using = false
+  if tok_opt is Some(t) {
+    for anc in t.ancestors() {
+      if @cst.GKind::from_raw(anc.kind()) == UsingArg {
+        in_using = true
+        break
+      }
+    }
+  }
+  if !in_using { return [] }
+  let partial = match tok_opt {
+    Some(t) if @cst.GKind::from_raw(t.kind()) == Ident =>
+      slice_token_prefix(t, offset)
+    _ => ""
+  }
+  let out : Array[Json] = []
+  let seen : Map[String, Bool] = Map([])
+  let er = partial_edit_range_json(
+    st,
+    pos,
+    partial.length(),
+    db.client_encoding,
+  )
+  for pair in collect_visible_given_bindings(parsed.root, offset) {
+    let (gname, raw_gty) = pair
+    if gname == "_given" ||
+      !is_hole_visible_binding_name(gname) ||
+      seen.contains(gname) ||
+      (!partial.is_empty() && !gname.has_prefix(partial)) {
+      continue
+    }
+    seen[gname] = true
+    let gty = canonical_display_ty_str(raw_gty)
+    out.push(
+      make_graft_completion(
+        gname,
+        "\{gty} · given",
+        6,
+        sort_text="00_\{gname}",
+        edit_range=er,
+      ),
+    )
+  }
+  out
+}
+
+///|
+fn build_graft_completions_at(
+  pos : Pos[Src, Zero],
+  hole_items : Array[Json],
+) using (db : LspDb, st : DocState) -> Array[Json] {
+  let parsed = db.cst_of(st.uri)
+  let off_ts = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  if is_offset_in_opaque_macro_body(parsed, off_ts) { return [] }
+  if collect_completion_path_tokens(parsed, pos) is Some((offset, tokens)) {
+    if tokens.length() >= 2 && tokens[0].0 == Hash && tokens[1].0 == At {
+      return collect_attr_path_completions(
+        effective_macro_completions(db, st),
+        tokens,
+        pos,
+      )
+    }
+    if tokens.length() >= 1 && tokens[0].0 == Hash {
+      let hash_items = collect_hash_graft_completions(tokens, pos)
+      if !hash_items.is_empty() {
+        return hash_items
+      }
+    }
+    if tokens.length() >= 3 && tokens[0].0 == At {
+      let (ns, _, dot_i, has_dot) = parse_completion_at_ns(tokens, 1)
+      if has_dot && !ns.is_empty() {
+        let partial = if dot_i + 1 < tokens.length() {
+          tokens[dot_i + 1].1
+        } else {
+          ""
+        }
+        return collect_namespace_macro_completions(
+          effective_macro_completions(db, st),
+          ns,
+          partial,
+          pos,
+        )
+      }
+    }
+    if tokens[0].0 == Dot &&
+      tokens.length() <= 2 &&
+      find_dot_receiver_for_completion(parsed, off_ts) is None {
+      let variants = collect_dot_variant_completions(
+        parsed,
+        off_ts,
+        if tokens.length() == 2 { tokens[1].1 } else { "" },
+        pos,
+      )
+      if !variants.is_empty() { return variants }
+    }
+    if (tokens.length() == 2 || tokens.length() == 3) &&
+      tokens[0].0 == Ident &&
+      tokens[1].0 == Dot {
+      let (var_name, partial) = (
+        tokens[0].1,
+        if tokens.length() == 3 { tokens[2].1 } else { "" },
+      )
+      let fields = resolve_named_tuple_fields_using(var_name, offset)
+      if !fields.is_empty() {
+        return named_tuple_fields_to_completions(fields, partial, pos)
+      }
+      if !st.macro_defs.is_empty() {
+        let owner_opt = match resolve_owner_type_for_var(
+          parsed,
+          var_name,
+          off_ts,
+        ) {
+          Some(ow) => Some(ow)
+          None =>
+            match find_dot_receiver_for_completion(parsed, off_ts) {
+              Some((rn, _)) => resolve_owner_type_for_node(parsed, rn)
+              None => None
+            }
+        }
+        if owner_opt is Some(ow) {
+          let methods = collect_monomorph_method_completions(
+            st.macro_defs,
+            ow,
+            partial,
+            pos,
+          )
+          if !methods.is_empty() { return methods }
+        }
+      }
+    }
+  }
+  if find_dot_receiver_for_completion(parsed, off_ts) is Some(
+    (recv_node, partial)
+  ) {
+    let fields = resolve_named_tuple_fields_for_node(parsed, recv_node)
+    if !fields.is_empty() {
+      return named_tuple_fields_to_completions(fields, partial, pos)
+    }
+    if !st.macro_defs.is_empty() &&
+      resolve_owner_type_for_node(parsed, recv_node) is Some(ow) {
+      let methods = collect_monomorph_method_completions(
+        st.macro_defs,
+        ow,
+        partial,
+        pos,
+      )
+      if !methods.is_empty() { return methods }
+    }
+  }
+  let nt_keys = collect_named_tuple_literal_completions(parsed, off_ts, pos)
+  if !nt_keys.is_empty() { return nt_keys }
+  let ug = collect_using_given_completions(parsed, off_ts, pos)
+  if !ug.is_empty() { return ug }
+  hole_items
+}
+
+///|
+/// Unified completion-item synthesized-symbol filter (used for both `.gmbt` and plain `.mbt`).
+fn is_synthesized_completion_item(item : Json) -> Bool {
+  guard decode_row[#(
+    label : String,
+    detail : String?,
+    insertText : String?,
+    filterText : String?,
+    documentation : Json?,
+  )](item) is Some(
+    #(label~, detail~, insertText~, filterText~, documentation~)
+  ) else { return false }
+  if is_synthesized_symbol(label) ||
+    (insertText is Some(it) && is_synthesized_symbol(it)) ||
+    (filterText is Some(ft) && is_synthesized_symbol(ft)) ||
+    (detail is Some(d) &&
+      (d.contains("#doc(hidden)") || is_synthesized_symbol(d))) {
+    return true
+  }
+  match documentation {
+    Some(String(doc)) => doc.contains("#doc(hidden)")
+    Some(other) =>
+      match decode_row[#(value : String)](other) {
+        Some(#(value~)) => value.contains("#doc(hidden)")
+        None => false
+      }
+    None => false
+  }
+}
+
+///|
+fn remap_completion_range_exact(st : DocState, range_json : Json) using (
+  db : LspDb,
+) -> Json? {
+  match map_out_range_exact_for_cap(
+    st.out_uri,
+    upstream_query_range_to_utf16_json(st, range_json),
+    @lower.CAP_COMPLETE,
+  ) {
+    Some((_, sr)) =>
+      Some(
+        src_range_to_client_json(
+          st.text,
+          st.src_coppice_index,
+          sr,
+          db.client_encoding,
+        ),
+      )
+    None => None
+  }
+}
+
+///|
+fn remap_edit_range_obj_exact(st : DocState, er : Json) using (
+  db : LspDb,
+) -> Json? {
+  match er {
+    Object(obj) if obj.contains("insert") || obj.contains("replace") => {
+      let next = copy_json_map(obj)
+      let mut mapped_any = false
+      if obj.get("insert") is Some(ins) {
+        guard remap_completion_range_exact(st, ins) is Some(mins) else {
+          return None
+        }
+        next.set("insert", mins)
+        mapped_any = true
+      }
+      if obj.get("replace") is Some(rep) {
+        guard remap_completion_range_exact(st, rep) is Some(mrep) else {
+          return None
+        }
+        next.set("replace", mrep)
+        mapped_any = true
+      }
+      if mapped_any { Some(Json::object(next)) } else { None }
+    }
+    _ => remap_completion_range_exact(st, er)
+  }
+}
+
+///|
+/// Rewrites a `moon lsp` `CompletionItem`: remaps `textEdit` (`TextEdit`/`InsertReplaceEdit`)
+/// and `additionalTextEdits` atomically under `CAP_COMPLETE` (dropping unsafe edits on
+/// non-`Exact`), sanitizes `detail`/`documentation`, and drops invalid `command`s.
+fn rewrite_moon_completion_item(st : DocState, it : Json) using (
+  db : LspDb,
+) -> Json {
+  guard it is Object(obj) else { return it }
+  let mut changed = false
+  let nobj = copy_json_map(obj)
+  if obj.get("textEdit") is Some(te) {
+    match rewrite_gmbt_text_edit_exact(
+      st.out_uri,
+      te,
+      cap_bit=@lower.CAP_COMPLETE,
+    ) {
+      Some(mapped_te) => nobj.set("textEdit", mapped_te)
+      None => nobj.remove("textEdit")
+    }
+    changed = true
+  }
+  if obj.get("additionalTextEdits") is Some(Array(edits)) {
+    match rewrite_gmbt_edit_array_exact(
+      st.out_uri,
+      edits,
+      cap_bit=@lower.CAP_COMPLETE,
+    ) {
+      Some(mapped_eds) =>
+        nobj.set("additionalTextEdits", Json::array(mapped_eds))
+      None => nobj.remove("additionalTextEdits")
+    }
+    changed = true
+  }
+  if obj.get("detail") is Some(String(d)) {
+    let clean = sanitize_emitted_string(d)
+    if clean != d {
+      nobj.set("detail", Json::string(clean))
+      changed = true
+    }
+  }
+  if obj.get("documentation") is Some(doc) {
+    let clean = sanitize_tooltip_json(doc)
+    if clean != doc {
+      nobj.set("documentation", clean)
+      changed = true
+    }
+  }
+  if obj.get("command") is Some(cmd) {
+    match rewrite_command_json_opt(db, cmd) {
+      Some(safe_cmd) => nobj.set("command", safe_cmd)
+      None => nobj.remove("command")
+    }
+    changed = true
+  }
+  if changed { Json::object(nobj) } else { it }
+}
+
+///|
+fn merge_completion_response(
+  db : LspDb,
+  st : DocState,
+  orig_line : Int32,
+  orig_col : Int32,
+  res : Json,
+) -> Json {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let orig_pos = src_pos_zero(orig_line, orig_col)
+  let parsed = db.cst_of(st.uri)
+  let cursor_off = coppice_pos_to_offset(st.src_coppice_index, orig_pos).val
+  let cursor_ts = @coppice.TextSize::from_int(cursor_off)
+  // Block `moon lsp` prelude completions inside opaque macro bodies,
+  // `InPrefixTrivia`, and `Const*` splices while allowing full host completion
+  // inside expression `\{expr}` splices.
+  let block_upstream = is_opaque_macro_cursor_for_upstream(
+    parsed,
+    cursor_off,
+    @lower.CAP_COMPLETE,
+  ) ||
+    (match st.segment_map.to_output(cursor_off, src_file=st.path) {
+      Some(hit) => !hit.caps.allows_complete()
+      None =>
+        !st.segment_map.is_empty() &&
+          cursor_off > 0 &&
+          (match st.segment_map.to_output(cursor_off - 1, src_file=st.path) {
+            Some(prev) => !prev.caps.allows_complete()
+            None => false
+          })
+    })
+  let (hole_items, hole_exp_ty) = if is_offset_in_opaque_macro_body(
+    parsed,
+    cursor_ts,
+  ) {
+    ([], None)
+  } else {
+    collect_hole_context_completions(parsed, cursor_ts, orig_pos)
+  }
+  let graft_items = build_graft_completions_at(orig_pos, hole_items)
+  if block_upstream {
+    return Json::array(graft_items)
+  }
+  let process = fn(items : Array[Json]) -> Array[Json] {
+    let seen : Map[String, Bool] = Map([])
+    let out : Array[Json] = []
+    for g in graft_items {
+      if decode_row[#(label : String)](g) is Some(#(label~)) {
+        seen[label] = true
+      }
+      out.push(g)
+    }
+    for it in items {
+      if is_synthesized_completion_item(it) { continue }
+      if decode_row[#(label : String)](it) is Some(#(label~)) &&
+        seen.contains(label) { continue }
+      let rw = rewrite_moon_completion_item(st, it)
+      out.push(
+        match hole_exp_ty {
+          Some(et) => boost_completion_for_expected_ty(rw, et)
+          None => rw
+        },
+      )
+    }
+    out
+  }
+  match res {
+    Array(items) => Json::array(process(items))
+    Object(obj) => {
+      let next = copy_json_map(obj)
+      if obj.get("itemDefaults") is Some(Object(defs)) &&
+        defs.get("editRange") is Some(er_j) {
+        let ndefs = copy_json_map(defs)
+        match remap_edit_range_obj_exact(st, er_j) {
+          Some(mapped_er) => ndefs.set("editRange", mapped_er)
+          None => ndefs.remove("editRange")
+        }
+        if ndefs.is_empty() {
+          next.remove("itemDefaults")
+        } else {
+          next.set("itemDefaults", Json::object(ndefs))
+        }
+      }
+      match obj.get("items") {
+        Some(Array(items)) => {
+          next.set("items", Json::array(process(items)))
+          Json::object(next)
+        }
+        _ => if graft_items.is_empty() { res } else { Json::array(graft_items) }
+      }
+    }
+    Null => if graft_items.is_empty() { res } else { Json::array(graft_items) }
+    _ => res
+  }
+}

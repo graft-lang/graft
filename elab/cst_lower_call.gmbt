@@ -1,0 +1,2920 @@
+///|
+/// Call, method call, argument extraction, `using`/`given` injection, and
+/// `where`-clause checking for CST-to-`CoreExpr` lowering.
+
+///|
+fn infer_call_ret_and_mono_args(
+  callee_name : String,
+  explicit_targs : Array[@sema.Ty],
+  arg_tys : Array[@sema.Ty],
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> #(
+  ret_ty : @sema.Ty,
+  mono_args : Array[@sema.Ty],
+) {
+  guard ctx.fn_sigs.get(callee_name) is Some(sig) else {
+    return #(ret_ty =.Error, mono_args = explicit_targs)
+  }
+  let subst : Map[String, @sema.Ty] = Map([])
+  for i, tp in sig.type_params {
+    if i < explicit_targs.length() {
+      subst[tp.name] = explicit_targs[i]
+    }
+  }
+  let sig_tps = sig.type_params.map(fn(tp) { tp.name })
+  for i in 0..<sig.param_tys.length() {
+    if i < arg_tys.length() {
+      match_sig_ty_in(sig.param_tys[i], arg_tys[i], subst, sp, tparams=sig_tps)
+    }
+  }
+  if expected is Some(exp) && !(exp is Error) {
+    match_sig_ty_in(sig.ret_ty, exp, subst, sp, tparams=sig_tps)
+  }
+  for tp in sig.type_params {
+    if subst.get(tp.name) is Some(Named(def=tr_def, ..)) {
+      for c in tp.constraints {
+        if c.contains("FieldTransform[") {
+          let start = c.find("[").unwrap_or(0) + 1
+          let end = c.find("]").unwrap_or(c.length())
+          let f_name = c.clamped_view(start~, end~).trim().to_owned()
+          if !subst.contains(f_name) {
+            if ctx.field_transform_mappers.get(tr_def) is Some(mapper_ty) {
+              subst[f_name] = mapper_ty
+            }
+          }
+        }
+      }
+    }
+  }
+  for i in 0..<sig.param_tys.length() {
+    if i < arg_tys.length() {
+      match (sig.param_tys[i], arg_tys[i]) {
+        (
+          FnFromTuple(
+            args=MatchTypeApp(def~, args=[Param(p_name), Param(r_name)]),
+            ret=ret_p,
+            ..
+          ),
+          Arrow(params=actual_ps, using_tys=[], ret=actual_r, ..),
+        ) if def.name == "Concat" => {
+          match_sig_ty_in(ret_p, actual_r, subst, sp)
+          if subst.get(p_name) is Some(Tuple(pref_elems)) &&
+            actual_ps.length() >= pref_elems.length() {
+            subst[r_name] = Tuple(actual_ps[pref_elems.length():].to_owned())
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  let full_args : Array[@sema.Ty] = []
+  let mut all_resolved = !sig.type_params.is_empty()
+  for tp in sig.type_params {
+    match subst.get(tp.name) {
+      Some(t) => full_args.push(ctx.eval_ty(t, sp))
+      None => all_resolved = false
+    }
+  }
+  let ret_ty = ctx.eval_ty(sig.ret_ty.subst(subst), sp)
+  let mono_args = if all_resolved {
+    full_args
+  } else if !explicit_targs.is_empty() { explicit_targs } else { [] }
+  #(ret_ty~, mono_args~)
+}
+
+///|
+fn BodyElabCtx::match_sig_ty(
+  self : BodyElabCtx,
+  pat_ty : @sema.Ty,
+  actual_ty : @sema.Ty,
+  subst : Map[String, @sema.Ty],
+  sp : @syn.Span,
+) -> Unit {
+  given ctx : BodyElabCtx = self
+  match_sig_ty_in(pat_ty, actual_ty, subst, sp)
+}
+
+///|
+fn match_sig_ty_in(
+  pat_ty : @sema.Ty,
+  actual_ty : @sema.Ty,
+  subst : Map[String, @sema.Ty],
+  sp : @syn.Span,
+  tparams~ : Array[String] = [],
+) using (ctx : BodyElabCtx) -> Unit {
+  let ev_actual = ctx.eval_ty(actual_ty, sp)
+  match (pat_ty, ev_actual) {
+    (Param(name), _) =>
+      if !subst.contains(name) && !(ev_actual is Error) {
+        subst[name] = ev_actual
+      } else if subst.get(name) is Some(prev) &&
+        !(ev_actual is Error) &&
+        (ctx.ty_has_local_meta(prev) || ctx.ty_has_local_meta(ev_actual)) {
+        ignore(ctx.try_unify_local(prev, ev_actual, span=sp))
+      }
+    (Option(p), Option(a)) => match_sig_ty_in(p, a, subst, sp, tparams~)
+    (Option(p), Named(def~, args=[a])) if def.name == "Option" =>
+      match_sig_ty_in(p, a, subst, sp, tparams~)
+    (Named(def~, args=[p]), Option(a)) if def.name == "Option" =>
+      match_sig_ty_in(p, a, subst, sp, tparams~)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if @sema.same_type_id(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() =>
+      for i in 0..<a1.length() {
+        match_sig_ty_in(a1[i], a2[i], subst, sp, tparams~)
+      }
+    (Named(def=fd, args=fargs), Named(def=adef, args=aargs)) if fd.pkg.is_empty() &&
+      fargs.length() >= 2 &&
+      aargs.length() >= fargs.length() &&
+      tparams.contains(fd.name) => {
+      if !subst.contains(fd.name) {
+        let ctor_args : Array[@sema.Ty] = []
+        for i in 0..<aargs.length() {
+          if i < fargs.length() {
+            ctor_args.push(.Param("_"))
+          } else {
+            ctor_args.push(aargs[i])
+          }
+        }
+        subst[fd.name] = .Named(def=adef, args=ctor_args)
+      }
+      for i in 0..<fargs.length() {
+        match_sig_ty_in(fargs[i], aargs[i], subst, sp, tparams~)
+      }
+    }
+    (Tuple(p1), Tuple(p2)) if p1.length() == p2.length() =>
+      for i in 0..<p1.length() {
+        match_sig_ty_in(p1[i], p2[i], subst, sp, tparams~)
+      }
+    (NamedTuple(f1), NamedTuple(f2)) if f1.length() == f2.length() =>
+      for i in 0..<f1.length() {
+        match_sig_ty_in(f1[i].1, f2[i].1, subst, sp, tparams~)
+      }
+    (
+      Arrow(params=p1, using_tys=u1, ret=r1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, ..),
+    ) if p1.length() == p2.length() && u1.length() == u2.length() => {
+      for i in 0..<p1.length() {
+        match_sig_ty_in(p1[i], p2[i], subst, sp, tparams~)
+      }
+      for i in 0..<u1.length() {
+        match_sig_ty_in(u1[i], u2[i], subst, sp, tparams~)
+      }
+      match_sig_ty_in(r1, r2, subst, sp, tparams~)
+    }
+    (
+      FnFromTuple(args=a1, ret=r1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, ..),
+    ) if u2.is_empty() => {
+      match_sig_ty_in(a1, Tuple(p2), subst, sp, tparams~)
+      match_sig_ty_in(r1, r2, subst, sp, tparams~)
+    }
+    (FnFromTuple(args=a1, ret=r1, ..), FnFromTuple(args=a2, ret=r2, ..)) => {
+      match_sig_ty_in(a1, a2, subst, sp, tparams~)
+      match_sig_ty_in(r1, r2, subst, sp, tparams~)
+    }
+    (
+      MatchTypeApp(def~, args=[Param(r_name)]),
+      NamedTuple(fields),
+    ) if def.name == "SoaColumns" => {
+      let orig : Array[(String, @sema.Ty)] = []
+      let mut ok = true
+      for f in fields {
+        match f.1 {
+          Named(def=ad, args=[elem]) if ad.name == "Array" =>
+            orig.push((f.0, elem))
+          _ => ok = false
+        }
+      }
+      if ok && !subst.contains(r_name) {
+        subst[r_name] = NamedTuple(orig)
+      }
+    }
+    (
+      MatchTypeApp(def~, args=[Param(r_name)]),
+      NamedTuple(fields),
+    ) if def.name == "RowPatch" => {
+      let orig : Array[(String, @sema.Ty)] = []
+      let mut ok = true
+      for f in fields {
+        match f.1 {
+          Option(elem) => orig.push((f.0, elem))
+          _ => ok = false
+        }
+      }
+      if ok && !subst.contains(r_name) {
+        subst[r_name] = NamedTuple(orig)
+      }
+    }
+    (MatchTypeApp(def=d1, args=a1), MatchTypeApp(def=d2, args=a2)) if @sema.same_type_id(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() =>
+      for i in 0..<a1.length() {
+        match_sig_ty_in(a1[i], a2[i], subst, sp)
+      }
+    (RowSpine([Mapped(pr, pf)]), RowSpine([Mapped(ar, af)])) => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (TupleSpine([Mapped(pr, pf)]), TupleSpine([Mapped(ar, af)])) => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (MatchTypeApp(def~, args=[pr, pf]), RowSpine([Mapped(ar, af)])) if def.name ==
+      "Map" => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (MatchTypeApp(def~, args=[pr, pf]), TupleSpine([Mapped(ar, af)])) if def.name ==
+      "Map" => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (RowSpine([Mapped(pr, pf)]), MatchTypeApp(def~, args=[ar, af])) if def.name ==
+      "Map" => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (TupleSpine([Mapped(pr, pf)]), MatchTypeApp(def~, args=[ar, af])) if def.name ==
+      "Map" => {
+      match_sig_ty_in(pr, ar, subst, sp)
+      match_sig_ty_in(pf, af, subst, sp)
+    }
+    (
+      MatchTypeApp(def~, args=[Param(fname), inner_pat]),
+      Option(inner_act),
+    ) if def.name == "Apply" => {
+      if !subst.contains(fname) {
+        subst[fname] = .Option(.Param("_"))
+      }
+      match_sig_ty_in(inner_pat, inner_act, subst, sp)
+    }
+    (
+      MatchTypeApp(def~, args=[Param(fname), inner_pat]),
+      Named(def=adef, args=aargs),
+    ) if def.name == "Apply" && !aargs.is_empty() => {
+      match subst.get(fname) {
+        None =>
+          if adef.is_builtin("Option") && aargs.length() == 1 {
+            subst[fname] = .Option(.Param("_"))
+          } else {
+            let mut hole_idx = 0
+            if aargs.length() >= 2 &&
+              !(inner_pat is Param(_)) &&
+              !(inner_pat is Error) &&
+              !(inner_pat is Meta(_)) &&
+              !(inner_pat is Skolem(..)) &&
+              aargs[0] != inner_pat {
+              for i in 1..<aargs.length() {
+                if aargs[i] == inner_pat {
+                  hole_idx = i
+                  break
+                }
+              }
+            }
+            let ctor_args : Array[@sema.Ty] = []
+            for i in 0..<aargs.length() {
+              if i == hole_idx {
+                ctor_args.push(.Param("_"))
+              } else {
+                ctor_args.push(aargs[i])
+              }
+            }
+            subst[fname] = .Named(def=adef, args=ctor_args)
+          }
+        Some(Named(def=cdef, args=cargs)) if @sema.same_type_id(cdef, adef) &&
+          cargs.length() == aargs.length() =>
+          for i in 0..<cargs.length() {
+            if !(cargs[i] is Param("_")) &&
+              (ctx.ty_has_local_meta(cargs[i]) || ctx.ty_has_local_meta(aargs[i])) {
+              ignore(ctx.try_unify_local(cargs[i], aargs[i], span=sp))
+            }
+          }
+        _ => ()
+      }
+      let mut hole_arg = aargs[0]
+      if subst.get(fname) is Some(Named(args=cargs, ..)) {
+        for i, ca in cargs {
+          if ca is Param("_") && i < aargs.length() {
+            hole_arg = aargs[i]
+            break
+          }
+        }
+      }
+      match_sig_ty_in(inner_pat, hole_arg, subst, sp, tparams~)
+    }
+    (
+      AssocProj(base=Param(fname), trait_id~, assoc~, args=pargs),
+      _,
+    ) if !(ev_actual is Error) && !subst.contains(fname) => {
+      let matched_selfs : Array[@sema.Ty] = []
+      for rule in ctx.assoc_impl_rules {
+        let trait_ok = match trait_id {
+          Some(tid) =>
+            rule.trait_id.name == tid.name &&
+              (tid.pkg.is_empty() ||
+                rule.trait_id.pkg.is_empty() ||
+                rule.trait_id.pkg == tid.pkg)
+          None => true
+        }
+        if !trait_ok {
+          continue
+        }
+        for ad in rule.assoc_defs {
+          if ad.0 != assoc {
+            continue
+          }
+          let gparams = rule.assoc_params.get(assoc).unwrap_or([])
+          if gparams.length() != pargs.length() {
+            continue
+          }
+          let gsubst : Map[String, @sema.Ty] = Map([])
+          for i, gp in gparams {
+            gsubst[gp] = ctx.eval_ty_quiet(pargs[i].subst(subst), sp)
+          }
+          let cand_rhs = ad.1.subst(gsubst)
+          let rsubst : Map[String, @sema.Ty] = Map([])
+          if cst_match_assoc_self(cand_rhs, ev_actual, rule.type_params, rsubst) {
+            let inst_self = rule.self_ty.subst(rsubst)
+            if !matched_selfs.contains(inst_self) {
+              matched_selfs.push(inst_self)
+            }
+          }
+        }
+      }
+      if matched_selfs.length() == 1 {
+        subst[fname] = matched_selfs[0]
+      }
+    }
+    (MatchTypeApp(..), _) => {
+      let ev_pat = ctx.match_env.eval(pat_ty, sema_env=ctx.sema_env, span=sp) catch {
+        _ => pat_ty
+      }
+      if ev_pat != pat_ty {
+        match_sig_ty_in(ev_pat, ev_actual, subst, sp, tparams~)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn cst_is_lambda_node(node : @coppice.SyntaxNode) -> Bool {
+  let k = @cst.GKind::from_raw(node.kind())
+  if k == LambdaExpr {
+    return true
+  }
+  if k == ParenExpr {
+    let chs = cst_child_nodes(node)
+    if chs.length() == 1 {
+      return cst_is_lambda_node(chs[0])
+    }
+  }
+  false
+}
+
+///|
+/// Extracts explicit `using` override entries from a `UsingArg` CST node:
+/// - `using c = v` (`AssignExpr` inside `UsingArg`) -> `(Some("c"), expr_v)`
+/// - `using (c = v, d = w)` (`ArgList` inside `UsingArg`) -> `[(Some("c"), v), ...]`
+/// - `using v` (plain expr inside `UsingArg`) -> `(None, expr_v)`
+fn extract_using_arg_node(
+  using_arg_node : @coppice.SyntaxNode,
+  out : Array[(String?, CoreExpr)],
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  for ch in cst_child_nodes(using_arg_node) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == ArgList {
+      let #(
+        args = inner_args,
+        using_overrides = _,
+      ) = cst_extract_call_args_with_using(ch, [])
+      for pair in inner_args {
+        out.push(pair)
+      }
+    } else if ck == AssignExpr {
+      let achs = cst_child_nodes(ch)
+      if achs.length() >= 2 &&
+        @cst.GKind::from_raw(achs[0].kind()) == PathExpr {
+        let uname = achs[0].text().trim().to_owned()
+        let uval = ctx.lower_expr(achs[1], None)
+        out.push((Some(uname), uval))
+      } else {
+        out.push((None, ctx.lower_expr(ch, None)))
+      }
+    } else {
+      out.push((None, ctx.lower_expr(ch, None)))
+    }
+  }
+}
+
+///|
+fn cst_extract_raw_arg_nodes(arg_list : @coppice.SyntaxNode) -> #(
+  args : Array[#(
+    lbl : String?,
+    saw_question : Bool,
+    val_node : @coppice.SyntaxNode?,
+    node : @coppice.SyntaxNode,
+  )],
+  using_nodes : Array[@coppice.SyntaxNode],
+) {
+  let args : Array[#(
+    lbl : String?,
+    saw_question : Bool,
+    val_node : @coppice.SyntaxNode?,
+    node : @coppice.SyntaxNode,
+  )] = []
+  let using_nodes : Array[@coppice.SyntaxNode] = []
+  for ch in cst_child_nodes(arg_list) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == UsingArg {
+      using_nodes.push(ch)
+      continue
+    }
+    if ck != Arg {
+      continue
+    }
+    let mut lbl : String? = None
+    let mut val_node : @coppice.SyntaxNode? = None
+    let mut saw_eq = false
+    let mut saw_question = false
+    for el in cst_sig_elements(ch) {
+      match el {
+        Token(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == Eq {
+            saw_eq = true
+          } else if tk == Question && !saw_eq {
+            saw_question = true
+          } else if !saw_eq &&
+            !saw_question &&
+            (tk == Ident || tk == UpperIdent) {
+            lbl = Some(tok.text())
+          }
+        }
+        Node(sub) => val_node = Some(sub)
+      }
+    }
+    args.push(#(lbl~, saw_question~, val_node~, node = ch))
+  }
+  #(args~, using_nodes~)
+}
+
+fn resolve_sig_param_idx(
+  lbl : String?,
+  pos_ord : Int32,
+  sig_param_tys : Array[@sema.Ty],
+  sig_param_names : Array[String],
+  sig_is_pos : Array[Bool],
+) -> Int32? {
+  match lbl {
+    Some(l) => {
+      for j, nm in sig_param_names {
+        if nm == l && j < sig_param_tys.length() {
+          return Some(j)
+        }
+      }
+      None
+    }
+    None =>
+      if !sig_is_pos.is_empty() {
+        let mut seen = 0
+        for j in 0..<sig_param_tys.length() {
+          if j < sig_is_pos.length() && sig_is_pos[j] {
+            if seen == pos_ord {
+              return Some(j)
+            }
+            seen += 1
+          }
+        }
+        None
+      } else if pos_ord < sig_param_tys.length() { Some(pos_ord) } else { None }
+  }
+}
+
+///|
+fn bind_unbound_arrow_params(
+  ty : @sema.Ty,
+  callee_tps : Array[String],
+  bindings : Map[String, @sema.Ty],
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit {
+  if callee_tps.is_empty() {
+    return
+  }
+  fn walk(t : @sema.Ty) -> Unit {
+    match t {
+      Param(name) =>
+        if callee_tps.contains(name) && !bindings.contains(name) {
+          bindings[name] = ctx.fresh_local_meta(span=sp, hint=name)
+        }
+      Option(inner) => walk(inner)
+      Named(args~, ..) =>
+        for a in args {
+          walk(a)
+        }
+      Tuple(es) =>
+        for e in es {
+          walk(e)
+        }
+      NamedTuple(fs) =>
+        for f in fs {
+          walk(f.1)
+        }
+      Arrow(params~, using_tys~, ret~, ..) => {
+        for p in params {
+          walk(p)
+        }
+        for u in using_tys {
+          walk(u)
+        }
+        walk(ret)
+      }
+      _ => ()
+    }
+  }
+  if ty is Arrow(..) {
+    walk(ty)
+  }
+}
+
+///|
+/// Resolves a top-level function or static method signature from `sema_env`
+/// (including imported `.mbti` packages) for bidirectional argument checking.
+fn resolve_sema_callable_sig(callee_txt : String) using (
+  ctx : BodyElabCtx,
+) -> #(
+  tps : Array[String],
+  param_names : Array[String],
+  param_tys : Array[@sema.Ty],
+  param_is_pos : Array[Bool],
+  param_kinds : Array[CoreParamKind],
+  ret_ty : @sema.Ty,
+  err : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+)? {
+  let resolve_decl = fn(
+    decl : @syn.FuncDecl,
+    pkg : String,
+    owner_ty : @sema.Ty?,
+  ) -> #(
+    tps : Array[String],
+    param_names : Array[String],
+    param_tys : Array[@sema.Ty],
+    param_is_pos : Array[Bool],
+    param_kinds : Array[CoreParamKind],
+    ret_ty : @sema.Ty,
+    err : @sema.ErrTy,
+    is_async : Bool,
+    is_nocancel : Bool,
+  ) {
+    let tps = decl.type_params.map(fn(tp) { tp.name })
+    let pnames : Array[String] = []
+    let ptys : Array[@sema.Ty] = []
+    let pispos : Array[Bool] = []
+    let pkinds : Array[CoreParamKind] = []
+    for p in decl.params {
+      pnames.push(p.name.unwrap_or(""))
+      pispos.push(p.kind is Positional)
+      pkinds.push(
+        match p.kind {
+          Positional => .Positional
+          Labelled => .Labelled
+          Optional => .Optional
+          Defaulted =>
+            .Defaulted(.Lit(Unit, ty=Prim(Unit), span=@syn.Span::empty()))
+        },
+      )
+      let raw_pty : @sema.Ty = match p.ty {
+        Some(pt_syn) =>
+          ctx.sema_env.resolve_type(
+            pt_syn,
+            pkg~,
+            type_params=tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => @sema.Ty::Error
+          }
+        None => @sema.Ty::Error
+      }
+      let eff_pty = match owner_ty {
+        Some(ot) => cst_subst_self_ty(raw_pty, ot)
+        None => raw_pty
+      }
+      ptys.push(eff_pty)
+    }
+    let raw_rt : @sema.Ty = match decl.ret {
+      Some(rt_syn) =>
+        ctx.sema_env.resolve_type(
+          rt_syn,
+          pkg~,
+          type_params=tps,
+          strict_unresolved=false,
+        ) catch {
+          _ => @sema.Ty::Error
+        }
+      None => @sema.Ty::Prim(Unit)
+    }
+    let eff_rt = match owner_ty {
+      Some(ot) => cst_subst_self_ty(raw_rt, ot)
+      None => raw_rt
+    }
+    let eff_err : @sema.ErrTy = match decl.err {
+      None => .None
+      Noraise => .Noraise
+      DefaultError => .DefaultError
+      Typed(et) =>
+        .Typed(
+          ctx.sema_env.resolve_type(
+            et,
+            pkg~,
+            type_params=tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => @sema.Ty::Error
+          },
+        )
+      MaybeError(et) =>
+        .MaybeError(
+          ctx.sema_env.resolve_type(
+            et,
+            pkg~,
+            type_params=tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => @sema.Ty::Error
+          },
+        )
+    }
+    #(
+      tps~,
+      param_names = pnames,
+      param_tys = ptys,
+      param_is_pos = pispos,
+      param_kinds = pkinds,
+      ret_ty = eff_rt,
+      err = eff_err,
+      is_async = decl.is_async,
+      is_nocancel = false,
+    )
+  }
+  if callee_txt.contains("::") {
+    let idx = callee_txt.find("::").unwrap()
+    let owner_raw = callee_txt.clamped_view(start=0, end=idx).to_owned()
+    let mname = callee_txt.clamped_view(
+      start=idx + 2,
+      end=callee_txt.length(),
+    ).to_owned()
+    let #(pkg = owner_pkg, name = owner_name) = cst_parse_qualified_path(
+      owner_raw,
+      ctx.pkg_name,
+    )
+    let owner_ty : @sema.Ty =.Named(
+      def={ pkg: owner_pkg, name: owner_name, },
+      args=[],
+    )
+    for entry in ctx.sema_env.lookup_method(owner_ty, mname) {
+      if entry is Inherent(pkg~, decl~) {
+        return Some(resolve_decl(decl, pkg, Some(owner_ty)))
+      }
+    }
+    let qname = @graft_macros.fmt_str!("{:s}::{:s}", owner_name, mname)
+    let fdecls = ctx.sema_env.lookup_funcs(qname, pkg=owner_pkg)
+    if fdecls.length() == 1 {
+      return Some(resolve_decl(fdecls[0], owner_pkg, Some(owner_ty)))
+    }
+    None
+  } else {
+    let #(pkg = fn_pkg, name = fn_name) = cst_parse_qualified_path(
+      callee_txt,
+      ctx.pkg_name,
+    )
+    let fdecls = ctx.sema_env.lookup_funcs(fn_name, pkg=fn_pkg)
+    if fdecls.length() == 1 {
+      Some(resolve_decl(fdecls[0], fn_pkg, None))
+    } else {
+      None
+    }
+  }
+}
+
+///|
+/// Synthesizes an `Arrow` type for a first-class function or static method reference
+/// (instantiating polymorphic type parameters with fresh local-inference metas and
+/// preserving `using_tys`, `err`, `is_async`, and `is_nocancel`).
+fn resolve_global_fn_ty(raw : String, sp : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> @sema.Ty? {
+  let inst_sig = fn(
+    tps : Array[String],
+    ptys : Array[@sema.Ty],
+    utys : Array[@sema.Ty],
+    rty : @sema.Ty,
+    err : @sema.ErrTy,
+    is_async : Bool,
+    is_nocancel : Bool,
+  ) -> @sema.Ty {
+    if tps.is_empty() {
+      @sema.Ty::arrow(
+        params=ptys,
+        using_tys=utys,
+        ret=rty,
+        err~,
+        is_async~,
+        is_nocancel~,
+      )
+    } else {
+      let tp_map : Map[String, @sema.Ty] = Map([])
+      for tp in tps {
+        tp_map[tp] = ctx.fresh_local_meta(span=sp, hint=tp)
+      }
+      let inst_ps = ptys.map(fn(p) { ctx.eval_ty_quiet(p.subst(tp_map), sp) })
+      let inst_us = utys.map(fn(u) { ctx.eval_ty_quiet(u.subst(tp_map), sp) })
+      let inst_r = ctx.eval_ty_quiet(rty.subst(tp_map), sp)
+      let inst_err : @sema.ErrTy = match err {
+        Typed(et) => .Typed(ctx.eval_ty_quiet(et.subst(tp_map), sp))
+        MaybeError(et) => .MaybeError(ctx.eval_ty_quiet(et.subst(tp_map), sp))
+        other => other
+      }
+      @sema.Ty::arrow(
+        params=inst_ps,
+        using_tys=inst_us,
+        ret=inst_r,
+        err=inst_err,
+        is_async~,
+        is_nocancel~,
+      )
+    }
+  }
+  if ctx.fn_sigs.get(raw) is Some(sig) &&
+    !(sig.has_mono_attr && !sig.type_params.is_empty()) {
+    return Some(
+      inst_sig(
+        sig.type_params.map(fn(tp) { tp.name }),
+        sig.param_tys,
+        sig.using_params.map(fn(u) { u.1 }),
+        sig.ret_ty,
+        sig.err,
+        sig.is_async,
+        sig.is_nocancel,
+      ),
+    )
+  }
+  if resolve_sema_callable_sig(raw) is Some(sc) {
+    return Some(
+      inst_sig(
+        sc.tps,
+        sc.param_tys,
+        [],
+        sc.ret_ty,
+        sc.err,
+        sc.is_async,
+        sc.is_nocancel,
+      ),
+    )
+  }
+  None
+}
+
+///|
+/// Returns `true` iff `ty` (after unfolding transparent aliases) is a context
+/// function type (`Arrow` with non-empty `using_tys`).
+fn ty_is_context_arrow(ty : @sema.Ty, sp : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> Bool {
+  match expand_alias_head(ty, sp) {
+    Arrow(using_tys~, ..) => !using_tys.is_empty()
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` iff `ty` (after unfolding aliases) accepts a trailing-block lambda.
+fn ty_resembles_fn(
+  ty : @sema.Ty,
+  is_optional~ : Bool,
+  allow_poly~ : Bool,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Bool {
+  let head = expand_alias_head(ty, sp)
+  match head {
+    Arrow(..) | FnFromTuple(..) => true
+    Option(inner) if is_optional =>
+      match expand_alias_head(inner, sp) {
+        Arrow(..) | FnFromTuple(..) => true
+        Param(_) | Meta(_) | Error => allow_poly
+        _ => false
+      }
+    Named(def~, args=[inner]) if is_optional && def.name == "Option" =>
+      match expand_alias_head(inner, sp) {
+        Arrow(..) | FnFromTuple(..) => true
+        Param(_) | Meta(_) | Error => allow_poly
+        _ => false
+      }
+    Param(_) | Meta(_) | Error => allow_poly
+    _ => false
+  }
+}
+
+///|
+/// Track 3 target-parameter resolution for `TrailingBlock`:
+/// - Rule 1: Next unsupplied positional parameter (must accept a function if concrete).
+/// - Rule 2: If all positional parameters are supplied and the LAST parameter is an
+///   unsupplied labelled/optional/defaulted function parameter, bind with `Some(lname)`.
+/// - Rule 3: On known non-matching signatures, mark `invalid = true` for `E-TRAILING-BLOCK-TARGET`.
+fn resolve_trailing_block_slot(
+  pos_count : Int32,
+  supplied_labels : Map[String, Bool],
+  param_tys : Array[@sema.Ty],
+  param_names : Array[String],
+  param_kinds : Array[CoreParamKind],
+  sig_known : Bool,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> #(
+  lbl : String?,
+  param_idx : Int32?,
+  unwrap_opt : Bool,
+  invalid : Bool,
+) {
+  let is_pos : Array[Bool] = if param_kinds.length() == param_tys.length() {
+    param_kinds.map(fn(pk) { pk is Positional })
+  } else {
+    Array::make(param_tys.length(), true)
+  }
+  if resolve_sig_param_idx(None, pos_count, param_tys, param_names, is_pos)
+    is Some(i) {
+    if !ty_resembles_fn(param_tys[i], is_optional=false, allow_poly=true, sp) {
+      return #(lbl = None, param_idx = Some(i), unwrap_opt = false, invalid = true)
+    }
+    return #(lbl = None, param_idx = Some(i), unwrap_opt = false, invalid = false)
+  }
+  let m = param_tys.length()
+  if m > 0 &&
+    param_names.length() == m &&
+    param_kinds.length() == m {
+    let last = m - 1
+    let lname = param_names[last]
+    let lkind = param_kinds[last]
+    let lty = param_tys[last]
+    let is_opt = lkind is Optional
+    if !(lkind is Positional) &&
+      !lname.is_empty() &&
+      !supplied_labels.contains(lname) &&
+      ty_resembles_fn(lty, is_optional=is_opt, allow_poly=false, sp) {
+      return #(
+        lbl = Some(lname),
+        param_idx = Some(last),
+        unwrap_opt = is_opt,
+        invalid = false,
+      )
+    }
+  }
+  if sig_known || !param_tys.is_empty() {
+    #(lbl = None, param_idx = None, unwrap_opt = false, invalid = true)
+  } else {
+    #(lbl = None, param_idx = None, unwrap_opt = false, invalid = false)
+  }
+}
+
+///|
+/// Two-phase call argument lowering with optional `ArgList`, optional `TrailingBlock`,
+/// and optional prepended positional arguments (used by `CallExpr`, `MethodCallExpr`, and `|>`).
+fn lower_call_args_two_phase_opt(
+  arg_list_opt : @coppice.SyntaxNode?,
+  sig_param_tys : Array[@sema.Ty],
+  bindings : Map[String, @sema.Ty],
+  sp : @syn.Span,
+  sig_param_names~ : Array[String] = [],
+  sig_is_pos~ : Array[Bool] = [],
+  sig_param_kinds~ : Array[CoreParamKind] = [],
+  callee_tps~ : Array[String] = [],
+  trailing_block~ : @coppice.SyntaxNode? = None,
+  prepended_pos_args~ : Array[(String?, CoreExpr)] = [],
+  callee_label~ : String = "",
+  sig_known~ : Bool = false,
+) using (ctx : BodyElabCtx) -> #(
+  args : Array[(String?, CoreExpr)],
+  using_overrides : Array[(String?, CoreExpr)],
+) raise ElabError {
+  let #(args = raw_args, using_nodes~) = match arg_list_opt {
+    Some(al) => cst_extract_raw_arg_nodes(al)
+    None => #(args = [], using_nodes = [])
+  }
+  // Feed prepended pipe arguments into `bindings` first so trailing blocks & lambdas infer from them.
+  let mut next_pos_ord : Int32 = 0
+  let supplied_labels : Map[String, Bool] = Map([])
+  for pa in prepended_pos_args {
+    match pa.0 {
+      Some(l) => supplied_labels[l] = true
+      None => {
+        if resolve_sig_param_idx(
+          None,
+          next_pos_ord,
+          sig_param_tys,
+          sig_param_names,
+          sig_is_pos,
+        )
+          is Some(pi) {
+          match_sig_ty_in(
+            sig_param_tys[pi],
+            pa.1.ty(),
+            bindings,
+            sp,
+            tparams=callee_tps,
+          )
+        }
+        next_pos_ord += 1
+      }
+    }
+  }
+  let n = raw_args.length()
+  let pos_ords : Array[Int32] = Array::make(n, -1)
+  for i in 0..<n {
+    match raw_args[i].lbl {
+      Some(l) => supplied_labels[l] = true
+      None => {
+        pos_ords[i] = next_pos_ord
+        next_pos_ord += 1
+      }
+    }
+  }
+  let results : Array[(String?, CoreExpr)?] = Array::make(n, None)
+  for i in 0..<n {
+    let #(lbl~, saw_question~, val_node~, node = ch) = raw_args[i]
+    let param_idx = resolve_sig_param_idx(
+      lbl,
+      pos_ords[i],
+      sig_param_tys,
+      sig_param_names,
+      sig_is_pos,
+    )
+    // Defer lambdas AND any argument targeting a context-arrow parameter to Phase 2.
+    if val_node is Some(vn) {
+      let defer_ctx_arg = match param_idx {
+        Some(pi) => ty_is_context_arrow(sig_param_tys[pi], sp)
+        None => false
+      }
+      if cst_is_lambda_node(vn) || defer_ctx_arg {
+        continue
+      }
+    }
+    if param_idx is Some(pi) {
+      bind_unbound_arrow_params(sig_param_tys[pi], callee_tps, bindings, sp)
+    }
+    let exp_i : @sema.Ty? = match param_idx {
+      Some(pi) => {
+        let sub_p = ctx.eval_ty_quiet(sig_param_tys[pi].subst(bindings), sp)
+        if sub_p is Error || sub_p is Param(_) {
+          None
+        } else if saw_question { Some(Option(sub_p)) } else { Some(sub_p) }
+      }
+      None => None
+    }
+    let expr : CoreExpr = match val_node {
+      Some(vn) =>
+        if @cst.GKind::from_raw(vn.kind()) == PathExpr &&
+          vn.text().trim() == "_" {
+          // Legal MoonBit placeholder-lambda shorthand `f(_, 1)` (not a typed hole).
+          .Global(name="_", ty=exp_i.unwrap_or(Error), span=ctx.span_of(vn))
+        } else {
+          ctx.lower_expr(vn, exp_i)
+        }
+      None =>
+        match lbl {
+          Some(l) =>
+            match ctx.lookup_local(l) {
+              Some((id, lty)) =>
+                .Local(id, ty=ctx.meta_ctx.zonk(lty), span=ctx.span_of(ch))
+              None => .Global(name=l, ty=Error, span=ctx.span_of(ch))
+            }
+          None => .Lit(Unit, ty=Prim(Unit), span=ctx.span_of(ch))
+        }
+    }
+    if param_idx is Some(pi) && !saw_question {
+      match_sig_ty_in(
+        sig_param_tys[pi],
+        expr.ty(),
+        bindings,
+        sp,
+        tparams=callee_tps,
+      )
+      let sub_after = ctx.eval_ty_quiet(sig_param_tys[pi].subst(bindings), sp)
+      if !(sub_after is Error) &&
+        !(expr.ty() is Error) &&
+        (ctx.ty_has_local_meta(sub_after) || ctx.ty_has_local_meta(expr.ty())) {
+        ignore(
+          ctx.try_unify_expected_local(expr.ty(), sub_after, span=expr.span()),
+        )
+      }
+    }
+    let final_lbl : String? = match lbl {
+      Some(l) =>
+        if saw_question {
+          Some(@graft_macros.fmt_str!("{:s}?", l))
+        } else {
+          Some(l)
+        }
+      None => None
+    }
+    results[i] = Some((final_lbl, expr))
+  }
+  for i in 0..<n {
+    if results[i] is Some(_) {
+      continue
+    }
+    let #(lbl~, saw_question~, val_node~, node = _) = raw_args[i]
+    let param_idx = resolve_sig_param_idx(
+      lbl,
+      pos_ords[i],
+      sig_param_tys,
+      sig_param_names,
+      sig_is_pos,
+    )
+    if param_idx is Some(pi) {
+      bind_unbound_arrow_params(sig_param_tys[pi], callee_tps, bindings, sp)
+    }
+    let exp_i : @sema.Ty? = match param_idx {
+      Some(pi) => {
+        let sub_p = ctx.eval_ty_quiet(sig_param_tys[pi].subst(bindings), sp)
+        if sub_p is Error || sub_p is Param(_) {
+          None
+        } else if saw_question { Some(Option(sub_p)) } else { Some(sub_p) }
+      }
+      None => None
+    }
+    let expr = ctx.lower_expr(val_node.unwrap(), exp_i)
+    if param_idx is Some(pi) && !saw_question {
+      match_sig_ty_in(
+        sig_param_tys[pi],
+        expr.ty(),
+        bindings,
+        sp,
+        tparams=callee_tps,
+      )
+      let sub_after = ctx.eval_ty_quiet(sig_param_tys[pi].subst(bindings), sp)
+      if !(sub_after is Error) &&
+        !(expr.ty() is Error) &&
+        (ctx.ty_has_local_meta(sub_after) || ctx.ty_has_local_meta(expr.ty())) {
+        ignore(
+          ctx.try_unify_expected_local(expr.ty(), sub_after, span=expr.span()),
+        )
+      }
+    }
+    let final_lbl : String? = match lbl {
+      Some(l) =>
+        if saw_question {
+          Some(@graft_macros.fmt_str!("{:s}?", l))
+        } else {
+          Some(l)
+        }
+      None => None
+    }
+    results[i] = Some((final_lbl, expr))
+  }
+  let out : Array[(String?, CoreExpr)] = prepended_pos_args.copy()
+  for r in results {
+    if r is Some(pair) {
+      out.push(pair)
+    }
+  }
+  if trailing_block is Some(tb_node) {
+    let tb_sp = ctx.span_of(tb_node)
+    let eff_kinds : Array[CoreParamKind] = if sig_param_kinds.length() ==
+      sig_param_tys.length() {
+      sig_param_kinds
+    } else if sig_is_pos.length() == sig_param_tys.length() {
+      sig_is_pos.map(
+        fn(p) -> CoreParamKind { if p { .Positional } else { .Labelled } },
+      )
+    } else {
+      Array::make(sig_param_tys.length(), CoreParamKind::Positional)
+    }
+    let #(
+      lbl = tb_lbl,
+      param_idx = tb_pidx,
+      unwrap_opt~,
+      invalid~,
+    ) = resolve_trailing_block_slot(
+      next_pos_ord,
+      supplied_labels,
+      sig_param_tys,
+      sig_param_names,
+      eff_kinds,
+      sig_known,
+      tb_sp,
+    )
+    if invalid {
+      let target_desc = if callee_label.is_empty() {
+        "call"
+      } else {
+        callee_label
+      }
+      raise TrailingBlockTarget(callee=target_desc, span=tb_sp)
+    }
+    let tb_expected : @sema.Ty? = match tb_pidx {
+      Some(pi) => {
+        bind_unbound_arrow_params(sig_param_tys[pi], callee_tps, bindings, tb_sp)
+        let sub_p = ctx.eval_ty_quiet(sig_param_tys[pi].subst(bindings), tb_sp)
+        let raw_exp = if unwrap_opt {
+          match expand_alias_head(sub_p, tb_sp) {
+            Option(inner) => inner
+            Named(def~, args=[inner]) if def.name == "Option" => inner
+            other => other
+          }
+        } else {
+          sub_p
+        }
+        if raw_exp is Error || raw_exp is Param(_) {
+          None
+        } else {
+          Some(raw_exp)
+        }
+      }
+      None => None
+    }
+    let tb_expr = lower_trailing_block(tb_node, tb_expected, tb_sp)
+    if tb_pidx is Some(pi) {
+      let pat_ty = if unwrap_opt {
+        match sig_param_tys[pi] {
+          Option(inner) => inner
+          Named(def~, args=[inner]) if def.name == "Option" => inner
+          other => other
+        }
+      } else {
+        sig_param_tys[pi]
+      }
+      match_sig_ty_in(pat_ty, tb_expr.ty(), bindings, tb_sp, tparams=callee_tps)
+      let sub_after = ctx.eval_ty_quiet(pat_ty.subst(bindings), tb_sp)
+      if !(sub_after is Error) &&
+        !(tb_expr.ty() is Error) &&
+        (ctx.ty_has_local_meta(sub_after) || ctx.ty_has_local_meta(tb_expr.ty())) {
+        ignore(
+          ctx.try_unify_expected_local(tb_expr.ty(), sub_after, span=tb_sp),
+        )
+      }
+    }
+    out.push((tb_lbl, tb_expr))
+  }
+  let using_overrides : Array[(String?, CoreExpr)] = []
+  for un in using_nodes {
+    extract_using_arg_node(un, using_overrides)
+  }
+  #(args = out, using_overrides~)
+}
+
+///|
+/// Track 2 Elimination Rule for first-class context function values (`(P) using (C) -> R`):
+/// validates normal arity and positional `using` overrides, resolves omitted `C` witnesses
+/// atomically via `resolve_using_params`, and appends trailing positional args.
+fn inject_context_arrow_using_args(
+  callee_ty : @sema.Ty,
+  args : Array[(String?, CoreExpr)],
+  using_overrides : Array[(String?, CoreExpr)],
+  info_node : @coppice.SyntaxNode,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  ignore(info_node)
+  match expand_alias_head(callee_ty, sp) {
+    Arrow(params=normal_ps, using_tys=ctx_tys, ..) => {
+      if ctx_tys.is_empty() {
+        if !using_overrides.is_empty() {
+          raise Custom(
+            message="explicit `using` argument provided to a function value with no `using` clause",
+            span=sp,
+          )
+        }
+        return
+      }
+      if args.length() != normal_ps.length() {
+        if using_overrides.is_empty() &&
+          args.length() == normal_ps.length() + ctx_tys.length() {
+          raise Custom(
+            message="context arguments must be passed explicitly via `using (...)`, e.g. `f(..., using ctx)`",
+            span=sp,
+          )
+        }
+        raise ArityMismatch(
+          callee="fn",
+          expected=normal_ps.length(),
+          actual=args.length(),
+          span=sp,
+        )
+      }
+      let pos_overrides : Array[CoreExpr] = []
+      for ov in using_overrides {
+        match ov.0 {
+          Some(uname) =>
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "context function values do not have named `using` parameter `{:s}`; pass positional `using (expr, ...)` instead",
+                uname,
+              ),
+              span=sp,
+            )
+          None => pos_overrides.push(ov.1)
+        }
+      }
+      if pos_overrides.length() > ctx_tys.length() {
+        raise ArityMismatch(
+          callee="using",
+          expected=ctx_tys.length(),
+          actual=pos_overrides.length(),
+          span=sp,
+        )
+      }
+      for i, ov_expr in pos_overrides {
+        let target_ty = ctx.eval_ty_quiet(ctx_tys[i], sp)
+        let ov_ty = ctx.eval_ty_quiet(ov_expr.ty(), ov_expr.span())
+        if !(target_ty is Error) && !(ov_ty is Error) {
+          ctx.unify(target_ty, ov_ty, span=ov_expr.span())
+        }
+        args.push((None, ov_expr))
+      }
+      if pos_overrides.length() < ctx_tys.length() {
+        let omitted_tys : Array[@sema.Ty] = []
+        for i in pos_overrides.length()..<ctx_tys.length() {
+          omitted_tys.push(ctx.eval_ty_quiet(ctx_tys[i], sp))
+        }
+        let witnesses = ctx.resolve_using_params(omitted_tys, span=sp)
+        for w in witnesses {
+          args.push((None, w))
+        }
+      }
+    }
+    _ =>
+      if !using_overrides.is_empty() {
+        for ov in using_overrides {
+          args.push((None, ov.1))
+        }
+      }
+  }
+}
+
+///|
+/// Injects `using` arguments (honoring explicit `using_overrides` from `UsingArg`
+/// first, then hygienically resolving omitted witnesses via `lookup_given_hygienic`).
+/// Supports both functions and methods, even when optional/defaulted params are omitted.
+fn inject_using_args(
+  sig_using_params : Array[(String, @sema.Ty)],
+  sig_normal_count : Int32,
+  sig_required_pos : Int32,
+  sig_has_opt_or_labelled : Bool,
+  ubindings : Map[String, @sema.Ty],
+  args : Array[(String?, CoreExpr)],
+  using_overrides : Array[(String?, CoreExpr)],
+  info_node : @coppice.SyntaxNode,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  if sig_using_params.is_empty() {
+    if !using_overrides.is_empty() {
+      raise Custom(
+        message="explicit `using` argument provided to a function/method with no `using` clause",
+        span=sp,
+      )
+    }
+    return
+  }
+  // If caller already supplied all positional args INCLUDING the lowered trailing using params
+  // (and did NOT use `UsingArg` syntax), do not double-inject.
+  if using_overrides.is_empty() &&
+    args.length() == sig_normal_count + sig_using_params.length() {
+    return
+  }
+  // If caller did not pass enough positional args (when no optional/labelled params exist),
+  // avoid spurious MissingImplicit on malformed arity unless explicit using overrides exist.
+  let pos_count = args.filter(fn(a) { a.0 is None }).length()
+  if using_overrides.is_empty() &&
+    !sig_has_opt_or_labelled &&
+    pos_count < sig_required_pos {
+    return
+  }
+  // Map explicit `using_overrides` by name or position.
+  let named_overrides : Map[String, CoreExpr] = Map([])
+  let pos_overrides : Array[CoreExpr] = []
+  for ov in using_overrides {
+    match ov.0 {
+      Some(uname) => {
+        let mut found_u = false
+        for up in sig_using_params {
+          if !up.0.is_empty() && up.0 != "_" && up.0 == uname {
+            found_u = true
+            break
+          }
+        }
+        if !found_u {
+          ctx.record_unknown_using_label_diag(uname, sig_using_params, sp)
+          raise UnknownLabel(callee="using", label=uname, span=sp)
+        }
+        if named_overrides.contains(uname) {
+          raise DuplicateLabel(callee="using", label=uname, span=sp)
+        }
+        named_overrides[uname] = ov.1
+      }
+      None => pos_overrides.push(ov.1)
+    }
+  }
+  let mut pos_ov_idx = 0
+  let resolved_slots : Array[CoreExpr?] = []
+  let implicit_slots : Array[(Int32, @sema.Ty)] = []
+  for idx, up in sig_using_params {
+    let (uname, raw_uty) = up
+    let target_uty = ctx.eval_ty(raw_uty.subst(ubindings), sp)
+    if !uname.is_empty() &&
+      uname != "_" &&
+      named_overrides.get(uname) is Some(ov_expr) {
+      let ov_ty = ctx.eval_ty_quiet(ov_expr.ty(), ov_expr.span())
+      if !(target_uty is Error) && !(ov_ty is Error) {
+        ctx.unify(target_uty, ov_ty, span=ov_expr.span())
+      }
+      resolved_slots.push(Some(ov_expr))
+    } else if pos_ov_idx < pos_overrides.length() {
+      let ov_expr = pos_overrides[pos_ov_idx]
+      pos_ov_idx += 1
+      let ov_ty = ctx.eval_ty_quiet(ov_expr.ty(), ov_expr.span())
+      if !(target_uty is Error) && !(ov_ty is Error) {
+        ctx.unify(target_uty, ov_ty, span=ov_expr.span())
+      }
+      resolved_slots.push(Some(ov_expr))
+    } else if target_uty is Error {
+      resolved_slots.push(Some(CoreExpr::Lit(Unit, ty=Error, span=sp)))
+    } else {
+      resolved_slots.push(None)
+      implicit_slots.push((idx, target_uty))
+    }
+  }
+  if pos_ov_idx < pos_overrides.length() {
+    raise ArityMismatch(
+      callee="using",
+      expected=sig_using_params.length(),
+      actual=using_overrides.length(),
+      span=sp,
+    )
+  }
+  if !implicit_slots.is_empty() {
+    let target_tys = implicit_slots.map(fn(s) { s.1 })
+    let witnesses = ctx.resolve_using_params(target_tys, span=sp)
+    for i, slot in implicit_slots {
+      let w = witnesses[i]
+      if w is Local(gid, ty=gty, ..) {
+        ctx.record_node_info(info_node, ImplicitInject(gid.hint(), gty))
+      }
+      resolved_slots[slot.0] = Some(w)
+    }
+  }
+  for slot in resolved_slots {
+    if slot is Some(expr) {
+      args.push((None, expr))
+    }
+  }
+}
+
+///|
+fn ty_has_param_or_skolem(ty : @sema.Ty) -> Bool {
+  match ty {
+    Param(_) | Skolem(..) | Quant(_) => true
+    Prim(_) | Label(_) | ConstBool(_) | ConstInt(_) | TraitObj(_) | Meta(_) | Error =>
+      false
+    Option(inner) | FromStructApp(inner) => ty_has_param_or_skolem(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) =>
+      ty_has_param_or_skolem(a) || ty_has_param_or_skolem(b)
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      args.any(ty_has_param_or_skolem)
+    AssocProj(base~, args~, ..) =>
+      ty_has_param_or_skolem(base) || args.any(ty_has_param_or_skolem)
+    Tuple(items) => items.any(ty_has_param_or_skolem)
+    NamedTuple(fields) => fields.any(fn(f) { ty_has_param_or_skolem(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_has_param_or_skolem(t)
+            Mapped(r, f) =>
+              ty_has_param_or_skolem(r) || ty_has_param_or_skolem(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) =>
+              ty_has_param_or_skolem(k) || ty_has_param_or_skolem(v)
+            Splice(t) => ty_has_param_or_skolem(t)
+            Mapped(r, f) =>
+              ty_has_param_or_skolem(r) || ty_has_param_or_skolem(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_has_param_or_skolem(t)
+        _ => false
+      }
+      params.any(ty_has_param_or_skolem) ||
+        using_tys.any(ty_has_param_or_skolem) ||
+        ty_has_param_or_skolem(ret) ||
+        err_has
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_has_param_or_skolem(t)
+        _ => false
+      }
+      ty_has_param_or_skolem(args) || ty_has_param_or_skolem(ret) || err_has
+    }
+    CompileError(parts) =>
+      parts.any(
+        fn(p) {
+          match p {
+            Type(t) => ty_has_param_or_skolem(t)
+            _ => false
+          }
+        },
+      )
+  }
+}
+
+///|
+fn ty_has_skolem(ty : @sema.Ty) -> Bool {
+  match ty {
+    Skolem(..) => true
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Quant(_)
+    | Meta(_)
+    | Error => false
+    Option(inner) | FromStructApp(inner) => ty_has_skolem(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => ty_has_skolem(a) || ty_has_skolem(b)
+    Named(args~, ..) | MatchTypeApp(args~, ..) => args.any(ty_has_skolem)
+    AssocProj(base~, args~, ..) =>
+      ty_has_skolem(base) || args.any(ty_has_skolem)
+    Tuple(items) => items.any(ty_has_skolem)
+    NamedTuple(fields) => fields.any(fn(f) { ty_has_skolem(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_has_skolem(t)
+            Mapped(r, f) => ty_has_skolem(r) || ty_has_skolem(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) => ty_has_skolem(k) || ty_has_skolem(v)
+            Splice(t) => ty_has_skolem(t)
+            Mapped(r, f) => ty_has_skolem(r) || ty_has_skolem(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_has_skolem(t)
+        _ => false
+      }
+      params.any(ty_has_skolem) ||
+        using_tys.any(ty_has_skolem) ||
+        ty_has_skolem(ret) ||
+        err_has
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_has_skolem(t)
+        _ => false
+      }
+      ty_has_skolem(args) || ty_has_skolem(ret) || err_has
+    }
+    CompileError(parts) =>
+      parts.any(
+        fn(p) {
+          match p {
+            Type(t) => ty_has_skolem(t)
+            _ => false
+          }
+        },
+      )
+  }
+}
+
+///|
+fn is_known_where_trait(sema_env : @sema.Env, trait_id : @sema.TraitId) -> Bool {
+  let norm = @sema.normalize_trait_id(trait_id)
+  sema_env.lookup_trait(norm) is Some(_) ||
+    (norm.pkg.is_empty() && @sema.is_builtin_prelude_trait_name(norm.name))
+}
+
+///|
+fn collect_pair_unsolved_metas(
+  meta : MetaCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+) -> Array[MetaId] {
+  let out = meta.collect_unsolved_metas(a)
+  for m in meta.collect_unsolved_metas(b) {
+    if !out.contains(m) {
+      out.push(m)
+    }
+  }
+  out
+}
+
+///|
+fn check_single_where_bound(
+  wb : CoreWhereBound,
+  bindings : Map[String, @sema.Ty],
+  local_all : Array[@sema.AllConstraint],
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)],
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> PostponeOutcome raise ElabError {
+  match wb {
+    All(target~, trait_id~) => {
+      let inst = ctx.eval_ty_quiet(ctx.meta_ctx.zonk(target.subst(bindings)), sp)
+      if inst is Error {
+        return Done
+      }
+      match ctx.sema_env.solve_all_constraint(
+        inst,
+        trait_id,
+        local_all~,
+        local_bounds~,
+        subset_defs=ctx.subset_defs,
+        match_env=ctx.match_env,
+      ) {
+        Proved(_) => Done
+        Failed(_) => raise UnsatisfiedTraitBound(ty=inst, trait_id~, span=sp)
+        Stuck(_) => {
+          let metas = ctx.meta_ctx.collect_unsolved_metas(inst)
+          if !metas.is_empty() {
+            Retry(WaitAny(metas))
+          } else if ty_has_skolem(inst) {
+            Done
+          } else {
+            raise UnsatisfiedTraitBound(ty=inst, trait_id~, span=sp)
+          }
+        }
+      }
+    }
+    AllDistinct(target~) => {
+      let inst = ctx.eval_ty_quiet(ctx.meta_ctx.zonk(target.subst(bindings)), sp)
+      if inst is Error {
+        return Done
+      }
+      let metas = ctx.meta_ctx.collect_unsolved_metas(inst)
+      if !metas.is_empty() {
+        return Retry(WaitAny(metas))
+      }
+      match inst {
+        Prim(Unit) => Done
+        Tuple(items) => {
+          let seen : Map[String, Bool] = Map([])
+          for it in items {
+            if it is Label(lbl) {
+              if seen.contains(lbl) {
+                raise SemaFailed(RowDuplicateLabel(label=lbl, span=sp))
+              }
+              seen[lbl] = true
+            } else if !ty_has_param_or_skolem(it) {
+              raise Custom(
+                message=@graft_macros.fmt_str!(
+                  "where-clause AllDistinct requires a Tuple of Labels, got `{:s}`",
+                  it.to_display_source(),
+                ),
+                span=sp,
+              )
+            }
+          }
+          Done
+        }
+        _ =>
+          if !ty_has_param_or_skolem(inst) {
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "where-clause AllDistinct requires a Tuple of Labels, got `{:s}`",
+                inst.to_display_source(),
+              ),
+              span=sp,
+            )
+          } else {
+            Done
+          }
+      }
+    }
+    ConstEq(lhs~, rhs~) => {
+      let l = ctx.eval_ty_quiet(ctx.meta_ctx.zonk(lhs.subst(bindings)), sp)
+      let r = ctx.eval_ty_quiet(ctx.meta_ctx.zonk(rhs.subst(bindings)), sp)
+      if l is Error || r is Error {
+        return Done
+      }
+      let metas = collect_pair_unsolved_metas(ctx.meta_ctx, l, r)
+      if !metas.is_empty() {
+        return Retry(WaitAny(metas))
+      }
+      match (l, r) {
+        (ConstInt(a), ConstInt(b)) => {
+          if a != b {
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "where-clause const equality unsatisfied: {} != {}",
+                a,
+                b,
+              ),
+              span=sp,
+            )
+          }
+          Done
+        }
+        (ConstBool(a), ConstBool(b)) => {
+          if a != b {
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "where-clause const equality unsatisfied: {} != {}",
+                a,
+                b,
+              ),
+              span=sp,
+            )
+          }
+          Done
+        }
+        _ =>
+          if l == r {
+            Done
+          } else if !ty_has_param_or_skolem(l) && !ty_has_param_or_skolem(r) {
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "where-clause const equality unsatisfied: `{:s}` != `{:s}`",
+                l.to_display_source(),
+                r.to_display_source(),
+              ),
+              span=sp,
+            )
+          } else {
+            Done
+          }
+      }
+    }
+    AssocBound(proj~, trait_id~) => {
+      let inst_proj = ctx.eval_ty_quiet(
+        ctx.meta_ctx.zonk(proj.subst(bindings)),
+        sp,
+      )
+      if inst_proj is Error {
+        return Done
+      }
+      let metas = ctx.meta_ctx.collect_unsolved_metas(inst_proj)
+      if !metas.is_empty() {
+        return Retry(WaitAny(metas))
+      }
+      let has_local = local_bounds.any(
+        fn(lb) {
+          lb.0 == inst_proj && ctx.sema_env.trait_entails(lb.1, trait_id)
+        },
+      )
+      if has_local {
+        return Done
+      }
+      match @sema.sealed_intrinsic_trait(trait_id) {
+        Some(st) =>
+          match @sema.satisfies_sealed_trait(inst_proj, st, local_bounds~) {
+            Satisfied => Done
+            Refuted =>
+              raise UnsatisfiedTraitBound(ty=inst_proj, trait_id~, span=sp)
+            Unknown =>
+              if !ty_has_param_or_skolem(inst_proj) {
+                raise UnsatisfiedTraitBound(ty=inst_proj, trait_id~, span=sp)
+              } else {
+                Done
+              }
+          }
+        None => {
+          if !ty_has_param_or_skolem(inst_proj) &&
+            is_known_where_trait(ctx.sema_env, trait_id) &&
+            !(ctx.sema_env.search_instance(
+              trait_id,
+              inst_proj,
+              local_bounds~,
+            ) is Unique(_)) {
+            raise UnsatisfiedTraitBound(ty=inst_proj, trait_id~, span=sp)
+          }
+          Done
+        }
+      }
+    }
+    AssocEq(proj~, rhs~) => {
+      let inst_proj = ctx.eval_ty_quiet(
+        ctx.meta_ctx.zonk(proj.subst(bindings)),
+        sp,
+      )
+      let inst_rhs = ctx.eval_ty_quiet(
+        ctx.meta_ctx.zonk(rhs.subst(bindings)),
+        sp,
+      )
+      if inst_proj is Error || inst_rhs is Error || inst_proj == inst_rhs {
+        return Done
+      }
+      let metas = collect_pair_unsolved_metas(ctx.meta_ctx, inst_proj, inst_rhs)
+      if !metas.is_empty() {
+        if inst_proj is AssocProj(..) ||
+          inst_proj is MatchTypeApp(..) ||
+          inst_rhs is AssocProj(..) ||
+          inst_rhs is MatchTypeApp(..) {
+          return Retry(WaitAny(metas))
+        }
+        if !(ctx.meta_ctx.try_unify(
+          inst_proj,
+          inst_rhs,
+          span=sp,
+          sema_env=ctx.sema_env,
+          match_env=ctx.match_env,
+          from_pkg=ctx.pkg_name,
+        )) {
+          raise TypeMismatch(expected=inst_rhs, actual=inst_proj, span=sp)
+        }
+        return Done
+      }
+      if !ty_has_param_or_skolem(inst_proj) && !ty_has_param_or_skolem(inst_rhs) {
+        if !(ctx.meta_ctx.try_unify(
+          inst_proj,
+          inst_rhs,
+          span=sp,
+          sema_env=ctx.sema_env,
+          match_env=ctx.match_env,
+          from_pkg=ctx.pkg_name,
+        )) {
+          raise TypeMismatch(expected=inst_rhs, actual=inst_proj, span=sp)
+        }
+      }
+      Done
+    }
+  }
+}
+
+///|
+fn push_unique_local_all(
+  out : Array[@sema.AllConstraint],
+  target : @sema.Ty,
+  trait_id : @sema.TraitId,
+) -> Bool {
+  for prev in out {
+    if prev.target == target && @sema.same_trait_id(prev.trait_id, trait_id) {
+      return false
+    }
+  }
+  out.push({ target, trait_id, })
+  true
+}
+
+///|
+fn push_unique_local_bound(
+  out : Array[(@sema.Ty, @sema.TraitId)],
+  ty : @sema.Ty,
+  trait_id : @sema.TraitId,
+) -> Bool {
+  for prev in out {
+    if prev.0 == ty && @sema.same_trait_id(prev.1, trait_id) {
+      return false
+    }
+  }
+  out.push((ty, trait_id))
+  true
+}
+
+///|
+/// Splits in-scope `All[X, Tr]` assumptions and local trait bounds through active
+/// `#inline match` structural equalities (`local_ty_eq` and `local_eq`) to fixpoint,
+/// so e.g. `All[N, Label]` with `N == (K, ..RestN)` entails `K : Label` and
+/// `All[RestN, Label]`.
+fn expand_local_all_with_eqs(
+  local_all : Array[@sema.AllConstraint],
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)],
+  eqs : Array[(@sema.Ty, @sema.Ty)],
+) -> Unit {
+  if eqs.is_empty() || (local_all.is_empty() && local_bounds.is_empty()) {
+    return
+  }
+  let mut round = 0
+  while round < 8 {
+    let mut changed = false
+    let cur_all = local_all.copy()
+    for ac in cur_all {
+      for eq in eqs {
+        if eq.0 == ac.target {
+          match eq.1 {
+            Tuple(items) =>
+              for it in items {
+                if push_unique_local_bound(local_bounds, it, ac.trait_id) {
+                  changed = true
+                }
+              }
+            NamedTuple(fields) =>
+              for f in fields {
+                if push_unique_local_bound(local_bounds, f.1, ac.trait_id) {
+                  changed = true
+                }
+              }
+            TupleSpine(segs) =>
+              for seg in segs {
+                match seg {
+                  Elem(t) =>
+                    if push_unique_local_bound(local_bounds, t, ac.trait_id) {
+                      changed = true
+                    }
+                  Splice(t) =>
+                    if push_unique_local_all(local_all, t, ac.trait_id) {
+                      changed = true
+                    }
+                  Mapped(_, _) => ()
+                }
+              }
+            RowSpine(segs) =>
+              for seg in segs {
+                match seg {
+                  Field(_, v) =>
+                    if push_unique_local_bound(local_bounds, v, ac.trait_id) {
+                      changed = true
+                    }
+                  Splice(t) =>
+                    if push_unique_local_all(local_all, t, ac.trait_id) {
+                      changed = true
+                    }
+                  Mapped(_, _) => ()
+                }
+              }
+            other =>
+              if push_unique_local_all(local_all, other, ac.trait_id) {
+                changed = true
+              }
+          }
+        } else if eq.1 == ac.target {
+          if push_unique_local_all(local_all, eq.0, ac.trait_id) {
+            changed = true
+          }
+        }
+      }
+    }
+    let cur_bounds = local_bounds.copy()
+    for lb in cur_bounds {
+      for eq in eqs {
+        if eq.0 == lb.0 {
+          if push_unique_local_bound(local_bounds, eq.1, lb.1) {
+            changed = true
+          }
+        } else if eq.1 == lb.0 {
+          if push_unique_local_bound(local_bounds, eq.0, lb.1) {
+            changed = true
+          }
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+    round += 1
+  }
+}
+
+///|
+/// Discharges `where`-clause bounds (`All[R, Tr]`, `AllDistinct[N]`, `ConstEq`,
+/// `AssocBound`, `AssocEq`) at a call site, postponing when blocked on unsolved
+/// metavariables and rejecting concrete/non-generic unprovable bounds.
+fn check_call_where_bounds(
+  where_bounds : Array[CoreWhereBound],
+  bindings : Map[String, @sema.Ty],
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  if where_bounds.is_empty() {
+    return
+  }
+  let local_all : Array[@sema.AllConstraint] = ctx.local_all.copy()
+  let local_bounds : Array[(@sema.Ty, @sema.TraitId)] = ctx.local_bounds.copy()
+  for lb in ctx.local_where_bounds {
+    match lb {
+      All(target~, trait_id~) => ignore(push_unique_local_all(local_all, target, trait_id))
+      AssocBound(proj~, trait_id~) =>
+        ignore(push_unique_local_bound(local_bounds, proj, trait_id))
+      _ => ()
+    }
+  }
+  for tp_name, tids in ctx.type_param_bounds {
+    for tid in tids {
+      ignore(push_unique_local_bound(local_bounds, Param(tp_name), tid))
+    }
+  }
+  let all_eqs : Array[(@sema.Ty, @sema.Ty)] = ctx.local_ty_eq.copy()
+  for leq in ctx.local_eq {
+    if ctx.skolem_tys.get(leq.0) is Some(sk_ty) {
+      all_eqs.push((sk_ty, leq.1))
+    }
+  }
+  expand_local_all_with_eqs(local_all, local_bounds, all_eqs)
+  for wb in where_bounds {
+    match check_single_where_bound(wb, bindings, local_all, local_bounds, sp) {
+      Done => ()
+      Retry(cond) => {
+        let saved_bindings = bindings.copy()
+        let saved_all = local_all.copy()
+        let saved_bounds = local_bounds.copy()
+        ctx.postpone(
+          cond~,
+          span=sp,
+          reason="check call-site where-clause constraint",
+          fn(c) raise ElabError {
+            given cur_ctx : BodyElabCtx = c
+            check_single_where_bound(
+              wb,
+              saved_bindings,
+              saved_all,
+              saved_bounds,
+              sp,
+            )
+          },
+        )
+      }
+    }
+  }
+}
+
+///|
+fn cst_extract_call_args_with_using(
+  arg_list : @coppice.SyntaxNode,
+  expected_arg_tys : Array[@sema.Ty],
+  expected_labeled~ : Map[String, @sema.Ty] = Map([]),
+) using (ctx : BodyElabCtx) -> #(
+  args : Array[(String?, CoreExpr)],
+  using_overrides : Array[(String?, CoreExpr)],
+) raise ElabError {
+  let out : Array[(String?, CoreExpr)] = []
+  let using_overrides : Array[(String?, CoreExpr)] = []
+  let mut idx = 0
+  for ch in cst_child_nodes(arg_list) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == UsingArg {
+      extract_using_arg_node(ch, using_overrides)
+      continue
+    }
+    if ck != Arg {
+      continue
+    }
+    let mut lbl : String? = None
+    let mut val_node : @coppice.SyntaxNode? = None
+    let mut saw_eq = false
+    let mut saw_question = false
+    for el in cst_sig_elements(ch) {
+      match el {
+        Token(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == Eq {
+            saw_eq = true
+          } else if tk == Question && !saw_eq {
+            saw_question = true
+          } else if !saw_eq &&
+            !saw_question &&
+            (tk == Ident || tk == UpperIdent) {
+            lbl = Some(tok.text())
+          }
+        }
+        Node(sub) => val_node = Some(sub)
+      }
+    }
+    let exp_i : @sema.Ty? = match lbl {
+      Some(l) =>
+        match expected_labeled.get(l) {
+          Some(lty) => Some(if saw_question { Option(lty) } else { lty })
+          None => None
+        }
+      None =>
+        if idx < expected_arg_tys.length() {
+          Some(expected_arg_tys[idx])
+        } else {
+          None
+        }
+    }
+    let expr : CoreExpr = match val_node {
+      Some(vn) =>
+        if @cst.GKind::from_raw(vn.kind()) == PathExpr &&
+          vn.text().trim() == "_" {
+          // Legal MoonBit placeholder-lambda shorthand `f(_, 1)` (not a typed hole).
+          .Global(name="_", ty=exp_i.unwrap_or(Error), span=ctx.span_of(vn))
+        } else {
+          ctx.lower_expr(vn, exp_i)
+        }
+      None =>
+        match lbl {
+          Some(l) =>
+            match ctx.lookup_local(l) {
+              Some((id, lty)) => .Local(id, ty=lty, span=ctx.span_of(ch))
+              None => .Global(name=l, ty=Error, span=ctx.span_of(ch))
+            }
+          None => .Lit(Unit, ty=Prim(Unit), span=ctx.span_of(ch))
+        }
+    }
+    let final_lbl : String? = match lbl {
+      Some(l) =>
+        if saw_question {
+          Some(@graft_macros.fmt_str!("{:s}?", l))
+        } else {
+          Some(l)
+        }
+      None => None
+    }
+    out.push((final_lbl, expr))
+    idx += 1
+  }
+  #(args = out, using_overrides~)
+}
+
+///|
+fn cst_bare_callee_name(callee_txt : String) -> String {
+  if callee_txt.has_prefix("@") && callee_txt.contains(".") {
+    let dot = callee_txt.find(".").unwrap()
+    callee_txt.clamped_view(start=dot + 1, end=callee_txt.length()).to_owned()
+  } else {
+    callee_txt
+  }
+}
+
+///|
+fn split_type_app_callee(callee_node : @coppice.SyntaxNode) using (
+  ctx : BodyElabCtx,
+) -> #(base : @coppice.SyntaxNode, targs : Array[@sema.Ty]) raise ElabError {
+  if @cst.GKind::from_raw(callee_node.kind()) == TypeAppExpr {
+    let tchs = cst_child_nodes(callee_node)
+    let targs : Array[@sema.Ty] = []
+    if tchs.length() >= 2 {
+      for ta in cst_child_nodes(tchs[1]) {
+        targs.push(ctx.lower_ty(ta))
+      }
+    }
+    #(base = if tchs.is_empty() { callee_node } else { tchs[0] }, targs~)
+  } else {
+    #(base = callee_node, targs = [])
+  }
+}
+
+///|
+fn resolve_func_decl_ret_ty(
+  decl : @syn.FuncDecl,
+  pkg : String,
+  owner_ty : @sema.Ty?,
+  explicit_targs : Array[@sema.Ty],
+  arg_tys : Array[@sema.Ty],
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> @sema.Ty? {
+  guard decl.ret is Some(rt) else { return None }
+  let tps = decl.type_params.map(fn(tp) { tp.name })
+  let bindings : Map[String, @sema.Ty] = Map([])
+  for i, et in explicit_targs {
+    if i < tps.length() {
+      bindings[tps[i]] = et
+    }
+  }
+  let plen = if decl.params.length() < arg_tys.length() {
+    decl.params.length()
+  } else {
+    arg_tys.length()
+  }
+  for i in 0..<plen {
+    if decl.params[i].ty is Some(pt_syn) {
+      let pty : @sema.Ty = ctx.sema_env.resolve_type(
+        pt_syn,
+        pkg~,
+        type_params=tps,
+        strict_unresolved=false,
+      ) catch {
+        _ => .Error
+      }
+      let eff_pty = match owner_ty {
+        Some(ot) => cst_subst_self_ty(pty, ot)
+        None => pty
+      }
+      match_sig_ty_in(eff_pty, arg_tys[i], bindings, sp)
+    }
+  }
+  let raw_rt : @sema.Ty = ctx.sema_env.resolve_type(
+    rt,
+    pkg~,
+    type_params=tps,
+    strict_unresolved=false,
+  ) catch {
+    _ => .Error
+  }
+  let eff_rt = match owner_ty {
+    Some(ot) => cst_subst_self_ty(raw_rt, ot)
+    None => raw_rt
+  }
+  ctx.finalize_call_ret_ty(eff_rt, tps, bindings, expected, sp)
+}
+
+///|
+fn is_known_structural_intrinsic_name(name : String) -> Bool {
+  match name {
+    "split_head"
+    | "cons_head"
+    | "cons_named"
+    | "label_name"
+    | "call_tupled"
+    | "untuple"
+    | "from_struct"
+    | "to_struct"
+    | "to_tuple"
+    | "field_get"
+    | "const_int"
+    | "const_int64"
+    | "const_bool" => true
+    _ => false
+  }
+}
+
+///|
+fn is_std_structural_intrinsic_pkg(pkg : String) -> Bool {
+  @sema.is_tuple_intrinsic_pkg(pkg) ||
+  pkg == "graft-lang/std/elab/derive" ||
+  pkg == "std/elab/derive"
+}
+
+///|
+/// Resolves structural primitives strictly by `#@graft.intrinsic(...)` or canonical
+/// `graft-lang/std` package identity, never hijacking unrelated `@other.*` or
+/// user-declared functions by bare name.
+fn resolve_structural_intrinsic(
+  callee_txt : String,
+  bare_callee : String,
+) using (ctx : BodyElabCtx) -> String? {
+  if ctx.lookup_local(callee_txt) is Some(_) {
+    return None
+  }
+  if ctx.fn_sigs.get(callee_txt) is Some(sig) {
+    if sig.intrinsic is Some(intr) {
+      return Some(intr)
+    }
+    if !callee_txt.has_prefix("@") &&
+      !is_std_structural_intrinsic_pkg(ctx.pkg_name) {
+      return None
+    }
+  }
+  if callee_txt.has_prefix("@") {
+    match callee_txt.find(".") {
+      Some(dot_idx) if dot_idx > 1 => {
+        let alias_ = callee_txt.clamped_view(start=1, end=dot_idx).to_owned()
+        let resolved_pkg = ctx.resolve_pkg_alias(alias_)
+        if is_std_structural_intrinsic_pkg(resolved_pkg) &&
+          is_known_structural_intrinsic_name(bare_callee) {
+          return Some(bare_callee)
+        }
+      }
+      _ => ()
+    }
+    return None
+  }
+  if !is_known_structural_intrinsic_name(bare_callee) {
+    return None
+  }
+  if bare_callee == "const_int" ||
+    bare_callee == "const_int64" ||
+    bare_callee == "const_bool" {
+    return Some(bare_callee)
+  }
+  if !is_std_structural_intrinsic_pkg(ctx.pkg_name) {
+    let local_funs = ctx.sema_env.lookup_funcs(bare_callee, pkg=ctx.pkg_name)
+    if !local_funs.is_empty() {
+      return None
+    }
+  }
+  Some(bare_callee)
+}
+
+///|
+fn literal_type_arg_to_index_expr(
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> CoreExpr? {
+  match ty {
+    ConstInt(n) => Some(.Lit(Int(n.to_string()), ty=Prim(Int32), span~))
+    Label(s) => Some(.Lit(String(s), ty=Prim(String), span~))
+    ConstBool(b) => Some(.Lit(Bool(b), ty=Prim(Bool), span~))
+    _ => None
+  }
+}
+
+///|
+fn index_container_elem_ty(ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Named(def~, args=[elem]) if def.name == "Array" ||
+      def.name == "FixedArray" ||
+      def.name == "ReadOnlyArray" ||
+      def.name == "ArrayView" => elem
+    Named(def~, args=[_, val]) if def.name == "Map" => val
+    _ => .Error
+  }
+}
+
+///|
+/// Unified call elaborator shared by `CallExpr` (`f(a)`) and desugared `|>`/`<|`.
+fn lower_call_with_args(
+  callee_node : @coppice.SyntaxNode,
+  args_in : Array[(String?, CoreExpr)],
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  using_overrides : Array[(String?, CoreExpr)],
+  pre_lowered_callee? : CoreExpr,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let #(
+    base = base_callee_node,
+    targs = explicit_targs,
+  ) = split_type_app_callee(callee_node)
+  let callee_txt = base_callee_node.text().trim().to_owned()
+  let bare_callee = cst_bare_callee_name(callee_txt)
+  let args : Array[(String?, CoreExpr)] = args_in.copy()
+  let arg_tys = args.map(fn(a) { a.1.ty() })
+  if @cst.GKind::from_raw(callee_node.kind()) == TypeAppExpr &&
+    explicit_targs.length() == 1 &&
+    resolve_structural_intrinsic(callee_txt, bare_callee) is None {
+    let is_local_val = ctx.lookup_local(callee_txt) is Some(_)
+    let is_non_generic_val = !is_local_val &&
+      !callee_txt.contains("::") &&
+      ctx.fn_sigs.get(callee_txt) is None &&
+      ctx.sema_env.lookup_funcs(bare_callee).is_empty() &&
+      ctx.pkg_bindings.any(fn(pb) { pb.0 == callee_txt })
+    if (is_local_val || is_non_generic_val) &&
+      literal_type_arg_to_index_expr(explicit_targs[0], ctx.span_of(callee_node))
+      is Some(idx_expr) {
+      let target_expr = ctx.lower_expr(base_callee_node, None)
+      let target_ty = ctx.eval_ty_quiet(target_expr.ty(), target_expr.span())
+      let elem_ty = index_container_elem_ty(target_ty)
+      let idx_callee : CoreExpr =.Index(
+        target=target_expr,
+        index=idx_expr,
+        ty=elem_ty,
+        span=ctx.span_of(callee_node),
+      )
+      inject_context_arrow_using_args(
+        elem_ty,
+        args,
+        using_overrides,
+        base_callee_node,
+        sp,
+      )
+      let call_ty : @sema.Ty = match expand_alias_head(elem_ty, sp) {
+        Arrow(ret~, ..) | FnFromTuple(ret~, ..) => ret
+        _ => expected.unwrap_or(Error)
+      }
+      return CoreExpr::Call(callee=idx_callee, args~, ty=call_ty, span=sp)
+    }
+  }
+  if callee_txt == "Some" && args.length() == 1 {
+    let opt_ty : @sema.Ty =.Option(ctx.meta_ctx.zonk(args[0].1.ty()))
+    if expected is Some(exp) && !(exp is Error) && ctx.ty_has_local_meta(exp) {
+      ignore(ctx.try_unify_local(opt_ty, exp, span=sp))
+    }
+    return CoreExpr::Ctor(
+      def={ pkg: "", name: "", },
+      name="Some",
+      args~,
+      ty=ctx.meta_ctx.zonk(opt_ty),
+      span=sp,
+    )
+  }
+  if (callee_txt == "Ok" || callee_txt == "Err") && args.length() == 1 {
+    let arg_ty = ctx.meta_ctx.zonk(args[0].1.ty())
+    let synth_res : @sema.Ty = if callee_txt == "Ok" {
+      .Named(
+        def={ pkg: "", name: "Result", },
+        args=[arg_ty, ctx.fresh_local_meta(span=sp, hint="result_err")],
+      )
+    } else {
+      .Named(
+        def={ pkg: "", name: "Result", },
+        args=[ctx.fresh_local_meta(span=sp, hint="result_ok"), arg_ty],
+      )
+    }
+    let res_ty : @sema.Ty = match expected {
+      Some(exp) => {
+        let ev = ctx.eval_ty_quiet(exp, sp)
+        match ev {
+          Error | Param(_) | MatchTypeApp(..) | Skolem(..) => synth_res
+          _ if ctx.ty_has_local_meta(ev) => {
+            ignore(ctx.try_unify_local(synth_res, ev, span=sp))
+            ctx.meta_ctx.zonk(synth_res)
+          }
+          Named(def=rdef, args=[exp_ok, exp_err]) if rdef.is_builtin("Result") =>
+            if callee_txt == "Ok" &&
+              !(arg_ty is Error) &&
+              (exp_ok is Error || exp_ok is Param(_) || exp_ok is Meta(_)) {
+              .Named(def=rdef, args=[arg_ty, exp_err])
+            } else if callee_txt == "Err" &&
+              !(arg_ty is Error) &&
+              (exp_err is Error || exp_err is Param(_) || exp_err is Meta(_)) {
+              .Named(def=rdef, args=[exp_ok, arg_ty])
+            } else {
+              ev
+            }
+          _ => ev
+        }
+      }
+      None => synth_res
+    }
+    return CoreExpr::Ctor(
+      def={ pkg: "", name: "", },
+      name=callee_txt,
+      args~,
+      ty=res_ty,
+      span=sp,
+    )
+  }
+  // Structural intrinsics resolved strictly by `#@graft.intrinsic(...)` or canonical std pkg.
+  match resolve_structural_intrinsic(callee_txt, bare_callee) {
+    Some("const_int") if args.is_empty() && !explicit_targs.is_empty() => {
+      let val_ty = ctx.eval_ty(explicit_targs[0], sp)
+      return CoreExpr::ConstValue(
+        ty=val_ty,
+        kind=IntVal,
+        result_ty=Prim(Int32),
+        span=sp,
+      )
+    }
+    Some("const_int64") if args.is_empty() && !explicit_targs.is_empty() => {
+      let val_ty = ctx.eval_ty(explicit_targs[0], sp)
+      return CoreExpr::ConstValue(
+        ty=val_ty,
+        kind=Int64Val,
+        result_ty=Prim(Int64),
+        span=sp,
+      )
+    }
+    Some("const_bool") if args.is_empty() && !explicit_targs.is_empty() => {
+      let val_ty = ctx.eval_ty(explicit_targs[0], sp)
+      return CoreExpr::ConstValue(
+        ty=val_ty,
+        kind=BoolVal,
+        result_ty=Prim(Bool),
+        span=sp,
+      )
+    }
+    Some("field_get") if args.length() == 1 && !explicit_targs.is_empty() => {
+      let (row_hint, lbl_ty) : (@sema.Ty?, @sema.Ty) = if explicit_targs.length() >=
+        2 {
+        (Some(explicit_targs[0]), explicit_targs[1])
+      } else {
+        (None, explicit_targs[0])
+      }
+      let sig_ret_ty : @sema.Ty? = match ctx.fn_sigs.get(callee_txt) {
+        Some(sig) if sig.type_params.length() >= 2 => {
+          let subst : Map[String, @sema.Ty] = Map([])
+          let r_ty = match row_hint {
+            Some(rh) if !(rh is Error) && !(rh is Meta(_)) => rh
+            _ => args[0].1.ty()
+          }
+          subst[sig.type_params[0].name] = r_ty
+          subst[sig.type_params[1].name] = lbl_ty
+          Some(sig.ret_ty.subst(subst))
+        }
+        _ => None
+      }
+      return ctx.elab_field_get(
+        args[0].1,
+        lbl_ty,
+        row_ty_hint?=row_hint,
+        sig_ret_ty?,
+        expected?,
+        span=sp,
+      )
+    }
+    Some("split_head") if args.length() == 1 =>
+      return ctx.elab_split_head(args[0].1, span=sp)
+    Some("cons_head") if args.length() == 2 =>
+      return ctx.elab_cons_head(args[0].1, args[1].1, span=sp)
+    Some("cons_named") if args.length() == 2 => {
+      let lbl_opt : @sema.Ty? = if !explicit_targs.is_empty() {
+        Some(explicit_targs[0])
+      } else {
+        None
+      }
+      return ctx.elab_cons_head(
+        args[0].1,
+        args[1].1,
+        label?=lbl_opt,
+        span=sp,
+      )
+    }
+    Some("label_name") if args.is_empty() => {
+      let l_ty : @sema.Ty = if !explicit_targs.is_empty() {
+        explicit_targs[0]
+      } else {
+        .Label("")
+      }
+      return ctx.elab_label_name(l_ty, span=sp)
+    }
+    Some("call_tupled") if args.length() == 2 =>
+      return ctx.elab_call_tupled(args[0].1, args[1].1, span=sp)
+    Some("untuple") if args.length() == 1 =>
+      return ctx.elab_untuple(args[0].1, span=sp)
+    Some("from_struct") if args.length() == 1 => {
+      let st_ty = if !explicit_targs.is_empty() {
+        explicit_targs[0]
+      } else {
+        args[0].1.ty()
+      }
+      let resolved_st = ctx.refine_ty(
+        ctx.resolve_assoc_projs(st_ty),
+        span=sp,
+      )
+      if !(resolved_st is Error) &&
+        !(resolved_st is Param(_)) &&
+        !(resolved_st is Meta(_)) &&
+        !(resolved_st is Skolem(..)) {
+        let projected = ctx.sema_env.resolve_from_struct(
+          resolved_st,
+          from_pkg=ctx.pkg_name,
+          span=sp,
+        ) catch {
+          e => raise SemaFailed(e)
+        }
+        ctx.record_info(sp, TermTy(projected))
+        return CoreExpr::TuplePrim(
+          op=FromStruct(struct_ty=resolved_st, expr=args[0].1),
+          ty=projected,
+          span=sp,
+        )
+      }
+      let proj = ctx.match_env.eval(
+        FromStructApp(resolved_st),
+        sema_env=ctx.sema_env,
+        from_pkg=ctx.pkg_name,
+        span=sp,
+      ) catch {
+        e => raise SemaFailed(e)
+      }
+      return CoreExpr::TuplePrim(
+        op=FromStruct(struct_ty=st_ty, expr=args[0].1),
+        ty=proj,
+        span=sp,
+      )
+    }
+    Some("to_struct") if args.length() == 1 => {
+      let st_ty = if !explicit_targs.is_empty() {
+        explicit_targs[0]
+      } else {
+        expected.unwrap_or(Error)
+      }
+      let resolved_st = ctx.eval_ty_quiet(st_ty, sp)
+      if !(resolved_st is Error) &&
+        !(resolved_st is Param(_)) &&
+        !(resolved_st is Meta(_)) &&
+        !(resolved_st is Skolem(..)) {
+        return ctx.elab_to_struct(
+          resolved_st,
+          args[0].1,
+          from_pkg=ctx.pkg_name,
+          span=sp,
+        )
+      }
+      return CoreExpr::TuplePrim(
+        op=ToStruct(struct_ty=st_ty, expr=args[0].1),
+        ty=st_ty,
+        span=sp,
+      )
+    }
+    Some("to_tuple") if args.length() == 1 =>
+      return ctx.elab_to_tuple(args[0].1, span=sp)
+    _ => ()
+  }
+  let is_path_callee = @cst.GKind::from_raw(base_callee_node.kind()) == PathExpr
+  let is_shadowed_local = !callee_txt.contains("::") &&
+    !callee_txt.has_prefix("@") &&
+    is_path_callee &&
+    ctx.lookup_local(callee_txt) is Some(_)
+  let lookup_name = if is_shadowed_local ||
+    !is_path_callee ||
+    pre_lowered_callee is Some(_) {
+    ""
+  } else if ctx.fn_sigs.contains(callee_txt) {
+    callee_txt
+  } else if callee_txt == bare_callee && ctx.fn_sigs.contains(bare_callee) {
+    bare_callee
+  } else {
+    callee_txt
+  }
+  let #(ret_ty = inferred_ret, mono_args~) = if is_shadowed_local ||
+    lookup_name.is_empty() {
+    #(ret_ty = @sema.Ty::Error, mono_args = ([] : Array[@sema.Ty]))
+  } else {
+    infer_call_ret_and_mono_args(
+      lookup_name,
+      explicit_targs,
+      arg_tys,
+      expected,
+      sp,
+    )
+  }
+  let mut handled_fn_sig = false
+  // Build type bindings for `using` injection & `where`-clause enforcement.
+  if !is_shadowed_local &&
+    !lookup_name.is_empty() &&
+    ctx.fn_sigs.get(lookup_name) is Some(sig) {
+    handled_fn_sig = true
+    let ubindings : Map[String, @sema.Ty] = Map([])
+    for i, tp in sig.type_params {
+      if i < mono_args.length() {
+        ubindings[tp.name] = mono_args[i]
+      } else if i < explicit_targs.length() {
+        ubindings[tp.name] = explicit_targs[i]
+      }
+    }
+    for i in 0..<sig.param_tys.length() {
+      if i < arg_tys.length() {
+        match_sig_ty_in(sig.param_tys[i], arg_tys[i], ubindings, sp)
+      }
+    }
+    if !sig.using_params.is_empty() || !using_overrides.is_empty() {
+      let mut req_pos = 0
+      let mut has_opt_or_lbl = false
+      for pk in sig.param_kinds {
+        match pk {
+          Positional => req_pos += 1
+          Labelled | Optional | Defaulted(_) => has_opt_or_lbl = true
+        }
+      }
+      inject_using_args(
+        sig.using_params,
+        sig.param_tys.length(),
+        req_pos,
+        has_opt_or_lbl,
+        ubindings,
+        args,
+        using_overrides,
+        base_callee_node,
+        sp,
+      )
+    }
+    check_call_where_bounds(sig.where_bounds, ubindings, sp)
+  }
+  let callee_expr : CoreExpr = match pre_lowered_callee {
+    Some(ce) => ce
+    None =>
+      if !is_shadowed_local &&
+        !lookup_name.is_empty() &&
+        ctx.fn_sigs.get(lookup_name) is Some(sig) &&
+        sig.is_mono {
+        let cty : @sema.Ty = if !mono_args.is_empty() {
+          .Named(def={ pkg: "__graft", name: "MonoArgs", }, args=mono_args)
+        } else {
+          .Error
+        }
+        CoreExpr::Global(
+          name=if callee_txt.is_empty() { sig.name } else { callee_txt },
+          ty=cty,
+          span=ctx.span_of(base_callee_node),
+        )
+      } else if !explicit_targs.is_empty() {
+        .Global(
+          name=callee_txt,
+          ty=Named(
+            def={ pkg: "__graft", name: "MonoArgs", },
+            args=explicit_targs,
+          ),
+          span=ctx.span_of(base_callee_node),
+        )
+      } else {
+        ctx.lower_expr(base_callee_node, None)
+      }
+  }
+  if !handled_fn_sig {
+    inject_context_arrow_using_args(
+      callee_expr.ty(),
+      args,
+      using_overrides,
+      base_callee_node,
+      sp,
+    )
+  }
+  let final_ret : @sema.Ty = if !(inferred_ret is Error) {
+    inferred_ret
+  } else {
+    let resolve_arrow_ret = fn() -> @sema.Ty? {
+      match expand_alias_head(callee_expr.ty(), sp) {
+        Arrow(params~, ret~, ..) => {
+          let plen = if params.length() < arg_tys.length() {
+            params.length()
+          } else {
+            arg_tys.length()
+          }
+          for i in 0..<plen {
+            if !(arg_tys[i] is Error) {
+              ignore(
+                ctx.try_unify_expected_local(arg_tys[i], params[i], span=sp),
+              )
+            }
+          }
+          Some(ctx.meta_ctx.zonk(ret))
+        }
+        FnFromTuple(ret~, ..) => Some(ret)
+        _ => None
+      }
+    }
+    match callee_expr {
+      MethodRef(owner~, name=mname, ..) => {
+        let lookup_pkg = if owner.pkg.is_empty() {
+          ctx.pkg_name
+        } else {
+          owner.pkg
+        }
+        let owner_ty : @sema.Ty =.Named(
+          def={ pkg: lookup_pkg, name: owner.name, },
+          args=[],
+        )
+        let mut found : @sema.Ty? = None
+        for entry in ctx.sema_env.lookup_method(owner_ty, mname) {
+          if entry is Inherent(pkg~, decl~) {
+            found = resolve_func_decl_ret_ty(
+              decl,
+              pkg,
+              Some(owner_ty),
+              explicit_targs,
+              arg_tys,
+              expected,
+              sp,
+            )
+            break
+          }
+        }
+        if found is None && owner.pkg.is_empty() {
+          let builtin_owner : @sema.Ty =.Named(def=owner, args=[])
+          for entry in ctx.sema_env.lookup_method(builtin_owner, mname) {
+            if entry is Inherent(pkg~, decl~) {
+              found = resolve_func_decl_ret_ty(
+                decl,
+                pkg,
+                Some(builtin_owner),
+                explicit_targs,
+                arg_tys,
+                expected,
+                sp,
+              )
+              break
+            }
+          }
+        }
+        if found is None {
+          let qname = @graft_macros.fmt_str!("{:s}::{:s}", owner.name, mname)
+          for fdecl in ctx.sema_env.lookup_funcs(qname, pkg=lookup_pkg) {
+            found = resolve_func_decl_ret_ty(
+              fdecl,
+              lookup_pkg,
+              Some(owner_ty),
+              explicit_targs,
+              arg_tys,
+              expected,
+              sp,
+            )
+            break
+          }
+        }
+        match found {
+          Some(rt) if rt != Error => rt
+          _ =>
+            match resolve_arrow_ret() {
+              Some(rt) if rt != Error => rt
+              _ => expected.unwrap_or(Error)
+            }
+        }
+      }
+      Global(..) => {
+        let ctor_ty : @sema.Ty? = if callee_txt.has_prefix("@") &&
+          callee_txt.contains(".") {
+          let #(pkg = pkg_id, name = nm) = cst_parse_qualified_path(
+            callee_txt,
+            "",
+          )
+          let tid : @sema.TypeId = { pkg: pkg_id, name: nm, }
+          if ctx.sema_env.lookup_struct(tid) is Some(_) ||
+            ctx.sema_env.is_known_type(tid) {
+            Some(Named(def=tid, args=explicit_targs))
+          } else {
+            None
+          }
+        } else if !bare_callee.is_empty() &&
+          bare_callee.code_unit_at(0).to_int() >= 0x41 &&
+          bare_callee.code_unit_at(0).to_int() <= 0x5a {
+          let tid : @sema.TypeId = { pkg: ctx.pkg_name, name: bare_callee, }
+          if ctx.sema_env.lookup_struct(tid) is Some(_) {
+            Some(Named(def=tid, args=explicit_targs))
+          } else {
+            None
+          }
+        } else {
+          None
+        }
+        let #(pkg = fn_pkg, name = fn_name) = cst_parse_qualified_path(
+          callee_txt,
+          ctx.pkg_name,
+        )
+        let mut found : @sema.Ty? = None
+        for fdecl in ctx.sema_env.lookup_funcs(fn_name, pkg=fn_pkg) {
+          if fdecl.ret is Some(_) {
+            found = resolve_func_decl_ret_ty(
+              fdecl,
+              fn_pkg,
+              None,
+              explicit_targs,
+              arg_tys,
+              expected,
+              sp,
+            )
+            break
+          }
+        }
+        match found {
+          Some(rt) if rt != Error => rt
+          _ =>
+            match ctor_ty {
+              Some(ct) => ct
+              None =>
+                match resolve_arrow_ret() {
+                  Some(rt) if rt != Error => rt
+                  _ => expected.unwrap_or(Error)
+                }
+            }
+        }
+      }
+      _ =>
+        match resolve_arrow_ret() {
+          Some(rt) if rt != Error => rt
+          _ => expected.unwrap_or(Error)
+        }
+    }
+  }
+  if ctx.record_info_enabled &&
+    ctx.fn_sigs.get(lookup_name) is Some(sig) &&
+    sig.is_mono {
+    let targs = if !mono_args.is_empty() { mono_args } else { explicit_targs }
+    let tname = if callee_txt.is_empty() { sig.name } else { callee_txt }
+    let inst_ret = ctx.eval_ty_quiet(final_ret, sp)
+    let subst_bindings : Map[String, @sema.Ty] = Map([])
+    for i, tp in sig.type_params {
+      if i < targs.length() {
+        subst_bindings[tp.name] = targs[i]
+      }
+    }
+    for i in 0..<sig.param_tys.length() {
+      if i < arg_tys.length() {
+        match_sig_ty_in(sig.param_tys[i], arg_tys[i], subst_bindings, sp)
+      }
+    }
+    let inst_params : Array[@sema.Ty] = []
+    let mut params_ok = true
+    for pty in sig.param_tys {
+      let ev_p = ctx.eval_ty_quiet(pty.subst(subst_bindings), sp)
+      if ev_p is Error {
+        params_ok = false
+        break
+      }
+      inst_params.push(ev_p)
+    }
+    let resolve_err_kind = fn(
+      ek : @syn.ErrorKind,
+      decl_pkg : String,
+      decl_tps : Array[String],
+    ) -> @sema.ErrTy {
+      match ek {
+        None => .None
+        DefaultError => .DefaultError
+        Noraise => .Noraise
+        Typed(te) => {
+          let raw_err : @sema.Ty = ctx.sema_env.resolve_type(
+            te,
+            pkg=decl_pkg,
+            type_params=decl_tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => .Error
+          }
+          let ev_err = ctx.eval_ty_quiet(raw_err.subst(subst_bindings), sp)
+          if ev_err is Error { .DefaultError } else { .Typed(ev_err) }
+        }
+        MaybeError(te) => {
+          let raw_err : @sema.Ty = ctx.sema_env.resolve_type(
+            te,
+            pkg=decl_pkg,
+            type_params=decl_tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => .Error
+          }
+          let ev_err = ctx.eval_ty_quiet(raw_err.subst(subst_bindings), sp)
+          if ev_err is Error {
+            .MaybeError(.Named(def={ pkg: "", name: "Error", }, args=[]))
+          } else {
+            .MaybeError(ev_err)
+          }
+        }
+      }
+    }
+    let #(
+      err = inst_err,
+      is_async = inst_async,
+      is_nocancel = inst_nocancel,
+    ) : #(
+      err : @sema.ErrTy,
+      is_async : Bool,
+      is_nocancel : Bool,
+    ) = match callee_expr.ty() {
+      Arrow(err~, is_async~, is_nocancel~, ..)
+      | FnFromTuple(err~, is_async~, is_nocancel~, ..) =>
+        #(err~, is_async~, is_nocancel~)
+      _ => {
+        let mut found_decl : (String, @syn.FuncDecl)? = None
+        match callee_expr {
+          MethodRef(owner~, name=mname, ..) => {
+            let owner_ty : @sema.Ty =.Named(def=owner, args=[])
+            for entry in ctx.sema_env.lookup_method(owner_ty, mname) {
+              if entry is Inherent(pkg~, decl~) {
+                found_decl = Some((pkg, decl))
+                break
+              }
+            }
+            if found_decl is None {
+              let qname = @graft_macros.fmt_str!(
+                "{:s}::{:s}",
+                owner.name,
+                mname,
+              )
+              for fdecl in ctx.sema_env.lookup_funcs(qname, pkg=owner.pkg) {
+                found_decl = Some((owner.pkg, fdecl))
+                break
+              }
+            }
+          }
+          _ => {
+            let #(pkg = fn_pkg, name = fn_name) = cst_parse_qualified_path(
+              callee_txt,
+              ctx.pkg_name,
+            )
+            for fdecl in ctx.sema_env.lookup_funcs(fn_name, pkg=fn_pkg) {
+              found_decl = Some((fn_pkg, fdecl))
+              break
+            }
+            if found_decl is None && sig.name != fn_name {
+              for fdecl in ctx.sema_env.lookup_funcs(sig.name, pkg=fn_pkg) {
+                found_decl = Some((fn_pkg, fdecl))
+                break
+              }
+            }
+          }
+        }
+        match found_decl {
+          Some((decl_pkg, decl)) => {
+            let decl_tps = decl.type_params.map(fn(tp) { tp.name })
+            #(
+              err = resolve_err_kind(decl.err, decl_pkg, decl_tps),
+              is_async = decl.is_async,
+              is_nocancel = false,
+            )
+          }
+          None => #(err =.None, is_async = false, is_nocancel = false)
+        }
+      }
+    }
+    let inst_ty : @sema.Ty = if params_ok {
+      @sema.Ty::arrow(
+        params=inst_params,
+        ret=inst_ret,
+        err=inst_err,
+        is_async=inst_async,
+        is_nocancel=inst_nocancel,
+      )
+    } else {
+      inst_ret
+    }
+    ctx.record_node_info(
+      base_callee_node,
+      MonoInstantiation(
+        template_name=tname,
+        type_args=targs,
+        instantiated_ty=inst_ty,
+        lowered_name=sig.name,
+      ),
+    )
+  }
+  CoreExpr::Call(callee=callee_expr, args~, ty=final_ret, span=sp)
+}

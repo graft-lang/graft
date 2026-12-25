@@ -1,0 +1,1332 @@
+///|
+/// Zero-drift fault-tolerant CST recovery for live compilation (`elab` / `moon lsp`).
+///
+/// Rather than shifting or space-stealing offsets to force equal string lengths,
+/// recovery emits clean, minimal, sorted, non-overlapping `@coppice.TextEdit`s
+/// so downstream `SegmentMap`, `InfoTree`, and diagnostics project back to
+/// original source coordinates via `@coppice.map_range_backward` with exact zero drift.
+
+///|
+/// Result of fault-tolerant CST recovery: valid recovered source text plus the
+/// exact minimal `@coppice.TextEdit`s transforming `parsed.root.text()` into `text`.
+#derive(Eq, Debug)
+pub(all) struct RecoveryResult {
+  text : String
+  edits : Array[@coppice.TextEdit]
+}
+
+///|
+pub extend RecoveryResult with Eq::{equal, not_equal}
+
+///|
+pub extend RecoveryResult with Debug::{to_repr}
+
+///|
+priv struct RecoverySink {
+  edits : Array[@coppice.TextEdit]
+}
+
+///|
+fn RecoverySink::new() -> RecoverySink {
+  { edits: [], }
+}
+
+///|
+type BraceBounds = #(open_idx : Int32, close_idx : Int32)
+
+///|
+fn find_brace_bounds(children : Array[@coppice.SyntaxElement]) -> BraceBounds {
+  let mut open_idx : Int32 = -1
+  let mut close_idx : Int32 = -1
+  for i in 0..<children.length() {
+    if children[i] is Token(t) {
+      let tk = GKind::from_raw(t.kind())
+      if tk == LBrace && open_idx < 0 {
+        open_idx = i
+      } else if tk == RBrace {
+        close_idx = i
+      }
+    }
+  }
+  #(open_idx~, close_idx~)
+}
+
+///|
+fn node_has_error_descendant(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.descendants_with_tokens() {
+    match el {
+      Node(n) => if GKind::from_raw(n.kind()).is_error_kind() { return true }
+      Token(t) => if GKind::from_raw(t.kind()).is_error_kind() { return true }
+    }
+  }
+  false
+}
+
+///|
+fn elem_has_error(el : @coppice.SyntaxElement) -> Bool {
+  match el {
+    Node(n) => node_has_error_descendant(n)
+    Token(t) => GKind::from_raw(t.kind()).is_error_kind()
+  }
+}
+
+///|
+/// Blanks `text` per UTF-16 code unit: keeps `\n` / `\r` and emits one ASCII space
+/// for every other code unit (each half of a surrogate pair included), so
+/// `blank_preserving_newlines(s).length() == s.length()` and line structure stays 1:1.
+fn blank_preserving_newlines(text : String) -> String {
+  let buf = StringBuilder()
+  for i in 0..<text.length() {
+    let cu = text.code_unit_at(i)
+    if cu == 0x0a {
+      buf.write_char('\n')
+    } else if cu == 0x0d { buf.write_char('\r') } else { buf.write_char(' ') }
+  }
+  buf.to_string()
+}
+
+///|
+fn find_first_newline_offset(text : String) -> Int32 {
+  let len = text.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = text.code_unit_at(i)
+    if cu == 0x0a || cu == 0x0d {
+      return i
+    }
+    i += 1
+  }
+  len
+}
+
+///|
+/// Replaces `text` with `replacement` on its first line while preserving every
+/// `\r` / `\n` character in `text` 1:1 so all subsequent line numbers remain exact.
+fn replace_preserving_newlines(text : String, replacement : String) -> String {
+  let first_nl = find_first_newline_offset(text)
+  if first_nl >= text.length() {
+    return replacement
+  }
+  let buf = StringBuilder()
+  let rest = blank_preserving_newlines(
+    text.clamped_view(start=first_nl, end=text.length()).to_owned(),
+  )
+  @graft_macros.sb_fmt!(buf, "{replacement:s}{rest:s}")
+  buf.to_string()
+}
+
+///|
+/// Appends a `@coppice.TextEdit` into the active `RecoverySink`, skipping no-ops
+/// and coalescing touching edits (`prev.end == next.start`) so the resulting edit
+/// list is strictly separated and non-overlapping.
+fn push_recovery_edit(range : @coppice.TextRange, replacement : String) using (
+  sink : RecoverySink,
+) -> Unit {
+  if range.is_empty() && replacement.is_empty() {
+    return
+  }
+  let edits = sink.edits
+  let n = edits.length()
+  if n > 0 {
+    let prev = edits[n - 1]
+    if prev.range.end() == range.start() {
+      edits[n - 1] = @coppice.TextEdit::new(
+        @coppice.TextRange::new(prev.range.start(), range.end()),
+        prev.replacement + replacement,
+      )
+      return
+    }
+  }
+  edits.push(@coppice.TextEdit::new(range, replacement))
+}
+
+///|
+fn append_recovery_edits(src : RecoverySink) using (
+  sink : RecoverySink,
+) -> Unit {
+  for e in src.edits {
+    push_recovery_edit(e.range, e.replacement)
+  }
+}
+
+///|
+fn return_type_is_unit(ret_node : @coppice.SyntaxNode) -> Bool {
+  let mut saw_arrow = false
+  for ch in ret_node.children_with_tokens() {
+    match ch {
+      Token(t) => if GKind::from_raw(t.kind()) == RArrow { saw_arrow = true }
+      Node(n) => {
+        if !saw_arrow {
+          continue
+        }
+        let nk = GKind::from_raw(n.kind())
+        if nk == ErrorType {
+          break
+        }
+        let txt = n.text().trim().to_owned()
+        return txt == "Unit" || txt == "()"
+      }
+    }
+  }
+  true
+}
+
+///|
+fn fn_item_needs_value(fn_node : @coppice.SyntaxNode) -> Bool {
+  match fn_node.first_child_of_kind(ReturnType.to_raw()) {
+    Some(ret) => !return_type_is_unit(ret)
+    None =>
+      match fn_node.parent() {
+        Some(p) => GKind::from_raw(p.kind()) == ImplItem
+        None => false
+      }
+  }
+}
+
+///|
+fn let_stmt_is_unannotated_wildcard(let_node : @coppice.SyntaxNode) -> Bool {
+  let mut saw_wild = false
+  for ch in let_node.children_with_tokens() {
+    match ch {
+      Token(t) => {
+        let tk = GKind::from_raw(t.kind())
+        if tk == Colon {
+          return false
+        }
+        if tk == Eq {
+          break
+        }
+      }
+      Node(sub) =>
+        if GKind::from_raw(sub.kind()) == WildPat {
+          saw_wild = true
+        } else {
+          return false
+        }
+    }
+  }
+  saw_wild
+}
+
+///|
+let max_recovery_depth : Int32 = 256
+
+///|
+/// Recovers an incomplete trailing-dot `FieldExpr` (`expr.`) into
+/// `{ let _ = expr; panic() }` (or `{ let _ = expr; () }` when `unit_tail` is true)
+/// using two surgical edits strictly BEFORE and AFTER `expr`, so `expr` itself is
+/// untouched in the edit list and maps back to its exact original UTF-16 span
+/// via `@coppice.map_range_backward`.
+fn try_recover_trailing_dot_field_expr(
+  node : @coppice.SyntaxNode,
+  unit_tail~ : Bool,
+  depth~ : Int32 = 0,
+) using (sink : RecoverySink) -> Bool {
+  if depth >= max_recovery_depth {
+    return false
+  }
+  if GKind::from_raw(node.kind()) != FieldExpr {
+    return false
+  }
+  let mut recv_node : @coppice.SyntaxNode? = None
+  let mut dot_tok : @coppice.SyntaxToken? = None
+  let mut saw_missing_err = false
+  for ch in node.children_with_tokens() {
+    match ch {
+      Node(sub) => {
+        let sk = GKind::from_raw(sub.kind())
+        if recv_node is None && dot_tok is None {
+          recv_node = Some(sub)
+        } else if dot_tok is Some(_) &&
+          sk == ErrorNode &&
+          sub.text_len().is_zero() {
+          saw_missing_err = true
+        } else {
+          return false
+        }
+      }
+      Token(t) => {
+        let tk = GKind::from_raw(t.kind())
+        if tk.is_trivia() || tk == DocComment {
+          continue
+        }
+        if recv_node is Some(_) && dot_tok is None && tk == Dot {
+          dot_tok = Some(t)
+        } else {
+          return false
+        }
+      }
+    }
+  }
+  guard recv_node is Some(recv) &&
+    dot_tok is Some(dot) &&
+    saw_missing_err else {
+    return false
+  }
+  let recv_sink = RecoverySink::new()
+  if node_has_error_descendant(recv) {
+    let ok = {
+      given sink : RecoverySink = recv_sink
+      try_recover_expr_edits(recv, unit_tail=false, depth=depth + 1)
+    }
+    if !ok {
+      return false
+    }
+  }
+  let recv_start = recv.text_range().start()
+  let dot_start = dot.text_range().start()
+  let fe_end = node.text_range().end()
+  let tail_repl = if unit_tail { "; () }" } else { "; panic() }" }
+  push_recovery_edit(@coppice.TextRange::empty(recv_start), "{ let _ = ")
+  append_recovery_edits(recv_sink)
+  push_recovery_edit(@coppice.TextRange::new(dot_start, fe_end), tail_repl)
+  true
+}
+
+///|
+/// Recursively attempts surgical, zero-drift edit recovery on a malformed
+/// expression or statement node (preserving trailing-dot receivers `expr.` and
+/// recovering nested blocks/control-flow without blanking the outer statement).
+fn try_recover_expr_edits(
+  node : @coppice.SyntaxNode,
+  unit_tail~ : Bool,
+  depth~ : Int32 = 0,
+) using (sink : RecoverySink) -> Bool {
+  if depth >= max_recovery_depth {
+    return false
+  }
+  if !node_has_error_descendant(node) {
+    return true
+  }
+  let kind = GKind::from_raw(node.kind())
+  match kind {
+    FieldExpr =>
+      try_recover_trailing_dot_field_expr(node, unit_tail~, depth=depth + 1)
+    BlockExpr | TrailingBlock => {
+      let tmp = RecoverySink::new()
+      let ok = {
+        given sink : RecoverySink = tmp
+        recover_block_expr_edits(
+          node,
+          needs_value=if kind == TrailingBlock { true } else { !unit_tail },
+          depth=depth + 1,
+        )
+      }
+      if ok {
+        append_recovery_edits(tmp)
+        true
+      } else {
+        false
+      }
+    }
+    FnItem => {
+      let tmp = RecoverySink::new()
+      let ok = {
+        given sink : RecoverySink = tmp
+        recover_fn_or_test_edits(node, depth=depth + 1)
+      }
+      if ok {
+        append_recovery_edits(tmp)
+        true
+      } else {
+        false
+      }
+    }
+    ExprStmt => {
+      let tmp = RecoverySink::new()
+      let ok = {
+        given sink : RecoverySink = tmp
+        let mut good = true
+        for ch in node.children_with_tokens() {
+          match ch {
+            Token(t) =>
+              if GKind::from_raw(t.kind()).is_error_kind() {
+                good = false
+                break
+              }
+            Node(sub) =>
+              if node_has_error_descendant(sub) {
+                if !try_recover_expr_edits(sub, unit_tail~, depth=depth + 1) {
+                  good = false
+                  break
+                }
+              }
+          }
+        }
+        good && !tmp.edits.is_empty()
+      }
+      if !ok {
+        return false
+      }
+      append_recovery_edits(tmp)
+      true
+    }
+    LetStmt => {
+      // Only recover if the pattern / type header up to `=` is clean and
+      // errors are strictly inside the RHS expression.
+      let mut saw_eq = false
+      let mut rhs_node : @coppice.SyntaxNode? = None
+      for ch in node.children_with_tokens() {
+        match ch {
+          Token(t) => {
+            let tk = GKind::from_raw(t.kind())
+            if tk.is_error_kind() {
+              return false
+            }
+            if !saw_eq && tk == Eq {
+              saw_eq = true
+            }
+          }
+          Node(sub) =>
+            if !saw_eq {
+              if node_has_error_descendant(sub) {
+                return false
+              }
+            } else if rhs_node is None {
+              rhs_node = Some(sub)
+            } else if node_has_error_descendant(sub) {
+              return false
+            }
+        }
+      }
+      guard saw_eq && rhs_node is Some(rhs) else { return false }
+      let rhs_unit = let_stmt_is_unannotated_wildcard(node)
+      let tmp = RecoverySink::new()
+      let ok = {
+        given sink : RecoverySink = tmp
+        try_recover_expr_edits(rhs, unit_tail=rhs_unit, depth=depth + 1)
+      }
+      if !ok {
+        return false
+      }
+      append_recovery_edits(tmp)
+      true
+    }
+    IfExpr
+    | WhileExpr
+    | ForExpr
+    | LoopExpr
+    | MatchExpr
+    | InlineMatchExpr
+    | LexmatchExpr
+    | MatchArm
+    | InlineMatchArm
+    | LambdaExpr
+    | TryExpr
+    | CatchClause
+    | SendExpr
+    | ReturnExpr
+    | BreakExpr
+    | RaiseExpr
+    | CallExpr
+    | MethodCallExpr
+    | TypeAppExpr
+    | ArgList
+    | Arg
+    | UsingArg
+    | BinaryExpr
+    | RangeExpr
+    | UnaryExpr
+    | AssignExpr
+    | ParenExpr
+    | TupleExpr
+    | NamedTupleExpr
+    | ArrayExpr
+    | RecordExpr
+    | MapExpr
+    | RecordField
+    | IndexExpr
+    | AsExpr
+    | IsExpr
+    | GuardStmt
+    | DeferStmt
+    | GivenStmt => {
+      let child_unit = match kind {
+        WhileExpr | ForExpr | LoopExpr => true
+        IfExpr => unit_tail
+        _ => false
+      }
+      let tmp = RecoverySink::new()
+      let ok = {
+        given sink : RecoverySink = tmp
+        let mut recovered_any = false
+        let mut failed = false
+        for ch in node.children_with_tokens() {
+          match ch {
+            Token(t) =>
+              if GKind::from_raw(t.kind()).is_error_kind() {
+                failed = true
+                break
+              }
+            Node(sub) =>
+              if node_has_error_descendant(sub) {
+                let sk = GKind::from_raw(sub.kind())
+                if sk == ErrorNode {
+                  failed = true
+                  break
+                }
+                let sub_unit = if (kind == IfExpr || kind == WhileExpr) &&
+                  sk != BlockExpr &&
+                  sk != IfExpr {
+                  false
+                } else {
+                  child_unit
+                }
+                if !try_recover_expr_edits(
+                  sub,
+                  unit_tail=sub_unit,
+                  depth=depth + 1,
+                ) {
+                  failed = true
+                  break
+                }
+                recovered_any = true
+              }
+          }
+        }
+        !failed && recovered_any
+      }
+      if !ok {
+        return false
+      }
+      append_recovery_edits(tmp)
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Finds the exclusive UTF-16 offset right after the last non-trivia token inside
+/// `elems[start..<end]` (or `fallback` if none), so an inserted closing `}`
+/// stays on the last content line before trailing newlines / `///|`.
+fn last_content_end(
+  elems : Array[@coppice.SyntaxElement],
+  start : Int32,
+  end : Int32,
+  fallback : @coppice.TextSize,
+) -> @coppice.TextSize {
+  let mut i = end - 1
+  while i >= start {
+    match elems[i] {
+      Token(t) => {
+        let tk = GKind::from_raw(t.kind())
+        if !tk.is_trivia() {
+          return t.text_range().end()
+        }
+      }
+      Node(n) => {
+        let nk = GKind::from_raw(n.kind())
+        if !(nk == ErrorNode && n.text_len().is_zero()) {
+          // Trim trailing newlines inside a malformed node (e.g. unclosed `(`).
+          let txt = n.text()
+          let mut trim_end = txt.length()
+          while trim_end > 0 {
+            let cu = txt.code_unit_at(trim_end - 1)
+            if cu == 0x0a || cu == 0x0d {
+              trim_end -= 1
+            } else {
+              break
+            }
+          }
+          return @coppice.TextSize::from_int(
+            n.text_range().start().to_int() + trim_end,
+          )
+        }
+      }
+    }
+    i -= 1
+  }
+  fallback
+}
+
+///|
+/// Recovers a `BlockExpr` per-statement via minimal `@coppice.TextEdit`s:
+/// - Keeps every clean statement completely untouched.
+/// - Preserves trailing-dot receivers (`p.`, `let _ = p.`, `rows[0].`) via
+///   `{ let _ = <recv>; panic() }` / `{ let _ = <recv>; () }`.
+/// - Blanks other malformed non-final statements preserving newlines.
+/// - Replaces other malformed tail statements with `panic()` preserving newlines.
+/// - Inserts missing `}` before trailing newlines.
+fn recover_block_expr_edits(
+  block : @coppice.SyntaxNode,
+  needs_value~ : Bool,
+  depth~ : Int32 = 0,
+) using (sink : RecoverySink) -> Bool {
+  if depth >= max_recovery_depth {
+    return false
+  }
+  let children : Array[@coppice.SyntaxElement] = []
+  for ch in block.children_with_tokens() {
+    children.push(ch)
+  }
+  let #(open_idx~, close_idx~) = find_brace_bounds(children)
+  if open_idx < 0 {
+    push_recovery_edit(
+      block.text_range(),
+      replace_preserving_newlines(block.text(), "{ panic() }"),
+    )
+    return true
+  }
+  let has_close = close_idx > open_idx
+  let body_end = if has_close { close_idx } else { children.length() }
+  let open_end = children[open_idx].text_range().end()
+  let mut content_start = open_idx + 1
+  let mut content_open_end = open_end
+  if GKind::from_raw(block.kind()) == TrailingBlock {
+    let mut arrow_idx : Int32 = -1
+    for i in (open_idx + 1)..<body_end {
+      if children[i] is Token(t) && GKind::from_raw(t.kind()) == FatArrow {
+        arrow_idx = i
+        break
+      }
+    }
+    if arrow_idx >= 0 {
+      for i in (open_idx + 1)..<arrow_idx {
+        if elem_has_error(children[i]) {
+          return false
+        }
+      }
+      content_start = arrow_idx + 1
+      content_open_end = children[arrow_idx].text_range().end()
+    }
+  }
+
+  let stmt_indices : Array[Int32] = []
+  for i in content_start..<body_end {
+    match children[i] {
+      Token(t) =>
+        if GKind::from_raw(t.kind()) == ErrorTok {
+          stmt_indices.push(i)
+        }
+      Node(n) => {
+        let nk = GKind::from_raw(n.kind())
+        if !(nk == ErrorNode && n.text_len().is_zero()) {
+          stmt_indices.push(i)
+        }
+      }
+    }
+  }
+  if stmt_indices.is_empty() {
+    if !has_close {
+      let insert_str = if needs_value { " panic() }" } else { " }" }
+      push_recovery_edit(@coppice.TextRange::empty(content_open_end), insert_str)
+    } else if needs_value {
+      push_recovery_edit(@coppice.TextRange::empty(content_open_end), " panic() ")
+    }
+    return true
+  }
+
+  let last_stmt_idx = stmt_indices[stmt_indices.length() - 1]
+  let mut skip_next_semi = false
+  let mut closed_already = has_close
+  let mut kept_any_valid_or_panic = false
+
+  for idx in content_start..<body_end {
+    match children[idx] {
+      Token(t) => {
+        let tk = GKind::from_raw(t.kind())
+        if tk == Semi && skip_next_semi {
+          push_recovery_edit(
+            t.text_range(),
+            blank_preserving_newlines(t.text()),
+          )
+          skip_next_semi = false
+        } else if tk == ErrorTok {
+          if idx == last_stmt_idx {
+            let repl = if !closed_already {
+              closed_already = true
+              "panic() }"
+            } else {
+              "panic()"
+            }
+            push_recovery_edit(
+              t.text_range(),
+              replace_preserving_newlines(t.text(), repl),
+            )
+            kept_any_valid_or_panic = true
+          } else {
+            push_recovery_edit(
+              t.text_range(),
+              blank_preserving_newlines(t.text()),
+            )
+            skip_next_semi = true
+          }
+        } else if !tk.is_trivia() && tk != DocComment {
+          skip_next_semi = false
+        }
+      }
+      Node(n) => {
+        let nk = GKind::from_raw(n.kind())
+        if nk == ErrorNode && n.text_len().is_zero() {
+          continue
+        }
+        let is_last = idx == last_stmt_idx
+        if !node_has_error_descendant(n) {
+          skip_next_semi = false
+          kept_any_valid_or_panic = true
+        } else {
+          let tmp = RecoverySink::new()
+          let unit_tail = !is_last || !needs_value
+          let ok = {
+            given sink : RecoverySink = tmp
+            try_recover_expr_edits(n, unit_tail~, depth=depth + 1)
+          }
+          if ok {
+            append_recovery_edits(tmp)
+            skip_next_semi = false
+            kept_any_valid_or_panic = true
+            // A trailing `let`/`given`/`defer` statement yields `Unit`; append
+            // `; panic()` when the enclosing block requires a non-Unit value.
+            if is_last &&
+              needs_value &&
+              (nk == LetStmt || nk == GivenStmt || nk == DeferStmt) {
+              let end_pos = last_content_end(
+                children,
+                idx,
+                idx + 1,
+                n.text_range().end(),
+              )
+              let tail_str = if !closed_already {
+                closed_already = true
+                "; panic() }"
+              } else {
+                "; panic()"
+              }
+              push_recovery_edit(@coppice.TextRange::empty(end_pos), tail_str)
+            }
+          } else if is_last {
+            let repl = if !closed_already {
+              closed_already = true
+              "panic() }"
+            } else {
+              "panic()"
+            }
+            push_recovery_edit(
+              n.text_range(),
+              replace_preserving_newlines(n.text(), repl),
+            )
+            skip_next_semi = true
+            kept_any_valid_or_panic = true
+          } else {
+            push_recovery_edit(
+              n.text_range(),
+              blank_preserving_newlines(n.text()),
+            )
+            skip_next_semi = true
+          }
+        }
+      }
+    }
+  }
+
+  if !closed_already {
+    let close_pos = last_content_end(
+      children,
+      content_start,
+      body_end,
+      content_open_end,
+    )
+    let suffix = if !kept_any_valid_or_panic && needs_value {
+      " panic() }"
+    } else {
+      " }"
+    }
+    push_recovery_edit(@coppice.TextRange::empty(close_pos), suffix)
+  } else if !kept_any_valid_or_panic && needs_value {
+    let close_start = children[close_idx].text_range().start()
+    push_recovery_edit(@coppice.TextRange::empty(close_start), " panic() ")
+  }
+  true
+}
+
+///|
+fn recover_fn_or_test_edits(
+  node : @coppice.SyntaxNode,
+  depth~ : Int32 = 0,
+) using (sink : RecoverySink) -> Bool {
+  if depth >= max_recovery_depth {
+    return false
+  }
+  let kind = GKind::from_raw(node.kind())
+  let mut body_node : @coppice.SyntaxNode? = None
+  for ch in node.children_with_tokens() {
+    match ch {
+      Node(sub) if GKind::from_raw(sub.kind()) == BlockExpr =>
+        if body_node is None { body_node = Some(sub) } else { return false }
+      _ => if elem_has_error(ch) { return false }
+    }
+  }
+  guard body_node is Some(body) else { return false }
+  let needs_value = if kind == FnItem {
+    fn_item_needs_value(node)
+  } else {
+    false
+  }
+  let tmp = RecoverySink::new()
+  let ok = {
+    given sink : RecoverySink = tmp
+    recover_block_expr_edits(body, needs_value~, depth=depth + 1)
+  }
+  if ok {
+    append_recovery_edits(tmp)
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn recover_impl_item_edits(node : @coppice.SyntaxNode) using (
+  sink : RecoverySink,
+) -> Bool {
+  // Form 1: single-method `impl Trait for Type with [fn] method(...) { ... }`
+  let mut direct_block : @coppice.SyntaxNode? = None
+  for ch in node.children_with_tokens() {
+    if ch is Node(sub) && GKind::from_raw(sub.kind()) == BlockExpr {
+      direct_block = Some(sub)
+      break
+    }
+  }
+  if direct_block is Some(body) {
+    for ch in node.children_with_tokens() {
+      if ch is Node(sub) && sub == body {
+        continue
+      }
+      if elem_has_error(ch) {
+        return false
+      }
+    }
+    let needs_value = match node.first_child_of_kind(ReturnType.to_raw()) {
+      Some(ret) => !return_type_is_unit(ret)
+      None => true
+    }
+    let tmp = RecoverySink::new()
+    let ok = {
+      given sink : RecoverySink = tmp
+      recover_block_expr_edits(body, needs_value~, depth=1)
+    }
+    if ok {
+      append_recovery_edits(tmp)
+      return true
+    }
+    return false
+  }
+  // Form 2: Graft block impl `impl Trait for Type { type ...; fn ... { ... } }`
+  let children : Array[@coppice.SyntaxElement] = []
+  for ch in node.children_with_tokens() {
+    children.push(ch)
+  }
+  let #(open_idx~, close_idx~) = find_brace_bounds(children)
+  if open_idx < 0 {
+    return false
+  }
+  // Header before `{` must be error-free.
+  for i in 0..<open_idx {
+    if elem_has_error(children[i]) {
+      return false
+    }
+  }
+  let has_close = close_idx > open_idx
+  let body_end = if has_close { close_idx } else { children.length() }
+  let tmp = RecoverySink::new()
+  {
+    given sink : RecoverySink = tmp
+    let mut skip_next_semi = false
+    for i in (open_idx + 1)..<body_end {
+      match children[i] {
+        Token(t) => {
+          let tk = GKind::from_raw(t.kind())
+          if tk == Semi && skip_next_semi {
+            push_recovery_edit(
+              t.text_range(),
+              blank_preserving_newlines(t.text()),
+            )
+            skip_next_semi = false
+          } else if tk == ErrorTok {
+            push_recovery_edit(
+              t.text_range(),
+              blank_preserving_newlines(t.text()),
+            )
+            skip_next_semi = true
+          } else if !tk.is_trivia() && tk != DocComment {
+            skip_next_semi = false
+          }
+        }
+        Node(sub) => {
+          let sk = GKind::from_raw(sub.kind())
+          if sk == ErrorNode && sub.text_len().is_zero() {
+            continue
+          }
+          if !node_has_error_descendant(sub) {
+            skip_next_semi = false
+          } else if sk == FnItem {
+            let fn_tmp = RecoverySink::new()
+            let fn_ok = {
+              given sink : RecoverySink = fn_tmp
+              recover_fn_or_test_edits(sub)
+            }
+            if fn_ok {
+              append_recovery_edits(fn_tmp)
+              skip_next_semi = false
+            } else {
+              push_recovery_edit(
+                sub.text_range(),
+                blank_preserving_newlines(sub.text()),
+              )
+              skip_next_semi = true
+            }
+          } else {
+            push_recovery_edit(
+              sub.text_range(),
+              blank_preserving_newlines(sub.text()),
+            )
+            skip_next_semi = true
+          }
+        }
+      }
+    }
+    if !has_close {
+      let close_pos = last_content_end(
+        children,
+        open_idx + 1,
+        body_end,
+        children[open_idx].text_range().end(),
+      )
+      push_recovery_edit(@coppice.TextRange::empty(close_pos), " }")
+    }
+  }
+  append_recovery_edits(tmp)
+  true
+}
+
+///|
+/// Recovers malformed members inside braced declaration items
+/// (`StructItem`, `EnumItem`, `SuberrorItem`, `TraitItem`, `MatchTypeItem`),
+/// keeping the item header and all valid members intact while blanking only
+/// malformed members and inserting a missing closing `}`.
+fn recover_braced_decl_edits(node : @coppice.SyntaxNode) using (
+  sink : RecoverySink,
+) -> Bool {
+  let children : Array[@coppice.SyntaxElement] = []
+  for ch in node.children_with_tokens() {
+    children.push(ch)
+  }
+  let #(open_idx~, close_idx~) = find_brace_bounds(children)
+  if open_idx < 0 {
+    return false
+  }
+  // Header before `{` must be error-free.
+  for i in 0..<open_idx {
+    if elem_has_error(children[i]) {
+      return false
+    }
+  }
+  let has_close = close_idx > open_idx
+  let body_end = if has_close { close_idx } else { children.length() }
+  let tmp = RecoverySink::new()
+  let ok = {
+    given sink : RecoverySink = tmp
+    let mut skip_next_sep = false
+    for i in (open_idx + 1)..<body_end {
+      match children[i] {
+        Token(t) => {
+          let tk = GKind::from_raw(t.kind())
+          if (tk == Semi || tk == Comma) && skip_next_sep {
+            push_recovery_edit(
+              t.text_range(),
+              blank_preserving_newlines(t.text()),
+            )
+            skip_next_sep = false
+          } else if tk == ErrorTok {
+            push_recovery_edit(
+              t.text_range(),
+              blank_preserving_newlines(t.text()),
+            )
+            skip_next_sep = true
+          } else if !tk.is_trivia() && tk != DocComment {
+            skip_next_sep = false
+          }
+        }
+        Node(sub) => {
+          let sk = GKind::from_raw(sub.kind())
+          if sk == ErrorNode && sub.text_len().is_zero() {
+            continue
+          }
+          if !node_has_error_descendant(sub) {
+            skip_next_sep = false
+          } else {
+            push_recovery_edit(
+              sub.text_range(),
+              blank_preserving_newlines(sub.text()),
+            )
+            skip_next_sep = true
+          }
+        }
+      }
+    }
+    let mut good = true
+    if !has_close {
+      let close_pos = last_content_end(
+        children,
+        open_idx + 1,
+        body_end,
+        children[open_idx].text_range().end(),
+      )
+      push_recovery_edit(@coppice.TextRange::empty(close_pos), " }")
+    } else {
+      // Handle trailing `DeriveClause` errors after `}`.
+      for i in (close_idx + 1)..<children.length() {
+        match children[i] {
+          Node(sub) if GKind::from_raw(sub.kind()) == DeriveClause =>
+            if node_has_error_descendant(sub) {
+              push_recovery_edit(
+                sub.text_range(),
+                blank_preserving_newlines(sub.text()),
+              )
+            }
+          other =>
+            if elem_has_error(other) {
+              good = false
+              break
+            }
+        }
+      }
+    }
+    good
+  }
+  if !ok {
+    return false
+  }
+  append_recovery_edits(tmp)
+  true
+}
+
+///|
+/// Recovers a `TypeAliasItem` with an error-free header (`type Foo[T] =...`)
+/// by substituting `Unit` for a malformed/missing RHS type (or blanking a malformed
+/// `DeriveClause`) so the type alias name stays defined in scope.
+fn recover_type_alias_edits(node : @coppice.SyntaxNode) using (
+  sink : RecoverySink,
+) -> Bool {
+  let children : Array[@coppice.SyntaxElement] = []
+  for ch in node.children_with_tokens() {
+    children.push(ch)
+  }
+  let mut eq_idx : Int32 = -1
+  for i in 0..<children.length() {
+    if children[i] is Token(t) && GKind::from_raw(t.kind()) == Eq {
+      eq_idx = i
+      break
+    }
+  }
+  if eq_idx < 0 {
+    // Newtype `type Foo Inner` with only a broken `DeriveClause`.
+    let tmp = RecoverySink::new()
+    let saw_derive_err = {
+      given sink : RecoverySink = tmp
+      let mut found = false
+      let mut failed = false
+      for ch in children {
+        match ch {
+          Node(sub) if GKind::from_raw(sub.kind()) == DeriveClause &&
+            node_has_error_descendant(sub) => {
+            push_recovery_edit(
+              sub.text_range(),
+              blank_preserving_newlines(sub.text()),
+            )
+            found = true
+          }
+          other =>
+            if elem_has_error(other) {
+              failed = true
+              break
+            }
+        }
+      }
+      !failed && found
+    }
+    if saw_derive_err {
+      append_recovery_edits(tmp)
+      return true
+    }
+    return false
+  }
+  for i in 0..<=eq_idx {
+    if elem_has_error(children[i]) {
+      return false
+    }
+  }
+  let mut derive_idx : Int32 = children.length()
+  for i in (eq_idx + 1)..<children.length() {
+    if children[i] is Node(sub) && GKind::from_raw(sub.kind()) == DeriveClause {
+      derive_idx = i
+      break
+    }
+  }
+  let tmp = RecoverySink::new()
+  let mut rhs_start : @coppice.TextSize? = None
+  let mut rhs_end : @coppice.TextSize? = None
+  let mut rhs_has_err = false
+  for i in (eq_idx + 1)..<derive_idx {
+    let el = children[i]
+    if elem_has_error(el) {
+      rhs_has_err = true
+    }
+    match el {
+      Token(t) =>
+        if !GKind::from_raw(t.kind()).is_trivia() {
+          if rhs_start is None {
+            rhs_start = Some(t.text_range().start())
+          }
+          rhs_end = Some(t.text_range().end())
+        }
+      Node(sub) =>
+        if !(GKind::from_raw(sub.kind()) == ErrorNode &&
+          sub.text_len().is_zero()) {
+          if rhs_start is None {
+            rhs_start = Some(sub.text_range().start())
+          }
+          rhs_end = Some(sub.text_range().end())
+        }
+    }
+  }
+  let ok = {
+    given sink : RecoverySink = tmp
+    if rhs_has_err {
+      match (rhs_start, rhs_end) {
+        (Some(rs), Some(re)) if rs.to_int() < re.to_int() => {
+          let orig_rhs = node.root().text().clamped_view(
+            start=rs.to_int(),
+            end=re.to_int(),
+          ).to_owned()
+          push_recovery_edit(
+            @coppice.TextRange::new(rs, re),
+            replace_preserving_newlines(orig_rhs, "Unit"),
+          )
+        }
+        _ =>
+          push_recovery_edit(
+            @coppice.TextRange::empty(children[eq_idx].text_range().end()),
+            " Unit",
+          )
+      }
+    }
+    let mut good = true
+    for i in derive_idx..<children.length() {
+      match children[i] {
+        Node(sub) if GKind::from_raw(sub.kind()) == DeriveClause &&
+          node_has_error_descendant(sub) =>
+          push_recovery_edit(
+            sub.text_range(),
+            blank_preserving_newlines(sub.text()),
+          )
+        other =>
+          if elem_has_error(other) {
+            good = false
+            break
+          }
+      }
+    }
+    good && !tmp.edits.is_empty()
+  }
+  if !ok {
+    return false
+  }
+  append_recovery_edits(tmp)
+  true
+}
+
+///|
+/// Recovers a top-level `LetItem` with an error-free header (`let x : T =...`)
+/// by applying placeholder-preserving expr recovery to its RHS (or substituting `panic()`
+/// when the RHS is missing/unrecoverable) so the binding stays in scope.
+fn recover_let_item_edits(node : @coppice.SyntaxNode) using (
+  sink : RecoverySink,
+) -> Bool {
+  let children : Array[@coppice.SyntaxElement] = []
+  for ch in node.children_with_tokens() {
+    children.push(ch)
+  }
+  let mut eq_idx : Int32 = -1
+  for i in 0..<children.length() {
+    if children[i] is Token(t) && GKind::from_raw(t.kind()) == Eq {
+      eq_idx = i
+      break
+    }
+  }
+  if eq_idx < 0 {
+    return false
+  }
+  for i in 0..<=eq_idx {
+    if elem_has_error(children[i]) {
+      return false
+    }
+  }
+  let mut rhs_node : @coppice.SyntaxNode? = None
+  let mut rhs_extra_err = false
+  for i in (eq_idx + 1)..<children.length() {
+    match children[i] {
+      Node(sub) => {
+        let sk = GKind::from_raw(sub.kind())
+        if sk == ErrorNode && sub.text_len().is_zero() {
+          continue
+        }
+        if rhs_node is None {
+          rhs_node = Some(sub)
+        } else if node_has_error_descendant(sub) {
+          rhs_extra_err = true
+        }
+      }
+      Token(t) =>
+        if GKind::from_raw(t.kind()).is_error_kind() {
+          rhs_extra_err = true
+        }
+    }
+  }
+  if rhs_node is Some(rhs) && !rhs_extra_err {
+    let tmp = RecoverySink::new()
+    let ok = {
+      given sink : RecoverySink = tmp
+      try_recover_expr_edits(rhs, unit_tail=false)
+    }
+    if ok {
+      append_recovery_edits(tmp)
+      return true
+    }
+    push_recovery_edit(
+      rhs.text_range(),
+      replace_preserving_newlines(rhs.text(), "panic()"),
+    )
+    return true
+  }
+  // Missing or stray RHS tokens after `=`.
+  let eq_end = children[eq_idx].text_range().end()
+  let end_pos = node.text_range().end()
+  if end_pos > eq_end {
+    let tail_text = node.root().text().clamped_view(
+      start=eq_end.to_int(),
+      end=end_pos.to_int(),
+    ).to_owned()
+    push_recovery_edit(
+      @coppice.TextRange::new(eq_end, end_pos),
+      replace_preserving_newlines(tail_text, " panic()"),
+    )
+  } else {
+    push_recovery_edit(@coppice.TextRange::empty(eq_end), " panic()")
+  }
+  true
+}
+
+///|
+/// Fallback recovery that blanks only top-level items/tokens containing errors
+/// (preserving every clean sibling item and exact line structure).
+fn fallback_blank_error_items(
+  root : @coppice.SyntaxNode,
+  orig : String,
+) -> RecoveryResult {
+  let root_sink = RecoverySink::new()
+  given sink : RecoverySink = root_sink
+  for child in root.children_with_tokens() {
+    match child {
+      Token(t) =>
+        if GKind::from_raw(t.kind()) == ErrorTok {
+          push_recovery_edit(
+            t.text_range(),
+            blank_preserving_newlines(t.text()),
+          )
+        }
+      Node(n) => {
+        let k = GKind::from_raw(n.kind())
+        if k == ErrorItem || node_has_error_descendant(n) {
+          push_recovery_edit(
+            n.text_range(),
+            blank_preserving_newlines(n.text()),
+          )
+        }
+      }
+    }
+  }
+  let text = @coppice.apply_edits(orig, root_sink.edits) catch {
+    _ => blank_preserving_newlines(orig)
+  }
+  { text, edits: root_sink.edits, }
+}
+
+///|
+/// Hierarchically recovers malformed CST items for live LSP compilation using
+/// clean, minimal, sorted, non-overlapping `@coppice.TextEdit`s so downstream
+/// `SegmentMap` / `InfoTree` / diagnostics project back to original source
+/// coordinates via `@coppice.map_range_backward` with exact zero drift:
+/// - Preserves incomplete dot-completion receivers (`p.`, `let _ = p.`, `rows[0].`)
+///   as `{ let _ = <recv>; panic() }` (or `{ let _ = <recv>; () }` in unit
+///   statement positions) via surgical edits around `<recv>`, keeping `<recv>`
+///   typecheckable and zero-drift mapped.
+/// - Recovers malformed members inside `StructItem`, `EnumItem`, `SuberrorItem`,
+///   `TraitItem`, `MatchTypeItem`, `TypeAliasItem`, `LetItem`, `FnItem`,
+///   `TestItem`, and `ImplItem` without blanking healthy siblings.
+/// - Single linear verification pass (O(N), zero quadratic block reparsing).
+pub fn recover_for_compile_mapped(parsed : CstParseResult) -> RecoveryResult {
+  let orig = parsed.root.text()
+  if parsed.errors.is_empty() {
+    return { text: orig, edits: [], }
+  }
+  let root_sink = RecoverySink::new()
+  given sink : RecoverySink = root_sink
+  for child in parsed.root.children_with_tokens() {
+    match child {
+      Token(t) =>
+        if GKind::from_raw(t.kind()) == ErrorTok {
+          push_recovery_edit(
+            t.text_range(),
+            blank_preserving_newlines(t.text()),
+          )
+        }
+      Node(n) => {
+        let k = GKind::from_raw(n.kind())
+        let has_err = k == ErrorItem || node_has_error_descendant(n)
+        if !has_err {
+          continue
+        }
+        let item_sink = RecoverySink::new()
+        let ok = {
+          given sink : RecoverySink = item_sink
+          match k {
+            FnItem | TestItem => recover_fn_or_test_edits(n)
+            ImplItem => recover_impl_item_edits(n)
+            StructItem | EnumItem | SuberrorItem | TraitItem | MatchTypeItem =>
+              recover_braced_decl_edits(n)
+            TypeAliasItem => recover_type_alias_edits(n)
+            LetItem => recover_let_item_edits(n)
+            _ => false
+          }
+        }
+        if ok {
+          append_recovery_edits(item_sink)
+        } else {
+          push_recovery_edit(
+            n.text_range(),
+            blank_preserving_newlines(n.text()),
+          )
+        }
+      }
+    }
+  }
+  let applied : String? = Some(
+    @coppice.apply_edits(orig, root_sink.edits),
+  ) catch {
+    _ => None
+  }
+  match applied {
+    Some(candidate) if parse_cst(candidate).errors.is_empty() =>
+      { text: candidate, edits: root_sink.edits, }
+    _ => fallback_blank_error_items(parsed.root, orig)
+  }
+}
+
+///|
+/// Recovers malformed CST items for live compilation, returning the recovered
+/// source text from `recover_for_compile_mapped(parsed).text`.
+pub fn recover_for_compile(parsed : CstParseResult) -> String {
+  recover_for_compile_mapped(parsed).text
+}

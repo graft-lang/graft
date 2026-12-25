@@ -1,0 +1,2025 @@
+///|
+/// Unified diagnostic pipeline: CST syntax diagnostics (`cst_errors_to_diagnostics`),
+/// Graft elaboration diagnostics (`elab_diagnostic_to_lsp`), structured quickfix
+/// suggestions (`elab_diagnostic_suggestions`), diagnostic deduplication
+/// (`dedup_lsp_diagnostics`), hardened `_gmbt_*` message sanitization
+/// (`sanitize_gmbt_message`), `textDocument/publishDiagnostics` remapping, and
+/// LSP 3.17 pull diagnostic report remapping.
+
+///|
+fn resolve_diag_coppice_source(
+  uri : String,
+  src_text : String?,
+  db : LspDb?,
+) -> (String, @coppice.LineIndex)? {
+  if db is Some(d) && doc_text_and_coppice(d, uri) is Some(pair) {
+    return Some(pair)
+  }
+  match src_text {
+    Some(txt) => Some((txt, @coppice.LineIndex::new(txt)))
+    None => None
+  }
+}
+
+///|
+fn is_ascii_digit_cu(cu : Int32) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn is_synthetic_temp_ident(tok : String) -> Bool {
+  let len = tok.length()
+  let digit_start : Int32 = if tok.has_prefix("__t") && len > 3 {
+    3
+  } else if (tok.has_prefix("_t") || tok.has_prefix("_q")) && len > 2 {
+    2
+  } else {
+    -1
+  }
+  if digit_start < 0 {
+    return false
+  }
+  for i in digit_start..<len {
+    if !is_ascii_digit_cu(tok.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn sanitize_diag_ident_token(tok : String) -> String {
+  if tok == "__graft" {
+    return "graft"
+  }
+  if is_synthetic_temp_ident(tok) {
+    return "_"
+  }
+  if tok.has_prefix("__using_") && tok.length() > 8 {
+    let tail = tok.clamped_view(start=8).to_owned()
+    return if is_all_ascii_digits(tail[:]) { "_" } else { tail }
+  }
+  if tok.has_prefix("__auto_") && tok.length() > 7 {
+    let tail = tok.clamped_view(start=7).to_owned()
+    return if is_all_ascii_digits(tail[:]) { "_" } else { tail }
+  }
+  if tok.contains("__mono_") {
+    match tok.find("__mono_") {
+      Some(pos) if pos > 0 =>
+        return sanitize_diag_ident_token(
+          tok.clamped_view(start=0, end=pos).to_owned(),
+        )
+      Some(pos) if pos + 7 < tok.length() =>
+        return sanitize_diag_ident_token(
+          tok.clamped_view(start=pos + 7).to_owned(),
+        )
+      _ => ()
+    }
+  }
+  if is_synthesized_trait_dict(tok) {
+    if tok.has_suffix("__Dict") && tok.length() > 6 {
+      return tok.clamped_view(start=0, end=tok.length() - 6).to_owned()
+    }
+    if tok.has_suffix("Dict") && tok.length() > 4 {
+      return tok.clamped_view(start=0, end=tok.length() - 4).to_owned()
+    }
+  }
+  let base = sanitize_synthesized_ident_token(tok)
+  if base != tok {
+    return sanitize_diag_ident_token(base)
+  }
+  tok
+}
+
+///|
+/// Sanitizes compiler-internal names and `_gmbt_*.mbt` filenames out of
+/// user-visible diagnostic messages while preserving MoonBit error codes and
+/// normal user identifiers (`ZstdDict`, `JsonDict`, `My_Dict`, `state_dict`).
+fn sanitize_gmbt_message(msg : String) -> String {
+  let pre = sanitize_emitted_text(msg)
+  let needs_scan = pre.contains("?m") ||
+    pre.contains("_gmbt_") ||
+    pre.contains("__t") ||
+    pre.contains("_t") ||
+    pre.contains("_q") ||
+    pre.contains("__graft") ||
+    pre.contains("__using_") ||
+    pre.contains("__auto_") ||
+    pre.contains("__mono_") ||
+    pre.contains("Dict")
+  if !needs_scan {
+    return pre
+  }
+  let len = pre.length()
+  let buf = StringBuilder()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = pre.code_unit_at(i).to_int()
+    if cu == 0x3f &&
+      i + 2 < len &&
+      pre.code_unit_at(i + 1) == 0x6d &&
+      is_ascii_digit_cu(pre.code_unit_at(i + 2).to_int()) &&
+      (i == 0 || !is_ident_word_cu(pre.code_unit_at(i - 1).to_int())) {
+      let mut j = i + 2
+      while j < len && is_ascii_digit_cu(pre.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      if j == len || !is_ident_word_cu(pre.code_unit_at(j).to_int()) {
+        buf.write_char('_')
+        i = j
+        continue
+      }
+    }
+    if i + 6 <= len && pre.clamped_view(start=i, end=i + 6) == "_gmbt_" {
+      let mut j = i + 6
+      while j < len {
+        let wcu = pre.code_unit_at(j).to_int()
+        if !(is_ident_word_cu(wcu) || wcu == 0x2d || wcu == 0x2e) {
+          break
+        }
+        j += 1
+      }
+      while j > i + 6 && pre.code_unit_at(j - 1) == 0x2e {
+        j -= 1
+      }
+      let word = pre.clamped_view(start=i, end=j).to_owned()
+      match demangle_gmbt_token(word) {
+        Some(clean) => buf.write_string(sanitize_diag_ident_token(clean))
+        None => {
+          let stem = word.clamped_view(start=6).to_owned()
+          if stem.is_empty() || is_all_ascii_digits(stem[:]) {
+            buf.write_char('_')
+          } else {
+            buf.write_string(sanitize_diag_ident_token(stem))
+          }
+        }
+      }
+      i = j
+      continue
+    }
+    if is_ident_word_cu(cu) {
+      let mut j = i + 1
+      while j < len && is_ident_word_cu(pre.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      let has_file_ext = (j + 5 <= len &&
+        pre.clamped_view(start=j, end=j + 5) == ".gmbt") ||
+        (j + 4 <= len && pre.clamped_view(start=j, end=j + 4) == ".mbt")
+      let tok = pre.clamped_view(start=i, end=j).to_owned()
+      if has_file_ext {
+        buf.write_string(tok)
+      } else {
+        buf.write_string(sanitize_diag_ident_token(tok))
+      }
+      i = j
+      continue
+    }
+    buf.write_view(pre.clamped_view(start=i, end=i + 1))
+    i += 1
+  }
+  buf.to_string()
+}
+
+///|
+fn sanitize_diag_message(msg : String, db : LspDb?) -> String {
+  let pre = match db {
+    Some(d_db) => {
+      given cur_db : LspDb = d_db
+      sanitize_emitted_string(msg)
+    }
+    None => msg
+  }
+  sanitize_gmbt_message(pre)
+}
+
+///|
+fn lsp_diag_code_key(obj : Map[String, Json]) -> String {
+  match obj.get("code") {
+    Some(String(s)) => s
+    Some(Number(n, ..)) => n.to_int().to_string()
+    _ => ""
+  }
+}
+
+///|
+fn lsp_diag_range_key(obj : Map[String, Json]) -> String {
+  match obj.get("range") {
+    Some(r) => {
+      let sr_opt : SpanRange[Src, Zero]? = range_from_lsp_json(r)
+      match sr_opt {
+        Some(sr) =>
+          "\{sr.start.line}:\{sr.start.col}-\{sr.end.line}:\{sr.end.col}"
+        None => r.stringify()
+      }
+    }
+    None => ""
+  }
+}
+
+///|
+fn lsp_diag_dedup_key(norm_uri : String, d : Json) -> String {
+  match d {
+    Object(obj) => {
+      let rk = lsp_diag_range_key(obj)
+      let ck = lsp_diag_code_key(obj)
+      let mk = get_str_field(obj, "message").unwrap_or("").trim().to_owned()
+      "\{norm_uri}\u0000\{rk}\u0000\{ck}\u0000\{mk}"
+    }
+    _ => d.stringify()
+  }
+}
+
+///|
+fn merge_duplicate_lsp_diag(prev : Json, incoming : Json) -> Json {
+  guard prev is Object(pobj) && incoming is Object(iobj) else { return prev }
+  let mut changed = false
+  let next = copy_json_map(pobj)
+  if iobj.get("relatedInformation") is Some(Array(irels)) && !irels.is_empty() {
+    let merged : Array[Json] = []
+    let seen : Map[String, Bool] = Map([])
+    if pobj.get("relatedInformation") is Some(Array(prels)) {
+      for r in prels {
+        let rk = r.stringify()
+        if !seen.contains(rk) {
+          seen[rk] = true
+          merged.push(r)
+        }
+      }
+    }
+    let before = merged.length()
+    for r in irels {
+      let rk = r.stringify()
+      if !seen.contains(rk) {
+        seen[rk] = true
+        merged.push(r)
+      }
+    }
+    if merged.length() > before {
+      next.set("relatedInformation", Json::array(merged))
+      changed = true
+    }
+  }
+  if pobj.get("data") is None && iobj.get("data") is Some(idata) {
+    next.set("data", idata)
+    changed = true
+  }
+  if changed { Json::object(next) } else { prev }
+}
+
+///|
+/// Deduplicates LSP `Diagnostic[]` entries sharing the same
+/// `(uri, range, code, message)`, merging any additional `relatedInformation`
+/// or structured `data` onto the kept diagnostic.
+pub fn dedup_lsp_diagnostics(uri : String, diags : Array[Json]) -> Array[Json] {
+  if diags.length() <= 1 {
+    return diags
+  }
+  let norm_uri = if uri.is_empty() { "" } else { normalize_uri(uri) }
+  let out : Array[Json] = Array(capacity=diags.length())
+  let seen : Map[String, Int32] = Map([])
+  for d in diags {
+    let key = lsp_diag_dedup_key(norm_uri, d)
+    match seen.get(key) {
+      Some(idx) => out[idx] = merge_duplicate_lsp_diag(out[idx], d)
+      None => {
+        seen[key] = out.length()
+        out.push(d)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn encode_cst_text_range(
+  range : @coppice.TextRange,
+  line_index : @coppice.LineIndex,
+  src_opt : String?,
+  encoding : PositionEncoding,
+) -> Json {
+  let sl = line_index.line_col(range.start())
+  let el = line_index.line_col(range.end())
+  let (start_col, end_col) = match src_opt {
+    Some(src) =>
+      match line_index.line_range_trimmed(sl.line) {
+        Some(lr) => {
+          let (ls, le) = clamp_bounds(
+            src.length(),
+            lr.start().to_int(),
+            lr.end().to_int(),
+          )
+          let sc = clamp_mid_surrogate_in_bounds(src, ls + sl.col, ls, le) - ls
+          let ec = if el.line == sl.line {
+            let raw_ec = clamp_mid_surrogate_in_bounds(
+              src,
+              ls + el.col,
+              ls,
+              le,
+            ) -
+              ls
+            if raw_ec <= sc {
+              sc + single_char_utf16_width(src, ls, le, sc)
+            } else {
+              raw_ec
+            }
+          } else {
+            match line_index.line_range_trimmed(el.line) {
+              Some(elr) => {
+                let (els, ele) = clamp_bounds(
+                  src.length(),
+                  elr.start().to_int(),
+                  elr.end().to_int(),
+                )
+                clamp_mid_surrogate_in_bounds(src, els + el.col, els, ele) - els
+              }
+              None => el.col
+            }
+          }
+          (sc, ec)
+        }
+        None =>
+          (
+            sl.col,
+            if el.line == sl.line && el.col <= sl.col {
+              sl.col + 1
+            } else {
+              el.col
+            },
+          )
+      }
+    None => {
+      let line_len = match line_index.line_range_trimmed(sl.line) {
+        Some(lr) => lr.end().to_int() - lr.start().to_int()
+        None => sl.col + 1
+      }
+      let sc = if sl.col > line_len { line_len } else { sl.col }
+      let ec = if el.line == sl.line && el.col <= sc {
+        if sc < line_len { sc + 1 } else { sc }
+      } else {
+        el.col
+      }
+      (sc, ec)
+    }
+  }
+  let raw_range = src_range_zero(sl.line, start_col, el.line, end_col)
+  match src_opt {
+    Some(src) =>
+      if !(encoding is Utf16) {
+        src_range_to_client_json(src, line_index, raw_range, encoding)
+      } else {
+        to_lsp_range_json(raw_range)
+      }
+    None => to_lsp_range_json(raw_range)
+  }
+}
+
+///|
+/// Converts CST syntax errors into LSP `Diagnostic[]`, reusing
+/// `@cst.CstParseResult::normalized_errors` for cascade deduplication and
+/// contextual enrichment, with unified code `G0101` and client `encoding`.
+pub fn cst_errors_to_diagnostics(
+  parsed : @cst.CstParseResult,
+  encoding~ : PositionEncoding = Utf16,
+  uri? : String,
+) -> Array[Json] {
+  let normalized = parsed.normalized_errors()
+  if normalized.is_empty() {
+    return []
+  }
+  let src_opt : String? = if parsed.line_index.is_ascii_only() {
+    None
+  } else {
+    Some(parsed.root.text())
+  }
+  let norm_uri = uri.map(normalize_uri)
+  let out : Array[Json] = Array(capacity=normalized.length())
+  for err in normalized {
+    let range = encode_cst_text_range(
+      err.range,
+      parsed.line_index,
+      src_opt,
+      encoding,
+    )
+    let base_msg = sanitize_gmbt_message(err.message).trim().to_owned()
+    let clean_help : String? = match err.help {
+      Some(h) => {
+        let ch = sanitize_gmbt_message(h).trim().to_owned()
+        if ch.is_empty() { None } else { Some(ch) }
+      }
+      None => None
+    }
+    let msg = match clean_help {
+      Some(h) => "\{base_msg}\nhelp: \{h}"
+      None => base_msg
+    }
+    let related : Array[Json] = []
+    if err.secondary_range is Some(sec_r) && norm_uri is Some(u) {
+      let sec_range_j = encode_cst_text_range(
+        sec_r,
+        parsed.line_index,
+        src_opt,
+        encoding,
+      )
+      let sec_msg = sanitize_gmbt_message(
+        err.secondary_label.unwrap_or("related delimiter"),
+      ).trim().to_owned()
+      if !sec_msg.is_empty() {
+        related.push(
+          encode_row(
+            #(location = lsp_location_json(u, sec_range_j), message = sec_msg),
+          ),
+        )
+      }
+    }
+    let rel_opt : Array[Json]? = if related.is_empty() {
+      None
+    } else {
+      Some(related)
+    }
+    let data_opt : Json? = match clean_help {
+      Some(h) => Some(encode_row(#(help = h)))
+      None => None
+    }
+    let code_opt : String? = Some("G0101")
+    let sev : Int32 = 1
+    out.push(
+      encode_row(
+        #(
+          range = range,
+          severity = sev,
+          source = "graft-cst",
+          message = msg,
+          code = code_opt,
+          relatedInformation = rel_opt,
+          data = data_opt,
+        ),
+      ),
+    )
+  }
+  dedup_lsp_diagnostics(norm_uri.unwrap_or(""), out)
+}
+
+///|
+fn resolve_span_file_uri(span_file : String, default_uri : String) -> String {
+  if span_file.is_empty() {
+    return normalize_uri(default_uri)
+  }
+  if span_file.has_prefix("file://") || span_file.has_prefix("/") {
+    return path_to_uri(span_file)
+  }
+  let dir = uri_dir_prefix(normalize_uri(default_uri))
+  if !dir.is_empty() {
+    normalize_uri(dir + span_file)
+  } else {
+    path_to_uri(span_file)
+  }
+}
+
+///|
+fn clamp_diag_col_utf16(
+  txt : String,
+  idx : @coppice.LineIndex,
+  line : Int32,
+  col : Int32,
+) -> (Int32, Int32, Int32, Int32)? {
+  match idx.line_range_trimmed(line) {
+    Some(lr) => {
+      let (ls, le) = clamp_bounds(
+        txt.length(),
+        lr.start().to_int(),
+        lr.end().to_int(),
+      )
+      let line_len = le - ls
+      let col0 = if col < 0 { 0 } else if col > line_len {
+        line_len
+      } else {
+        col
+      }
+      let clamped = if col0 < line_len {
+        clamp_mid_surrogate_in_bounds(txt, ls + col0, ls, le) - ls
+      } else {
+        line_len
+      }
+      Some((clamped, ls, le, line_len))
+    }
+    None => None
+  }
+}
+
+///|
+fn resolve_diag_span_range_utf16(
+  line : Int32,
+  col : Int32,
+  end_line : Int32,
+  end_col : Int32,
+  txt_idx : (String, @coppice.LineIndex)?,
+) -> SpanRange[Src, Zero] {
+  let start_0 : Pos[Src, Zero] = to_zero(src_pos_one(line, col))
+  let has_end = end_line > 0 &&
+    end_col > 0 &&
+    (end_line > line || (end_line == line && end_col > col))
+  if !has_end {
+    return match txt_idx {
+      Some((txt, idx)) =>
+        match clamp_diag_col_utf16(txt, idx, start_0.line, start_0.col) {
+          Some((start_col, ls, le, _)) => {
+            let step = single_char_utf16_width(txt, ls, le, start_col)
+            src_range_zero(
+              start_0.line,
+              start_col,
+              start_0.line,
+              start_col + step,
+            )
+          }
+          None =>
+            src_range_zero(
+              start_0.line,
+              start_0.col,
+              start_0.line,
+              start_0.col + 1,
+            )
+        }
+      None =>
+        src_range_zero(start_0.line, start_0.col, start_0.line, start_0.col + 1)
+    }
+  }
+  let end_0 : Pos[Src, Zero] = to_zero(src_pos_one(end_line, end_col))
+  match txt_idx {
+    Some((txt, idx)) => {
+      let sc = match clamp_diag_col_utf16(txt, idx, start_0.line, start_0.col) {
+        Some((c, _, _, _)) => c
+        None => start_0.col
+      }
+      let ec = match clamp_diag_col_utf16(txt, idx, end_0.line, end_0.col) {
+        Some((c, ls, le, _)) =>
+          if end_0.line == start_0.line && c <= sc {
+            sc + single_char_utf16_width(txt, ls, le, sc)
+          } else {
+            c
+          }
+        None =>
+          if end_0.line == start_0.line && end_0.col <= sc {
+            sc + 1
+          } else {
+            end_0.col
+          }
+      }
+      src_range_zero(start_0.line, sc, end_0.line, ec)
+    }
+    None => SpanRange::new(start_0, end_0)
+  }
+}
+
+///|
+fn encode_diag_span_range(
+  line : Int32,
+  col : Int32,
+  end_line : Int32,
+  end_col : Int32,
+  uri : String,
+  encoding : PositionEncoding,
+  src_text : String?,
+  db : LspDb?,
+) -> Json {
+  let txt_idx = resolve_diag_coppice_source(uri, src_text, db)
+  let raw = resolve_diag_span_range_utf16(line, col, end_line, end_col, txt_idx)
+  if encoding is Utf16 {
+    return to_lsp_range_json(raw)
+  }
+  match txt_idx {
+    Some((txt, idx)) => src_range_to_client_json(txt, idx, raw, encoding)
+    None => to_lsp_range_json(raw)
+  }
+}
+
+///|
+fn push_related_info_dedup(
+  out : Array[Json],
+  seen : Map[String, Bool],
+  uri : String,
+  range : Json,
+  msg : String,
+) -> Unit {
+  if msg.trim().is_empty() {
+    return
+  }
+  let loc = lsp_location_json(uri, range)
+  let entry = encode_row(#(location = loc, message = msg))
+  let key = entry.stringify()
+  if !seen.contains(key) {
+    seen[key] = true
+    out.push(entry)
+  }
+}
+
+///|
+fn is_internal_std_pkg(pkg : String) -> Bool {
+  pkg == "graft-lang/std" || pkg.has_prefix("graft-lang/std/")
+}
+
+///|
+fn is_clean_ident_name(s : String) -> Bool {
+  if s.is_empty() || is_synthesized_symbol(s) {
+    return false
+  }
+  let c0 = s.code_unit_at(0).to_int()
+  let first_ok = (c0 >= 0x61 && c0 <= 0x7a) ||
+    (c0 >= 0x41 && c0 <= 0x5a) ||
+    c0 == 0x5f
+  if !first_ok {
+    return false
+  }
+  for i in 1..<s.length() {
+    if !is_ident_word_cu(s.code_unit_at(i).to_int()) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_clean_suggestion_token(s : String) -> Bool {
+  if s.is_empty() ||
+    s.contains(" ") ||
+    s.contains("\n") ||
+    s.contains("\t") ||
+    is_synthesized_symbol(s) {
+    return false
+  }
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    let ok = is_ident_word_cu(cu) || cu == 0x3a || cu == 0x40 || cu == 0x2e
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn extract_backticked_after(s : String, marker : String) -> String {
+  guard s.find(marker) is Some(idx) else { return "" }
+  let rest = s.clamped_view(start=idx + marker.length()).to_owned()
+  guard rest.find("`") is Some(q) && q > 0 else { return "" }
+  let val = rest.clamped_view(start=0, end=q).to_owned().trim().to_owned()
+  if val.contains("\n") { "" } else { val }
+}
+
+///|
+fn is_replacement_suggestion_code(code : String) -> Bool {
+  match code {
+    "G0204"
+    | "G0205"
+    | "G0206"
+    | "G0208"
+    | "E-UNRESOLVED-TYPE"
+    | "E-UNKNOWN-PKG-ALIAS" => true
+    _ => false
+  }
+}
+
+///|
+fn extract_single_did_you_mean_candidate(text : String) -> String? {
+  let idx_opt = match text.find("did you mean `") {
+    Some(i) => Some(i + 14)
+    None =>
+      match text.find("Did you mean `") {
+        Some(i) => Some(i + 14)
+        None => None
+      }
+  }
+  guard idx_opt is Some(start) else { return None }
+  let rest = text.clamped_view(start~).to_owned()
+  guard rest.find("`") is Some(end_q) && end_q > 0 else { return None }
+  let cand = rest.clamped_view(start=0, end=end_q).to_owned().trim().to_owned()
+  let after = rest.clamped_view(start=end_q + 1).to_owned().trim().to_owned()
+  if after.contains("`") || after.contains(" or ") || after.contains(",") {
+    return None
+  }
+  if is_clean_suggestion_token(cand) { Some(cand) } else { None }
+}
+
+///|
+fn extract_missing_field_names(d : @elab.Diagnostic) -> Array[String] {
+  let sources : Array[(String, String)] = []
+  if d.primary_label is Some(pl) {
+    sources.push((pl, "missing: "))
+  }
+  if d.help is Some(h) {
+    sources.push((h, "supply the missing field(s): "))
+  }
+  for src_pair in sources {
+    let (txt, marker) = src_pair
+    if txt.find(marker) is Some(idx) {
+      let tail = txt.clamped_view(start=idx + marker.length()).to_owned()
+      let fields : Array[String] = []
+      for part in tail.split(",") {
+        let name = part.trim().to_owned().trim(chars="`. ").to_owned()
+        if is_clean_ident_name(name) && !fields.contains(name) {
+          fields.push(name)
+        }
+      }
+      if !fields.is_empty() {
+        return fields
+      }
+    }
+  }
+  []
+}
+
+///|
+fn resolve_ident_replacement_range(
+  d : @elab.Diagnostic,
+  cand : String,
+  txt_idx : (String, @coppice.LineIndex)?,
+) -> (SpanRange[Src, Zero], String) {
+  let raw = resolve_diag_span_range_utf16(
+    d.span.line,
+    d.span.col,
+    d.span.end_line,
+    d.span.end_col,
+    txt_idx,
+  )
+  guard txt_idx is Some((txt, idx)) else { return (raw, "") }
+  let has_end = d.span.end_line > 0 &&
+    d.span.end_col > 0 &&
+    (d.span.end_line > d.span.line ||
+      (d.span.end_line == d.span.line && d.span.end_col > d.span.col))
+  let mut s_off = idx.offset_clamped(
+    @coppice.LineCol::new(raw.start.line, raw.start.col),
+  ).to_int()
+  let mut e_off = idx.offset_clamped(
+    @coppice.LineCol::new(raw.end.line, raw.end.col),
+  ).to_int()
+  let len = txt.length()
+  let is_pkg_alias = d.code == "E-UNKNOWN-PKG-ALIAS" || cand.has_prefix("@")
+  if is_pkg_alias {
+    if s_off > 0 &&
+      s_off < len &&
+      txt.code_unit_at(s_off) != 0x40 &&
+      txt.code_unit_at(s_off - 1) == 0x40 {
+      s_off -= 1
+    }
+    let mut scan = if s_off < len && txt.code_unit_at(s_off) == 0x40 {
+      s_off + 1
+    } else {
+      s_off
+    }
+    while scan < len && is_ident_word_cu(txt.code_unit_at(scan).to_int()) {
+      scan += 1
+    }
+    if scan > s_off {
+      e_off = scan
+    }
+  } else {
+    if !has_end {
+      let mut scan = s_off
+      if scan < len && txt.code_unit_at(scan) == 0x40 {
+        scan += 1
+        while scan < len && is_ident_word_cu(txt.code_unit_at(scan).to_int()) {
+          scan += 1
+        }
+        if scan < len && txt.code_unit_at(scan) == 0x2e {
+          scan += 1
+        }
+      }
+      while scan < len && is_ident_word_cu(txt.code_unit_at(scan).to_int()) {
+        scan += 1
+      }
+      if scan > s_off {
+        e_off = scan
+      }
+    }
+    if !cand.contains(".") &&
+      !cand.contains(":") &&
+      e_off > s_off &&
+      e_off <= len {
+      let slice = txt.clamped_view(start=s_off, end=e_off).to_owned()
+      let mut last_sep : Int32 = -1
+      for i in 0..<slice.length() {
+        let cu = slice.code_unit_at(i).to_int()
+        if cu == 0x2e || cu == 0x3a {
+          last_sep = i
+        }
+      }
+      if last_sep >= 0 && last_sep + 1 < slice.length() {
+        let tail = slice.clamped_view(start=last_sep + 1).to_owned()
+        if is_clean_ident_name(tail) {
+          s_off = s_off + last_sep + 1
+        }
+      }
+    }
+  }
+  let rs = coppice_offset_to_pos(idx, src_off(s_off))
+  let re = coppice_offset_to_pos(idx, src_off(e_off))
+  let old_tok = if e_off > s_off && e_off <= len {
+    txt.clamped_view(start=s_off, end=e_off).to_owned().trim().to_owned()
+  } else {
+    ""
+  }
+  (SpanRange::new(rs, re), old_tok)
+}
+
+///|
+fn find_missing_fields_insert_pos(
+  d : @elab.Diagnostic,
+  txt_idx : (String, @coppice.LineIndex)?,
+) -> (Pos[Src, Zero], Bool) {
+  let raw = resolve_diag_span_range_utf16(
+    d.span.line,
+    d.span.col,
+    d.span.end_line,
+    d.span.end_col,
+    txt_idx,
+  )
+  guard txt_idx is Some((txt, idx)) else { return (raw.start, false) }
+  let s_off = idx.offset_clamped(
+    @coppice.LineCol::new(raw.start.line, raw.start.col),
+  ).to_int()
+  let e_off = idx.offset_clamped(
+    @coppice.LineCol::new(raw.end.line, raw.end.col),
+  ).to_int()
+  let len = txt.length()
+  if e_off > s_off && e_off <= len {
+    let mut pos = e_off - 1
+    while pos > s_off &&
+      (txt.code_unit_at(pos) == 0x20 ||
+        txt.code_unit_at(pos) == 0x09 ||
+        txt.code_unit_at(pos) == 0x0a ||
+        txt.code_unit_at(pos) == 0x0d) {
+      pos -= 1
+    }
+    if txt.code_unit_at(pos) == 0x7d {
+      let mut prev = pos - 1
+      while prev > s_off &&
+        (txt.code_unit_at(prev) == 0x20 ||
+          txt.code_unit_at(prev) == 0x09 ||
+          txt.code_unit_at(prev) == 0x0a ||
+          txt.code_unit_at(prev) == 0x0d) {
+        prev -= 1
+      }
+      let prev_cu = txt.code_unit_at(prev)
+      let need_comma = prev >= s_off && prev_cu != 0x7b && prev_cu != 0x2c
+      return (coppice_offset_to_pos(idx, src_off(pos)), need_comma)
+    }
+  }
+  (raw.start, false)
+}
+
+///|
+fn find_closure_using_insert_pos(
+  d : @elab.Diagnostic,
+  txt_idx : (String, @coppice.LineIndex)?,
+) -> (Pos[Src, Zero], String) {
+  let start_0 : Pos[Src, Zero] = to_zero(src_pos_one(d.span.line, d.span.col))
+  guard txt_idx is Some((txt, idx)) else { return (start_0, "using (...) ") }
+  let s_off = idx.offset_clamped(
+    @coppice.LineCol::new(start_0.line, start_0.col),
+  ).to_int()
+  let len = txt.length()
+  let mut p = s_off
+  if p + 6 <= len && txt.clamped_view(start=p, end=p + 6) == "async " {
+    p += 6
+  }
+  if p + 2 <= len && txt.clamped_view(start=p, end=p + 2) == "fn" {
+    p += 2
+    while p < len &&
+      (txt.code_unit_at(p) == 0x20 || txt.code_unit_at(p) == 0x09) {
+      p += 1
+    }
+  }
+  if p < len && txt.code_unit_at(p) == 0x28 {
+    let mut depth : Int32 = 0
+    while p < len {
+      let cu = txt.code_unit_at(p)
+      if cu == 0x28 {
+        depth += 1
+      } else if cu == 0x29 {
+        depth -= 1
+        if depth == 0 {
+          return (coppice_offset_to_pos(idx, src_off(p + 1)), " using (...)")
+        }
+      } else if cu == 0x0a {
+        break
+      }
+      p += 1
+    }
+  }
+  (start_0, "using (...) ")
+}
+
+///|
+fn collect_local_type_decl_names(
+  root : @coppice.SyntaxNode,
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  for child in root.children() {
+    match @cst.GKind::from_raw(child.kind()) {
+      StructItem
+      | EnumItem
+      | SuberrorItem
+      | TraitItem
+      | TypeAliasItem
+      | MatchTypeItem =>
+        for el in child.children_with_tokens() {
+          if el is Token(t) && @cst.GKind::from_raw(t.kind()) == UpperIdent {
+            out[t.text()] = true
+            break
+          }
+        }
+      _ => ()
+    }
+  }
+  out
+}
+
+///|
+fn find_local_pkg_in_ty(
+  ty : @sema.Ty,
+  local_types : Map[String, Bool],
+) -> String {
+  match ty {
+    Named(def~, args~) => {
+      if !def.pkg.is_empty() && local_types.contains(def.name) {
+        return def.pkg
+      }
+      for a in args {
+        let p = find_local_pkg_in_ty(a, local_types)
+        if !p.is_empty() {
+          return p
+        }
+      }
+      ""
+    }
+    TraitObj(def~) =>
+      if !def.pkg.is_empty() && local_types.contains(def.name) {
+        def.pkg
+      } else {
+        ""
+      }
+    Option(inner) | FromStructApp(inner) =>
+      find_local_pkg_in_ty(inner, local_types)
+    Tuple(elems) => {
+      for e in elems {
+        let p = find_local_pkg_in_ty(e, local_types)
+        if !p.is_empty() {
+          return p
+        }
+      }
+      ""
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        let p = find_local_pkg_in_ty(f.1, local_types)
+        if !p.is_empty() {
+          return p
+        }
+      }
+      ""
+    }
+    Arrow(params~, using_tys~, ret~, ..) => {
+      for param in params {
+        let p = find_local_pkg_in_ty(param, local_types)
+        if !p.is_empty() {
+          return p
+        }
+      }
+      for u in using_tys {
+        let p = find_local_pkg_in_ty(u, local_types)
+        if !p.is_empty() {
+          return p
+        }
+      }
+      find_local_pkg_in_ty(ret, local_types)
+    }
+    _ => ""
+  }
+}
+
+///|
+fn format_quickfix_ty_display(
+  ty : @sema.Ty,
+  parsed_opt : @cst.CstParseResult?,
+) -> String {
+  let current_pkg = match parsed_opt {
+    Some(parsed) => {
+      let local_types = collect_local_type_decl_names(parsed.root)
+      if local_types.is_empty() {
+        ""
+      } else {
+        find_local_pkg_in_ty(ty, local_types)
+      }
+    }
+    None => ""
+  }
+  shorten_pkg_paths(ty.to_display_source(current_pkg~)).trim().to_owned()
+}
+
+///|
+/// Extracts structured quickfix `DiagnosticSuggestion` items for an elaboration
+/// `Diagnostic`: `MissingImplicit` (`G0303`), `MissingFields` (`G0223`),
+/// `UsingClosureMismatch` (`G0304`), `TrailingBlockArity` (`E-TRAILING-BLOCK-ARITY`),
+/// `UsingEmptyClause` (`E-USING-EMPTY`), and unambiguous single-candidate
+/// did-you-mean replacement quickfixes.
+pub fn elab_diagnostic_suggestions(
+  d : @elab.Diagnostic,
+  uri : String,
+  src_text? : String,
+  db? : LspDb,
+) -> Array[DiagnosticSuggestion] {
+  let out : Array[DiagnosticSuggestion] = []
+  if d.span.line <= 0 {
+    return out
+  }
+  let norm_default = normalize_uri(uri)
+  let diag_uri = resolve_span_file_uri(d.span.file, norm_default)
+  let main_txt : String? = if diag_uri == norm_default {
+    src_text
+  } else {
+    None
+  }
+  let txt_idx = resolve_diag_coppice_source(diag_uri, main_txt, db)
+  let start_0 : Pos[Src, Zero] = to_zero(src_pos_one(d.span.line, d.span.col))
+  if d.code == "G0303" ||
+    (d.kind is ImplicitError(candidates~, ..) && candidates.is_empty()) {
+    let parsed_opt : @cst.CstParseResult? = match txt_idx {
+      Some((txt, _)) =>
+        Some(
+          match db {
+            Some(d_db) if d_db.get_by_uri(diag_uri) is Some(_) =>
+              d_db.cst_of(diag_uri)
+            _ => @cst.parse_cst(txt)
+          },
+        )
+      None => None
+    }
+    let raw_ty = match d.kind {
+      ImplicitError(ty~, ..) => format_quickfix_ty_display(ty, parsed_opt)
+      _ => extract_missing_implicit_ty(d.message)
+    }
+    let ty_s = sanitize_diag_message(raw_ty, db).trim().to_owned()
+    if !ty_s.is_empty() && ty_s != "_" && !ty_s.contains("<error>") {
+      let mut added_using = false
+      if txt_idx is Some((_, idx)) && parsed_opt is Some(parsed) {
+        let d_off = idx.offset_clamped(
+          @coppice.LineCol::new(start_0.line, start_0.col),
+        )
+        if find_enclosing_item(parsed.root, d_off) is Some(item) &&
+          @cst.GKind::from_raw(item.kind()) == FnItem &&
+          find_fn_using_insert_pos(item, parsed.line_index) is Some(
+            (upos, has_existing)
+          ) {
+          let pname = pick_non_colliding_using_name(item, "ctx")
+          let new_text = if has_existing {
+            ", \{pname} : \{ty_s}"
+          } else {
+            " using (\{pname} : \{ty_s})"
+          }
+          out.push(
+            {
+              title: "Add `using (\{pname} : \{ty_s})` to function",
+              uri: diag_uri,
+              start_line: upos.line,
+              start_col: upos.col,
+              end_line: upos.line,
+              end_col: upos.col,
+              new_text,
+            },
+          )
+          added_using = true
+        }
+      }
+      if !added_using {
+        out.push(
+          {
+            title: "Bind local `given` witness for `\{ty_s}`",
+            uri: diag_uri,
+            start_line: start_0.line,
+            start_col: 0,
+            end_line: start_0.line,
+            end_col: 0,
+            new_text: "  given _ctx : \{ty_s} = _\n",
+          },
+        )
+      }
+    }
+  }
+  if d.code == "G0223" {
+    let fields = extract_missing_field_names(d)
+    if !fields.is_empty() {
+      let (ins_pos, need_comma) = find_missing_fields_insert_pos(d, txt_idx)
+      let stub = fields.map(fn(f) { "\{f}: _" }).join(", ")
+      let new_text = if need_comma { ", \{stub}" } else { stub }
+      out.push(
+        {
+          title: "Add missing field(s): \{fields.join(", ")}",
+          uri: diag_uri,
+          start_line: ins_pos.line,
+          start_col: ins_pos.col,
+          end_line: ins_pos.line,
+          end_col: ins_pos.col,
+          new_text,
+        },
+      )
+    }
+  }
+  if d.code == "G0304" {
+    let (exp_raw, act_raw) : (String, String) = match d.kind {
+      TypeMismatch(expected~, actual~) =>
+        (canonical_ty_display(expected), canonical_ty_display(actual))
+      _ =>
+        match d.primary_label {
+          Some(pl) =>
+            (
+              extract_backticked_after(pl, "expected `"),
+              extract_backticked_after(pl, "found `"),
+            )
+          None =>
+            (
+              extract_backticked_after(d.message, "expected `"),
+              extract_backticked_after(d.message, "found `"),
+            )
+        }
+    }
+    let exp_s = sanitize_diag_message(exp_raw, db).trim().to_owned()
+    let act_s = sanitize_diag_message(act_raw, db).trim().to_owned()
+    let (exp_has_using, act_has_using, exp_zero_params) : (Bool, Bool, Bool) = match d.kind {
+      TypeMismatch(
+        expected=Arrow(params=ep, using_tys=eu, ..),
+        actual=Arrow(using_tys=au, ..)
+      ) => (!eu.is_empty(), !au.is_empty(), ep.is_empty())
+      _ =>
+        (
+          exp_s.contains(" using ("),
+          act_s.contains(" using ("),
+          exp_s.has_prefix("()") || exp_s.has_prefix("async ()"),
+        )
+    }
+    if !exp_has_using && act_has_using {
+      let title = if !exp_s.is_empty() && exp_s != "_" {
+        "Wrap context function in a plain closure (`\{exp_s}`)"
+      } else {
+        "Wrap context function in a plain closure"
+      }
+      let stub = if exp_zero_params { "fn() { ... }" } else { "fn(...) { ... }" }
+      out.push(
+        {
+          title,
+          uri: diag_uri,
+          start_line: start_0.line,
+          start_col: start_0.col,
+          end_line: start_0.line,
+          end_col: start_0.col,
+          new_text: stub,
+        },
+      )
+    } else if exp_has_using && act_has_using {
+      let title = if !exp_s.is_empty() && exp_s != "_" {
+        "Match expected context function `using (...)` clause (`\{exp_s}`)"
+      } else {
+        "Match expected context function `using (...)` clause"
+      }
+      let (ins_pos, new_text) = find_closure_using_insert_pos(d, txt_idx)
+      out.push(
+        {
+          title,
+          uri: diag_uri,
+          start_line: ins_pos.line,
+          start_col: ins_pos.col,
+          end_line: ins_pos.line,
+          end_col: ins_pos.col,
+          new_text,
+        },
+      )
+    } else {
+      let title = if !exp_s.is_empty() && exp_s != "_" {
+        "Add explicit `using` parameter to closure (`\{exp_s}`)"
+      } else {
+        "Add explicit `using` parameter to closure"
+      }
+      let (ins_pos, new_text) = find_closure_using_insert_pos(d, txt_idx)
+      out.push(
+        {
+          title,
+          uri: diag_uri,
+          start_line: ins_pos.line,
+          start_col: ins_pos.col,
+          end_line: ins_pos.line,
+          end_col: ins_pos.col,
+          new_text,
+        },
+      )
+    }
+  }
+  if d.code == "E-TRAILING-BLOCK-ARITY" {
+    if extract_trailing_block_zero_arity_expected(d.message) is Some(expected) &&
+      txt_idx is Some((txt, idx)) {
+      let s_off = idx.offset_clamped(
+        @coppice.LineCol::new(start_0.line, start_0.col),
+      ).to_int()
+      if s_off >= 0 && s_off < txt.length() && txt.code_unit_at(s_off) == 0x7b {
+        let header = if expected == 1 {
+          "_ => "
+        } else {
+          let names : Array[String] = []
+          for i in 0..<expected {
+            names.push("x\{i}")
+          }
+          "(\{names.join(", ")}) => "
+        }
+        let ins_off = if s_off + 1 < txt.length() &&
+          txt.code_unit_at(s_off + 1) == 0x20 {
+          s_off + 2
+        } else {
+          s_off + 1
+        }
+        let ins_pos = coppice_offset_to_pos(idx, src_off(ins_off))
+        out.push(
+          {
+            title: "Insert `\{header.trim()}` parameter header in trailing block",
+            uri: diag_uri,
+            start_line: ins_pos.line,
+            start_col: ins_pos.col,
+            end_line: ins_pos.line,
+            end_col: ins_pos.col,
+            new_text: header,
+          },
+        )
+      }
+    }
+  }
+  if d.code == "E-USING-EMPTY" {
+    if txt_idx is Some((txt, idx)) {
+      let raw = resolve_diag_span_range_utf16(
+        d.span.line,
+        d.span.col,
+        d.span.end_line,
+        d.span.end_col,
+        txt_idx,
+      )
+      let s_off = idx.offset_clamped(
+        @coppice.LineCol::new(raw.start.line, raw.start.col),
+      ).to_int()
+      let e_off = idx.offset_clamped(
+        @coppice.LineCol::new(raw.end.line, raw.end.col),
+      ).to_int()
+      if s_off >= 0 && e_off > s_off && e_off <= txt.length() {
+        let slice = txt.clamped_view(start=s_off, end=e_off).to_owned()
+        if is_empty_using_clause_text(slice) {
+          let mut del_s = s_off
+          let mut del_e = e_off
+          if del_s > 0 && txt.code_unit_at(del_s - 1) == 0x20 {
+            del_s -= 1
+          } else if del_e < txt.length() && txt.code_unit_at(del_e) == 0x20 {
+            del_e += 1
+          }
+          let ds = coppice_offset_to_pos(idx, src_off(del_s))
+          let de = coppice_offset_to_pos(idx, src_off(del_e))
+          out.push(
+            {
+              title: "Remove empty `using ()` clause",
+              uri: diag_uri,
+              start_line: ds.line,
+              start_col: ds.col,
+              end_line: de.line,
+              end_col: de.col,
+              new_text: "",
+            },
+          )
+        }
+      }
+    }
+  }
+  if out.is_empty() && is_replacement_suggestion_code(d.code) {
+    let mut did_you_mean_cand : String? = None
+    if d.suggestions.length() == 1 {
+      let raw_cand = sanitize_diag_message(
+        d.suggestions[0],
+        db,
+      ).trim().to_owned()
+      if is_clean_suggestion_token(raw_cand) {
+        did_you_mean_cand = Some(raw_cand)
+      }
+    } else if d.suggestions.is_empty() {
+      if d.help is Some(h) {
+        did_you_mean_cand = extract_single_did_you_mean_candidate(
+          sanitize_diag_message(h, db),
+        )
+      }
+      if did_you_mean_cand is None {
+        for note in d.notes {
+          if extract_single_did_you_mean_candidate(
+            sanitize_diag_message(note, db),
+          ) is Some(c) {
+            did_you_mean_cand = Some(c)
+            break
+          }
+        }
+      }
+    }
+    if did_you_mean_cand is Some(cand) {
+      let (rep_range, old_tok) = resolve_ident_replacement_range(
+        d,
+        cand,
+        txt_idx,
+      )
+      let clean_old = if !old_tok.is_empty() &&
+        is_clean_suggestion_token(old_tok) {
+        old_tok
+      } else {
+        match d.code {
+          "G0204" => extract_backticked_after(d.message, "identifier `")
+          "G0205" => extract_backticked_after(d.message, "field `")
+          "G0206" => extract_backticked_after(d.message, "variant `")
+          "G0208" => extract_backticked_after(d.message, "argument `")
+          "E-UNRESOLVED-TYPE" => extract_backticked_after(d.message, "type `")
+          "E-UNKNOWN-PKG-ALIAS" =>
+            extract_backticked_after(d.message, "alias `")
+          _ => ""
+        }
+      }
+      let title = if !clean_old.is_empty() && clean_old != cand {
+        "Replace `\{clean_old}` with `\{cand}`"
+      } else {
+        "Replace with `\{cand}`"
+      }
+      out.push(
+        {
+          title,
+          uri: diag_uri,
+          start_line: rep_range.start.line,
+          start_col: rep_range.start.col,
+          end_line: rep_range.end.line,
+          end_col: rep_range.end.col,
+          new_text: cand,
+        },
+      )
+    }
+  }
+  out
+}
+
+///|
+fn extract_trailing_block_zero_arity_expected(msg : String) -> Int32? {
+  if !msg.contains("has 0 parameter") {
+    return None
+  }
+  guard msg.find("expected ") is Some(pos) else { return None }
+  let start = pos + 9
+  let len = msg.length()
+  let mut p = start
+  let mut acc : Int32 = 0
+  let mut saw_digit = false
+  while p < len {
+    let cu = msg.code_unit_at(p).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      saw_digit = true
+      acc = acc * 10 + (cu - 0x30)
+      p += 1
+    } else {
+      break
+    }
+  }
+  if saw_digit && acc > 0 { Some(acc) } else { None }
+}
+
+///|
+fn is_empty_using_clause_text(slice : String) -> Bool {
+  let trimmed = slice.trim().to_owned()
+  if !trimmed.has_prefix("using") {
+    return false
+  }
+  let mut p : Int32 = 5
+  let len = trimmed.length()
+  while p < len &&
+    (trimmed.code_unit_at(p) == 0x20 || trimmed.code_unit_at(p) == 0x09) {
+    p += 1
+  }
+  if p >= len || trimmed.code_unit_at(p) != 0x28 {
+    return false
+  }
+  p += 1
+  while p < len &&
+    (trimmed.code_unit_at(p) == 0x20 ||
+      trimmed.code_unit_at(p) == 0x09 ||
+      trimmed.code_unit_at(p) == 0x0a ||
+      trimmed.code_unit_at(p) == 0x0d) {
+    p += 1
+  }
+  p == len - 1 && trimmed.code_unit_at(p) == 0x29
+}
+
+///|
+fn encode_suggestion_data_json(
+  sug : DiagnosticSuggestion,
+  encoding : PositionEncoding,
+  default_uri : String,
+  src_text : String?,
+  db : LspDb?,
+) -> Json {
+  let raw_range = src_range_zero(
+    sug.start_line,
+    sug.start_col,
+    sug.end_line,
+    sug.end_col,
+  )
+  let sug_txt : String? = if sug.uri == default_uri { src_text } else { None }
+  let range_j = if encoding is Utf16 {
+    to_lsp_range_json(raw_range)
+  } else {
+    match resolve_diag_coppice_source(sug.uri, sug_txt, db) {
+      Some((txt, idx)) =>
+        src_range_to_client_json(txt, idx, raw_range, encoding)
+      None => to_lsp_range_json(raw_range)
+    }
+  }
+  encode_row(
+    #(
+      title = sug.title,
+      uri = sug.uri,
+      range = range_j,
+      newText = sug.new_text,
+    ),
+  )
+}
+
+///|
+pub fn elab_diagnostic_to_lsp(
+  d : @elab.Diagnostic,
+  uri : String,
+  verbose_types~ : Bool = false,
+  encoding~ : PositionEncoding = Utf16,
+  src_text? : String,
+  db? : LspDb,
+) -> Json {
+  let sev : Int32 = match d.severity {
+    Error => 1
+    Warning => 2
+    Note => 3
+  }
+  let norm_default = normalize_uri(uri)
+  let diag_uri = resolve_span_file_uri(d.span.file, norm_default)
+  let base_msg = sanitize_diag_message(d.message, db).trim().to_owned()
+  let clean_notes : Array[String] = []
+  let push_note = fn(raw_note : String) {
+    let cn = sanitize_diag_message(raw_note, db).trim().to_owned()
+    if !cn.is_empty() && !clean_notes.contains(cn) {
+      clean_notes.push(cn)
+    }
+  }
+  for note in d.notes {
+    push_note(note)
+  }
+  let related : Array[Json] = []
+  let seen_related : Map[String, Bool] = Map([])
+  for lbl in d.secondary_labels {
+    if lbl.span.line <= 0 && lbl.span.col <= 0 && lbl.span.file.is_empty() {
+      continue
+    }
+    let luri = resolve_span_file_uri(lbl.span.file, norm_default)
+    let ltxt : String? = if luri == norm_default { src_text } else { None }
+    let lrange = encode_diag_span_range(
+      lbl.span.line,
+      lbl.span.col,
+      lbl.span.end_line,
+      lbl.span.end_col,
+      luri,
+      encoding,
+      ltxt,
+      db,
+    )
+    let lmsg = sanitize_diag_message(lbl.message, db).trim().to_owned()
+    push_related_info_dedup(related, seen_related, luri, lrange, lmsg)
+  }
+  match d.kind {
+    MatchTypeError(trace~, ..) if !trace.is_empty() => {
+      let mut collapsed : Int32 = 0
+      for frame in trace {
+        if !verbose_types && is_internal_std_pkg(frame.def.pkg) {
+          collapsed += 1
+          continue
+        }
+        let furi = resolve_span_file_uri(frame.span.file, norm_default)
+        let ftxt : String? = if furi == norm_default { src_text } else { None }
+        let frange = encode_diag_span_range(
+          frame.span.line,
+          frame.span.col,
+          frame.span.end_line,
+          frame.span.end_col,
+          furi,
+          encoding,
+          ftxt,
+          db,
+        )
+        let fmsg = match frame.origin {
+          SyntheticInner(owner~, ..) if !owner.is_empty() =>
+            "while reducing inner `match` in `\{sanitize_diag_message(owner, db)}`"
+          SyntheticInner(..) => "while reducing inner `match` type"
+          UserDeclared => {
+            let arg_strs = frame.args.map(
+              fn(a) { sanitize_diag_message(canonical_ty_display(a), db) },
+            )
+            let clean_name = sanitize_diag_message(frame.def.name, db)
+            "while reducing match type `\{clean_name}[\{arg_strs.join(", ")}]`"
+          }
+        }
+        push_related_info_dedup(related, seen_related, furi, frange, fmsg)
+      }
+      if collapsed > 0 {
+        push_note(
+          "\{collapsed} internal graft-lang/std frame(s) collapsed; pass --verbose-types for full trace",
+        )
+      }
+    }
+    StuckInference(metas~, reasons~) => {
+      for m in metas {
+        if m.span.line <= 0 && m.span.file.is_empty() {
+          continue
+        }
+        let muri = resolve_span_file_uri(m.span.file, norm_default)
+        let mtxt : String? = if muri == norm_default { src_text } else { None }
+        let mrange = encode_diag_span_range(
+          m.span.line,
+          m.span.col,
+          m.span.end_line,
+          m.span.end_col,
+          muri,
+          encoding,
+          mtxt,
+          db,
+        )
+        let hint_clean = sanitize_diag_message(m.hint, db).trim().to_owned()
+        let mmsg = if hint_clean.is_empty() {
+          "could not infer type here"
+        } else {
+          "could not infer type of `\{hint_clean}`"
+        }
+        push_related_info_dedup(related, seen_related, muri, mrange, mmsg)
+      }
+      for reason in reasons {
+        push_note("because: \{reason}")
+      }
+    }
+    _ => ()
+  }
+  let clean_help : String? = match d.help {
+    Some(h) => {
+      let ch = sanitize_diag_message(h, db).trim().to_owned()
+      if ch.is_empty() { None } else { Some(ch) }
+    }
+    None => None
+  }
+  let msg_buf = StringBuilder()
+  msg_buf.write_string(base_msg)
+  for note in clean_notes {
+    msg_buf.write_string("\nnote: ")
+    msg_buf.write_string(note)
+  }
+  if clean_help is Some(h) {
+    msg_buf.write_string("\nhelp: ")
+    msg_buf.write_string(h)
+  }
+  let main_txt : String? = if diag_uri == norm_default {
+    src_text
+  } else {
+    None
+  }
+  let range_j = encode_diag_span_range(
+    d.span.line,
+    d.span.col,
+    d.span.end_line,
+    d.span.end_col,
+    diag_uri,
+    encoding,
+    main_txt,
+    db,
+  )
+  let suggestions = elab_diagnostic_suggestions(d, norm_default, src_text?, db?)
+  let data_map : Map[String, Json] = Map([])
+  if clean_help is Some(h) {
+    data_map.set("help", Json::string(h))
+  }
+  if !clean_notes.is_empty() {
+    data_map.set("notes", Json::array(clean_notes.map(Json::string)))
+  }
+  if !suggestions.is_empty() {
+    data_map.set(
+      "suggestions",
+      Json::array(
+        suggestions.map(
+          fn(s) {
+            encode_suggestion_data_json(s, encoding, norm_default, src_text, db)
+          },
+        ),
+      ),
+    )
+  }
+  let rel_opt : Array[Json]? = if related.is_empty() {
+    None
+  } else {
+    Some(related)
+  }
+  let data_opt : Json? = if data_map.is_empty() {
+    None
+  } else {
+    Some(Json::object(data_map))
+  }
+  let code_opt : String? = if d.code.is_empty() { None } else { Some(d.code) }
+  encode_row(
+    #(
+      range = range_j,
+      severity = sev,
+      source = "graft",
+      message = msg_buf.to_string(),
+      code = code_opt,
+      relatedInformation = rel_opt,
+      data = data_opt,
+    ),
+  )
+}
+
+///|
+fn is_synthesized_diag_noise(msg : String) -> Bool {
+  if !(msg.contains("Unused") || msg.contains("unused")) {
+    return false
+  }
+  if msg.contains("#doc(hidden)") || msg.contains("_gmbt_") {
+    return true
+  }
+  for tok in @cst.lex_cst(msg) {
+    if (tok.0 == Ident || tok.0 == UpperIdent) && is_synthesized_symbol(tok.1) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn diag_hit_to_src_range(
+  mapping : OutMapping,
+  hit : @lower.SegmentHit,
+  is_end : Bool,
+) -> SpanRange[Src, Zero]? {
+  let (tag, origin_opt) = segment_kind_tag(hit.kind)
+  if tag == 0 {
+    let off = if is_end { hit.offset + 1 } else { hit.offset }
+    match lower_off_to_src_pos(mapping, off) {
+      Some(p) => Some(SpanRange::new(p, p))
+      None =>
+        match lower_off_to_src_pos(mapping, hit.offset) {
+          Some(p) => Some(SpanRange::new(p, p))
+          None => None
+        }
+    }
+  } else if tag == 1 {
+    if hit.range.length() > 0 {
+      lower_tr_to_src_range(mapping, hit.range)
+    } else {
+      match lower_off_to_src_pos(mapping, hit.offset) {
+        Some(p) => Some(SpanRange::new(p, p))
+        None => None
+      }
+    }
+  } else {
+    match origin_opt {
+      Some(origin) if origin.length() > 0 =>
+        lower_tr_to_src_range(mapping, origin)
+      _ => None
+    }
+  }
+}
+
+///|
+fn pos_lt_src(a : Pos[Src, Zero], b : Pos[Src, Zero]) -> Bool {
+  a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+///|
+fn recover_diag_range_endpoints_for_cap(
+  out_uri : String,
+  range_json : Json,
+  cap_bit : UInt32,
+) using (db : LspDb) -> (String, SpanRange[Src, Zero])? {
+  guard range_from_lsp_json(range_json) is Some(out_r) else { return None }
+  guard resolve_out_mapping(out_uri) is Some(mapping) &&
+    mapping.segment_map is Some(seg) else {
+    return None
+  }
+  if mapping.out_idx is Some(oi) &&
+    (out_r.start.line < 0 || out_r.start.line >= oi.line_count()) {
+    return None
+  }
+  guard (
+    out_pos_to_lower_off(mapping, out_r.start),
+    out_pos_to_lower_off(mapping, out_r.end),
+  ) is (Some(s_off), Some(e_off)) else { return None }
+  let s_hit = seg.to_source_for_cap(s_off, cap_bit)
+  let s_denied = s_hit is None && seg.to_source(s_off) is Some(_)
+  let e_probe = if e_off > s_off { e_off - 1 } else { s_off }
+  let e_hit = if e_off > s_off {
+    seg.to_source_for_cap(e_probe, cap_bit)
+  } else {
+    None
+  }
+  let e_denied = e_off > s_off &&
+    e_hit is None &&
+    seg.to_source(e_probe) is Some(_)
+  if s_denied && e_denied {
+    return None
+  }
+  let sr1 = match s_hit {
+    Some(h) => diag_hit_to_src_range(mapping, h, false)
+    None => None
+  }
+  let sr2 = match e_hit {
+    Some(h) => diag_hit_to_src_range(mapping, h, true)
+    None => None
+  }
+  match (sr1, sr2) {
+    (Some(r1), Some(r2)) => {
+      let start_p = if pos_lt_src(r2.start, r1.start) {
+        r2.start
+      } else {
+        r1.start
+      }
+      let end_p = if pos_lt_src(r1.end, r2.end) { r2.end } else { r1.end }
+      Some((mapping.gmbt_uri, SpanRange::new(start_p, end_p)))
+    }
+    (Some(r1), None) if !e_denied => Some((mapping.gmbt_uri, r1))
+    (None, Some(r2)) if !s_denied => Some((mapping.gmbt_uri, r2))
+    _ => None
+  }
+}
+
+///|
+fn rewrite_single_gmbt_diag(out_uri : String, d : Json) using (
+  db : LspDb,
+) -> Json? {
+  guard d is Object(dobj) && dobj.get("range") is Some(r) else { return None }
+  let u16_r = upstream_query_range_for_uri_to_utf16(db, out_uri, r)
+  let (gmbt_uri, src_r, is_synth) = match map_out_range_classified_for_cap(
+    out_uri,
+    u16_r,
+    @lower.CAP_VERIFY,
+  ) {
+    Exact(gu, sr) => (gu, sr, false)
+    Projected(gu, sr) => (gu, sr, true)
+    Synthesized(gu, sr) => (gu, sr, true)
+    Unmapped =>
+      match recover_diag_range_endpoints_for_cap(
+        out_uri,
+        u16_r,
+        @lower.CAP_VERIFY,
+      ) {
+        Some((gu, sr)) => (gu, sr, true)
+        None => return None
+      }
+  }
+  if is_synth &&
+    get_str_field(dobj, "message") is Some(m) &&
+    is_synthesized_diag_noise(m) {
+    return None
+  }
+  let nd = copy_json_map(dobj)
+  nd.set("range", convert_src_range_to_client_json(db, gmbt_uri, src_r))
+  if get_str_field(dobj, "message") is Some(msg) {
+    nd.set("message", Json::string(sanitize_diag_message(msg, Some(db))))
+  }
+  if dobj.get("relatedInformation") is Some(Array(rels)) {
+    let kept : Array[Json] = []
+    let seen_rel : Map[String, Bool] = Map([])
+    for rel in rels {
+      guard rel is Object(robj) && robj.get("location") is Some(loc) else {
+        continue
+      }
+      if rewrite_location_classified(
+        db,
+        loc,
+        cap_bit=@lower.CAP_VERIFY,
+      ) is Some(mloc) {
+        let nr = copy_json_map(robj)
+        nr.set("location", mloc)
+        if get_str_field(robj, "message") is Some(rmsg) {
+          nr.set("message", Json::string(sanitize_diag_message(rmsg, Some(db))))
+        }
+        let item = Json::object(nr)
+        let rk = item.stringify()
+        if !seen_rel.contains(rk) {
+          seen_rel[rk] = true
+          kept.push(item)
+        }
+      }
+    }
+    if kept.is_empty() {
+      nd.remove("relatedInformation")
+    } else {
+      nd.set("relatedInformation", Json::array(kept))
+    }
+  }
+  Some(Json::object(nd))
+}
+
+///|
+fn rewrite_plain_mbt_diag(uri : String, d : Json) using (db : LspDb) -> (
+  Json,
+  Bool,
+) {
+  guard d is Object(dobj) else { return (d, false) }
+  let nd = copy_json_map(dobj)
+  let mut changed = false
+  if dobj.get("range") is Some(r) {
+    let cr = convert_range_upstream_to_client(db, uri, r)
+    if cr != r {
+      nd.set("range", cr)
+      changed = true
+    }
+  }
+  if get_str_field(dobj, "message") is Some(msg) {
+    let clean = sanitize_diag_message(msg, Some(db))
+    if clean != msg {
+      nd.set("message", Json::string(clean))
+      changed = true
+    }
+  }
+  if dobj.get("relatedInformation") is Some(Array(rels)) {
+    let kept : Array[Json] = []
+    let seen_rel : Map[String, Bool] = Map([])
+    for rel in rels {
+      guard rel is Object(robj) && robj.get("location") is Some(loc) else {
+        kept.push(rel)
+        continue
+      }
+      match rewrite_location_classified(db, loc) {
+        Some(mloc) => {
+          if mloc != loc {
+            changed = true
+          }
+          let nr = copy_json_map(robj)
+          nr.set("location", mloc)
+          if get_str_field(robj, "message") is Some(rmsg) {
+            let rclean = sanitize_diag_message(rmsg, Some(db))
+            if rclean != rmsg {
+              nr.set("message", Json::string(rclean))
+              changed = true
+            }
+          }
+          let item = Json::object(nr)
+          let rk = item.stringify()
+          if !seen_rel.contains(rk) {
+            seen_rel[rk] = true
+            kept.push(item)
+          } else {
+            changed = true
+          }
+        }
+        None => { changed = true }
+      }
+    }
+    if kept.is_empty() {
+      nd.remove("relatedInformation")
+      changed = true
+    } else {
+      nd.set("relatedInformation", Json::array(kept))
+    }
+  }
+  (Json::object(nd), changed)
+}
+
+///|
+/// Rewrites `textDocument/publishDiagnostics` from `moon lsp` for both `_gmbt_*.mbt`
+/// and plain `.mbt` files, converting upstream UTF-32 -> UTF-16 -> client encoding,
+/// sanitizing internal names, and deduplicating identical diagnostics.
+pub fn rewrite_publish_diagnostics(db : LspDb, params : Json) -> Json? {
+  given db : LspDb = db
+  guard decode_row[#(
+    uri : String,
+    version : Int32?,
+    diagnostics : Array[Json]?,
+  )](params) is Some(#(uri~, version~, diagnostics~)) else {
+    return None
+  }
+  let items = diagnostics.unwrap_or([])
+  match resolve_out_mapping(uri) {
+    Some(mapping) => {
+      match db.get_by_out_uri(uri) {
+        Some(st) => {
+          if !st.cst_diags.is_empty() || st.dirty {
+            return None
+          }
+          let mapped : Array[Json] = []
+          for d in items {
+            if rewrite_single_gmbt_diag(uri, d) is Some(md) {
+              mapped.push(md)
+            }
+          }
+          let deduped_mapped = dedup_lsp_diagnostics(mapping.gmbt_uri, mapped)
+          db.set_moon_diagnostics(
+            st.uri,
+            deduped_mapped,
+            version=version.unwrap_or(0),
+          )
+          let pub_uri : String = st.uri
+          let diags : Array[Json] = dedup_lsp_diagnostics(
+            pub_uri,
+            db.merged_diagnostics(pub_uri),
+          )
+          Some(encode_row(#(uri = pub_uri, diagnostics = diags)))
+        }
+        None => {
+          let mapped : Array[Json] = []
+          for d in items {
+            if rewrite_single_gmbt_diag(uri, d) is Some(md) {
+              mapped.push(md)
+            }
+          }
+          let deduped_mapped = dedup_lsp_diagnostics(mapping.gmbt_uri, mapped)
+          let map_uri : String = mapping.gmbt_uri
+          Some(encode_row(#(uri = map_uri, diagnostics = deduped_mapped)))
+        }
+      }
+    }
+    None => {
+      let converted : Array[Json] = Array(capacity=items.length())
+      let mut any_changed = false
+      for d in items {
+        let (cd, chg) = rewrite_plain_mbt_diag(uri, d)
+        if chg {
+          any_changed = true
+        }
+        converted.push(cd)
+      }
+      let deduped = dedup_lsp_diagnostics(uri, converted)
+      if deduped.length() != converted.length() {
+        any_changed = true
+      }
+      if any_changed {
+        Some(encode_row(#(uri = uri, diagnostics = deduped)))
+      } else {
+        None
+      }
+    }
+  }
+}
+
+///|
+fn rewrite_pull_diagnostic_report(
+  uri : String,
+  is_gmbt : Bool,
+  report : Json,
+) using (db : LspDb) -> Json {
+  guard report is Object(obj) else { return report }
+  let next = copy_json_map(obj)
+  if obj.get("items") is Some(Array(items)) {
+    if is_gmbt {
+      match db.get_by_uri(uri) {
+        Some(st) => {
+          if st.cst_diags.is_empty() {
+            let mapped : Array[Json] = []
+            for d in items {
+              if rewrite_single_gmbt_diag(st.out_uri, d) is Some(md) {
+                mapped.push(md)
+              }
+            }
+            let deduped_mapped = dedup_lsp_diagnostics(uri, mapped)
+            db.set_moon_diagnostics(st.uri, deduped_mapped)
+          }
+          next.set(
+            "items",
+            Json::array(
+              dedup_lsp_diagnostics(st.uri, db.merged_diagnostics(st.uri)),
+            ),
+          )
+        }
+        None => {
+          let out_uri = gmbt_uri_to_mbt_uri(uri)
+          let mapped : Array[Json] = []
+          for d in items {
+            if rewrite_single_gmbt_diag(out_uri, d) is Some(md) {
+              mapped.push(md)
+            }
+          }
+          next.set("items", Json::array(dedup_lsp_diagnostics(uri, mapped)))
+        }
+      }
+    } else {
+      let converted = items.map(fn(d) { rewrite_plain_mbt_diag(uri, d).0 })
+      next.set("items", Json::array(dedup_lsp_diagnostics(uri, converted)))
+    }
+  }
+  if obj.get("relatedDocuments") is Some(Object(rel_docs)) {
+    let nrel : Map[String, Json] = Map([])
+    for ruri, rrep in rel_docs {
+      match resolve_out_mapping(ruri) {
+        Some(m) =>
+          nrel.set(
+            m.gmbt_uri,
+            rewrite_pull_diagnostic_report(m.gmbt_uri, true, rrep),
+          )
+        None =>
+          nrel.set(ruri, rewrite_pull_diagnostic_report(ruri, false, rrep))
+      }
+    }
+    next.set("relatedDocuments", Json::object(nrel))
+  }
+  Json::object(next)
+}

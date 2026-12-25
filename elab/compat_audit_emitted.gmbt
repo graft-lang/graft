@@ -1,0 +1,376 @@
+///|
+priv struct EmittedSymbolIndex {
+  user_types : Map[String, Bool]
+  user_vals : Map[String, Bool]
+  synthesized_dicts : Map[String, Bool]
+}
+
+///|
+/// Audits a `RawBlock` (plain `pub trait`, `pub let`, `pub extern`, etc.) by
+/// parsing its CST structurally so ZERO `RawBlock` declarations bypass `strict`.
+fn audit_raw_block_strict(
+  code : String,
+  strict : Bool,
+  span : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  let parsed = @cst.parse_cst(code)
+  for item in cst_child_nodes(parsed.root) {
+    let ik = @cst.GKind::from_raw(item.kind())
+    let attrs = cst_extract_attrs(item)
+    // Invariant 1: `#graft.export_mbt` is forbidden on non-FnItem (even when strict=false)
+    if ik != FnItem && compat_has_export_mbt(attrs) {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-NON-FN",
+          message = "`#graft.export_mbt(...)` is permitted ONLY on top-level `pub fn` declarations",
+          help = "use compile-time macros inside the defining package to generate nominal structs, enums, traits, or impls",
+          span~,
+        ),
+      )
+    }
+    if !strict {
+      continue
+    }
+    let vis = cst_parse_visibility(item)
+    if !compat_is_public_vis(vis) || compat_has_doc_hidden(attrs) {
+      continue
+    }
+    let empty_ctx = BodyElabCtx::minimal(
+      pkg_name=idx.pkg_name,
+      file_path=span.file,
+      line_index=parsed.line_index,
+      pkg_aliases=idx.pkg_aliases,
+      sema_env=idx.sema_env,
+      match_env=idx.match_env,
+      mbt_compat_strict=true,
+      span_override=span,
+    )
+    if ik == TraitItem {
+      // Check supertraits & method signatures (including `raise` clauses & `#(...)`)
+      let mut saw_colon = false
+      let mut tname = ""
+      let mut saw_trait = false
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwTrait {
+              saw_trait = true
+            } else if tk == Colon && !tname.is_empty() {
+              saw_colon = true
+            } else if saw_trait &&
+              tname.is_empty() &&
+              (tk == UpperIdent || tk == Ident) {
+              tname = tok.text()
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if saw_colon && sk == NamedType {
+              let (_, sname, _) = cst_parse_named_type_parts(sub)
+              if idx.assoc_trait_names.contains(sname) ||
+                idx.hkt_trait_names.contains(sname) {
+                push_compat_violation(
+                  #(
+                    rule = "M0005",
+                    message = "public trait `\{tname}` inherits from Graft-only assoc/HKT supertrait `\{sname}` under `mbt_compat = \"strict\"`",
+                    help = "remove the assoc/HKT supertrait or move `\{tname}` to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              }
+            } else if sk == TraitMethodDecl {
+              let msig : CoreTraitMethodSig = empty_ctx.lower_trait_method_sig(
+                sub,
+                tname,
+              ) catch {
+                _ => continue
+              }
+              given method_scope : AuditScope = {
+                label: "public trait `\{tname}` method `\{msig.name}`",
+                span,
+              }
+              for p in msig.params {
+                audit_ty_strict(p.ty)
+              }
+              audit_ty_strict(msig.ret)
+              audit_err_ty_strict(msig.err)
+            }
+          }
+        }
+      }
+    } else if ik == LetItem {
+      // Check `pub let x : T = ...` type annotation.
+      let mut saw_colon = false
+      let mut saw_eq = false
+      let mut vname = ""
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == Colon && !saw_eq {
+              saw_colon = true
+            } else if tk == Eq {
+              saw_eq = true
+            } else if !saw_colon &&
+              !saw_eq &&
+              vname.is_empty() &&
+              tk != KwLet &&
+              (tk == Ident || tk == UpperIdent) {
+              vname = tok.text()
+            }
+          }
+          Node(sub) =>
+            if saw_colon && !saw_eq {
+              let lty : @sema.Ty = empty_ctx.lower_ty(sub) catch {
+                _ => .Error
+              }
+              audit_ty_in_scope(lty, "public `let \{vname}`", span)
+            }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn compat_is_synthesized_pub_symbol(name : String) using (
+  syms : EmittedSymbolIndex,
+) -> Bool {
+  if syms.synthesized_dicts.contains(name) {
+    return true
+  }
+  if syms.user_types.contains(name) || syms.user_vals.contains(name) {
+    return false
+  }
+  if name.has_prefix("_gmbt_") && name.contains("__") {
+    return true
+  }
+  if name.contains("_dict_") {
+    return true
+  }
+  false
+}
+
+///|
+/// Audits an emitted `_gmbt_*.mbt` file using `@cst.parse_cst` to verify that:
+/// - Every compiler-synthesized `pub` declaration (`_gmbt_*__*`, `*_dict_*`,
+///   synthesized `*Dict`, or `pub using` re-exporting them) carries `#doc(hidden)` (`M0007`).
+/// - No non-`#doc(hidden)` `pub` signature leaks an explicitly tracked synthesized `*Dict` (`M0001`).
+/// User-declared domain types (e.g. `ZstdDict`) are NEVER misclassified.
+pub fn audit_emitted_doc_hidden(
+  emitted_path : String,
+  code : String,
+  user_types~ : Map[String, Bool] = Map([]),
+  user_vals~ : Map[String, Bool] = Map([]),
+  synthesized_dicts~ : Map[String, Bool] = Map([]),
+) -> Array[CompatViolation] {
+  let violations : Array[CompatViolation] = []
+  if is_gmbt_test_path(emitted_path) {
+    return violations
+  }
+  given cur_sink : CompatViolationSink = { violations, }
+  given cur_syms : EmittedSymbolIndex = {
+    user_types,
+    user_vals,
+    synthesized_dicts,
+  }
+  let parsed = @cst.parse_cst(code)
+  for item in cst_child_nodes(parsed.root) {
+    let vis = cst_parse_visibility(item)
+    if !compat_is_public_vis(vis) {
+      continue
+    }
+    let attrs = cst_extract_attrs(item)
+    if compat_has_doc_hidden(attrs) {
+      continue
+    }
+    let sp = cst_node_span(emitted_path, parsed.line_index, item)
+    let ik = @cst.GKind::from_raw(item.kind())
+    if ik == UsingDeclItem {
+      let mut saw_sym = ""
+      for el in cst_sig_elements(item) {
+        if el is Node(bg) && @cst.GKind::from_raw(bg.kind()) == BraceGroup {
+          for sub in cst_sig_elements(bg) {
+            match sub {
+              Token(tok) => {
+                let tk = @cst.GKind::from_raw(tok.kind())
+                if (tk == Ident || tk == UpperIdent) &&
+                  compat_is_synthesized_pub_symbol(tok.text()) {
+                  saw_sym = tok.text()
+                  break
+                }
+              }
+              Node(entry) if @cst.GKind::from_raw(entry.kind()) ==
+                UsingEntry => {
+                let eattrs = cst_extract_attrs(entry)
+                if compat_has_doc_hidden(eattrs) {
+                  continue
+                }
+                for eel in cst_sig_elements(entry) {
+                  if eel is Token(etok) {
+                    let etk = @cst.GKind::from_raw(etok.kind())
+                    if (etk == Ident || etk == UpperIdent) &&
+                      compat_is_synthesized_pub_symbol(etok.text()) {
+                      saw_sym = etok.text()
+                      break
+                    }
+                  }
+                }
+                if !saw_sym.is_empty() {
+                  break
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      if !saw_sym.is_empty() {
+        push_compat_violation(
+          #(
+            rule = "M0007",
+            message = "synthesized `pub using` re-exporting compiler artifact `\{saw_sym}` in `\{emitted_path}` is missing `#doc(hidden)`",
+            help = "tag compiler-synthesized `pub using` plumbing with `#doc(hidden)`",
+            span = sp,
+          ),
+        )
+      }
+      continue
+    }
+    // Extract declaration name for `M0007` check.
+    let mut decl_name = ""
+    let mut saw_kw = false
+    for el in cst_sig_elements(item) {
+      if el is Token(tok) {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwFn ||
+          tk == KwStruct ||
+          tk == KwEnum ||
+          tk == KwSuberror ||
+          tk == KwType ||
+          tk == KwTrait ||
+          tk == KwLet ||
+          tk == KwConst {
+          saw_kw = true
+        } else if saw_kw && (tk == Ident || tk == UpperIdent) {
+          decl_name = tok.text()
+          break
+        }
+      }
+    }
+    if !decl_name.is_empty() && compat_is_synthesized_pub_symbol(decl_name) {
+      push_compat_violation(
+        #(
+          rule = "M0007",
+          message = "compiler-synthesized public symbol `\{decl_name}` in `\{emitted_path}` is missing `#doc(hidden)`",
+          help = "tag compiler-synthesized public plumbing with `#doc(hidden)`",
+          span = sp,
+        ),
+      )
+    }
+    // Check non-hidden public signature header for leaked explicitly-tracked `*Dict`s.
+    if !synthesized_dicts.is_empty() {
+      for el in cst_sig_elements(item) {
+        if el is Node(sub) {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == BlockExpr {
+            break
+          }
+          for tok in @cst.lex_cst(sub.text()) {
+            if tok.0 == UpperIdent &&
+              synthesized_dicts.contains(tok.1) &&
+              !user_types.contains(tok.1) {
+              push_compat_violation(
+                #(
+                  rule = "M0001",
+                  message = "emitted public signature in `\{emitted_path}` leaks synthesized dictionary type `\{tok.1}`",
+                  help = "keep associated-type/HKT dictionaries private or `#doc(hidden)`, or export concrete functions with `#graft.export_mbt(...)`",
+                  span = sp,
+                ),
+              )
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  violations
+}
+
+///|
+/// Unified source-level compatibility auditor for CLI and `graft publish`:
+/// elaborates `sources` via `elaborate_gmbt_package`, runs all 6 `mbt_compat = "strict"`
+/// rules + 4 `#graft.export_mbt` invariants, and audits `emitted_files` for `#doc(hidden)`.
+pub fn audit_mbt_compat_sources(
+  pkg_name~ : String = "",
+  sources : Array[(String, String)],
+  emitted_files : Array[(String, String)],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  strict~ : Bool = true,
+) -> Array[CompatViolation] {
+  let pkg : ElabPackageResult = elaborate_gmbt_package(
+    pkg_name~,
+    files=sources,
+    deps_gmbti~,
+    tolerant=true,
+  ) catch {
+    e => {
+      let d = e.to_diagnostic()
+      return [
+        {
+          rule: d.code,
+          message: d.message,
+          help: d.help.unwrap_or(""),
+          span: d.span,
+        },
+      ]
+    }
+  }
+  let violations = audit_mbt_compat_pkg(pkg, deps_gmbti~, strict~)
+  let user_types : Map[String, Bool] = Map([])
+  let user_vals : Map[String, Bool] = Map([])
+  let syn_dicts : Map[String, Bool] = Map([])
+  for g in deps_gmbti {
+    for at in g.assoc_traits {
+      syn_dicts["\{at.name}Dict"] = true
+    }
+    for ht in g.hkt_traits {
+      syn_dicts["\{ht.name}Dict"] = true
+    }
+  }
+  for f in pkg.files {
+    for d in f.decls {
+      match d {
+        Struct(name~, ..) => user_types[name] = true
+        TupleStruct(name~, ..) => user_types[name] = true
+        Enum(name~, ..) => user_types[name] = true
+        TypeAlias(name~, ..) => user_types[name] = true
+        AssocTrait(name~, ..) => {
+          user_types[name] = true
+          syn_dicts["\{name}Dict"] = true
+        }
+        HktTrait(name~, ..) => {
+          user_types[name] = true
+          syn_dicts["\{name}Dict"] = true
+        }
+        Func(owner=None, name~, ..) => user_vals[name] = true
+        Const(name~, ..) | Let(name~, ..) => user_vals[name] = true
+        _ => ()
+      }
+    }
+  }
+  for ef in emitted_files {
+    for v in audit_emitted_doc_hidden(
+      ef.0,
+      ef.1,
+      user_types~,
+      user_vals~,
+      synthesized_dicts=syn_dicts,
+    ) {
+      violations.push(v)
+    }
+  }
+  violations
+}

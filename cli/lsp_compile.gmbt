@@ -1,0 +1,1312 @@
+///|
+/// Unified LSP package compilation (`FocusDoc` / `AltStyle` / `BgIndex`),
+/// target detection, canonical open-buffer patching, and zero-drift recovery.
+
+///|
+#@graft_macros.enum_meta
+priv enum CompileMode {
+  FocusDoc(String, Bool)
+  AltStyle(String, @emit.EmitStyle)
+  BgIndex(String)
+}
+
+///|
+priv struct OpenBufferSnap {
+  orig_text : String
+  recovered_text : String
+  edits : Array[@coppice.TextEdit]
+}
+
+///|
+/// Ambient target-document remapping context threaded into macro metadata extractors via `using`/`given`.
+priv struct DocRemapCtx {
+  target_path : String
+  focus_snap : OpenBufferSnap?
+}
+
+///|
+priv struct CompiledDocOutput {
+  emitted_code : String?
+  segment_map : @lower.SegmentMap
+  info_tree : Array[@elab.InfoEntry]
+  ranged_info_tree : Array[@elab.RangedInfoEntry]
+  graft_diags : Array[Json]
+  suggestions : Array[@lsp.DiagnosticSuggestion]
+  macro_highlights : Array[@lsp.MacroHighlight]
+  macro_hovers : Array[@lsp.MacroHoverTip]
+  macro_symbol_refs : Array[@lsp.MacroSymbolRef]
+  embedded_regions : Array[@lsp.EmbeddedLangRegion]
+  pkg_item_locs : Array[@lsp.PkgItemLocation]
+  pkg_aliases : Array[(String, String)]
+  pkg_enum_variants : Array[(String, Array[String])]
+  unopened_texts : Array[(String, String)]
+  recovery_edits : Array[@coppice.TextEdit]
+  emit_style : @emit.EmitStyle
+  loaded_macros : Array[@lsp.MacroCompletionInfo]
+  macro_defs : Array[@lsp.MacroDefLocation]
+  bg_maps : Array[BgMapEntry]
+  has_error_diag : Bool
+  pkg_dir : String
+  pkg_name : String
+  out_path : String
+  doc_version : Int32
+  macro_site_ok_ranges : Array[@coppice.TextRange]
+}
+
+///|
+priv struct CompileTargetSnap {
+  uri : String
+  path : String
+  out_path : String
+  focus_snap : OpenBufferSnap?
+  encoding : @lsp.PositionEncoding
+  prev_info : Array[@elab.InfoEntry]
+  prev_ranged : Array[@elab.RangedInfoEntry]
+  prev_seg : @lower.SegmentMap
+  prev_style : @emit.EmitStyle
+  prev_opened : Bool
+  cst_errors_empty : Bool
+  doc_version : Int32
+}
+
+///|
+/// Returns `true` when the current background compile has neither been cancelled
+/// nor superseded by a newer document revision.
+fn compile_still_fresh(is_fresh : (() -> Bool)?) -> Bool {
+  if @async.is_being_cancelled() {
+    return false
+  }
+  match is_fresh {
+    Some(check) => check()
+    None => true
+  }
+}
+
+///|
+/// Detects an allowed compilation target for `pkg_dir` from `moon.pkg`
+/// (`supported_targets`), defaulting to `"native"` when compatible.
+async fn detect_pkg_target(pkg_dir : String) -> String noraise {
+  let mpkg = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+    _ => ""
+  }
+  if mpkg.is_empty() || pkg_supported_targets_allows(mpkg, "native") {
+    return "native"
+  }
+  for cand in ["js", "wasm-gc", "wasm", "llvm"] {
+    if pkg_supported_targets_allows(mpkg, cand) {
+      return cand
+    }
+  }
+  "native"
+}
+
+///|
+/// Patches scanned disk sources with in-memory open buffers from `db`, canonicalizing
+/// paths via `realpath` (fallback to raw) so symlinked workspaces never duplicate focus files.
+fn compute_macro_site_ok_ranges(
+  snap : CompileTargetSnap,
+  elab_opt : @elab.ElabPackageResult?,
+  lowered_opt : @lower.LowerPackageResult?,
+  orig_parsed? : @cst.CstParseResult,
+  db? : @lsp.LspDb,
+  remapper? : @lsp.RecoveryRemapper,
+) -> Array[@coppice.TextRange] {
+  guard elab_opt is Some(elab) &&
+    lowered_opt is Some(lowered) &&
+    snap.focus_snap is Some(fs) else {
+    return []
+  }
+  let parsed = match orig_parsed {
+    Some(p) => p
+    None =>
+      match db {
+        Some(d) if d.get_by_uri(snap.uri) is Some(st) &&
+          st.text == fs.orig_text => d.cst_of(snap.uri)
+        _ => @cst.parse_cst(fs.orig_text)
+      }
+  }
+  let eff_remapper : @lsp.RecoveryRemapper? = match remapper {
+    Some(rm) => Some(rm)
+    None => make_snap_remapper(snap.focus_snap, orig_index=parsed.line_index)
+  }
+  @lsp.compute_macro_site_ok_ranges(
+    parsed,
+    snap.path,
+    elab,
+    lowered,
+    remapper?=eff_remapper,
+  )
+}
+
+///|
+async fn patch_open_buffers_mapped(
+  db : @lsp.LspDb,
+  raw_sources : Array[(String, String)],
+  focus : (String, OpenBufferSnap)?,
+  snaps_out : Map[String, OpenBufferSnap],
+  state_mu_opt : @async.Mutex?,
+) -> (Array[(String, String)], Bool) noraise {
+  let focus_canon : String? = match focus {
+    Some((fpath, _)) =>
+      Some(
+        @fs.realpath(fpath) catch {
+          _ => fpath
+        },
+      )
+    None => None
+  }
+  let raw_canons = map_bounded_ordered_noraise(
+    raw_sources,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(pair) noraise {
+      @fs.realpath(pair.0) catch {
+        _ => pair.0
+      }
+    },
+  )
+  if state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  let patched : Array[(String, String)] = []
+  let mut replaced = false
+  for i in 0..<raw_sources.length() {
+    let pair = raw_sources[i]
+    let pair_canon = raw_canons[i]
+    if focus is Some((fpath, fsnap)) &&
+      (pair.0 == fpath || focus_canon == Some(pair_canon)) {
+      patched.push((fpath, fsnap.recovered_text))
+      snaps_out[fpath] = fsnap
+      snaps_out[pair.0] = fsnap
+      replaced = true
+      continue
+    }
+    let sib_uri = @lsp.path_to_uri(pair.0)
+    match db.get_by_uri(sib_uri) {
+      Some(sib_st) => {
+        let sib_parsed = db.cst_of(sib_uri)
+        let rec : @cst.RecoveryResult = if sib_parsed.errors.is_empty() {
+          { text: sib_st.text, edits: [], }
+        } else {
+          @cst.recover_for_compile_mapped(sib_parsed)
+        }
+        let snap : OpenBufferSnap = {
+          orig_text: sib_st.text,
+          recovered_text: rec.text,
+          edits: rec.edits,
+        }
+        snaps_out[pair.0] = snap
+        patched.push((pair.0, rec.text))
+      }
+      None => patched.push(pair)
+    }
+  }
+  if state_mu_opt is Some(mu) {
+    mu.release()
+  }
+  (patched, replaced)
+}
+
+///|
+async fn snapshot_compile_target(
+  mode : CompileMode,
+  db : @lsp.LspDb,
+  state_mu_opt : @async.Mutex?,
+  prev_opened~ : Bool = false,
+) -> (CompileTargetSnap, @cst.CstParseResult?)? noraise {
+  match mode {
+    FocusDoc(uri, _) | AltStyle(uri, _) => {
+      if state_mu_opt is Some(mu) {
+        mu.acquire()
+      }
+      let snap_opt : (CompileTargetSnap, @cst.CstParseResult?)? = match db.get_by_uri(
+        uri,
+      ) {
+        Some(st) => {
+          let parsed = db.cst_of(uri)
+          let rec : @cst.RecoveryResult = if parsed.errors.is_empty() {
+            { text: st.text, edits: [], }
+          } else {
+            @cst.recover_for_compile_mapped(parsed)
+          }
+          Some(
+            (
+              {
+                uri,
+                path: st.path,
+                out_path: st.out_path,
+                focus_snap: Some(
+                  {
+                    orig_text: st.text,
+                    recovered_text: rec.text,
+                    edits: rec.edits,
+                  },
+                ),
+                encoding: db.client_encoding(),
+                prev_info: st.info_tree,
+                prev_ranged: st.ranged_info_tree,
+                prev_seg: st.segment_map,
+                prev_style: st.emit_style,
+                prev_opened,
+                cst_errors_empty: parsed.errors.is_empty(),
+                doc_version: st.version,
+              },
+              Some(parsed),
+            ),
+          )
+        }
+        None => None
+      }
+      if state_mu_opt is Some(mu) {
+        mu.release()
+      }
+      snap_opt
+    }
+    BgIndex(gmbt_path) => {
+      if !(@fs.exists(gmbt_path) catch {
+        _ => false
+      }) {
+        return None
+      }
+      let enc = match state_mu_opt {
+        Some(mu) => {
+          mu.acquire()
+          let e = db.client_encoding()
+          mu.release()
+          e
+        }
+        None => db.client_encoding()
+      }
+      Some(
+        (
+          {
+            uri: @lsp.path_to_uri(gmbt_path),
+            path: gmbt_path,
+            out_path: @manifest.gmbt_output_path(gmbt_path),
+            focus_snap: None,
+            encoding: enc,
+            prev_info: [],
+            prev_ranged: [],
+            prev_seg: @lower.SegmentMap::empty(),
+            prev_style: @emit.EmitStyle::pretty(),
+            prev_opened: false,
+            cst_errors_empty: true,
+            doc_version: -1,
+          },
+          None,
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn remap_utf16_offset_backward(
+  off : Int32,
+  focus_snap : OpenBufferSnap?,
+) -> Int32 {
+  match focus_snap {
+    Some(fs) if !fs.edits.is_empty() =>
+      (@coppice.map_offset_backward(
+        @coppice.TextSize::from_int(off),
+        fs.edits,
+      ) catch {
+        _ => @coppice.TextSize::from_int(off)
+      }).to_int()
+    _ => off
+  }
+}
+
+///|
+fn collect_macro_highlights_for_doc(elab : @elab.ElabPackageResult) using (
+  doc : DocRemapCtx,
+) -> Array[@lsp.MacroHighlight] {
+  let out : Array[@lsp.MacroHighlight] = []
+  for h in elab.macro_highlights {
+    if !h.file.is_empty() && !lsp_path_matches(h.file, doc.target_path) {
+      continue
+    }
+    let s = remap_utf16_offset_backward(h.start, doc.focus_snap)
+    let e = remap_utf16_offset_backward(h.end, doc.focus_snap)
+    if e > s {
+      out.push(
+        { start: s, end: e, token_type: h.token_type, modifiers: h.modifiers, },
+      )
+    }
+  }
+  out
+}
+
+///|
+fn collect_macro_hovers_for_doc(elab : @elab.ElabPackageResult) using (
+  doc : DocRemapCtx,
+) -> Array[@lsp.MacroHoverTip] {
+  let out : Array[@lsp.MacroHoverTip] = []
+  for hv in elab.macro_hovers {
+    if !hv.file.is_empty() && !lsp_path_matches(hv.file, doc.target_path) {
+      continue
+    }
+    let s = remap_utf16_offset_backward(hv.start, doc.focus_snap)
+    let e = remap_utf16_offset_backward(hv.end, doc.focus_snap)
+    if e > s {
+      out.push({ start: s, end: e, markdown: hv.markdown, })
+    }
+  }
+  out
+}
+
+///|
+fn collect_macro_symbol_refs_for_doc(elab : @elab.ElabPackageResult) using (
+  doc : DocRemapCtx,
+) -> Array[@lsp.MacroSymbolRef] {
+  let out : Array[@lsp.MacroSymbolRef] = []
+  for r in elab.macro_symbol_refs {
+    if !r.file.is_empty() && !lsp_path_matches(r.file, doc.target_path) {
+      continue
+    }
+    let s = remap_utf16_offset_backward(r.start, doc.focus_snap)
+    let e = remap_utf16_offset_backward(r.end, doc.focus_snap)
+    if e > s {
+      out.push(
+        {
+          start: s,
+          end: e,
+          target_pkg: r.target_pkg,
+          target_item: r.target_item,
+          target_member: r.target_member,
+          kind: r.kind,
+        },
+      )
+    }
+  }
+  out
+}
+
+///|
+fn collect_embedded_regions_for_doc(elab : @elab.ElabPackageResult) using (
+  doc : DocRemapCtx,
+) -> Array[@lsp.EmbeddedLangRegion] {
+  let out : Array[@lsp.EmbeddedLangRegion] = []
+  for r in elab.embedded_languages {
+    if !r.file.is_empty() && !lsp_path_matches(r.file, doc.target_path) {
+      continue
+    }
+    let s = remap_utf16_offset_backward(r.start, doc.focus_snap)
+    let e = remap_utf16_offset_backward(r.end, doc.focus_snap)
+    if e > s {
+      out.push({ start: s, end: e, language: r.language, })
+    }
+  }
+  out
+}
+
+///|
+fn find_slice_in_window(
+  haystack : String,
+  needle : String,
+  win_start : Int32,
+  win_end : Int32,
+) -> Int32? {
+  if needle.is_empty() {
+    return None
+  }
+  let nlen = needle.length()
+  let clamped_start = if win_start < 0 { 0 } else { win_start }
+  let clamped_end = if win_end > haystack.length() {
+    haystack.length()
+  } else {
+    win_end
+  }
+  if clamped_start + nlen <= clamped_end {
+    let sub = haystack.clamped_view(start=clamped_start, end=clamped_end)
+    if sub.find(needle) is Some(rel) {
+      return Some(clamped_start + rel)
+    }
+  }
+  None
+}
+
+///|
+fn augment_segment_map_with_macro_spans(
+  seg_map : @lower.SegmentMap,
+  file_path : String,
+  out_code : String,
+  macro_spans : Array[@elab.MacroSpanMapping],
+) -> @lower.SegmentMap {
+  let matching : Array[@elab.MacroSpanMapping] = []
+  for ms in macro_spans {
+    if (ms.file.is_empty() || lsp_path_matches(ms.file, file_path)) &&
+      ms.src_end > ms.src_start &&
+      !ms.out_slice.is_empty() {
+      matching.push(ms)
+    }
+  }
+  if matching.is_empty() {
+    return seg_map
+  }
+  let base_entries = seg_map.entries()
+  let macro_entries : Array[@lower.SegmentEntry] = []
+  for ms in matching {
+    let mut best_src_len : Int32 = 2147483647
+    for e in base_entries {
+      if (e.src_file.is_empty() || lsp_path_matches(e.src_file, file_path)) &&
+        e.src_range.start <= ms.src_start &&
+        e.src_range.end >= ms.src_end &&
+        e.out_range.end > e.out_range.start {
+        let slen = e.src_range.length()
+        if slen < best_src_len {
+          best_src_len = slen
+        }
+      }
+    }
+    let mut win_start : Int32 = 2147483647
+    let mut win_end : Int32 = -1
+    if best_src_len < 2147483647 {
+      for e in base_entries {
+        if (e.src_file.is_empty() || lsp_path_matches(e.src_file, file_path)) &&
+          e.src_range.start <= ms.src_start &&
+          e.src_range.end >= ms.src_end &&
+          e.src_range.length() == best_src_len &&
+          e.out_range.end > e.out_range.start {
+          if e.out_range.start < win_start {
+            win_start = e.out_range.start
+          }
+          if e.out_range.end > win_end {
+            win_end = e.out_range.end
+          }
+        }
+      }
+    }
+    if win_start > win_end {
+      win_start = 0
+      win_end = out_code.length()
+    }
+    if find_slice_in_window(out_code, ms.out_slice, win_start, win_end) is Some(
+      out_s
+    ) {
+      let out_e = out_s + ms.out_slice.length()
+      let kind : @lower.SegmentKind = if ms.exact &&
+        ms.src_end - ms.src_start == out_e - out_s {
+        .Exact
+      } else {
+        .Projected
+      }
+      let caps : @lower.SegmentCaps = if ms.caps != 0U {
+        @lower.SegmentCaps::from_bits(ms.caps)
+      } else {
+        match kind {
+          Exact => @lower.SegmentCaps::full()
+          Projected | Synthesized(_) => @lower.SegmentCaps::verify_only()
+        }
+      }
+      macro_entries.push(
+        @lower.SegmentEntry::new(
+          src_file=file_path,
+          src_range=@lower.TextRange::new(ms.src_start, ms.src_end),
+          out_range=@lower.TextRange::new(out_s, out_e),
+          kind~,
+          caps~,
+        ),
+      )
+    }
+  }
+  if macro_entries.is_empty() {
+    return seg_map
+  }
+  let merged : Array[@lower.SegmentEntry] = []
+  for e in base_entries {
+    let shadowed = !e.is_exact() &&
+      macro_entries.any(
+        fn(me) {
+          e.out_range.start >= me.out_range.start &&
+          e.out_range.end <= me.out_range.end &&
+          e.src_range.start <= me.src_range.start &&
+          e.src_range.end >= me.src_range.end &&
+          e.src_range.length() > me.src_range.length()
+        },
+      )
+    if !shadowed {
+      merged.push(e)
+    }
+  }
+  for me in macro_entries {
+    merged.push(me)
+  }
+  @lower.SegmentMap::new(merged)
+}
+
+///|
+priv enum CompileOutcome {
+  Compiled(CompiledDocOutput)
+  EarlyCutoff(String)
+  Failed
+  Cancelled
+}
+
+///|
+fn collect_macro_warning_suggestions(
+  warnings : Array[@elab.MacroWarning],
+  target_path : String,
+  default_uri : String,
+  orig_parsed_opt : @cst.CstParseResult?,
+  remapper_opt : @lsp.RecoveryRemapper?,
+  out : Array[@lsp.DiagnosticSuggestion],
+) -> Unit {
+  let line_idx_opt : @coppice.LineIndex? = match orig_parsed_opt {
+    Some(p) => Some(p.line_index)
+    None =>
+      match remapper_opt {
+        Some(rm) => Some(rm.orig_index())
+        None => None
+      }
+  }
+  guard line_idx_opt is Some(line_idx) else { return }
+  for mw in warnings {
+    if !mw.file.is_empty() && !lsp_path_matches(mw.file, target_path) {
+      continue
+    }
+    for sug in mw.suggestions {
+      if sug.message.is_empty() {
+        continue
+      }
+      let s_off = match remapper_opt {
+        Some(rm) => rm.remap_utf16_offset(sug.start)
+        None => sug.start
+      }
+      let e_off_raw = match remapper_opt {
+        Some(rm) => rm.remap_utf16_offset(sug.end)
+        None => sug.end
+      }
+      let e_off = if e_off_raw < s_off { s_off } else { e_off_raw }
+      let slc = line_idx.line_col(@coppice.TextSize::from_int(s_off))
+      let elc = line_idx.line_col(@coppice.TextSize::from_int(e_off))
+      out.push(
+        {
+          title: sug.message,
+          uri: default_uri,
+          start_line: slc.line,
+          start_col: slc.col,
+          end_line: elc.line,
+          end_col: elc.col,
+          new_text: sug.replacement,
+        },
+      )
+    }
+  }
+}
+
+///|
+async fn compile_unified_doc(
+  mode : CompileMode,
+  snap : CompileTargetSnap,
+  orig_parsed_opt : @cst.CstParseResult?,
+  pkg_dir : String,
+  active_target : String,
+  pkg_deps : PkgDeps,
+  eff_style : @emit.EmitStyle,
+  macro_snaps : Map[String, @vm.ModuleSnapshot],
+  real_macro_snaps : Map[String, @vm.ModuleSnapshot],
+  all_macros_loaded : Bool,
+  macro_plugin_dirs : Array[String],
+  macro_load_failed : Bool,
+  loaded_macros : Array[@lsp.MacroCompletionInfo],
+  all_macro_defs : Array[@lsp.MacroDefLocation],
+  db : @lsp.LspDb,
+  unified_cache : LspUnifiedCache,
+  ide_cache_opt : PkgIdeCache?,
+  state_mu_opt : @async.Mutex?,
+  max_match_ty_steps? : Int32,
+  is_fresh? : () -> Bool,
+) -> CompiledDocOutput? noraise {
+  if !compile_still_fresh(is_fresh) {
+    return None
+  }
+  let remapper_opt = make_snap_remapper(
+    snap.focus_snap,
+    orig_index?=orig_parsed_opt.map(fn(p) { p.line_index }),
+  )
+  given doc : DocRemapCtx = {
+    target_path: snap.path,
+    focus_snap: snap.focus_snap,
+  }
+  let focus_pair = match snap.focus_snap {
+    Some(fs) => Some((snap.path, fs))
+    None => None
+  }
+  let orig_src_opt = match snap.focus_snap {
+    Some(fs) => Some(fs.orig_text)
+    None => None
+  }
+  let rec_edits = match snap.focus_snap {
+    Some(fs) => fs.edits
+    None => []
+  }
+  let snaps_by_path : Map[String, OpenBufferSnap] = Map([])
+  let uout = compile_unified_for_lsp_target(
+    pkg_dir,
+    snap.path,
+    focus_pair,
+    pkg_deps,
+    db,
+    unified_cache,
+    snap.uri,
+    active_target~,
+    encoding=snap.encoding,
+    doc_src?=orig_src_opt,
+    state_mu_opt?,
+    snaps_out=snaps_by_path,
+    style=eff_style,
+    macro_snaps~,
+    max_match_ty_steps?,
+    remapper?=remapper_opt,
+  )
+  if !compile_still_fresh(is_fresh) {
+    return None
+  }
+  let u_sources = uout.files
+  let elab_opt = uout.elab
+  let lowered_opt = uout.lowered
+  let eff_imports = uout.imports
+  let graft_diags = uout.graft_diags
+  let suggestions = uout.suggestions
+  let ide_sources = u_sources.copy()
+  let unopened_texts : Array[(String, String)] = []
+  let seen_unopened : Map[String, Bool] = Map([])
+  let open_sib_texts : Array[(String, String?)] = []
+  if state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  for sib in uout.sib_mbt {
+    let su = @lsp.path_to_uri(sib.0)
+    open_sib_texts.push((su, db.get_doc_text(su)))
+  }
+  if state_mu_opt is Some(mu) {
+    mu.release()
+  }
+  for i = 0; i < uout.sib_mbt.length(); i = i + 1 {
+    let (spath, disk_src) = uout.sib_mbt[i]
+    let (su, open_opt) = open_sib_texts[i]
+    let eff_src = open_opt.unwrap_or(disk_src)
+    ide_sources.push((spath, eff_src))
+    if open_opt is None && !seen_unopened.contains(su) {
+      seen_unopened[su] = true
+      unopened_texts.push((su, disk_src))
+    }
+  }
+  for pair in u_sources {
+    let uu = @lsp.path_to_uri(pair.0)
+    if !lsp_path_matches(pair.0, snap.path) && !seen_unopened.contains(uu) {
+      seen_unopened[uu] = true
+      unopened_texts.push((uu, pair.1))
+    }
+  }
+  let mut pkg_item_locs : Array[@lsp.PkgItemLocation] = []
+  let mut pkg_aliases : Array[(String, String)] = []
+  let mut pkg_enum_variants : Array[(String, Array[String])] = []
+  if elab_opt is Some(elab) {
+    let abs_dir = @fs.realpath(pkg_dir) catch {
+      _ => pkg_dir
+    }
+    let canon_target = @fs.realpath(snap.path) catch {
+      _ => snap.path
+    }
+    let scope_key = lsp_scope_key(snap.path, canon_target)
+    let (
+      alias_table,
+      sourced_decls,
+      item_locs,
+    ) = collect_scope_ide_decls_and_locs(
+      pkg_deps.pkg_name,
+      ide_sources,
+      uout.gmbti,
+      eff_imports,
+      elab,
+    )
+    let (dep_locs, dep_texts) = collect_dep_pkg_item_locs_and_texts(
+      pkg_deps,
+      eff_imports,
+      active_target~,
+    )
+    for loc in dep_locs {
+      item_locs.push(loc)
+    }
+    for dt in dep_texts {
+      if !seen_unopened.contains(dt.0) {
+        seen_unopened[dt.0] = true
+        unopened_texts.push(dt)
+      }
+    }
+    let (pa, pev) = build_pkg_aliases_and_enum_variants(
+      eff_imports,
+      sourced_decls,
+    )
+    pkg_aliases = pa
+    pkg_enum_variants = pev
+    pkg_item_locs = item_locs
+    if ide_cache_opt is Some(ide_cache) {
+      if state_mu_opt is Some(mu) {
+        mu.acquire()
+      }
+      if compile_still_fresh(is_fresh) {
+        // NEVER cache `ModuleSnapshot::deferred` stubs in `PkgIdeCache`.
+        ide_cache.commit(
+          abs_dir,
+          scope_key,
+          pkg_deps.pkg_name,
+          elab.sema_env,
+          alias_table,
+          sourced_decls,
+          real_macro_snaps,
+          macro_plugin_dirs~,
+          macro_meta=elab.macro_meta,
+          macros_loaded=all_macros_loaded,
+          macro_load_failed~,
+          preserve_empty_items=!snap.cst_errors_empty,
+        )
+      }
+      if state_mu_opt is Some(mu) {
+        mu.release()
+      }
+    }
+    if !compile_still_fresh(is_fresh) {
+      return None
+    }
+  }
+  let src_by_path = map_sources_by_path(u_sources)
+  let merged_defs = all_macro_defs.copy()
+  let has_broken = !snap.cst_errors_empty ||
+    lowered_opt is None ||
+    !graft_diags.is_empty()
+  let (doc_info, doc_ranged) = match elab_opt {
+    Some(elab) => {
+      let remapped_elab_diags = remap_diags_for_snap(
+        elab.diagnostics,
+        snap.focus_snap,
+        snap.path,
+        remapper?=remapper_opt,
+      )
+      let sug_src : String? = match snap.focus_snap {
+        Some(fs) => Some(fs.orig_text)
+        None => None
+      }
+      collect_elab_diag_suggestions(
+        remapped_elab_diags,
+        snap.path,
+        snap.uri,
+        sug_src,
+        suggestions,
+      )
+      collect_macro_warning_suggestions(
+        elab.macro_warnings,
+        snap.path,
+        snap.uri,
+        orig_parsed_opt,
+        remapper_opt,
+        suggestions,
+      )
+      if mode is FocusDoc(_, _) {
+        for md in collect_unified_mono_defs(
+          elab,
+          pkg_dir,
+          pkg_deps.pkg_name,
+          eff_imports,
+        ) {
+          merged_defs.push(md)
+        }
+      }
+      let extracted : Array[@elab.InfoEntry] = []
+      for e in elab.info_entries() {
+        if !e.span.file.is_empty() && lsp_path_matches(e.span.file, snap.path) {
+          extracted.push(e)
+        }
+      }
+      if lowered_opt is Some(lowered) {
+        for lf in lowered.files {
+          let lf_matches = lsp_path_matches(lf.path, snap.path)
+          for e in lf.info_entries {
+            if !e.span.file.is_empty() {
+              if lsp_path_matches(e.span.file, snap.path) {
+                extracted.push(e)
+              }
+            } else if lf_matches {
+              extracted.push(
+                { span: { ..e.span, file: snap.path, }, kind: e.kind, },
+              )
+            }
+          }
+        }
+      }
+      for e in collect_unified_info_entries(elab, snap.path) {
+        extracted.push(e)
+      }
+      let extracted_ranged = elab.ranged_info_entries().filter(
+        fn(re) {
+          !re.entry.span.file.is_empty() &&
+          lsp_path_matches(re.entry.span.file, snap.path)
+        },
+      )
+      let remapped_info = remap_info_entries_for_snap(
+        extracted,
+        snap.focus_snap,
+        snap.path,
+        remapper?=remapper_opt,
+      )
+      let remapped_ranged = remap_ranged_info_entries_for_snap(
+        extracted_ranged,
+        snap.focus_snap,
+        snap.path,
+        remapper?=remapper_opt,
+      )
+      if has_broken {
+        (
+          merge_preserved_info_entries(remapped_info, snap.prev_info),
+          merge_preserved_ranged_info_entries(
+            remapped_ranged,
+            snap.prev_ranged,
+          ),
+        )
+      } else {
+        (remapped_info, remapped_ranged)
+      }
+    }
+    None => (snap.prev_info, snap.prev_ranged)
+  }
+  let bg_maps : Array[BgMapEntry] = []
+  let mut emitted_code : String? = None
+  let mut chosen_seg = snap.prev_seg
+  let mut has_error_diag = !graft_diags.is_empty()
+  let macro_meta : #(
+    highlights : Array[@lsp.MacroHighlight],
+    hovers : Array[@lsp.MacroHoverTip],
+    symbol_refs : Array[@lsp.MacroSymbolRef],
+    embedded : Array[@lsp.EmbeddedLangRegion],
+    spans : Array[@elab.MacroSpanMapping],
+  ) = match elab_opt {
+    Some(elab) =>
+      #(
+        highlights = collect_macro_highlights_for_doc(elab),
+        hovers = collect_macro_hovers_for_doc(elab),
+        symbol_refs = collect_macro_symbol_refs_for_doc(elab),
+        embedded = collect_embedded_regions_for_doc(elab),
+        spans = elab.macro_spans,
+      )
+    None =>
+      #(
+        highlights = [],
+        hovers = [],
+        symbol_refs = [],
+        embedded = [],
+        spans = [],
+      )
+  }
+  if lowered_opt is Some(lowered) {
+    for lf in lowered.files {
+      let seg_with_macros = augment_segment_map_with_macro_spans(
+        lf.segment_map,
+        lf.path,
+        lf.code,
+        macro_meta.spans,
+      )
+      let smap = push_bg_map_entry(
+        bg_maps,
+        lf.path,
+        lf.mbt_path,
+        seg_with_macros,
+        lf.code,
+        snaps_by_path,
+        src_by_path,
+      )
+      if lsp_path_matches(lf.path, snap.path) {
+        emitted_code = Some(lf.code)
+        chosen_seg = smap
+      }
+    }
+    has_error_diag = match elab_opt {
+      Some(elab) =>
+        has_elab_errors(elab.diagnostics) ||
+          lowered.files.any(fn(lf) { has_elab_errors(lf.diagnostics) })
+      None => !graft_diags.is_empty()
+    }
+  }
+  let macro_def_reads : Array[(String, String)] = []
+  for md in merged_defs {
+    if !seen_unopened.contains(md.uri) {
+      seen_unopened[md.uri] = true
+      let mpath = @lsp.uri_to_path(md.uri)
+      if !mpath.is_empty() {
+        macro_def_reads.push((md.uri, mpath))
+      }
+    }
+  }
+  if !macro_def_reads.is_empty() {
+    let loaded_defs = map_bounded_ordered_noraise(
+      macro_def_reads,
+      WORKSPACE_IO_CONCURRENCY,
+      async fn(entry) noraise {
+        let msrc = @fs.read_text(entry.1) catch {
+          _ => ""
+        }
+        (entry.0, msrc)
+      },
+    )
+    for pair in loaded_defs {
+      if !pair.1.is_empty() {
+        unopened_texts.push(pair)
+      }
+    }
+  }
+  if !compile_still_fresh(is_fresh) {
+    return None
+  }
+  Some(
+    {
+      emitted_code,
+      segment_map: chosen_seg,
+      info_tree: doc_info,
+      ranged_info_tree: doc_ranged,
+      graft_diags,
+      suggestions,
+      macro_highlights: macro_meta.highlights,
+      macro_hovers: macro_meta.hovers,
+      macro_symbol_refs: macro_meta.symbol_refs,
+      embedded_regions: macro_meta.embedded,
+      pkg_item_locs,
+      pkg_aliases,
+      pkg_enum_variants,
+      unopened_texts,
+      recovery_edits: rec_edits,
+      emit_style: eff_style,
+      loaded_macros,
+      macro_defs: merged_defs,
+      bg_maps,
+      has_error_diag,
+      pkg_dir,
+      pkg_name: pkg_deps.pkg_name,
+      out_path: snap.out_path,
+      doc_version: snap.doc_version,
+      macro_site_ok_ranges: compute_macro_site_ok_ranges(
+        snap,
+        elab_opt,
+        lowered_opt,
+        orig_parsed?=orig_parsed_opt,
+        remapper?=remapper_opt,
+      ),
+    },
+  )
+}
+
+///|
+/// Core single-entry unified package compiler shared by `FocusDoc`, `AltStyle`,
+/// and `BgIndex`. Runs all disk I/O, elaboration, and lowering OUTSIDE `state_mu`,
+/// aborting cleanly whenever `is_fresh` reports revision superseding or cancellation.
+async fn compile_package_for_lsp(
+  mode : CompileMode,
+  db : @lsp.LspDb,
+  unified_cache : LspUnifiedCache,
+  style_state : LspStyleState,
+  state_mu_opt : @async.Mutex?,
+  bg_index_state_opt : Map[String, BgIndexState]?,
+  ide_cache_opt? : PkgIdeCache,
+  prev_opened~ : Bool = false,
+  is_fresh? : () -> Bool,
+) -> CompileOutcome noraise {
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  guard snapshot_compile_target(mode, db, state_mu_opt, prev_opened~) is Some(
+    (snap, orig_parsed_opt)
+  ) else {
+    return .Failed
+  }
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let pkg_dir = parent_dir(snap.path)
+  let mut active_target = "native"
+  let mut pkg_mf : @manifest.PkgManifest? = None
+  @async.with_task_group(
+    group => {
+      group.spawn_bg(() => { active_target = detect_pkg_target(pkg_dir) })
+      group.spawn_bg(
+        () => {
+          pkg_mf = load_pkg_manifest(pkg_dir) catch {
+            _ => None
+          }
+        },
+      )
+    },
+  ) catch {
+    _ => ()
+  }
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let resolved_deps = discover_pkg_deps(pkg_dir, "", active_target~)
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let mpkg_src = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+    _ => ""
+  }
+  let manifest : @manifest.PkgManifest? = Some(
+    @manifest.resolve_effective_manifest(pkg_mf, moon_pkg_src=mpkg_src),
+  )
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let mut macro_load_failed = false
+  let (macro_snaps, macro_hashes) : (
+    Map[String, @vm.ModuleSnapshot],
+    Array[(String, UInt64)],
+  ) = match manifest {
+    Some(m) =>
+      load_manifest_macro_snapshots_for_manifest(
+        m,
+        pkg_dir,
+        resolved_deps,
+        include_locations=true,
+        include_exports=false,
+      ) catch {
+        _ => {
+          macro_load_failed = true
+          (Map([]), [])
+        }
+      }
+    None => (Map([]), [])
+  }
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  // Companion `export_macros` discovery for LSP:
+  // - 0-VM completion/definition via `.gmbti` `export_macros` or CST scan fallback.
+  // - Lazy VM load only when the active document actually invokes the companion alias.
+  let export_avail : Array[AvailableMacro] = match manifest {
+    Some(m) => {
+      let all_av = discover_available_macros(m, pkg_dir, resolved_deps) catch {
+        _ => []
+      }
+      all_av.filter(fn(a) { a.from_export })
+    }
+    None => []
+  }
+  if !export_avail.is_empty() {
+    let cand_aliases : Map[String, Bool] = Map([])
+    for ea in export_avail {
+      cand_aliases[ea.alias_] = true
+    }
+    let doc_text = match snap.focus_snap {
+      Some(fs) => fs.orig_text
+      None => @fs.read_text(snap.path) catch { _ => "" }
+    }
+    let scan_files : Array[(String, String)] = [(snap.path, doc_text)]
+    let (pkg_sources, _) = scan_sources(
+      pkg_dir,
+      include_tests=true,
+      active_target~,
+    ) catch {
+      _ => ([], false)
+    }
+    let open_overrides : Map[String, String] = Map([])
+    if state_mu_opt is Some(mu) {
+      mu.acquire()
+    }
+    for pair in pkg_sources {
+      if pair.0.has_suffix(".gmbt") && !lsp_path_matches(pair.0, snap.path) {
+        let su = @lsp.path_to_uri(pair.0)
+        if db.get_doc_text(su) is Some(t) {
+          open_overrides[pair.0] = t
+        }
+      }
+    }
+    if state_mu_opt is Some(mu) {
+      mu.release()
+    }
+    for pair in pkg_sources {
+      if pair.0.has_suffix(".gmbt") && !lsp_path_matches(pair.0, snap.path) {
+        let eff_text = open_overrides.get(pair.0).unwrap_or(pair.1)
+        scan_files.push((pair.0, eff_text))
+      }
+    }
+    let invoked = scan_direct_macro_aliases_in_sources(
+      scan_files,
+      cand_aliases,
+    )
+    let to_load : Array[AvailableMacro] = []
+    for al in invoked {
+      for ea in export_avail {
+        if ea.alias_ == al && !macro_snaps.contains(al) {
+          to_load.push(ea)
+        }
+      }
+    }
+    if !to_load.is_empty() {
+      let loaded = compile_available_macros_subset(
+        to_load,
+        resolved_deps,
+        include_locations=true,
+      ) catch {
+        _ => {
+          macro_load_failed = true
+          []
+        }
+      }
+      for item in loaded {
+        let (al, _, msnap, eff_h, _) = item
+        macro_snaps[al] = msnap
+        macro_hashes.push((al, eff_h))
+      }
+    }
+  }
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let macro_plugin_dirs = cached_macro_plugin_dirs_for_snapshots(macro_snaps)
+  let eff_style = match mode {
+    AltStyle(_, req_style) => req_style
+    FocusDoc(_, _) | BgIndex(_) => style_state.resolve_for_manifest(manifest)
+  }
+  if mode is FocusDoc(uri, write_disk) {
+    match sync_pkg_config_and_check_cutoff(
+      db,
+      uri,
+      snap,
+      pkg_dir,
+      resolved_deps,
+      macro_hashes,
+      eff_style,
+      write_disk,
+      state_mu_opt,
+      bg_index_state_opt,
+      is_fresh?,
+    ) {
+      EarlyCutoff => return .EarlyCutoff(pkg_dir)
+      Cancelled => return .Cancelled
+      NeedsCompile => ()
+    }
+  }
+  let loaded_macros : Array[@lsp.MacroCompletionInfo] = []
+  let loaded_macro_aliases : Map[String, Bool] = Map([])
+  let all_macro_defs : Array[@lsp.MacroDefLocation] = []
+  for alias_, msnap in macro_snaps {
+    loaded_macros.push(macro_completion_info_from_snapshot(alias_, msnap))
+    loaded_macro_aliases[alias_] = true
+    for md in cached_macro_defs_for_alias(alias_, snapshot=msnap) {
+      all_macro_defs.push(md)
+    }
+  }
+  // 0-VM companion macro completions/defs from dep `.gmbti` or CST fallback.
+  for ea in export_avail {
+    if loaded_macro_aliases.contains(ea.alias_) {
+      continue
+    }
+    let mut from_gmbti : @iface.ExportMacrosMeta? = None
+    for dg in resolved_deps.deps_gmbti {
+      if dg.pkg == ea.source_pkg && dg.export_macros is Some(em) {
+        from_gmbti = Some(em)
+        break
+      }
+    }
+    let meta = match from_gmbti {
+      Some(em) => em
+      None => scan_macro_dir_exports_cst(ea.abs_dir, ea.abs_dir)
+    }
+    loaded_macros.push(macro_completion_info_from_export_meta(ea.alias_, meta))
+    loaded_macro_aliases[ea.alias_] = true
+    for md in scan_macro_dir_def_locations(ea.alias_, ea.abs_dir) {
+      all_macro_defs.push(md)
+    }
+  }
+  let eff_max_steps = resolve_max_match_ty_steps()
+  // Deferred retry loop catches indirect/Wave-2 companion `export_macros` calls
+  // without loading unused companion VMs upfront.
+  let max_attempts = export_avail.length() + 1
+  let mut eff_plugin_dirs = macro_plugin_dirs
+  for _ in 0..<max_attempts {
+    let requested : Array[String] = []
+    let run_snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+    for al, msnap in macro_snaps {
+      run_snaps[al] = msnap
+    }
+    let mut has_unloaded_export = false
+    for ea in export_avail {
+      if !run_snaps.contains(ea.alias_) {
+        has_unloaded_export = true
+        run_snaps[ea.alias_] = @vm.ModuleSnapshot::deferred(
+          ea.alias_,
+          requested,
+        )
+      }
+    }
+    let out = compile_unified_doc(
+      mode,
+      snap,
+      orig_parsed_opt,
+      pkg_dir,
+      active_target,
+      resolved_deps,
+      eff_style,
+      run_snaps,
+      macro_snaps,
+      !has_unloaded_export,
+      eff_plugin_dirs,
+      macro_load_failed,
+      loaded_macros,
+      all_macro_defs,
+      db,
+      unified_cache,
+      ide_cache_opt,
+      state_mu_opt,
+      max_match_ty_steps?=eff_max_steps,
+      is_fresh?,
+    )
+    if !compile_still_fresh(is_fresh) {
+      return .Cancelled
+    }
+    if requested.is_empty() {
+      return match out {
+        Some(art) => .Compiled(art)
+        None => .Failed
+      }
+    }
+    let to_load : Array[AvailableMacro] = []
+    for req_al in requested {
+      for ea in export_avail {
+        if ea.alias_ == req_al &&
+          !macro_snaps.contains(req_al) &&
+          !to_load.any(fn(x) { x.alias_ == req_al }) {
+          to_load.push(ea)
+        }
+      }
+    }
+    if to_load.is_empty() {
+      return match out {
+        Some(art) => .Compiled(art)
+        None => .Failed
+      }
+    }
+    let loaded = compile_available_macros_subset(
+      to_load,
+      resolved_deps,
+      include_locations=true,
+    ) catch {
+      _ => {
+        macro_load_failed = true
+        return match out {
+          Some(art) => .Compiled(art)
+          None => .Failed
+        }
+      }
+    }
+    if loaded.is_empty() {
+      return match out {
+        Some(art) => .Compiled(art)
+        None => .Failed
+      }
+    }
+    for item in loaded {
+      let (al, _, msnap, _, _) = item
+      macro_snaps[al] = msnap
+    }
+    eff_plugin_dirs = cached_macro_plugin_dirs_for_snapshots(macro_snaps)
+  }
+  CompileOutcome::Failed
+}

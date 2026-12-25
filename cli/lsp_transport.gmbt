@@ -1,0 +1,674 @@
+///|
+/// Async stdio JSON-RPC framing, bounded `moon lsp` stderr draining, and the
+/// testable `run_lsp_session` lifecycle entrypoint for `graft lsp`.
+
+///|
+const LSP_MAX_FRAME_BYTES : Int32 = 67108864
+
+///|
+const LSP_CHILD_EXIT_TIMEOUT_MS : Int32 = 2000
+
+///|
+const LSP_STDERR_RING_CAP : Int32 = 64
+
+///|
+#@graft_macros.enum_meta
+priv enum FrameResult {
+  Msg(Json)
+  Malformed(String)
+  Eof
+}
+
+///|
+/// Bounded ring buffer capturing recent `moon lsp --stdio` stderr lines for
+/// diagnostics without blocking the child stderr pipe or discarding errors.
+priv struct StderrRingBuffer {
+  lines : Array[String]
+  mut head : Int32
+}
+
+///|
+fn StderrRingBuffer::new() -> StderrRingBuffer {
+  { lines: [], head: 0, }
+}
+
+///|
+fn StderrRingBuffer::push(self : StderrRingBuffer, line : String) -> Unit {
+  if self.lines.length() < LSP_STDERR_RING_CAP {
+    self.lines.push(line)
+  } else {
+    self.lines[self.head] = line
+    self.head = (self.head + 1) % LSP_STDERR_RING_CAP
+  }
+}
+
+///|
+fn StderrRingBuffer::tail(
+  self : StderrRingBuffer,
+  max_lines : Int32,
+) -> Array[String] {
+  let n = self.lines.length()
+  if n == 0 || max_lines <= 0 {
+    return []
+  }
+  let count = if max_lines < n { max_lines } else { n }
+  let out : Array[String] = []
+  let start_offset = n - count
+  let base = if n < LSP_STDERR_RING_CAP { 0 } else { self.head }
+  for i in 0..<count {
+    let idx = (base + start_offset + i) % n
+    let trimmed = self.lines[idx].trim().to_owned()
+    if !trimmed.is_empty() {
+      out.push(trimmed)
+    }
+  }
+  out
+}
+
+///|
+fn is_debug_stderr_enabled() -> Bool {
+  match @env.get_env_vars().get("GRAFT_LSP_DEBUG_STDERR") {
+    Some("1") | Some("true") | Some("yes") => true
+    _ => false
+  }
+}
+
+///|
+/// Returns the byte length of the longest valid UTF-8 prefix of `buf`,
+/// leaving any incomplete trailing multi-byte sequence (1..3 bytes) to be
+/// carried into the next chunk so multi-byte characters are never dropped.
+fn utf8_complete_prefix_len(buf : Array[Byte]) -> Int32 {
+  let n = buf.length()
+  if n == 0 {
+    return 0
+  }
+  let mut i = n - 1
+  let mut cont = 0
+  while i >= 0 && cont < 3 && (buf[i].to_int() & 0xc0) == 0x80 {
+    cont += 1
+    i -= 1
+  }
+  if i < 0 {
+    return n
+  }
+  let lead = buf[i].to_int()
+  let expected = if lead < 0x80 {
+    1
+  } else if (lead & 0xe0) == 0xc0 {
+    2
+  } else if (lead & 0xf0) == 0xe0 {
+    3
+  } else if (lead & 0xf8) == 0xf0 { 4 } else { 1 }
+  let avail = n - i
+  if avail < expected {
+    i
+  } else {
+    n
+  }
+}
+
+///|
+async fn drain_moon_stderr(
+  stderr_r : &@io.BinaryReader,
+  ring : StderrRingBuffer,
+) -> Unit noraise {
+  let debug_log = is_debug_stderr_enabled()
+  let pending_utf8 : Array[Byte] = []
+  let mut carry = ""
+  while true {
+    let chunk = stderr_r.read() catch {
+      _ => break
+    }
+    guard chunk is Some(bytes) else { break }
+    if bytes.is_empty() {
+      break
+    }
+    for b in bytes {
+      pending_utf8.push(b)
+    }
+    let valid_len = utf8_complete_prefix_len(pending_utf8)
+    if valid_len <= 0 {
+      continue
+    }
+    let slice : Array[Byte] = Array(capacity=valid_len)
+    for i in 0..<valid_len {
+      slice.push(pending_utf8[i])
+    }
+    let rem : Array[Byte] = []
+    for i in valid_len..<pending_utf8.length() {
+      rem.push(pending_utf8[i])
+    }
+    pending_utf8.clear()
+    for b in rem {
+      pending_utf8.push(b)
+    }
+    let text = @utf8.decode(Bytes::from_array(slice)) catch {
+      _ => @utf8.decode_lossy(Bytes::from_array(slice))
+    }
+    let combined = if carry.is_empty() { text } else { carry + text }
+    let parts : Array[String] = []
+    for part in combined.split("\n") {
+      parts.push(part.to_owned())
+    }
+    let last_idx = parts.length() - 1
+    for i in 0..<last_idx {
+      let line = parts[i]
+      ring.push(line)
+      if debug_log {
+        eprintln(@graft_macros.fmt_str!("[moon lsp] {:s}", line))
+      }
+    }
+    carry = if last_idx >= 0 { parts[last_idx] } else { "" }
+  }
+  if !pending_utf8.is_empty() {
+    carry = carry + @utf8.decode_lossy(Bytes::from_array(pending_utf8))
+  }
+  if !carry.is_empty() {
+    ring.push(carry)
+    if debug_log {
+      eprintln(@graft_macros.fmt_str!("[moon lsp] {:s}", carry))
+    }
+  }
+}
+
+///|
+/// Reads a single JSON-RPC 2.0 `Content-Length` frame with a 64 MiB body cap.
+/// Malformed headers or JSON bodies return `Malformed(reason)` so the server can
+/// reply with `-32700` Parse Error and continue servicing the session.
+async fn read_lsp_frame(reader : &@io.BinaryReader) -> FrameResult noraise {
+  let header_bytes = reader.read_until(
+    b"\r\n\r\n",
+    include_delimiter=false,
+  ) catch {
+    @io.ReaderError::UnexpectedEof => return Eof
+    @io.ReaderError::LengthLimitExceeded =>
+      return Malformed("LSP header length limit exceeded")
+    @io.ReaderError::MalformedText =>
+      return Malformed("malformed UTF-8 in LSP headers")
+    _ => return Eof
+  }
+  guard header_bytes is Some(hb) else { return Eof }
+  let header_str = @utf8.decode(hb) catch {
+    _ => return Malformed("invalid UTF-8 in LSP headers")
+  }
+  guard @lsp.parse_header_content_length(header_str) is Some(content_len) else {
+    return Malformed("missing or invalid Content-Length header")
+  }
+  if content_len <= 0 || content_len > LSP_MAX_FRAME_BYTES {
+    return Malformed("Content-Length out of valid range (1..64MiB)")
+  }
+  let body_bytes = reader.read_exactly(content_len) catch {
+    @io.ReaderError::UnexpectedEof => return Eof
+    @io.ReaderError::LengthLimitExceeded =>
+      return Malformed("LSP body length limit exceeded")
+    _ => return Eof
+  }
+  let body_str = @utf8.decode(body_bytes) catch {
+    _ => return Malformed("invalid UTF-8 in JSON-RPC body")
+  }
+  let parsed = @json.parse(body_str) catch {
+    e =>
+      return Malformed(
+        @graft_macros.fmt_str!("invalid JSON-RPC payload: {}", e),
+      )
+  }
+  let res : FrameResult = .Msg(parsed)
+  res
+}
+
+///|
+priv struct UpstreamRuntime {
+  mut proc : @process.Process?
+}
+
+///|
+async fn try_spawn_moon_lsp(
+  group : @async.TaskGroup,
+  cwd_view : StringView?,
+) -> @process.Process? noraise {
+  let proc_opt : @process.Process? = Some(
+    @process.spawn(
+      group,
+      "moon",
+      ["lsp", "--stdio"],
+      stdin=FeedFromParent,
+      stdout=Collect,
+      stderr=Collect,
+      cwd?=cwd_view,
+      no_wait=true,
+    ),
+  ) catch {
+    _ => None
+  }
+  proc_opt
+}
+
+///|
+async fn fail_stranded_upstream_requests() using (
+  session : LspSession,
+) -> Unit noraise {
+  let stranded : Array[(String, Bool, String)] = []
+  session.state_mu.acquire()
+  for key, pr in session.pending {
+    let was_cancelled = session.take_request_cancelled(key)
+    stranded.push((key, was_cancelled, pr.method_name))
+  }
+  session.pending.clear()
+  session.internal_req_ids.clear()
+  session.state_mu.release()
+  for item in stranded {
+    let (key, was_cancelled, method_name) = item
+    let id_j : Json = if key.has_prefix("n:") {
+      let raw_num = key.clamped_view(start=2, end=key.length()).to_owned()
+      @json.parse(raw_num) catch {
+        _ => Json::string(key)
+      }
+    } else if key.has_prefix("s:") {
+      Json::string(key.clamped_view(start=2, end=key.length()).to_owned())
+    } else {
+      Json::string(key)
+    }
+    if method_name == "shutdown" {
+      send_client_ok(id_j, Json::null())
+    } else if was_cancelled {
+      send_client_err(id_j, -32800, "Request cancelled")
+    } else {
+      send_client_err(id_j, -32603, "Upstream moon lsp exited unexpectedly")
+    }
+  }
+}
+
+///|
+async fn run_upstream_supervisor(
+  group : @async.TaskGroup,
+  cwd_view : StringView?,
+  initial_proc : @process.Process,
+  initial_up : UpstreamHandle,
+  rt : UpstreamRuntime,
+  moon_exit_code : Ref[Int32?],
+) using (session : LspSession) -> Unit noraise {
+  let mut cur : (@process.Process, UpstreamHandle)? = Some(
+    (initial_proc, initial_up),
+  )
+  while cur is Some((proc, up)) {
+    rt.proc = Some(proc)
+    let stderr_task = group.spawn(
+      no_wait=true,
+      allow_failure=true,
+      () => { drain_moon_stderr(proc.stderr, session.stderr_ring) },
+    )
+    let writer_task = group.spawn(
+      allow_failure=true,
+      () => {
+        ignore(
+          @async.handle_cancellation(
+            () => {
+              while true {
+                let frame = up.in_q.get() catch {
+                  _ => break
+                }
+                proc.stdin.write(frame) catch {
+                  _ => break
+                }
+              }
+            },
+          ),
+        )
+        proc.stdin.close()
+      },
+    )
+    let up_recv_q : @async.Queue[Json] = @async.Queue(kind=Unbounded)
+    let worker_task = group.spawn(
+      allow_failure=true,
+      () => {
+        ignore(
+          @async.handle_cancellation(
+            () => {
+              while true {
+                let msg = up_recv_q.get() catch {
+                  _ => break
+                }
+                handle_upstream_message(msg)
+              }
+            },
+          ),
+        )
+      },
+    )
+    while true {
+      match read_lsp_frame(proc.stdout) {
+        Eof => break
+        Malformed(_) => continue
+        Msg(msg) =>
+          ignore(
+            up_recv_q.try_put(msg) catch {
+              _ => false
+            },
+          )
+      }
+    }
+    up_recv_q.close()
+    ignore(
+      worker_task.wait() catch {
+        _ => ()
+      },
+    )
+    up.close_queue()
+    ignore(
+      writer_task.wait() catch {
+        _ => ()
+      },
+    )
+    ignore(
+      @async.with_timeout_opt(50, () => { stderr_task.wait() }) catch {
+        _ => None
+      },
+    )
+    stderr_task.cancel()
+    let code = proc.wait() catch {
+      _ => 1
+    }
+    moon_exit_code.val = Some(code)
+    rt.proc = None
+    session.state_mu.acquire()
+    if session.upstream is Some(active) && active.gen == up.gen {
+      session.upstream = None
+    }
+    if session.pending_upstream is Some(pend) && pend.gen == up.gen {
+      session.pending_upstream = None
+      session.internal_req_ids.clear()
+    }
+    let can_restart = !session.session_closing &&
+      (session.lifecycle is Running) &&
+      session.upstream_restarts < LSP_UPSTREAM_MAX_RESTARTS &&
+      session.cached_init_params is Some(_)
+    if can_restart {
+      session.upstream_restarts += 1
+    }
+    let restart_attempt = session.upstream_restarts
+    let init_params_opt = session.cached_init_params
+    session.state_mu.release()
+    fail_stranded_upstream_requests()
+    if !session.is_active_before_shutdown() {
+      cur = None
+      break
+    }
+    let status_note = if can_restart {
+      "restarting upstream language server..."
+    } else {
+      "continuing in Graft-native LSP mode"
+    }
+    let stderr_tail = session.stderr_ring.tail(5)
+    let warn_base = @graft_macros.fmt_str!(
+      "moon lsp exited unexpectedly (code {}); {}",
+      code,
+      status_note,
+    )
+    let warn_msg = if stderr_tail.is_empty() {
+      warn_base
+    } else {
+      let clean_tail = sanitize_internal_text(stderr_tail.join(" | "))
+      @graft_macros.fmt_str!("{:s} [stderr: {:s}]", warn_base, clean_tail)
+    }
+    send_client_msg(
+      @lsp.make_notification(
+        "window/showMessage",
+        params=Json::object(
+          { "type": Json::number(2.0), "message": Json::string(warn_msg) },
+        ),
+      ),
+    )
+    if !can_restart {
+      cur = None
+      break
+    }
+    @async.sleep(200 * restart_attempt)
+    if !session.is_active_before_shutdown() {
+      cur = None
+      break
+    }
+    match try_spawn_moon_lsp(group, cwd_view) {
+      Some(next_proc) => {
+        session.state_mu.acquire()
+        if session.session_closing || !(session.lifecycle is Running) {
+          session.state_mu.release()
+          next_proc.stdin.close()
+          next_proc.cancel()
+          ignore(
+            next_proc.wait() catch {
+              _ => 1
+            },
+          )
+          cur = None
+          break
+        }
+        guard init_params_opt is Some(init_p) else {
+          session.state_mu.release()
+          next_proc.stdin.close()
+          next_proc.cancel()
+          ignore(
+            next_proc.wait() catch {
+              _ => 1
+            },
+          )
+          cur = None
+          break
+        }
+        session.upstream_gen_seq += 1
+        let next_up = UpstreamHandle::new(session.upstream_gen_seq)
+        // Hold `next_up` in `pending_upstream` (NOT `session.upstream`) until
+        // `initialize` -> `initialized` -> `reopen_docs_on_upstream_restart`
+        // completes, preventing premature `didChange`/requests on an uninitialized server.
+        session.pending_upstream = Some(next_up)
+        let req_id_str = @graft_macros.fmt_str!(
+          "__graft_reinit_{}",
+          session.next_internal_id,
+        )
+        session.next_internal_id += 1
+        if @lsp.json_id_key(Json::string(req_id_str)) is Some(ikey) {
+          session.internal_req_ids[ikey] = "initialize"
+        }
+        session.state_mu.release()
+        next_up.enqueue(
+          @lsp.make_request(
+            Json::string(req_id_str),
+            "initialize",
+            params?=Some(init_p),
+          ),
+        )
+        cur = Some((next_proc, next_up))
+      }
+      None => {
+        session.state_mu.acquire()
+        session.pending_upstream = None
+        session.internal_req_ids.clear()
+        session.state_mu.release()
+        cur = None
+        break
+      }
+    }
+  }
+}
+
+///|
+/// Runs an asynchronous `graft lsp` proxy session bridged to a real
+/// `moon lsp --stdio` subprocess over arbitrary `BinaryReader`/`BinaryWriter`
+/// transports. Uses dedicated single-writer queues to avoid pipe AB-BA deadlocks,
+/// falls back when `moon lsp` is unavailable, and restarts with bounded
+/// backoff on unexpected upstream exits.
+async fn run_lsp_session(
+  stdin_r : &@io.BinaryReader,
+  stdout_w : &@io.BinaryWriter,
+  cwd? : String,
+  emit_style? : @emit.EmitStyle,
+  unified? : Bool,
+) -> Int32 {
+  ignore(unified)
+  let style_state : LspStyleState = match emit_style {
+    Some(s) => { default_style: s, cli_override: Some(s), }
+    None =>
+      { default_style: resolve_emit_style(), cli_override: cli_emit_style.val, }
+  }
+  let session = LspSession::new(stdout_w, style_state)
+  given lsp_session : LspSession = session
+  let moon_exit_code : Ref[Int32?] = { val: None, }
+  let cwd_view : StringView? = match cwd {
+    Some(c) => Some(c[:])
+    None => None
+  }
+  @async.with_task_group(
+    group => {
+      let client_writer_task = group.spawn(
+        allow_failure=true,
+        () => {
+          while true {
+            let frame = lsp_session.client_out_q.get() catch {
+              _ => break
+            }
+            stdout_w.write(frame) catch {
+              _ => break
+            }
+          }
+        },
+      )
+      let rt : UpstreamRuntime = { proc: None, }
+      let up_sup_task : @async.Task[Unit]? = match try_spawn_moon_lsp(
+        group,
+        cwd_view,
+      ) {
+        Some(moon_proc) => {
+          lsp_session.upstream_gen_seq += 1
+          let up = UpstreamHandle::new(lsp_session.upstream_gen_seq)
+          lsp_session.upstream = Some(up)
+          Some(
+            group.spawn(
+              allow_failure=true,
+              () => {
+                run_upstream_supervisor(
+                  group,
+                  cwd_view,
+                  moon_proc,
+                  up,
+                  rt,
+                  moon_exit_code,
+                )
+              },
+            ),
+          )
+        }
+        None => None
+      }
+      let client_task = group.spawn(
+        allow_failure=true,
+        () => {
+          ignore(
+            @async.handle_cancellation(
+              () => {
+                while true {
+                  match read_lsp_frame(stdin_r) {
+                    Eof => break
+                    Malformed(reason) =>
+                      send_client_err(Json::null(), -32700, reason)
+                    Msg(msg) => {
+                      let keep_going = handle_client_message(group, msg)
+                      if !keep_going {
+                        break
+                      }
+                    }
+                  }
+                }
+              },
+            ),
+          )
+        },
+      )
+      ignore(
+        client_task.wait() catch {
+          _ => ()
+        },
+      )
+      lsp_session.state_mu.acquire()
+      lsp_session.session_closing = true
+      let active_up = lsp_session.upstream
+      lsp_session.upstream = None
+      lsp_session.state_mu.release()
+      lsp_session.cancel_all_debounces()
+      if active_up is Some(up) {
+        up.close_queue()
+      }
+      if up_sup_task is Some(sup) {
+        let waited = @async.with_timeout_opt(
+          LSP_CHILD_EXIT_TIMEOUT_MS,
+          () => { sup.wait() },
+        ) catch {
+          _ => None
+        }
+        if waited is None {
+          if rt.proc is Some(p) {
+            p.cancel()
+          }
+          ignore(
+            sup.wait() catch {
+              _ => ()
+            },
+          )
+        }
+      }
+      lsp_session.client_out_q.close()
+      ignore(
+        client_writer_task.wait() catch {
+          _ => ()
+        },
+      )
+    },
+  )
+  match lsp_session.exit_code {
+    Some(code) => code
+    None =>
+      match lsp_session.lifecycle {
+        ShuttingDown | Exited => 0
+        _ =>
+          match moon_exit_code.val {
+            Some(code) => code
+            None => 0
+          }
+      }
+  }
+}
+
+///|
+async fn cmd_lsp(rest : Array[String]) -> Unit {
+  let mut opt_unified : Bool? = None
+  let mut opt_style : @emit.EmitStyle? = None
+  let mut i = 0
+  while i < rest.length() {
+    let a = rest[i]
+    if a == "--unified" {
+      opt_unified = Some(true)
+    } else if a == "--pretty" {
+      opt_style = Some(@emit.EmitStyle::pretty())
+    } else if a == "--compact" {
+      opt_style = Some(@emit.EmitStyle::compact())
+    } else if a == "--emit-style" && i + 1 < rest.length() {
+      if @emit.EmitStyle::parse(rest[i + 1]) is Some(s) {
+        opt_style = Some(s)
+      }
+      i += 1
+    } else if a.has_prefix("--emit-style=") {
+      let raw = a.clamped_view(start=13, end=a.length()).to_owned()
+      if @emit.EmitStyle::parse(raw) is Some(s) {
+        opt_style = Some(s)
+      }
+    }
+    i += 1
+  }
+  let code = run_lsp_session(
+    @stdio.stdin,
+    @stdio.stdout,
+    emit_style?=opt_style,
+    unified?=opt_unified,
+  )
+  if code != 0 {
+    @env.exit(code)
+  }
+}

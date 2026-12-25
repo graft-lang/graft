@@ -1,0 +1,500 @@
+///|
+/// Typed-hole completion and expected-type ranking helpers (`_`, `ErrorMembrane`,
+/// `MacroSplice`, `.Variant`, and in-scope `given` witnesses).
+
+///|
+fn find_hole_context_at(offset : Int32) using (st : DocState) -> (
+  Int32,
+  Int32,
+  @sema.Ty,
+  Array[(String, @sema.Ty)],
+  @elab.HoleOrigin,
+)? {
+  let mut best : (
+    Int32,
+    Int32,
+    @sema.Ty,
+    Array[(String, @sema.Ty)],
+    @elab.HoleOrigin,
+    Bool,
+    Int32,
+    Int32,
+  )? = None
+  for item in st.info_index.query_at(offset, inclusive=true) {
+    if !info_entry_matches_doc(item.entry, st.path) {
+      continue
+    }
+    if item.entry.kind is HoleContext(
+      hole_id=_,
+      expected_ty~,
+      local_bindings~,
+      origin~,
+    ) {
+      let len = if item.is_ranged && item.end >= item.start {
+        item.end - item.start
+      } else {
+        2147483647
+      }
+      let prio = hole_origin_priority(origin)
+      let take = match best {
+        None => true
+        Some((_, _, _, _, _, best_ranged, best_len, best_prio)) =>
+          is_narrower_hole_candidate(
+            item.is_ranged,
+            item.start,
+            item.end,
+            origin,
+            best_ranged,
+            best_len,
+            best_prio,
+          )
+      }
+      if take {
+        best = Some(
+          (
+            item.start,
+            item.end,
+            expected_ty,
+            local_bindings,
+            origin,
+            item.is_ranged,
+            len,
+            prio,
+          ),
+        )
+      }
+    }
+  }
+  best.map(fn(b) { (b.0, b.1, b.2, b.3, b.4) })
+}
+
+///|
+fn find_hole_context_range_at(offset : Int32) using (
+  db : LspDb,
+  st : DocState,
+) -> Json? {
+  guard find_hole_context_at(offset) is Some((hs, he, _, _, _)) &&
+    he > hs else {
+    return None
+  }
+  let sr = SpanRange::new(
+    coppice_offset_to_pos(st.src_coppice_index, src_off(hs)),
+    coppice_offset_to_pos(st.src_coppice_index, src_off(he)),
+  )
+  Some(
+    src_range_to_client_json(
+      st.text,
+      st.src_coppice_index,
+      sr,
+      db.client_encoding,
+    ),
+  )
+}
+
+///|
+fn collect_enum_variants_from_cst(
+  root : @coppice.SyntaxNode,
+  enum_name : String,
+  out : Array[String],
+) -> Unit {
+  for child in root.children() {
+    if @cst.GKind::from_raw(child.kind()) != EnumItem {
+      continue
+    }
+    let mut ename = ""
+    for el in child.children_with_tokens() {
+      if el is Token(t) && @cst.GKind::from_raw(t.kind()) == UpperIdent {
+        ename = t.text()
+        break
+      }
+    }
+    if ename != enum_name {
+      continue
+    }
+    for sub in child.children() {
+      if @cst.GKind::from_raw(sub.kind()) == VariantDecl {
+        for vel in sub.children_with_tokens() {
+          if vel is Token(vt) &&
+            (@cst.GKind::from_raw(vt.kind()) == UpperIdent ||
+              @cst.GKind::from_raw(vt.kind()) == Ident) {
+            let vn = vt.text()
+            if !vn.is_empty() && !out.contains(vn) {
+              out.push(vn)
+            }
+            break
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn canonical_display_ty_str(raw : String) -> String {
+  let s = shorten_pkg_paths(raw.trim().to_owned())
+  if !s.contains("Int32") && !s.contains("UInt32") {
+    return s
+  }
+  let buf = StringBuilder()
+  for pair in @cst.lex_cst(s) {
+    let (kind, txt) = pair
+    if kind == @cst.UpperIdent && txt == "Int32" {
+      buf.write_string("Int")
+    } else if kind == @cst.UpperIdent && txt == "UInt32" {
+      buf.write_string("UInt")
+    } else {
+      buf.write_string(txt)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn collect_expected_enum_variants(
+  parsed : @cst.CstParseResult,
+  expected_ty : @sema.Ty,
+) using (db : LspDb, st : DocState) -> (String, Array[String]) {
+  let (enum_name, enum_pkg) : (String, String) = match expected_ty {
+    Named(def~, ..) if !def.name.is_empty() => (def.name, def.pkg)
+    Option(_) => ("Option", "")
+    _ => ("", "")
+  }
+  if enum_name.is_empty() {
+    return ("", [])
+  }
+  let variants : Array[String] = []
+  if enum_name == "Option" {
+    variants.push("Some")
+    variants.push("None")
+    return (enum_name, variants)
+  }
+  collect_enum_variants_from_cst(parsed.root, enum_name, variants)
+  let dir = uri_dir_prefix(st.uri)
+  if !dir.is_empty() {
+    for sib_uri, sib_st in db.docs_by_uri {
+      if sib_uri != st.uri &&
+        uri_dir_prefix(sib_uri) == dir &&
+        sib_st.text.contains(enum_name) {
+        collect_enum_variants_from_cst(
+          db.cst_of(sib_uri).root,
+          enum_name,
+          variants,
+        )
+      }
+    }
+    for sib_uri, entry in db.bg_doc_texts {
+      if sib_uri != st.uri &&
+        !db.docs_by_uri.contains(sib_uri) &&
+        uri_dir_prefix(sib_uri) == dir &&
+        entry.0.contains(enum_name) {
+        collect_enum_variants_from_cst(
+          db.cst_of(sib_uri).root,
+          enum_name,
+          variants,
+        )
+      }
+    }
+  }
+  let pkg_dir = path_parent_dir(st.path)
+  if db.pkg_enum_variants.get(pkg_dir) is Some(emap) &&
+    emap.get(enum_name) is Some(vs) {
+    for vn in vs {
+      if !variants.contains(vn) {
+        variants.push(vn)
+      }
+    }
+  }
+  if !enum_pkg.is_empty() &&
+    db.pkg_enum_variants.get(enum_pkg) is Some(emap) &&
+    emap.get(enum_name) is Some(vs) {
+    for vn in vs {
+      if !variants.contains(vn) {
+        variants.push(vn)
+      }
+    }
+  }
+  (enum_name, variants)
+}
+
+///|
+fn find_dot_prefix_before_cursor(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) -> (@coppice.SyntaxToken, String)? {
+  match parsed.root.token_at_offset(offset) {
+    Single(tok) => {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == Dot {
+        return Some((tok, ""))
+      }
+      if (tk == Ident || tk == UpperIdent) &&
+        prev_non_trivia_token(tok) is Some(dt) &&
+        @cst.GKind::from_raw(dt.kind()) == Dot {
+        let cut = offset.to_int() - tok.text_range().start().to_int()
+        let p = if cut > 0 && cut <= tok.text().length() {
+          tok.text().clamped_view(start=0, end=cut).to_owned()
+        } else {
+          ""
+        }
+        return Some((dt, p))
+      }
+      None
+    }
+    Between(left, _) => {
+      let lk = @cst.GKind::from_raw(left.kind())
+      if lk == Dot {
+        return Some((left, ""))
+      }
+      if (lk == Ident || lk == UpperIdent) &&
+        prev_non_trivia_token(left) is Some(dt) &&
+        @cst.GKind::from_raw(dt.kind()) == Dot {
+        return Some((dt, left.text()))
+      }
+      None
+    }
+    None => None
+  }
+}
+
+///|
+fn strip_fn_return_error_suffix(ret : String) -> String {
+  let n = ret.length()
+  let mut depth : Int32 = 0
+  let mut i : Int32 = 0
+  while i < n {
+    let cu = ret.code_unit_at(i).to_int()
+    if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+      depth += 1
+    } else if (cu == 0x29 || cu == 0x5d || cu == 0x7d) && depth > 0 {
+      depth -= 1
+    } else if depth == 0 && cu == 0x21 {
+      return ret.clamped_view(start=0, end=i).to_owned().trim().to_owned()
+    }
+    i += 1
+  }
+  ret.trim().to_owned()
+}
+
+///|
+fn detail_matches_expected_ty(detail : String, exp_ty : String) -> Bool {
+  let clean = canonical_display_ty_str(detail)
+  if clean == exp_ty {
+    return true
+  }
+  let n = clean.length()
+  let mut depth : Int32 = 0
+  let mut last_arrow : Int32 = -1
+  let mut i : Int32 = 0
+  while i + 1 < n {
+    let cu = clean.code_unit_at(i).to_int()
+    if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+      depth += 1
+    } else if (cu == 0x29 || cu == 0x5d || cu == 0x7d) && depth > 0 {
+      depth -= 1
+    } else if depth == 0 && cu == 0x2d && clean.code_unit_at(i + 1) == 0x3e {
+      last_arrow = i
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  if last_arrow >= 0 {
+    let ret = strip_fn_return_error_suffix(
+      clean.clamped_view(start=last_arrow + 2).to_owned(),
+    )
+    ret == exp_ty
+  } else {
+    false
+  }
+}
+
+///|
+fn collect_hole_context_completions(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  pos : Pos[Src, Zero],
+) using (db : LspDb, st : DocState) -> (Array[Json], String?) {
+  guard find_hole_context_at(offset.to_int()) is Some(
+    (hs, he, expected_ty, local_bindings, _)
+  ) else {
+    return ([], None)
+  }
+  let exp_str : String? = if is_concrete_hole_ty(expected_ty) {
+    Some(canonical_ty_display(expected_ty))
+  } else {
+    None
+  }
+  let off_i = offset.to_int()
+  let dot_prefix = find_dot_prefix_before_cursor(parsed, offset)
+  let mut partial = ""
+  let edit_range : Json = match dot_prefix {
+    Some((dot_tok, dp)) => {
+      partial = dp
+      let ds = dot_tok.text_range().start().to_int()
+      let sr = SpanRange::new(
+        coppice_offset_to_pos(st.src_coppice_index, src_off(ds)),
+        pos,
+      )
+      src_range_to_client_json(
+        st.text,
+        st.src_coppice_index,
+        sr,
+        db.client_encoding,
+      )
+    }
+    None =>
+      match parsed.root.token_at_offset(offset) {
+        Single(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwUnderscore {
+            src_range_to_client_json(
+              st.text,
+              st.src_coppice_index,
+              token_span_range(parsed.line_index, tok),
+              db.client_encoding,
+            )
+          } else if tk == Ident || tk == UpperIdent {
+            let cut = off_i - tok.text_range().start().to_int()
+            if cut > 0 && cut <= tok.text().length() {
+              partial = tok.text().clamped_view(start=0, end=cut).to_owned()
+            }
+            partial_edit_range_json(
+              st,
+              pos,
+              partial.length(),
+              db.client_encoding,
+            )
+          } else if he > hs && off_i >= hs && off_i <= he {
+            let sr = SpanRange::new(
+              coppice_offset_to_pos(st.src_coppice_index, src_off(hs)),
+              coppice_offset_to_pos(st.src_coppice_index, src_off(he)),
+            )
+            src_range_to_client_json(
+              st.text,
+              st.src_coppice_index,
+              sr,
+              db.client_encoding,
+            )
+          } else {
+            partial_edit_range_json(st, pos, 0, db.client_encoding)
+          }
+        }
+        Between(left, _) => {
+          let lk = @cst.GKind::from_raw(left.kind())
+          if lk == KwUnderscore {
+            src_range_to_client_json(
+              st.text,
+              st.src_coppice_index,
+              token_span_range(parsed.line_index, left),
+              db.client_encoding,
+            )
+          } else if lk == Ident || lk == UpperIdent {
+            partial = left.text()
+            partial_edit_range_json(
+              st,
+              pos,
+              partial.length(),
+              db.client_encoding,
+            )
+          } else {
+            partial_edit_range_json(st, pos, 0, db.client_encoding)
+          }
+        }
+        None => partial_edit_range_json(st, pos, 0, db.client_encoding)
+      }
+  }
+  let out : Array[Json] = []
+  let seen : Map[String, Bool] = Map([])
+  let given_bindings = collect_visible_given_bindings(parsed.root, offset)
+  let given_names : Map[String, Bool] = Map([])
+  for gb in given_bindings {
+    given_names[gb.0] = true
+  }
+  if dot_prefix is None {
+    // Type-directed in-scope locals (`00_` for exact type matches, `01_` for other locals)
+    for pair in local_bindings {
+      let (lname, lty) = pair
+      if !is_hole_visible_binding_name(lname) ||
+        lname == "_given" ||
+        seen.contains(lname) {
+        continue
+      }
+      if !partial.is_empty() && !lname.has_prefix(partial) {
+        continue
+      }
+      seen[lname] = true
+      let ty_s = canonical_ty_display(lty)
+      let matched = ty_matches_hole_expected(lty, expected_ty)
+      let is_given = given_names.contains(lname)
+      let detail = if is_given { "\{ty_s} · given" } else { ty_s }
+      let sort_text = if matched { "00_\{lname}" } else { "01_\{lname}" }
+      out.push(make_graft_completion(lname, detail, 6, sort_text~, edit_range~))
+    }
+    // Include any visible `given` / `using` witnesses not already present in `local_bindings`
+    for gb in given_bindings {
+      let (gname, raw_gty) = gb
+      if gname == "_given" ||
+        !is_hole_visible_binding_name(gname) ||
+        seen.contains(gname) {
+        continue
+      }
+      if !partial.is_empty() && !gname.has_prefix(partial) {
+        continue
+      }
+      seen[gname] = true
+      let gty = canonical_display_ty_str(raw_gty)
+      let matched = match exp_str {
+        Some(es) => gty == es
+        None => false
+      }
+      let detail = "\{gty} · given"
+      let sort_text = if matched { "00_\{gname}" } else { "01_\{gname}" }
+      out.push(make_graft_completion(gname, detail, 6, sort_text~, edit_range~))
+    }
+  }
+  // If `expected_ty` is a nominal enum (or Option), suggest `.Variant` constructors at `00_`!
+  let (enum_name, variants) = collect_expected_enum_variants(
+    parsed,
+    expected_ty,
+  )
+  if !enum_name.is_empty() {
+    for vn in variants {
+      let label = ".\{vn}"
+      if !seen.contains(label) &&
+        (partial.is_empty() ||
+          vn.has_prefix(partial) ||
+          label.has_prefix(partial)) {
+        seen[label] = true
+        out.push(
+          make_graft_completion(
+            label,
+            "\{enum_name}::\{vn}",
+            20,
+            sort_text="00_\{vn}",
+            edit_range~,
+          ),
+        )
+      }
+    }
+  }
+  (out, exp_str)
+}
+
+///|
+fn boost_completion_for_expected_ty(item : Json, exp_ty : String) -> Json {
+  guard item is Object(obj) else { return item }
+  let matches_detail = match decode_row[#(detail : String?)](item) {
+    Some(#(detail = Some(d))) => detail_matches_expected_ty(d, exp_ty)
+    _ => false
+  }
+  if !matches_detail {
+    return item
+  }
+  let lbl = match decode_row[#(label : String)](item) {
+    Some(#(label~)) => label
+    None => ""
+  }
+  let next = copy_json_map(obj)
+  next.set("sortText", Json::string("00_\{lbl}"))
+  Json::object(next)
+}

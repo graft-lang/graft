@@ -1,0 +1,2265 @@
+///|
+/// Lowers a CST expression node into `CoreExpr` and records semantic `TermTy` info.
+fn BodyElabCtx::lower_expr(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+) -> CoreExpr raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = self.span_of(node)
+  self.check_elab_depth(sp)
+  self.elab_depth += 1
+  defer dec_elab_depth()
+  let kind = @cst.GKind::from_raw(node.kind())
+  // Track 2 Case 3: Bidirectional 0-normal-param context auto-wrapping
+  // when checked against `() using (C1, ...) -> R`.
+  let mut expr_opt : CoreExpr? = None
+  if expected is Some(raw_exp) &&
+    kind != LambdaExpr &&
+    kind != TrailingBlock &&
+    kind != PreElabExpr {
+    let exp_head = expand_alias_head(raw_exp, sp)
+    if exp_head is Arrow(
+      params=exp_ps,
+      using_tys=exp_us,
+      ret=exp_ret,
+      err=exp_err,
+      is_async=exp_async,
+      is_nocancel=exp_nc,
+    ) &&
+      exp_ps.is_empty() &&
+      !exp_us.is_empty() {
+      if kind == PathExpr && node.text().trim() == "_" {
+        // Typed hole `_`: keep expected context function type for IDE completions/hovers.
+        ()
+      } else if kind == ParenExpr {
+        let mut has_colon = false
+        for el in cst_sig_elements(node) {
+          if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == Colon {
+            has_colon = true
+            break
+          }
+        }
+        if !has_colon {
+          let pchs = cst_child_nodes(node)
+          if pchs.length() == 1 {
+            expr_opt = Some(self.lower_expr(pchs[0], expected))
+          }
+        }
+      } else if kind == BlockExpr {
+        expr_opt = Some(
+          synthesize_context_wrapper(
+            node,
+            exp_us,
+            exp_ret,
+            exp_err,
+            exp_async,
+            exp_nc,
+            sp,
+          ),
+        )
+      } else if kind == PathExpr {
+        let raw_name = node.text().trim().to_owned()
+        let found_ty_opt : @sema.Ty? = if !raw_name.contains("::") &&
+          !raw_name.has_prefix("@") {
+          match self.lookup_local_for_node(raw_name, node) {
+            Some((_, lty)) => Some(lty)
+            None => {
+              let mut pb_ty : @sema.Ty? = None
+              for pb in self.pkg_bindings {
+                if pb.0 == raw_name {
+                  pb_ty = Some(pb.1)
+                  break
+                }
+              }
+              match pb_ty {
+                Some(t) => Some(t)
+                None => resolve_global_fn_ty(raw_name, sp)
+              }
+            }
+          }
+        } else {
+          resolve_global_fn_ty(raw_name, sp)
+        }
+        match found_ty_opt {
+          Some(fty) =>
+            match expand_alias_head(fty, sp) {
+              Arrow(params=ap, using_tys=au, ..) as found_arrow =>
+                if ap.is_empty() && au.length() == exp_us.length() {
+                  // Zero-overhead pass-through of existing context function value!
+                  let pass_e = lower_expr_raw(node, expected)
+                  self.unify(
+                    exp_head,
+                    expand_alias_head(pass_e.ty(), sp),
+                    span=sp,
+                  )
+                  expr_opt = Some(pass_e)
+                } else if !au.is_empty() ||
+                  !(expand_alias_head(exp_ret, sp) is Arrow(..)) {
+                  raise UsingClosureMismatch(
+                    expected=exp_head,
+                    actual=found_arrow,
+                    span=sp,
+                  )
+                } else {
+                  expr_opt = Some(
+                    synthesize_context_wrapper(
+                      node,
+                      exp_us,
+                      exp_ret,
+                      exp_err,
+                      exp_async,
+                      exp_nc,
+                      sp,
+                    ),
+                  )
+                }
+              _ =>
+                expr_opt = Some(
+                  synthesize_context_wrapper(
+                    node,
+                    exp_us,
+                    exp_ret,
+                    exp_err,
+                    exp_async,
+                    exp_nc,
+                    sp,
+                  ),
+                )
+            }
+          None =>
+            expr_opt = Some(
+              synthesize_context_wrapper(
+                node,
+                exp_us,
+                exp_ret,
+                exp_err,
+                exp_async,
+                exp_nc,
+                sp,
+              ),
+            )
+        }
+      } else {
+        // Transactional speculative pass-through probe (zero closure allocation when
+        // expression already has type `() using (C1, ...) -> R`, full rollback otherwise).
+        let cp = self.checkpoint()
+        let prev_spec = self.speculation_depth
+        self.speculation_depth += 1
+        let probe_cand : CoreExpr? = try {
+          let cand = lower_expr_raw(node, Some(exp_head))
+          let cand_head = expand_alias_head(cand.ty(), sp)
+          match cand_head {
+            Arrow(params=ap, using_tys=au, ..) if ap.is_empty() &&
+              au.length() == exp_us.length() =>
+              if self.diagnostics.length() == cp.diag_mark &&
+                self.try_unify(exp_head, cand_head, span=sp) {
+                Some(cand)
+              } else {
+                None
+              }
+            _ => None
+          }
+        } catch {
+          _ => None
+        }
+        self.speculation_depth = prev_spec
+        match probe_cand {
+          Some(cand) => {
+            self.commit(cp)
+            expr_opt = Some(cand)
+          }
+          None => {
+            self.rollback(cp)
+            expr_opt = Some(
+              synthesize_context_wrapper(
+                node,
+                exp_us,
+                exp_ret,
+                exp_err,
+                exp_async,
+                exp_nc,
+                sp,
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+  let expr = match expr_opt {
+    Some(e) => e
+    None => maybe_widen_expr(lower_expr_raw(node, expected), expected, sp)
+  }
+  if expected is Some(exp) && !core_expr_diverges(expr) {
+    let ety = expr.ty()
+    if !(exp is Error) && !(ety is Error) {
+      if self.ty_has_local_meta(exp) || self.ty_has_local_meta(ety) {
+        ignore(self.try_unify_expected_local(ety, exp, span=sp))
+      }
+      // Strict non-coercion check whenever either side is a context function type (`G0304`).
+      let exp_head = expand_alias_head(exp, sp)
+      let act_head = expand_alias_head(ety, sp)
+      match (exp_head, act_head) {
+        (
+          Arrow(using_tys=eu, err=ee, is_async=ea, is_nocancel=enc, ..),
+          Arrow(
+            params=ap,
+            using_tys=au,
+            ret=ar,
+            err=ae,
+            is_async=aa,
+            is_nocancel=anc,
+          ),
+        ) if !eu.is_empty() || !au.is_empty() => {
+          // `CoreExpr::Lambda` keeps `is_async` / `is_nocancel` / `err` explicit-only
+          // so MoonBit emission uses plain arrows `(...) => ...` and lets MoonBit infer
+          // expected effects; allow inferred effects when unifying a `Lambda` here.
+          let act_check : @sema.Ty = if expr is Lambda(..) {
+            .Arrow(
+              params=ap,
+              using_tys=au,
+              ret=ar,
+              err=if ae is None { ee } else { ae },
+              is_async=aa || ea,
+              is_nocancel=anc || enc,
+            )
+          } else {
+            act_head
+          }
+          self.unify(exp_head, act_check, span=sp)
+        }
+        (FnFromTuple(..), Arrow(using_tys=au, ..)) if !au.is_empty() =>
+          self.unify(exp_head, act_head, span=sp)
+        (Arrow(using_tys=eu, ..), FnFromTuple(..)) if !eu.is_empty() =>
+          self.unify(exp_head, act_head, span=sp)
+        _ => ()
+      }
+    }
+  }
+  if self.record_info_enabled {
+    match kind {
+      PathExpr
+      | FieldExpr
+      | CallExpr
+      | MethodCallExpr
+      | NamedTupleExpr
+      | TupleExpr
+      | RecordExpr
+      | InlineMatchExpr
+      | BinaryExpr => {
+        let ety = self.eval_ty_quiet(expr.ty(), sp)
+        if is_recordable_term_ty(ety) {
+          self.record_node_info(node, TermTy(ety))
+        }
+      }
+      _ => ()
+    }
+    if !(expr is Hole(..)) && expected is Some(exp) {
+      let exp_z = self.eval_ty_quiet(exp, sp)
+      let act_z = self.eval_ty_quiet(expr.ty(), sp)
+      if ty_is_concrete_membrane_head(exp_z) &&
+        ty_is_concrete_membrane_head(act_z) &&
+        tys_clearly_mismatched(exp_z, act_z) {
+        let hid = self.fresh_hole_id()
+        self.record_node_info(
+          node,
+          HoleContext(
+            hole_id=hid,
+            expected_ty=exp_z,
+            local_bindings=self.snapshot_local_bindings(),
+            origin=ErrorMembrane(actual_ty=act_z),
+          ),
+        )
+      }
+    }
+  }
+  expr
+}
+
+///|
+fn cst_parse_qualified_path(raw : String, default_pkg : String) using (
+  ctx : BodyElabCtx,
+) -> #(pkg : String, name : String) {
+  if raw.has_prefix("@") && raw.contains(".") {
+    let dot = raw.find(".").unwrap()
+    let al = raw.clamped_view(start=1, end=dot).to_owned()
+    let nm = raw.clamped_view(start=dot + 1, end=raw.length()).to_owned()
+    #(pkg = ctx.resolve_pkg_alias(al), name = nm)
+  } else {
+    #(pkg = default_pkg, name = raw)
+  }
+}
+
+///|
+fn cst_parse_record_field_entry(ch : @coppice.SyntaxNode) -> #(
+  is_spread : Bool,
+  name : String,
+  val_node : @coppice.SyntaxNode?,
+) {
+  let mut is_spread = false
+  let mut fname = ""
+  let mut val_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(ch) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DotDot {
+          is_spread = true
+        } else if !is_spread &&
+          fname.is_empty() &&
+          (tk == Ident || tk == UpperIdent) {
+          fname = tok.text()
+        }
+      }
+      Node(sub) => val_node = Some(sub)
+    }
+  }
+  #(is_spread~, name = fname, val_node~)
+}
+
+///|
+fn cst_parse_index_expr_parts(node : @coppice.SyntaxNode) -> #(
+  target : @coppice.SyntaxNode?,
+  has_colon : Bool,
+  before_colon : @coppice.SyntaxNode?,
+  after_colon : @coppice.SyntaxNode?,
+) {
+  let mut target : @coppice.SyntaxNode? = None
+  let mut in_brackets = false
+  let mut has_colon = false
+  let mut before_colon : @coppice.SyntaxNode? = None
+  let mut after_colon : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == LBracket && !in_brackets {
+          in_brackets = true
+        } else if tk == Colon && in_brackets {
+          has_colon = true
+        } else if tk == RBracket && in_brackets {
+          in_brackets = false
+        }
+      }
+      Node(sub) =>
+        if !in_brackets && target is None {
+          target = Some(sub)
+        } else if in_brackets {
+          if !has_colon {
+            if before_colon is None {
+              before_colon = Some(sub)
+            }
+          } else if after_colon is None {
+            after_colon = Some(sub)
+          }
+        }
+    }
+  }
+  #(target~, has_colon~, before_colon~, after_colon~)
+}
+
+///|
+fn lower_expr_raw(node : @coppice.SyntaxNode, expected : @sema.Ty?) using (
+  ctx : BodyElabCtx,
+) -> CoreExpr raise ElabError {
+  let sp = ctx.span_of(node)
+  let kind = @cst.GKind::from_raw(node.kind())
+  match kind {
+    LiteralExpr => {
+      let raw = node.text().trim().to_owned()
+      if cst_literal_is_interp(node) {
+        return lower_interp_string(raw, sp)
+      }
+      let lit = cst_parse_literal(raw)
+      let lty : @sema.Ty = match (lit, expected) {
+        (Int(_), Some(Prim(Int64))) => .Prim(Int64)
+        (Int(_), Some(Prim(UInt32))) => .Prim(UInt32)
+        (Int(_), Some(Prim(UInt64))) => .Prim(UInt64)
+        (Double(_), Some(Prim(Float))) => .Prim(Float)
+        _ => lit.ty()
+      }
+      CoreExpr::Lit(lit, ty=lty, span=sp)
+    }
+    PathExpr => {
+      let raw = node.text().trim().to_owned()
+      if raw == "_" {
+        let hid = ctx.fresh_hole_id()
+        let ety : @sema.Ty = match expected {
+          Some(e) => ctx.eval_ty_quiet(e, sp)
+          None => .Error
+        }
+        let local_bindings = ctx.snapshot_local_bindings()
+        ctx.record_node_info(
+          node,
+          HoleContext(
+            hole_id=hid,
+            expected_ty=ety,
+            local_bindings~,
+            origin=Underscore,
+          ),
+        )
+        ctx.diagnostics.push(ctx.hole_diagnostic(hid, ety, sp))
+        return CoreExpr::Hole(id=hid, ty=ety, span=sp)
+      }
+      if raw == "None" {
+        let none_ty : @sema.Ty = match expected {
+          Some(e) => {
+            let ev = ctx.eval_ty_quiet(e, sp)
+            match ev {
+              Option(_) => ev
+              Named(def~, args=[_]) if def.name == "Option" => ev
+              Meta(_) => {
+                let elem_m = ctx.fresh_local_meta(span=sp, hint="none_elem")
+                let opt_ty : @sema.Ty =.Option(elem_m)
+                ignore(ctx.try_unify_local(ev, opt_ty, span=sp))
+                ctx.meta_ctx.zonk(opt_ty)
+              }
+              Error => .Option(ctx.fresh_local_meta(span=sp, hint="none_elem"))
+              _ => ev
+            }
+          }
+          None => .Option(ctx.fresh_local_meta(span=sp, hint="none_elem"))
+        }
+        return CoreExpr::Ctor(
+          def={ pkg: "", name: "", },
+          name="None",
+          args=[],
+          ty=none_ty,
+          span=sp,
+        )
+      }
+      let prev_lookup_scope = ctx.cur_macro_scope
+      let eff_lookup_scope = ctx.scope_for_node(node)
+      ctx.cur_macro_scope = eff_lookup_scope
+      let local_hit = {
+        defer { ctx.cur_macro_scope = prev_lookup_scope }
+        ctx.lookup_local_checked(raw, sp)
+      }
+      if local_hit is Some(binding) {
+        let (id, lty) = (binding.id, binding.ty)
+        if expected is Some(exp_ty) && !(exp_ty is Error) {
+          if ctx.meta_ctx.is_outermost_meta(lty) is Some(_) ||
+            ctx.ty_has_local_meta(lty) ||
+            ctx.ty_has_local_meta(exp_ty) {
+            ignore(ctx.try_unify_expected_local(lty, exp_ty, span=sp))
+          }
+          if !ctx.lambda_param_bindings.is_empty() {
+            let top = ctx.lambda_param_bindings[ctx.lambda_param_bindings.length() -
+              1]
+            match_sig_ty_in(lty, exp_ty, top, sp)
+          }
+        }
+        return CoreExpr::Local(id, ty=ctx.meta_ctx.zonk(lty), span=sp)
+      }
+      // Enforce `E-MONO-UNSPECIALIZED-VALUE`: reject referencing a generic
+      // `#@graft.monomorph` function as an unspecialized first-class value.
+      if ctx.fn_sigs.get(raw) is Some(sig) &&
+        sig.has_mono_attr &&
+        !sig.type_params.is_empty() {
+        check_monomorph_value_use(
+          def_id=raw,
+          has_monomorph_attr=true,
+          type_args_provided=false,
+          span=sp,
+        )
+      }
+      for pb in ctx.pkg_bindings {
+        if pb.0 == raw && !(pb.1 is Error) {
+          return CoreExpr::Global(name=raw, ty=pb.1, span=sp)
+        }
+      }
+      if raw.contains("::") {
+        let idx = raw.find("::").unwrap()
+        let owner_raw = raw.clamped_view(start=0, end=idx).to_owned()
+        let mname = raw.clamped_view(start=idx + 2, end=raw.length()).to_owned()
+        let #(pkg = owner_pkg, name = owner_name) = cst_parse_qualified_path(
+          owner_raw,
+          "",
+        )
+        let mty : @sema.Ty = match resolve_global_fn_ty(raw, sp) {
+          Some(fty) => fty
+          None => expected.unwrap_or(Error)
+        }
+        return CoreExpr::MethodRef(
+          owner={ pkg: owner_pkg, name: owner_name, },
+          name=mname,
+          ty=mty,
+          span=sp,
+        )
+      }
+      let gty : @sema.Ty = match resolve_global_fn_ty(raw, sp) {
+        Some(fty) => fty
+        None => expected.unwrap_or(Error)
+      }
+      CoreExpr::Global(name=raw, ty=gty, span=sp)
+    }
+    DotVariantExpr => {
+      // Leading-dot enum variant shorthand: `.Variant` or `.Variant(args...)`
+      let mut vname = ""
+      let mut arg_list_opt : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if vname.is_empty() && (tk == UpperIdent || tk == Ident) {
+              vname = tok.text()
+            }
+          }
+          Node(sub) =>
+            if @cst.GKind::from_raw(sub.kind()) == ArgList {
+              arg_list_opt = Some(sub)
+            }
+        }
+      }
+      let eval_exp : @sema.Ty? = match expected {
+        Some(e) => Some(expand_alias_head(e, sp))
+        None => None
+      }
+      let expected_enum : @sema.TypeId? = match eval_exp {
+        Some(Named(def~, ..)) => Some(def)
+        Some(Option(_)) => Some({ pkg: "", name: "Option", })
+        _ => None
+      }
+      let exp_arg_tys : Array[@sema.Ty] = []
+      let exp_labeled : Map[String, @sema.Ty] = Map([])
+      if eval_exp is Some(et) {
+        if lookup_ctor_variant_params(et, vname, sp) is Some(vps) {
+          for vp in vps {
+            exp_arg_tys.push(vp.ty)
+            if vp.label is Some(l) {
+              exp_labeled[l] = vp.ty
+            }
+          }
+        }
+      }
+      let args : Array[(String?, CoreExpr)] = match arg_list_opt {
+        Some(al) =>
+          cst_extract_call_args_with_using(
+            al,
+            exp_arg_tys,
+            expected_labeled=exp_labeled,
+          ).args
+        None => []
+      }
+      let rty : @sema.Ty = match eval_exp {
+        Some(et) if !(et is Error) && !(et is Meta(_)) => et
+        _ => {
+          let synth : @sema.Ty = if vname == "Some" && args.length() == 1 {
+            .Option(ctx.meta_ctx.zonk(args[0].1.ty()))
+          } else if vname == "None" && args.is_empty() {
+            .Option(ctx.fresh_local_meta(span=sp, hint="none_elem"))
+          } else {
+            .Error
+          }
+          if eval_exp is Some(Meta(_) as em) && !(synth is Error) {
+            ignore(ctx.try_unify_local(em, synth, span=sp))
+            ctx.meta_ctx.zonk(synth)
+          } else {
+            synth
+          }
+        }
+      }
+      CoreExpr::DotVariant(name=vname, args~, expected_enum~, ty=rty, span=sp)
+    }
+    AsExpr => {
+      // `expr as &Trait` trait object coercion with `E-MONO-NOT-OBJECT-SAFE` check.
+      let chs = cst_child_nodes(node)
+      if chs.length() >= 2 {
+        let inner = ctx.lower_expr(chs[0], None)
+        let target_ty = ctx.lower_ty(chs[1])
+        match target_ty {
+          TraitObj(def=trait_id) => {
+            let mm_opt = match ctx.monomorph_trait_methods.get(trait_id) {
+              Some(ms) => Some(ms)
+              None =>
+                if trait_id.pkg.is_empty() {
+                  ctx.monomorph_trait_methods.get(
+                    { pkg: ctx.pkg_name, name: trait_id.name, },
+                  )
+                } else {
+                  None
+                }
+            }
+            if mm_opt is Some(mmethods) && !mmethods.is_empty() {
+              check_monomorph_object_safety(
+                trait_id~,
+                method_name=mmethods[0],
+                has_monomorph_attr=true,
+                span=sp,
+              )
+            }
+            return CoreExpr::AsTrait(expr=inner, trait_id~, span=sp)
+          }
+          Named(def~, ..) => {
+            let trait_id : @sema.TraitId = { pkg: def.pkg, name: def.name, }
+            let mm_opt = match ctx.monomorph_trait_methods.get(trait_id) {
+              Some(ms) => Some(ms)
+              None =>
+                if trait_id.pkg.is_empty() {
+                  ctx.monomorph_trait_methods.get(
+                    { pkg: ctx.pkg_name, name: trait_id.name, },
+                  )
+                } else {
+                  None
+                }
+            }
+            if mm_opt is Some(mmethods) && !mmethods.is_empty() {
+              check_monomorph_object_safety(
+                trait_id~,
+                method_name=mmethods[0],
+                has_monomorph_attr=true,
+                span=sp,
+              )
+            }
+            return CoreExpr::AsTrait(expr=inner, trait_id~, span=sp)
+          }
+          _ => ()
+        }
+      }
+      CoreExpr::Passthrough(
+        code=node.text().trim().to_owned(),
+        ty=expected.unwrap_or(Error),
+        span=sp,
+      )
+    }
+    Attr =>
+      .Passthrough(
+        code=node.text().trim().to_owned(),
+        ty=expected.unwrap_or(Error),
+        span=sp,
+      )
+    ParenExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      if chs.length() >= 2 {
+        let target_ty = ctx.eval_ty(ctx.lower_ty(chs[1]), sp)
+        let inner = ctx.lower_expr(chs[0], Some(target_ty))
+        return CoreExpr::Ascribe(expr=inner, target_ty~, span=sp)
+      }
+      ctx.lower_expr(chs[0], expected)
+    }
+    TupleExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=chs.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      let exp_elems : Array[@sema.Ty] = match expected {
+        Some(e) =>
+          match expand_alias_head(e, sp) {
+            Tuple(es) => es
+            _ => []
+          }
+        None => []
+      }
+      let elems : Array[CoreExpr] = []
+      let elem_tys : Array[@sema.Ty] = []
+      for i, ch in chs {
+        let ee : @sema.Ty? = if i < exp_elems.length() {
+          Some(exp_elems[i])
+        } else {
+          None
+        }
+        let e = ctx.lower_expr(ch, ee)
+        elem_tys.push(e.ty())
+        elems.push(e)
+      }
+      CoreExpr::Tuple(elems~, ty=Tuple(elem_tys), span=sp)
+    }
+    NamedTupleExpr => {
+      let chs = cst_child_nodes(node)
+      let exp_target_fields : Array[(String, @sema.Ty)]? = match expected {
+        Some(exp_ty) =>
+          match expand_alias_head(exp_ty, sp) {
+            NamedTuple(fs) => Some(fs)
+            _ => None
+          }
+        None => None
+      }
+      let exp_map : Map[String, @sema.Ty] = Map([])
+      if exp_target_fields is Some(fs) {
+        for f in fs {
+          exp_map[f.0] = f.1
+        }
+      }
+      let mut base_expr : CoreExpr? = None
+      let fields : Array[(String, CoreExpr)] = []
+      let seen_labels : Map[String, Bool] = Map([])
+      for ch in chs {
+        if @cst.GKind::from_raw(ch.kind()) != RecordField {
+          continue
+        }
+        let #(
+          is_spread~,
+          name = fname,
+          val_node~,
+        ) = cst_parse_record_field_entry(ch)
+        if is_spread {
+          if val_node is Some(vn) {
+            base_expr = Some(ctx.lower_expr(vn, None))
+          }
+        } else {
+          if seen_labels.contains(fname) {
+            raise DuplicateLabel(
+              callee="#(...)",
+              label=fname,
+              span=ctx.span_of(ch),
+            )
+          }
+          seen_labels[fname] = true
+          let fexp = exp_map.get(fname)
+          let fexpr : CoreExpr = match val_node {
+            Some(vn) => ctx.lower_expr(vn, fexp)
+            None =>
+              match ctx.lookup_local_for_node(fname, ch) {
+                Some((id, lty)) => .Local(id, ty=lty, span=ctx.span_of(ch))
+                None =>
+                  .Global(
+                    name=fname,
+                    ty=fexp.unwrap_or(Error),
+                    span=ctx.span_of(ch),
+                  )
+              }
+          }
+          fields.push((fname, fexpr))
+        }
+      }
+      if fields.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=fields.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      match base_expr {
+        Some(base) => {
+          let upd_exp : @sema.Ty? = match expected {
+            Some(e) if !(e is Error) => Some(e)
+            _ => None
+          }
+          ctx.elab_named_tuple_update(base, fields, expected?=upd_exp, span=sp)
+        }
+        None => ctx.build_reordered_named_tuple(fields, exp_target_fields, span=sp)
+      }
+    }
+    ArrayExpr => {
+      let eval_exp : @sema.Ty? = match expected {
+        Some(e) => Some(expand_alias_head(e, sp))
+        None => None
+      }
+      let (arr_def, exp_elem) : (@sema.TypeId, @sema.Ty?) = match eval_exp {
+        Some(Named(def~, args=[inner])) if def.name == "Array" ||
+          def.name == "FixedArray" ||
+          def.name == "ReadOnlyArray" ||
+          def.name == "ArrayView" => (def, Some(inner))
+        _ => ({ pkg: "", name: "Array", }, None)
+      }
+      let elem_ty : @sema.Ty = match exp_elem {
+        Some(inner) if !(inner is Error) => inner
+        _ => ctx.fresh_local_meta(span=sp, hint="array_elem")
+      }
+      let elem_entries : Array[(Bool, @coppice.SyntaxNode)] = []
+      let mut has_spread = false
+      let mut next_is_spread = false
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) =>
+            if @cst.GKind::from_raw(tok.kind()) == DotDot {
+              next_is_spread = true
+              has_spread = true
+            }
+          Node(sub) => {
+            elem_entries.push((next_is_spread, sub))
+            next_is_spread = false
+          }
+        }
+      }
+      if has_spread {
+        // Infer element type from non-spread and spread items, then preserve
+        // exact `[..., ..xs, ...]` syntax via `Passthrough` because `CoreExpr::Array`
+        // does not yet distinguish spread elements (and ANF hoisting must never
+        // lift a bare `..xs` out of `[...]`).
+        for entry in elem_entries {
+          let (is_sp, ch) = entry
+          if is_sp {
+            let se = ctx.lower_expr(ch, None)
+            let sty = expand_alias_head(se.ty(), se.span())
+            let spread_elem_ty : @sema.Ty? = match sty {
+              Prim(String) => Some(Prim(Char))
+              Prim(Bytes) => Some(Prim(Byte))
+              Named(def~, args=[]) if def.name == "StringView" =>
+                Some(Prim(Char))
+              Named(def~, args=[]) if def.name == "BytesView" =>
+                Some(Prim(Byte))
+              Named(def~, args=[inner]) if def.name == "Array" ||
+                def.name == "FixedArray" ||
+                def.name == "ReadOnlyArray" ||
+                def.name == "ArrayView" ||
+                def.name == "Iter" ||
+                def.name == "Set" => Some(inner)
+              _ => None
+            }
+            if spread_elem_ty is Some(sety) && !(sety is Error) {
+              ignore(ctx.try_unify_local(elem_ty, sety, span=se.span()))
+            }
+          } else {
+            let cur_elem = ctx.meta_ctx.zonk(elem_ty)
+            let ch_exp : @sema.Ty? = if !(cur_elem is Error) {
+              Some(cur_elem)
+            } else {
+              None
+            }
+            let e = ctx.lower_expr(ch, ch_exp)
+            let ety = ctx.meta_ctx.zonk(e.ty())
+            if !(ety is Error) {
+              ignore(ctx.try_unify_local(elem_ty, ety, span=e.span()))
+            }
+          }
+        }
+        let arr_ty : @sema.Ty = .Named(
+          def=arr_def,
+          args=[ctx.meta_ctx.zonk(elem_ty)],
+        )
+        if eval_exp is Some(Meta(_) as em) {
+          ignore(ctx.try_unify_local(em, arr_ty, span=sp))
+        }
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=ctx.meta_ctx.zonk(arr_ty),
+          span=sp,
+        )
+      }
+      let elems : Array[CoreExpr] = []
+      for entry in elem_entries {
+        let ch = entry.1
+        let cur_elem = ctx.meta_ctx.zonk(elem_ty)
+        let ch_exp : @sema.Ty? = if !(cur_elem is Error) {
+          Some(cur_elem)
+        } else {
+          None
+        }
+        let e = ctx.lower_expr(ch, ch_exp)
+        let ety = ctx.meta_ctx.zonk(e.ty())
+        if !(ety is Error) {
+          ignore(ctx.try_unify_local(elem_ty, ety, span=e.span()))
+        }
+        elems.push(e)
+      }
+      let arr_ty : @sema.Ty =.Named(
+        def=arr_def,
+        args=[ctx.meta_ctx.zonk(elem_ty)],
+      )
+      if eval_exp is Some(Meta(_) as em) {
+        ignore(ctx.try_unify_local(em, arr_ty, span=sp))
+      }
+      CoreExpr::Array(elems~, ty=ctx.meta_ctx.zonk(arr_ty), span=sp)
+    }
+    MapExpr => {
+      let raw_entries : Array[(Literal, @coppice.SyntaxNode, @syn.Span)] = []
+      let mut all_lit_keys = true
+      for ch in cst_child_nodes(node) {
+        if @cst.GKind::from_raw(ch.kind()) != RecordField {
+          all_lit_keys = false
+          break
+        }
+        let fchs = cst_child_nodes(ch)
+        if fchs.length() != 2 {
+          all_lit_keys = false
+          break
+        }
+        let knode = fchs[0]
+        let vnode = fchs[1]
+        if @cst.GKind::from_raw(knode.kind()) != LiteralExpr ||
+          cst_literal_is_interp(knode) {
+          all_lit_keys = false
+          break
+        }
+        raw_entries.push(
+          (
+            cst_parse_literal(knode.text().trim().to_owned()),
+            vnode,
+            ctx.span_of(knode),
+          ),
+        )
+      }
+      if !all_lit_keys {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let eval_exp : @sema.Ty? = match expected {
+        Some(e) => Some(ctx.eval_ty_quiet(e, sp))
+        None => None
+      }
+      let is_json_obj = match eval_exp {
+        Some(Named(def~, args~)) if args.is_empty() &&
+          (def.is_builtin("Json") ||
+            (def.pkg == "moonbitlang/core/json" && def.name == "Json")) => true
+        _ => false
+      }
+      if is_json_obj {
+        let entries : Array[(Literal, CoreExpr)] = []
+        for entry in raw_entries {
+          let v = ctx.lower_expr(entry.1, None)
+          entries.push((entry.0, v))
+        }
+        return CoreExpr::MapLit(
+          entries~,
+          ty=eval_exp.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let (map_def, exp_key, exp_val) : (@sema.TypeId, @sema.Ty?, @sema.Ty?) = match eval_exp {
+        Some(Named(def~, args=[k, v])) if def.name == "Map" ||
+          def.name == "HashMap" ||
+          def.name == "SortedMap" => (def, Some(k), Some(v))
+        _ => ({ pkg: "", name: "Map", }, None, None)
+      }
+      let key_ty : @sema.Ty = match exp_key {
+        Some(k) if !(k is Error) => k
+        _ => ctx.fresh_local_meta(span=sp, hint="map_key")
+      }
+      let val_ty : @sema.Ty = match exp_val {
+        Some(v) if !(v is Error) => v
+        _ => ctx.fresh_local_meta(span=sp, hint="map_val")
+      }
+      let entries : Array[(Literal, CoreExpr)] = []
+      for entry in raw_entries {
+        let lit = entry.0
+        let cur_key = ctx.meta_ctx.zonk(key_ty)
+        let kty : @sema.Ty = match (lit, cur_key) {
+          (Int(_), Prim(Int64)) => .Prim(Int64)
+          (Int(_), Prim(UInt32)) => .Prim(UInt32)
+          (Int(_), Prim(UInt64)) => .Prim(UInt64)
+          (Double(_), Prim(Float)) => .Prim(Float)
+          _ => lit.ty()
+        }
+        ignore(ctx.try_unify_local(key_ty, kty, span=entry.2))
+        let cur_val = ctx.meta_ctx.zonk(val_ty)
+        let v_exp : @sema.Ty? = if !(cur_val is Error) {
+          Some(cur_val)
+        } else {
+          None
+        }
+        let v = ctx.lower_expr(entry.1, v_exp)
+        let vty = ctx.meta_ctx.zonk(v.ty())
+        if !(vty is Error) {
+          ignore(ctx.try_unify_local(val_ty, vty, span=v.span()))
+        }
+        entries.push((lit, v))
+      }
+      let map_ty : @sema.Ty =.Named(
+        def=map_def,
+        args=[ctx.meta_ctx.zonk(key_ty), ctx.meta_ctx.zonk(val_ty)],
+      )
+      if eval_exp is Some(Meta(_) as em) {
+        ignore(ctx.try_unify_local(em, map_ty, span=sp))
+      }
+      CoreExpr::MapLit(entries~, ty=ctx.meta_ctx.zonk(map_ty), span=sp)
+    }
+    RecordExpr => {
+      let mut struct_name = ""
+      let field_nodes : Array[@coppice.SyntaxNode] = []
+      for el in cst_sig_elements(node) {
+        match el {
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == PathExpr {
+              struct_name = sub.text().trim().to_owned()
+            } else if sk == RecordField {
+              field_nodes.push(sub)
+            }
+          }
+          _ => ()
+        }
+      }
+      let eval_exp : @sema.Ty? = match expected {
+        Some(e) => Some(expand_alias_head(e, sp))
+        None => None
+      }
+      let mut def_id : @sema.TypeId = if !struct_name.is_empty() {
+        let #(pkg~, name~) = cst_parse_qualified_path(struct_name, ctx.pkg_name)
+        { pkg, name, }
+      } else {
+        match eval_exp {
+          Some(Named(def~, ..)) => def
+          _ => { pkg: "", name: "", }
+        }
+      }
+      let parsed_fields : Array[#(
+        name : String,
+        val_node : @coppice.SyntaxNode?,
+        scope : MacroScopeSetId,
+        span : @syn.Span,
+      )] = []
+      let mut base_expr : CoreExpr? = None
+      for fn_node in field_nodes {
+        let #(
+          is_spread~,
+          name = fname,
+          val_node~,
+        ) = cst_parse_record_field_entry(fn_node)
+        if is_spread {
+          if val_node is Some(bn) {
+            base_expr = Some(ctx.lower_expr(bn, expected))
+          }
+          continue
+        }
+        parsed_fields.push(
+          #(
+            name = fname,
+            val_node~,
+            scope = ctx.scope_for_node(fn_node),
+            span = ctx.span_of(fn_node),
+          ),
+        )
+      }
+      let base_eval_ty : @sema.Ty? = match base_expr {
+        Some(base) => {
+          let bt = ctx.eval_ty_quiet(base.ty(), sp)
+          if bt is Error {
+            None
+          } else {
+            Some(bt)
+          }
+        }
+        None => None
+      }
+      if def_id.name.is_empty() && base_eval_ty is Some(Named(def~, ..)) {
+        def_id = def
+      }
+      let record_ty : @sema.Ty = if !struct_name.is_empty() {
+        let mut matched_ty : @sema.Ty? = None
+        if eval_exp is Some(Named(def=ed, args~)) &&
+          ed.name == def_id.name &&
+          (ed.pkg == def_id.pkg || ed.pkg.is_empty()) {
+          matched_ty = Some(Named(def=def_id, args~))
+        } else if base_eval_ty is Some(Named(def=bd, args~)) &&
+          bd.name == def_id.name &&
+          (bd.pkg == def_id.pkg || bd.pkg.is_empty()) {
+          matched_ty = Some(Named(def=def_id, args~))
+        }
+        match matched_ty {
+          Some(mt) => mt
+          None => .Named(def=def_id, args=[])
+        }
+      } else {
+        match eval_exp {
+          Some(et) if !(et is Error) && !(et is Meta(_)) => et
+          _ =>
+            match base_eval_ty {
+              Some(bt) => bt
+              None =>
+                if !def_id.name.is_empty() {
+                  .Named(def=def_id, args=[])
+                } else {
+                  .Error
+                }
+            }
+        }
+      }
+      let field_tys : Map[String, @sema.Ty] = Map([])
+      if record_ty is Named(..) {
+        let adt = ctx.sema_env.inspect_adt(
+          record_ty,
+          from_pkg=ctx.pkg_name,
+          span=sp,
+        ) catch {
+          _ => OpaqueSealed
+        }
+        if adt is Record(fields=fviews, ..) {
+          for fv in fviews {
+            field_tys[fv.name] = fv.ty
+          }
+        }
+      }
+      let fields : Array[(String, CoreExpr)] = []
+      for pf in parsed_fields {
+        let #(name = fname, val_node~, scope = fscope, span = fsp) = pf
+        let field_exp = field_tys.get(fname)
+        let vexpr = match val_node {
+          Some(vn) => ctx.lower_expr(vn, field_exp)
+          None => {
+            let raw_expr : CoreExpr = match ctx.lookup_local_at_scope(
+              fname,
+              fscope,
+            ) {
+              Some((id, lty)) => {
+                if field_exp is Some(exp_ty) && !(exp_ty is Error) {
+                  ignore(ctx.try_unify_expected_local(lty, exp_ty, span=fsp))
+                  if !ctx.lambda_param_bindings.is_empty() {
+                    let top = ctx.lambda_param_bindings[ctx.lambda_param_bindings.length() -
+                      1]
+                    match_sig_ty_in(lty, exp_ty, top, fsp)
+                  }
+                }
+                CoreExpr::Local(id, ty=ctx.meta_ctx.zonk(lty), span=fsp)
+              }
+              None => .Global(name=fname, ty=Error, span=fsp)
+            }
+            maybe_widen_expr(raw_expr, field_exp, fsp)
+          }
+        }
+        fields.push((fname, vexpr))
+      }
+      let rty : @sema.Ty = if !(record_ty is Error) {
+        record_ty
+      } else {
+        expected.unwrap_or(Error)
+      }
+      if base_expr is Some(base) {
+        return CoreExpr::RecordUpdate(
+          base~,
+          def=def_id,
+          fields~,
+          ty=rty,
+          span=sp,
+        )
+      }
+      CoreExpr::Record(def=def_id, fields~, ty=rty, span=sp)
+    }
+    InlineMatchExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      let scrut_ty = ctx.lower_ty(chs[0])
+      let arm_inputs : Array[InlineMatchArmInput] = []
+      let arm_pat_texts : Array[String] = []
+      for i in 1..<chs.length() {
+        if @cst.GKind::from_raw(chs[i].kind()) != InlineMatchArm {
+          continue
+        }
+        let achs = cst_child_nodes(chs[i])
+        if achs.length() < 2 {
+          continue
+        }
+        arm_pat_texts.push(achs[0].text().trim().to_owned())
+        let arm_sp = ctx.span_of(chs[i])
+        let pat = ctx.lower_match_ty_pat(achs[0], top_rhs_text=achs[1].text())
+        let pat_vars : Array[String] = []
+        cst_collect_free_params_pat(pat, pat_vars)
+        let body_node = achs[1]
+        arm_inputs.push(
+          {
+            pat,
+            span: arm_sp,
+            elaborate: fn(c, refined_exp, bound_skolems) raise ElabError {
+              c.push_type_params(pat_vars, [])
+              defer c.pop_type_params()
+              for bs in bound_skolems {
+                c.local_ty_eq.push((Param(bs.0), bs.1))
+              }
+              c.lower_expr(body_node, refined_exp)
+            },
+          },
+        )
+      }
+      let im_exp : @sema.Ty? = match expected {
+        Some(e) if !(e is Error) => Some(e)
+        _ => None
+      }
+      let result = ctx.elab_inline_match(
+        scrutinee=scrut_ty,
+        arms=arm_inputs,
+        expected?=im_exp,
+        span=sp,
+      )
+      if ctx.record_info_enabled {
+        let eval_scrut = ctx.eval_ty_quiet(scrut_ty, sp)
+        for arm_idx, arm in arm_inputs {
+          match @sema.match_ty_pat(eval_scrut, arm.pat) {
+            Some(_) => {
+              let pat_txt = if arm_idx < arm_pat_texts.length() {
+                arm_pat_texts[arm_idx]
+              } else {
+                "_"
+              }
+              ctx.record_node_info(
+                node,
+                InlineMatchBranch(
+                  scrutinee=eval_scrut,
+                  arm_index=arm_idx,
+                  arm_pattern=pat_txt,
+                ),
+              )
+              break
+            }
+            None => if !(@sema.apart(eval_scrut, arm.pat) is Disjoint) { break }
+          }
+        }
+      }
+      result
+    }
+    CallExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.length() < 2 {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let callee_node = chs[0]
+      let mut arg_list_opt : @coppice.SyntaxNode? = None
+      let mut trailing_block_opt : @coppice.SyntaxNode? = None
+      for ci in 1..<chs.length() {
+        let ck = @cst.GKind::from_raw(chs[ci].kind())
+        if ck == ArgList && arg_list_opt is None {
+          arg_list_opt = Some(chs[ci])
+        } else if ck == TrailingBlock && trailing_block_opt is None {
+          trailing_block_opt = Some(chs[ci])
+        }
+      }
+      let #(
+        base = base_callee_node,
+        targs = explicit_targs,
+      ) = split_type_app_callee(callee_node)
+      if @cst.GKind::from_raw(base_callee_node.kind()) == FieldExpr {
+        let fchs = cst_child_nodes(base_callee_node)
+        let mut mname = ""
+        let mut saw_dot = false
+        for el in cst_sig_elements(base_callee_node) {
+          if el is Token(tok) {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == Dot {
+              saw_dot = true
+            } else if saw_dot && mname.is_empty() {
+              mname = tok.text()
+            }
+          }
+        }
+        if !fchs.is_empty() && !mname.is_empty() {
+          return lower_method_call(
+            fchs[0],
+            mname,
+            false,
+            explicit_targs,
+            arg_list_opt,
+            expected,
+            sp,
+            None,
+            trailing_block=trailing_block_opt,
+          )
+        }
+      }
+      let callee_txt = base_callee_node.text().trim().to_owned()
+      let bare_callee = cst_bare_callee_name(callee_txt)
+      if callee_txt == "assert_eq" &&
+        arg_list_opt is Some(arg_list_node) &&
+        trailing_block_opt is None {
+        let raw_arg_nodes = cst_child_nodes(arg_list_node).filter(
+          fn(c) { @cst.GKind::from_raw(c.kind()) == Arg },
+        )
+        if raw_arg_nodes.length() == 2 {
+          let l_chs = cst_child_nodes(raw_arg_nodes[0])
+          let r_chs = cst_child_nodes(raw_arg_nodes[1])
+          if !l_chs.is_empty() &&
+            !r_chs.is_empty() &&
+            @cst.GKind::from_raw(l_chs[0].kind()) == CallExpr {
+            let l_call_chs = cst_child_nodes(l_chs[0])
+            if !l_call_chs.is_empty() {
+              let #(base = l_base, targs = l_targs) = split_type_app_callee(
+                l_call_chs[0],
+              )
+              let l_txt = l_base.text().trim().to_owned()
+              if l_targs.is_empty() &&
+                resolve_structural_intrinsic(l_txt, cst_bare_callee_name(l_txt)) ==
+                Some("to_struct") {
+                let rhs_e = ctx.lower_expr(r_chs[0], None)
+                let lhs_e = ctx.lower_expr(l_chs[0], Some(rhs_e.ty()))
+                return CoreExpr::Call(
+                  callee=Global(
+                    name="assert_eq",
+                    ty=Error,
+                    span=ctx.span_of(base_callee_node),
+                  ),
+                  args=[(None, lhs_e), (None, rhs_e)],
+                  ty=Prim(Unit),
+                  span=sp,
+                )
+              }
+            }
+          }
+        }
+      }
+      if resolve_structural_intrinsic(callee_txt, bare_callee) == Some("untuple") &&
+        arg_list_opt is Some(arg_list_node) {
+        let inherit_fn_err = fn(err : @sema.ErrTy) -> @sema.ErrTy {
+          match err {
+            None =>
+              match ctx.current_fn_ctx() {
+                Some(fctx) if !(fctx.err_ty is None) => fctx.err_ty
+                _ => .None
+              }
+            other => other
+          }
+        }
+        let expected_arg_tys : Array[@sema.Ty] = match expected {
+          Some(FnFromTuple(args=arg_ty, ret~, err~, is_async~, is_nocancel~)) =>
+            [
+              Arrow(
+                params=[arg_ty],
+                using_tys=[],
+                ret~,
+                err=inherit_fn_err(err),
+                is_async~,
+                is_nocancel~,
+              ),
+            ]
+          Some(
+            Arrow(params=ps, using_tys=[], ret~, err~, is_async~, is_nocancel~),
+          ) =>
+            [
+              Arrow(
+                params=[Tuple(ps)],
+                using_tys=[],
+                ret~,
+                err=inherit_fn_err(err),
+                is_async~,
+                is_nocancel~,
+              ),
+            ]
+          _ => []
+        }
+        let #(args~, using_overrides~) = cst_extract_call_args_with_using(
+          arg_list_node,
+          expected_arg_tys,
+        )
+        return lower_call_with_args(
+          callee_node,
+          args,
+          expected,
+          sp,
+          using_overrides,
+        )
+      }
+      let base_callee_kind = @cst.GKind::from_raw(base_callee_node.kind())
+      let is_shadowed_local = !callee_txt.contains("::") &&
+        !callee_txt.has_prefix("@") &&
+        base_callee_kind == PathExpr &&
+        ctx.lookup_local_for_node(callee_txt, base_callee_node) is Some(_)
+      let lookup_name = if is_shadowed_local || base_callee_kind != PathExpr {
+        ""
+      } else if ctx.fn_sigs.contains(callee_txt) {
+        callee_txt
+      } else if callee_txt == bare_callee && ctx.fn_sigs.contains(bare_callee) {
+        bare_callee
+      } else {
+        callee_txt
+      }
+      let mut pre_lowered_callee : CoreExpr? = None
+      let can_curry_trailing = fn(
+        al : @coppice.SyntaxNode,
+        p_tys : Array[@sema.Ty],
+        p_names : Array[String],
+        p_kinds : Array[CoreParamKind],
+        ret_ty : @sema.Ty,
+      ) -> Bool {
+        let #(args = raw_al_args, ..) = cst_extract_raw_arg_nodes(al)
+        let mut al_pos : Int32 = 0
+        let al_labels : Map[String, Bool] = Map([])
+        for ra in raw_al_args {
+          match ra.lbl {
+            Some(l) => al_labels[l] = true
+            None => al_pos += 1
+          }
+        }
+        let eff_kinds = if p_kinds.length() == p_tys.length() {
+          p_kinds
+        } else {
+          Array::make(p_tys.length(), CoreParamKind::Positional)
+        }
+        if !resolve_trailing_block_slot(
+          al_pos,
+          al_labels,
+          p_tys,
+          p_names,
+          eff_kinds,
+          true,
+          sp,
+        ).invalid {
+          return false
+        }
+        match expand_alias_head(ctx.meta_ctx.zonk(ret_ty), sp) {
+          Arrow(params=ret_ps, ..) | FnFromTuple(args=Tuple(ret_ps), ..) =>
+            !ret_ps.is_empty() &&
+            !resolve_trailing_block_slot(
+              0,
+              Map([]),
+              ret_ps,
+              [],
+              Array::make(ret_ps.length(), CoreParamKind::Positional),
+              true,
+              sp,
+            ).invalid
+          _ => false
+        }
+      }
+      let extract_fn_sig_from_ty = fn(
+        ty : @sema.Ty,
+        unify_ret : Bool,
+      ) -> (Array[@sema.Ty], @sema.Ty)? {
+        match expand_alias_head(ctx.meta_ctx.zonk(ty), sp) {
+          Arrow(params=ps, ret=lret, ..) => {
+            if unify_ret &&
+              expected is Some(exp_ty) &&
+              !(exp_ty is Error) &&
+              (ctx.ty_has_local_meta(lret) || ctx.ty_has_local_meta(exp_ty)) {
+              ignore(ctx.try_unify_local(lret, exp_ty, span=sp))
+            }
+            Some((ps.map(fn(p) { ctx.meta_ctx.zonk(p) }), ctx.meta_ctx.zonk(lret)))
+          }
+          FnFromTuple(args=Tuple(ps), ret=lret, ..) => {
+            if unify_ret &&
+              expected is Some(exp_ty) &&
+              !(exp_ty is Error) &&
+              (ctx.ty_has_local_meta(lret) || ctx.ty_has_local_meta(exp_ty)) {
+              ignore(ctx.try_unify_local(lret, exp_ty, span=sp))
+            }
+            Some((ps.map(fn(p) { ctx.meta_ctx.zonk(p) }), ctx.meta_ctx.zonk(lret)))
+          }
+          _ => None
+        }
+      }
+      let finish_curried_trailing = fn(
+        inner_call : CoreExpr,
+        tb : @coppice.SyntaxNode,
+      ) -> CoreExpr raise ElabError {
+        let curried_ps = match extract_fn_sig_from_ty(inner_call.ty(), true) {
+          Some((ps, _)) => ps
+          None => []
+        }
+        let #(args = outer_args, using_overrides = outer_uo) = lower_call_args_two_phase_opt(
+          None,
+          curried_ps,
+          Map([]),
+          sp,
+          trailing_block=Some(tb),
+          callee_label=callee_txt,
+          sig_known=!curried_ps.is_empty(),
+        )
+        lower_call_with_args(
+          callee_node,
+          outer_args,
+          expected,
+          sp,
+          outer_uo,
+          pre_lowered_callee=inner_call,
+        )
+      }
+      let #(args~, using_overrides~) = if !is_shadowed_local &&
+        base_callee_kind == PathExpr &&
+        ctx.fn_sigs.get(lookup_name) is Some(sig) &&
+        (!sig.param_tys.is_empty() || trailing_block_opt is Some(_)) {
+        if arg_list_opt is Some(al) &&
+          trailing_block_opt is Some(tb) &&
+          can_curry_trailing(
+            al,
+            sig.param_tys,
+            sig.param_names,
+            sig.param_kinds,
+            sig.ret_ty,
+          ) {
+          let bindings : Map[String, @sema.Ty] = Map([])
+          for i, tp in sig.type_params {
+            if i < explicit_targs.length() {
+              bindings[tp.name] = explicit_targs[i]
+            }
+          }
+          let #(args = inner_args, using_overrides = inner_uo) = lower_call_args_two_phase_opt(
+            arg_list_opt,
+            sig.param_tys,
+            bindings,
+            sp,
+            sig_param_names=sig.param_names,
+            sig_is_pos=sig.param_kinds.map(fn(pk) { pk is Positional }),
+            sig_param_kinds=sig.param_kinds,
+            callee_tps=sig.type_params.map(fn(tp) { tp.name }),
+            trailing_block=None,
+            callee_label=callee_txt,
+            sig_known=true,
+          )
+          let inner_call = lower_call_with_args(
+            callee_node,
+            inner_args,
+            None,
+            sp,
+            inner_uo,
+          )
+          return finish_curried_trailing(inner_call, tb)
+        }
+        let bindings : Map[String, @sema.Ty] = Map([])
+        for i, tp in sig.type_params {
+          if i < explicit_targs.length() {
+            bindings[tp.name] = explicit_targs[i]
+          }
+        }
+        if expected is Some(exp_ty) && !(exp_ty is Error) {
+          match_sig_ty_in(sig.ret_ty, exp_ty, bindings, sp)
+        }
+        lower_call_args_two_phase_opt(
+          arg_list_opt,
+          sig.param_tys,
+          bindings,
+          sp,
+          sig_param_names=sig.param_names,
+          sig_is_pos=sig.param_kinds.map(fn(pk) { pk is Positional }),
+          sig_param_kinds=sig.param_kinds,
+          callee_tps=sig.type_params.map(fn(tp) { tp.name }),
+          trailing_block=trailing_block_opt,
+          callee_label=callee_txt,
+          sig_known=true,
+        )
+      } else {
+        let local_fn_sig : (Array[@sema.Ty], @sema.Ty)? = if base_callee_kind ==
+          PreElabLocal {
+          let slot = parse_slot_index(base_callee_node.text().trim().to_owned())
+          if slot >= 0 && slot < ctx.quote_local_slots.length() {
+            let orig_lid = ctx.quote_local_slots[slot]
+            match ctx.local_registry.get(orig_lid.id()) {
+              Some(b) => extract_fn_sig_from_ty(b.ty, false)
+              None => None
+            }
+          } else {
+            None
+          }
+        } else if base_callee_kind == PathExpr &&
+          !callee_txt.contains("::") &&
+          !callee_txt.has_prefix("@") {
+          match ctx.lookup_local_for_node(callee_txt, base_callee_node) {
+            Some((_, lty)) => extract_fn_sig_from_ty(lty, false)
+            None => None
+          }
+        } else if base_callee_kind != PathExpr && explicit_targs.is_empty() {
+          let ce = ctx.lower_expr(base_callee_node, None)
+          pre_lowered_callee = Some(ce)
+          extract_fn_sig_from_ty(ce.ty(), false)
+        } else {
+          None
+        }
+        match local_fn_sig {
+          Some((lparams, lret)) => {
+            if arg_list_opt is Some(al) &&
+              trailing_block_opt is Some(tb) &&
+              can_curry_trailing(al, lparams, [], [], lret) {
+              let #(args = inner_args, using_overrides = inner_uo) = lower_call_args_two_phase_opt(
+                arg_list_opt,
+                lparams,
+                Map([]),
+                sp,
+                trailing_block=None,
+                callee_label=callee_txt,
+                sig_known=true,
+              )
+              let inner_call = lower_call_with_args(
+                callee_node,
+                inner_args,
+                None,
+                sp,
+                inner_uo,
+                pre_lowered_callee?,
+              )
+              return finish_curried_trailing(inner_call, tb)
+            }
+            if expected is Some(exp_ty) &&
+              !(exp_ty is Error) &&
+              (ctx.ty_has_local_meta(lret) || ctx.ty_has_local_meta(exp_ty)) {
+              ignore(ctx.try_unify_local(lret, exp_ty, span=sp))
+            }
+            let zparams = lparams.map(fn(p) { ctx.meta_ctx.zonk(p) })
+            lower_call_args_two_phase_opt(
+              arg_list_opt,
+              zparams,
+              Map([]),
+              sp,
+              trailing_block=trailing_block_opt,
+              callee_label=callee_txt,
+              sig_known=true,
+            )
+          }
+          None =>
+            match
+              (if pre_lowered_callee is None && base_callee_kind == PathExpr {
+                resolve_sema_callable_sig(callee_txt)
+              } else {
+                None
+              }) {
+              Some(sc) if !sc.param_tys.is_empty() ||
+                trailing_block_opt is Some(_) => {
+                if arg_list_opt is Some(al) &&
+                  trailing_block_opt is Some(tb) &&
+                  can_curry_trailing(
+                    al,
+                    sc.param_tys,
+                    sc.param_names,
+                    sc.param_kinds,
+                    sc.ret_ty,
+                  ) {
+                  let bindings : Map[String, @sema.Ty] = Map([])
+                  for i, tp in sc.tps {
+                    if i < explicit_targs.length() {
+                      bindings[tp] = explicit_targs[i]
+                    }
+                  }
+                  let #(args = inner_args, using_overrides = inner_uo) = lower_call_args_two_phase_opt(
+                    arg_list_opt,
+                    sc.param_tys,
+                    bindings,
+                    sp,
+                    sig_param_names=sc.param_names,
+                    sig_is_pos=sc.param_is_pos,
+                    sig_param_kinds=sc.param_kinds,
+                    callee_tps=sc.tps,
+                    trailing_block=None,
+                    callee_label=callee_txt,
+                    sig_known=true,
+                  )
+                  let inner_call = lower_call_with_args(
+                    callee_node,
+                    inner_args,
+                    None,
+                    sp,
+                    inner_uo,
+                  )
+                  return finish_curried_trailing(inner_call, tb)
+                }
+                let bindings : Map[String, @sema.Ty] = Map([])
+                for i, tp in sc.tps {
+                  if i < explicit_targs.length() {
+                    bindings[tp] = explicit_targs[i]
+                  }
+                }
+                if expected is Some(exp_ty) && !(exp_ty is Error) {
+                  match_sig_ty_in(sc.ret_ty, exp_ty, bindings, sp)
+                }
+                lower_call_args_two_phase_opt(
+                  arg_list_opt,
+                  sc.param_tys,
+                  bindings,
+                  sp,
+                  sig_param_names=sc.param_names,
+                  sig_is_pos=sc.param_is_pos,
+                  sig_param_kinds=sc.param_kinds,
+                  callee_tps=sc.tps,
+                  trailing_block=trailing_block_opt,
+                  callee_label=callee_txt,
+                  sig_known=true,
+                )
+              }
+              _ => {
+                let mut vps_opt : Array[@sema.VariantParamView]? = None
+                if pre_lowered_callee is None && base_callee_kind == PathExpr {
+                  if expected is Some(exp) {
+                    vps_opt = lookup_ctor_variant_params(
+                      ctx.eval_ty_quiet(exp, sp),
+                      callee_txt,
+                      sp,
+                    )
+                  }
+                  if vps_opt is None {
+                    if callee_txt.find("::") is Some(sep) {
+                      let owner_raw = callee_txt.clamped_view(
+                        start=0,
+                        end=sep,
+                      ).to_owned()
+                      let #(
+                        pkg = owner_pkg,
+                        name = owner_name,
+                      ) = cst_parse_qualified_path(owner_raw, ctx.pkg_name)
+                      vps_opt = lookup_ctor_variant_params(
+                        Named(
+                          def={ pkg: owner_pkg, name: owner_name, },
+                          args=[],
+                        ),
+                        callee_txt,
+                        sp,
+                      )
+                    }
+                  }
+                  if vps_opt is None &&
+                    !bare_callee.is_empty() &&
+                    bare_callee.code_unit_at(0).to_int() >= 0x41 &&
+                    bare_callee.code_unit_at(0).to_int() <= 0x5a {
+                    let pkg_hint = if callee_txt.has_prefix("@") &&
+                      callee_txt.contains(".") {
+                      let #(pkg = qp, ..) = cst_parse_qualified_path(
+                        callee_txt,
+                        ctx.pkg_name,
+                      )
+                      qp
+                    } else {
+                      ctx.pkg_name
+                    }
+                    vps_opt = ctx.sema_env.lookup_variant_params_by_name(
+                      pkg_hint,
+                      bare_callee,
+                      span=sp,
+                    )
+                  }
+                }
+                let exp_arg_tys : Array[@sema.Ty] = []
+                let exp_labeled : Map[String, @sema.Ty] = Map([])
+                let exp_names : Array[String] = []
+                let exp_kinds : Array[CoreParamKind] = []
+                if vps_opt is Some(vps) {
+                  for vp in vps {
+                    exp_arg_tys.push(vp.ty)
+                    match vp.label {
+                      Some(l) => {
+                        exp_labeled[l] = vp.ty
+                        exp_names.push(l)
+                        exp_kinds.push(Labelled)
+                      }
+                      None => {
+                        exp_names.push("")
+                        exp_kinds.push(Positional)
+                      }
+                    }
+                  }
+                }
+                if trailing_block_opt is Some(_) {
+                  lower_call_args_two_phase_opt(
+                    arg_list_opt,
+                    exp_arg_tys,
+                    Map([]),
+                    sp,
+                    sig_param_names=exp_names,
+                    sig_is_pos=exp_kinds.map(fn(pk) { pk is Positional }),
+                    sig_param_kinds=exp_kinds,
+                    trailing_block=trailing_block_opt,
+                    callee_label=callee_txt,
+                    sig_known=vps_opt is Some(_),
+                  )
+                } else {
+                  match arg_list_opt {
+                    Some(al) =>
+                      cst_extract_call_args_with_using(
+                        al,
+                        exp_arg_tys,
+                        expected_labeled=exp_labeled,
+                      )
+                    None => #(args = [], using_overrides = [])
+                  }
+                }
+              }
+            }
+        }
+      }
+      lower_call_with_args(
+        callee_node,
+        args,
+        expected,
+        sp,
+        using_overrides,
+        pre_lowered_callee?,
+      )
+    }
+    FieldExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let rec = ctx.lower_expr(chs[0], None)
+      let mut field_tok = ""
+      let mut is_index = false
+      let mut saw_dot = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == Dot {
+            saw_dot = true
+          } else if saw_dot {
+            field_tok = tok.text()
+            is_index = tk == IntLit
+          }
+        }
+      }
+      resolve_field_access(rec, field_tok, is_index, expected, sp)
+    }
+    MethodCallExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let #(
+        mname~,
+        cascade~,
+        arg_list = arg_list_opt,
+        explicit_targs~,
+        trailing_block~,
+      ) = cst_parse_method_call_parts(node, chs)
+      lower_method_call(
+        chs[0],
+        mname,
+        cascade,
+        explicit_targs,
+        arg_list_opt,
+        expected,
+        sp,
+        None,
+        trailing_block~,
+      )
+    }
+    IndexExpr => {
+      let #(
+        target = target_node,
+        has_colon~,
+        before_colon~,
+        after_colon~,
+      ) = cst_parse_index_expr_parts(node)
+      match target_node {
+        Some(tn) =>
+          if has_colon {
+            let target = ctx.lower_expr(tn, None)
+            let start : CoreExpr? = match before_colon {
+              Some(sn) => Some(ctx.lower_expr(sn, Some(Prim(Int32))))
+              None => None
+            }
+            let end : CoreExpr? = match after_colon {
+              Some(en) => Some(ctx.lower_expr(en, Some(Prim(Int32))))
+              None => None
+            }
+            let slice_ty : @sema.Ty = match ctx.eval_ty(target.ty(), sp) {
+              Named(def~, args=[elem]) if def.name == "Array" ||
+                def.name == "FixedArray" ||
+                def.name == "ReadOnlyArray" ||
+                def.name == "ArrayView" =>
+                .Named(def={ pkg: "", name: "ArrayView", }, args=[elem])
+              Prim(Bytes) =>
+                .Named(def={ pkg: "", name: "BytesView", }, args=[])
+              Prim(String) =>
+                .Named(def={ pkg: "", name: "StringView", }, args=[])
+              Named(def~, ..) if def.name == "BytesView" ||
+                def.name == "StringView" => .Named(def~, args=[])
+              _ => expected.unwrap_or(Error)
+            }
+            CoreExpr::Slice(target~, start~, end~, ty=slice_ty, span=sp)
+          } else {
+            match before_colon {
+              Some(idx_node) => {
+                let target = ctx.lower_expr(tn, None)
+                let target_ty = ctx.eval_ty(target.ty(), sp)
+                let #(idx_exp~, elem_ty~) : #(
+                  idx_exp : @sema.Ty?,
+                  elem_ty : @sema.Ty,
+                ) = match target_ty {
+                  Named(def~, args=[elem]) if def.name == "Array" ||
+                    def.name == "FixedArray" ||
+                    def.name == "ReadOnlyArray" ||
+                    def.name == "ArrayView" =>
+                    #(idx_exp = Some(Prim(Int32)), elem_ty = elem)
+                  Named(def~, args=[k_ty, v_ty]) if def.name == "Map" ||
+                    def.name == "HashMap" ||
+                    def.name == "SortedMap" =>
+                    #(idx_exp = Some(k_ty), elem_ty = v_ty)
+                  Prim(String)
+                  | Prim(Bytes)
+                  | Named(def={ name: "StringView" | "BytesView", .. }, ..) =>
+                    #(
+                      idx_exp = Some(Prim(Int32)),
+                      elem_ty = expected.unwrap_or(Error),
+                    )
+                  _ => #(idx_exp = None, elem_ty = expected.unwrap_or(Error))
+                }
+                let idx_e = ctx.lower_expr(idx_node, idx_exp)
+                CoreExpr::Index(target~, index=idx_e, ty=elem_ty, span=sp)
+              }
+              None =>
+                .Passthrough(
+                  code=node.text().trim().to_owned(),
+                  ty=expected.unwrap_or(Error),
+                  span=sp,
+                )
+            }
+          }
+        None =>
+          .Passthrough(
+            code=node.text().trim().to_owned(),
+            ty=expected.unwrap_or(Error),
+            span=sp,
+          )
+      }
+    }
+    UnaryExpr => {
+      let chs = cst_child_nodes(node)
+      let mut op = ""
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          op = tok.text()
+          break
+        }
+      }
+      if chs.is_empty() {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      let inner_exp : @sema.Ty? = if op == "!" {
+        Some(Prim(Bool))
+      } else {
+        None
+      }
+      let inner = ctx.lower_expr(chs[0], inner_exp)
+      let rty : @sema.Ty = if op == "!" {
+        .Prim(Bool)
+      } else {
+        ctx.meta_ctx.zonk(inner.ty())
+      }
+      CoreExpr::Unary(op~, expr=inner, ty=rty, span=sp)
+    }
+    BinaryExpr => {
+      let chs = cst_child_nodes(node)
+      let mut op = ""
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          op = tok.text()
+          break
+        }
+      }
+      if chs.length() < 2 {
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=expected.unwrap_or(Error),
+          span=sp,
+        )
+      }
+      if op == "|>" || op == "<|" {
+        return lower_pipe_expr(chs[0], op, chs[1], expected, sp)
+      }
+      let is_bool_op = op == "&&" || op == "||"
+      let is_shift_op = op == "<<" || op == ">>"
+      let is_cmp_op = op == "==" ||
+        op == "!=" ||
+        op == "<" ||
+        op == "<=" ||
+        op == ">" ||
+        op == ">="
+      let lhs_exp : @sema.Ty? = if is_bool_op { Some(Prim(Bool)) } else { None }
+      let lhs : CoreExpr = if @cst.GKind::from_raw(chs[0].kind()) == PathExpr &&
+        chs[0].text().trim() == "_" {
+        .Global(name="_", ty=Error, span=ctx.span_of(chs[0]))
+      } else {
+        ctx.lower_expr(chs[0], lhs_exp)
+      }
+      let rhs_exp : @sema.Ty? = if is_bool_op {
+        Some(Prim(Bool))
+      } else if is_shift_op { Some(Prim(Int32)) } else { None }
+      let rhs : CoreExpr = if @cst.GKind::from_raw(chs[1].kind()) == PathExpr &&
+        chs[1].text().trim() == "_" {
+        .Global(name="_", ty=Error, span=ctx.span_of(chs[1]))
+      } else {
+        ctx.lower_expr(chs[1], rhs_exp)
+      }
+      if !is_bool_op && !is_shift_op {
+        let lty = ctx.meta_ctx.zonk(lhs.ty())
+        let rty_rhs = ctx.meta_ctx.zonk(rhs.ty())
+        if !(lty is Error) &&
+          !(rty_rhs is Error) &&
+          (ctx.ty_has_local_meta(lty) || ctx.ty_has_local_meta(rty_rhs)) {
+          ignore(ctx.try_unify_local(lty, rty_rhs, span=sp))
+        }
+      }
+      let rty : @sema.Ty = if is_bool_op || is_cmp_op {
+        .Prim(Bool)
+      } else {
+        let lty = ctx.meta_ctx.zonk(lhs.ty())
+        let rty_rhs = ctx.meta_ctx.zonk(rhs.ty())
+        if !(lty is Error) && !(lty is Meta(_)) {
+          lty
+        } else if !(rty_rhs is Error) { rty_rhs } else { lty }
+      }
+      CoreExpr::Binary(op~, lhs~, rhs~, ty=rty, span=sp)
+    }
+    AssignExpr => {
+      let chs = cst_child_nodes(node)
+      let mut op = "="
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          op = tok.text()
+          break
+        }
+      }
+      if chs.length() >= 2 {
+        let target : CoreExpr = if op == "=" &&
+          @cst.GKind::from_raw(chs[0].kind()) == PathExpr &&
+          chs[0].text().trim() == "_" {
+          // Legal MoonBit discard assignment `_ = expr` (not a typed hole).
+          .Global(name="_", ty=Prim(Unit), span=ctx.span_of(chs[0]))
+        } else {
+          ctx.lower_expr(chs[0], None)
+        }
+        let val_exp : @sema.Ty? = if op == "=" &&
+          target is Global(name="_", ..) {
+          None
+        } else {
+          let tty = ctx.meta_ctx.zonk(target.ty())
+          if tty is Error { None } else { Some(tty) }
+        }
+        let value = ctx.lower_expr(chs[1], val_exp)
+        if val_exp is Some(tty) &&
+          !(value.ty() is Error) &&
+          (ctx.ty_has_local_meta(tty) || ctx.ty_has_local_meta(value.ty())) {
+          ignore(ctx.try_unify_local(tty, value.ty(), span=sp))
+        }
+        CoreExpr::Assign(target~, op~, value~, ty=Prim(Unit), span=sp)
+      } else {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+    }
+    IsExpr => {
+      let chs = cst_child_nodes(node)
+      if chs.length() >= 2 {
+        let expr = ctx.lower_expr(chs[0], None)
+        let pat = lower_pat(chs[1], expr.ty())
+        CoreExpr::IsPat(expr~, pat~, span=sp)
+      } else {
+        .Lit(Bool(false), ty=Prim(Bool), span=sp)
+      }
+    }
+    BlockExpr => ctx.lower_block(node, expected)
+    IfExpr => lower_if_expr(node, expected, sp)
+    MatchExpr => lower_match_expr(node, expected, sp)
+    ForExpr => lower_for_expr(node, expected, sp)
+    RangeExpr => {
+      let chs = cst_child_nodes(node)
+      let mut op = "..<"
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == DotDotEq {
+            op = tok.text()
+          } else if tk == DotDotLt {
+            op = "..<"
+          } else if tk == GtEq {
+            op = ">=.."
+          } else if tk == Gt {
+            op = ">.."
+          }
+        }
+      }
+      if chs.length() >= 2 {
+        let lhs = ctx.lower_expr(chs[0], Some(Prim(Int32)))
+        let rhs = ctx.lower_expr(chs[1], Some(Prim(Int32)))
+        CoreExpr::Binary(
+          op~,
+          lhs~,
+          rhs~,
+          ty=Named(def={ pkg: "", name: "Iter", }, args=[Prim(Int32)]),
+          span=sp,
+        )
+      } else {
+        .Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=Named(def={ pkg: "", name: "Iter", }, args=[Prim(Int32)]),
+          span=sp,
+        )
+      }
+    }
+    LambdaExpr => lower_lambda_expr(node, expected, sp)
+    ReturnExpr => {
+      let chs = cst_child_nodes(node)
+      let val = if chs.is_empty() {
+        None
+      } else {
+        Some(ctx.lower_expr(chs[0], ctx.cur_ret_ty))
+      }
+      CoreExpr::Return(value=val, ty=Prim(Unit), span=sp)
+    }
+    WhileExpr => lower_while_expr(node, expected, sp)
+    RaiseExpr => {
+      if ctx.try_depth == 0 {
+        if ctx.current_fn_ctx() is Some(fctx) {
+          let forbids_raise = match fctx.err_ty {
+            Noraise => true
+            None => !fctx.is_async
+            _ => false
+          }
+          if forbids_raise {
+            ctx.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0226",
+                message="cannot `raise` outside a raising function or `try` block",
+                primary_label="`raise` is not allowed in a non-raising function",
+                help="add `raise` (or `raise ErrType`) to the enclosing function signature, or handle the error inside a `try { ... } catch { ... }` block",
+              ),
+            )
+          }
+        }
+      }
+      let chs = cst_child_nodes(node)
+      let value : CoreExpr = if chs.is_empty() {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      } else {
+        ctx.lower_expr(chs[0], ctx.cur_err_ty)
+      }
+      CoreExpr::Raise(value~, ty=expected.unwrap_or(Error), span=sp)
+    }
+    BreakExpr => {
+      if cst_jump_has_label(node) {
+        // Preserve `break outer~ [val]` verbatim because `CoreExpr::Break` does
+        // not yet carry a label field (stripping `outer~` would break the inner loop).
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=Prim(Unit),
+          span=sp,
+        )
+      }
+      let chs = cst_child_nodes(node)
+      let val = if chs.is_empty() {
+        None
+      } else {
+        Some(ctx.lower_expr(chs[0], None))
+      }
+      CoreExpr::Break(value=val, ty=Prim(Unit), span=sp)
+    }
+    ContinueExpr => {
+      if cst_jump_has_label(node) {
+        // Preserve `continue outer~ [args...]` verbatim because `CoreExpr::Continue`
+        // does not yet carry a label field.
+        return CoreExpr::Passthrough(
+          code=node.text().trim().to_owned(),
+          ty=Prim(Unit),
+          span=sp,
+        )
+      }
+      let args : Array[CoreExpr] = []
+      for c in cst_child_nodes(node) {
+        args.push(ctx.lower_expr(c, None))
+      }
+      CoreExpr::Continue(args~, ty=Prim(Unit), span=sp)
+    }
+    TryExpr => lower_try_expr(node, expected, sp)
+    MacroCallNode => ctx.lower_macro_call_node(node, expected, sp)
+    TaggedStrNode => ctx.lower_tagged_str_node(node, expected, sp)
+    QuoteBlockNode => ctx.lower_quote_block(node, expected, sp)
+    PreElabExpr => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      if slot >= 0 && slot < ctx.quote_expr_slots.length() {
+        let handle = ctx.quote_expr_slots[slot]
+        ctx.consume_arena_expr(handle, sp)
+      } else {
+        ctx.diagnostics.push(
+          Diagnostic::error(
+            span=sp,
+            code="G0707",
+            message=@graft_macros.fmt_str!(
+              "invalid pre-elaborated expression slot `{:s}`",
+              node.text().trim().to_owned(),
+            ),
+            primary_label="invalid pre-elaborated expression slot",
+            help="splice only `ExprId` handles obtained from `ctx.elab_expr` in the active macro invocation",
+          ),
+        )
+        CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+    }
+    PreElabTy => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      if slot >= 0 && slot < ctx.quote_ty_slots.length() {
+        let ty = ctx.quote_ty_slots[slot]
+        let toks = render_sema_ty_tokens(
+          ty,
+          current_pkg=ctx.pkg_name,
+          rev_pkg_aliases=ctx.rev_pkg_aliases,
+          fallback_span=sp,
+          diagnostics=ctx.diagnostics,
+          is_blackbox_test=is_blackbox_test_path(ctx.file_path),
+        )
+        let buf = StringBuilder()
+        for t in toks {
+          buf.write_string(t.1)
+        }
+        CoreExpr::Global(name=buf.to_string(), ty~, span=sp)
+      } else {
+        CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+    }
+    PreElabLocal => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      if slot >= 0 && slot < ctx.quote_local_slots.length() {
+        let orig_lid = ctx.quote_local_slots[slot]
+        let lty = match ctx.local_registry.get(orig_lid.id()) {
+          Some(b) => ctx.meta_ctx.zonk(b.ty)
+          None => expected.unwrap_or(Error)
+        }
+        CoreExpr::Local(orig_lid, ty=lty, span=sp)
+      } else {
+        ctx.diagnostics.push(
+          Diagnostic::error(
+            span=sp,
+            code="G0707",
+            message=@graft_macros.fmt_str!(
+              "invalid pre-elaborated local slot `{:s}`",
+              node.text().trim().to_owned(),
+            ),
+            primary_label="invalid pre-elaborated local slot",
+            help="splice only `LocalId` handles obtained from the active macro invocation",
+          ),
+        )
+        CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+    }
+    TrailingBlock => lower_trailing_block(node, expected, sp)
+    ErrorNode => {
+      let hid = ctx.fresh_hole_id()
+      let ety : @sema.Ty = match expected {
+        Some(e) => ctx.eval_ty_quiet(e, sp)
+        None => .Error
+      }
+      ctx.record_node_info(
+        node,
+        HoleContext(
+          hole_id=hid,
+          expected_ty=ety,
+          local_bindings=ctx.snapshot_local_bindings(),
+          origin=SyntaxError,
+        ),
+      )
+      CoreExpr::Hole(id=hid, ty=ety, span=sp)
+    }
+    _ =>
+      .Passthrough(
+        code=node.text().trim().to_owned(),
+        ty=expected.unwrap_or(Error),
+        span=sp,
+      )
+  }
+}
+
+///|
+/// Returns `true` when a CST `BreakExpr` or `ContinueExpr` targets an explicit
+/// loop label (`break outer~`, `break outer~~ val`, `continue outer~ a, b`).
+fn cst_jump_has_label(node : @coppice.SyntaxNode) -> Bool {
+  let els = cst_sig_elements(node)
+  if els.length() < 3 {
+    return false
+  }
+  match (els[1], els[2]) {
+    (Token(t1), Token(t2)) => {
+      let k1 = @cst.GKind::from_raw(t1.kind())
+      let k2 = @cst.GKind::from_raw(t2.kind())
+      (k1 == Ident || k1.is_keyword()) && k2 == Tilde
+    }
+    _ => false
+  }
+}

@@ -1,0 +1,458 @@
+///|
+/// Surrogate-safe `file://` URI codec, canonical URI normalization,
+/// and `.gmbt` <-> `_gmbt_*.mbt` URI mapping.
+fn hex_val(ch : UInt16) -> Int32? {
+  if ch >= 0x30 && ch <= 0x39 {
+    Some(ch.to_int() - 0x30)
+  } else if ch >= 0x61 && ch <= 0x66 {
+    Some(ch.to_int() - 0x61 + 10)
+  } else if ch >= 0x41 && ch <= 0x46 {
+    Some(ch.to_int() - 0x41 + 10)
+  } else {
+    None
+  }
+}
+
+///|
+fn hex_digit_upper(n : Int32) -> Char {
+  match n & 15 {
+    0 => '0'
+    1 => '1'
+    2 => '2'
+    3 => '3'
+    4 => '4'
+    5 => '5'
+    6 => '6'
+    7 => '7'
+    8 => '8'
+    9 => '9'
+    10 => 'A'
+    11 => 'B'
+    12 => 'C'
+    13 => 'D'
+    14 => 'E'
+    _ => 'F'
+  }
+}
+
+///|
+/// Percent-decodes UTF-8 `%xx` byte runs while copying unescaped UTF-16 spans
+/// verbatim so non-BMP surrogate pairs are never split or corrupted.
+fn percent_decode(s : String) -> String {
+  let len = s.length()
+  let mut first_pct = -1
+  for i in 0..<len {
+    if s.code_unit_at(i) == 0x25 {
+      first_pct = i
+      break
+    }
+  }
+  if first_pct < 0 {
+    return s
+  }
+  let buf = StringBuilder()
+  let raw_bytes : Array[Byte] = []
+  let mut run_start = 0
+  let mut i = first_pct
+  while i < len {
+    if s.code_unit_at(i) == 0x25 && i + 2 < len {
+      match (hex_val(s.code_unit_at(i + 1)), hex_val(s.code_unit_at(i + 2))) {
+        (Some(_), Some(_)) => {
+          if i > run_start {
+            buf.write_view(s.clamped_view(start=run_start, end=i))
+          }
+          let pct_start = i
+          raw_bytes.clear()
+          while i + 2 < len && s.code_unit_at(i) == 0x25 {
+            match (
+              hex_val(s.code_unit_at(i + 1)),
+              hex_val(s.code_unit_at(i + 2)),
+            ) {
+              (Some(h), Some(l)) => {
+                raw_bytes.push(((h << 4) | l).to_byte())
+                i += 3
+              }
+              _ => break
+            }
+          }
+          let decoded = @utf8.decode(Bytes::from_array(raw_bytes)) catch {
+            _ => s.clamped_view(start=pct_start, end=i).to_owned()
+          }
+          buf.write_string(decoded)
+          run_start = i
+          continue
+        }
+        _ => ()
+      }
+    }
+    i += 1
+  }
+  if run_start < len {
+    buf.write_view(s.clamped_view(start=run_start, end=len))
+  }
+  buf.to_string()
+}
+
+///|
+fn write_hex_byte_upper(buf : StringBuilder, b : Byte) -> Unit {
+  let c = b.to_int()
+  buf.write_char('%')
+  buf.write_char(hex_digit_upper(c >> 4))
+  buf.write_char(hex_digit_upper(c))
+}
+
+///|
+fn has_uri_scheme(s : String) -> Bool {
+  let len = s.length()
+  if len < 2 {
+    return false
+  }
+  let c0 = s.code_unit_at(0).to_int()
+  let is_alpha = (c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a)
+  if !is_alpha {
+    return false
+  }
+  for i in 1..<len {
+    let c = s.code_unit_at(i).to_int()
+    if c == 0x3a {
+      return true
+    }
+    if c == 0x2f || c == 0x3f || c == 0x23 {
+      return false
+    }
+    let ok = (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c == 0x2b ||
+      c == 0x2d ||
+      c == 0x2e
+    if !ok {
+      return false
+    }
+  }
+  false
+}
+
+///|
+fn is_safe_path_byte(c : Int32) -> Bool {
+  (c >= 0x41 && c <= 0x5a) ||
+  (c >= 0x61 && c <= 0x7a) ||
+  (c >= 0x30 && c <= 0x39) ||
+  c == 0x2f ||
+  c == 0x2d ||
+  c == 0x5f ||
+  c == 0x2e ||
+  c == 0x7e ||
+  c == 0x3a
+}
+
+///|
+fn percent_encode_path(path : String) -> String {
+  let encoded = @utf8.encode(path)
+  let buf = StringBuilder()
+  for b in encoded {
+    let c = b.to_int()
+    if is_safe_path_byte(c) {
+      if c.to_char() is Some(ch) {
+        buf.write_char(ch)
+      }
+    } else {
+      write_hex_byte_upper(buf, b)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Idempotently canonicalizes a `file://` URI path component:
+/// - Valid UTF-8 `%xx` runs decode and re-encode canonically (so `%3a` -> `:`,
+///   `%20` -> `%20`, `%f0%9f%98%80` -> `%F0%9F%98%80`).
+/// - Invalid UTF-8 `%xx` byte runs stay uppercase `%XX` verbatim (never `%25XX`).
+fn normalize_file_path_percent(raw : String) -> String {
+  let len = raw.length()
+  let buf = StringBuilder()
+  let raw_bytes : Array[Byte] = []
+  let mut run_start = 0
+  let mut i = 0
+  while i < len {
+    if raw.code_unit_at(i) == 0x25 && i + 2 < len {
+      match (
+        hex_val(raw.code_unit_at(i + 1)),
+        hex_val(raw.code_unit_at(i + 2)),
+      ) {
+        (Some(_), Some(_)) => {
+          if i > run_start {
+            buf.write_string(
+              percent_encode_path(
+                raw.clamped_view(start=run_start, end=i).to_owned(),
+              ),
+            )
+          }
+          raw_bytes.clear()
+          while i + 2 < len && raw.code_unit_at(i) == 0x25 {
+            match (
+              hex_val(raw.code_unit_at(i + 1)),
+              hex_val(raw.code_unit_at(i + 2)),
+            ) {
+              (Some(h), Some(l)) => {
+                raw_bytes.push(((h << 4) | l).to_byte())
+                i += 3
+              }
+              _ => break
+            }
+          }
+          let bytes = Bytes::from_array(raw_bytes)
+          match Some(@utf8.decode(bytes)) catch {
+            _ => None
+          } {
+            Some(decoded) => buf.write_string(percent_encode_path(decoded))
+            None =>
+              for b in raw_bytes {
+                write_hex_byte_upper(buf, b)
+              }
+          }
+          run_start = i
+          continue
+        }
+        _ => ()
+      }
+    }
+    i += 1
+  }
+  if run_start < len {
+    buf.write_string(
+      percent_encode_path(
+        raw.clamped_view(start=run_start, end=len).to_owned(),
+      ),
+    )
+  }
+  buf.to_string()
+}
+
+///|
+fn strip_query_and_fragment(s : String, start : Int32) -> Int32 {
+  let len = s.length()
+  for i in start..<len {
+    let c = s.code_unit_at(i)
+    if c == 0x3f || c == 0x23 {
+      return i
+    }
+  }
+  len
+}
+
+///|
+fn has_localhost_authority(s : String, start : Int32, end : Int32) -> Bool {
+  if end - start < 10 {
+    return false
+  }
+  let target = "localhost/"
+  for i in 0..<10 {
+    let c = s.code_unit_at(start + i).to_int()
+    let lc = if c >= 0x41 && c <= 0x5a { c + 32 } else { c }
+    if lc != target.code_unit_at(i).to_int() {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Splits a POSIX path into its trailing-slash directory prefix and basename.
+fn split_path_dir_base(path : String) -> #(dir : String, base : String) {
+  let mut last_slash : Int32 = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2f {
+      last_slash = i
+    }
+  }
+  if last_slash < 0 {
+    #(dir = "", base = path)
+  } else {
+    #(
+      dir = path.clamped_view(start=0, end=last_slash + 1).to_owned(),
+      base = path.clamped_view(
+        start=last_slash + 1,
+        end=path.length(),
+      ).to_owned(),
+    )
+  }
+}
+
+///|
+/// Projects a `.gmbt` document URI into its paired filesystem paths and emitted URI.
+fn resolve_doc_paths(uri : String) -> #(
+  uri : String,
+  path : String,
+  pkg_dir : String,
+  out_path : String,
+  out_uri : String,
+) {
+  let norm = normalize_uri(uri)
+  let path = uri_to_path(norm)
+  let pkg_dir = path_parent_dir(path)
+  let out_path = gmbt_path_to_emitted_mbt_path(path)
+  let out_uri = path_to_uri(out_path)
+  #(
+    uri = norm,
+    path = path,
+    pkg_dir = pkg_dir,
+    out_path = out_path,
+    out_uri = out_uri,
+  )
+}
+
+///|
+/// Returns the start index of the path component (pointing at `/`) for local
+/// `file:///...` or `file://localhost/...` URIs, rejecting non-empty remote
+/// authorities such as `file://remote-host/path`.
+fn file_uri_path_start(uri : String, end : Int32) -> Int32? {
+  if !uri.has_prefix("file://") {
+    return None
+  }
+  if has_localhost_authority(uri, 7, end) {
+    Some(16)
+  } else if 7 < end && uri.code_unit_at(7) == 0x2f { Some(7) } else { None }
+}
+
+///|
+/// Converts a local `file://` URI (supporting `file:///` and
+/// `file://localhost/...`, stripping `?query`/`#fragment`) into a decoded POSIX
+/// filesystem path. Returns `""` for non-`file://` schemes or remote authorities
+/// (e.g. `untitled:`, `graft-mbt:`, `file://remote-host/path`).
+pub fn uri_to_path(uri : String) -> String {
+  if uri.has_prefix("file://") {
+    let end = strip_query_and_fragment(uri, 7)
+    guard file_uri_path_start(uri, end) is Some(path_start) else { return "" }
+    let raw = uri.clamped_view(start=path_start, end=end).to_owned()
+    percent_decode(raw)
+  } else if has_uri_scheme(uri) { "" } else { uri }
+}
+
+///|
+pub fn path_to_uri(path : String) -> String {
+  if path.has_prefix("file://") {
+    normalize_uri(path)
+  } else {
+    "file://" + percent_encode_path(path)
+  }
+}
+
+///|
+/// Canonicalizes a URI idempotently so lookup tables (`docs_by_uri`,
+/// `uri_by_out_uri`, etc.) never miss due to `%3a` vs `%3A` vs `:` or
+/// `file://localhost/...` variants, and never double-encode invalid UTF-8 `%xx`.
+pub fn normalize_uri(uri : String) -> String {
+  if uri.has_prefix("file://") {
+    let end = strip_query_and_fragment(uri, 7)
+    guard file_uri_path_start(uri, end) is Some(path_start) else { return uri }
+    let raw = uri.clamped_view(start=path_start, end=end).to_owned()
+    return "file://" + normalize_file_path_percent(raw)
+  }
+  let len = uri.length()
+  let mut has_pct = false
+  for i in 0..<len {
+    if uri.code_unit_at(i) == 0x25 {
+      has_pct = true
+      break
+    }
+  }
+  if !has_pct {
+    return uri
+  }
+  let buf = StringBuilder()
+  let mut run_start = 0
+  let mut i = 0
+  while i < len {
+    if uri.code_unit_at(i) == 0x25 && i + 2 < len {
+      if hex_val(uri.code_unit_at(i + 1)) is Some(hi) &&
+        hex_val(uri.code_unit_at(i + 2)) is Some(lo) {
+        if i > run_start {
+          buf.write_view(uri.clamped_view(start=run_start, end=i))
+        }
+        buf.write_char('%')
+        buf.write_char(hex_digit_upper(hi))
+        buf.write_char(hex_digit_upper(lo))
+        i += 3
+        run_start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if run_start < len {
+    buf.write_view(uri.clamped_view(start=run_start, end=len))
+  }
+  buf.to_string()
+}
+
+///|
+pub fn is_gmbt_uri(uri : String) -> Bool {
+  let p = uri_to_path(uri)
+  uri.has_prefix("file://") && !p.is_empty() && p.has_suffix(".gmbt")
+}
+
+///|
+pub fn is_emitted_mbt_uri(uri : String) -> Bool {
+  let p = uri_to_path(uri)
+  uri.has_prefix("file://") &&
+  !p.is_empty() &&
+  emitted_mbt_path_to_gmbt_path(p) is Some(_)
+}
+
+///|
+/// Maps a `.gmbt` source path 1:1 to its compiler-lowered `_gmbt_*.mbt` output path.
+/// - `foo.gmbt` -> `_gmbt_foo.mbt`
+/// - `foo_test.gmbt` -> `_gmbt_foo_test.mbt`
+/// - `foo_wbtest.gmbt` -> `_gmbt_foo_wbtest.mbt`
+fn gmbt_path_to_emitted_mbt_path(source_path : String) -> String {
+  let #(dir~, base~) = split_path_dir_base(source_path)
+  let stem = if base.has_suffix(".gmbt") {
+    base.clamped_view(start=0, end=base.length() - 5).to_owned()
+  } else {
+    base
+  }
+  "\{dir}_gmbt_\{stem}.mbt"
+}
+
+///|
+pub fn gmbt_uri_to_mbt_uri(uri : String) -> String {
+  if !uri.has_prefix("file://") {
+    return normalize_uri(uri)
+  }
+  let p = uri_to_path(uri)
+  if !p.is_empty() && p.has_suffix(".gmbt") {
+    path_to_uri(gmbt_path_to_emitted_mbt_path(p))
+  } else {
+    normalize_uri(uri)
+  }
+}
+
+///|
+/// Maps a Graft-emitted MoonBit path back to its originating `.gmbt` source path.
+/// - `_gmbt_foo.mbt` -> `Some("foo.gmbt")`
+/// - `_gmbt_foo_test.mbt` -> `Some("foo_test.gmbt")`
+/// - `_gmbt_foo_wbtest.mbt` -> `Some("foo_wbtest.gmbt")`
+pub fn emitted_mbt_path_to_gmbt_path(path : String) -> String? {
+  let #(dir~, base~) = split_path_dir_base(path)
+  if base.has_prefix("_gmbt_") &&
+    base.has_suffix(".mbt") &&
+    base.length() > 10 {
+    let stem = base.clamped_view(start=6, end=base.length() - 4).to_owned()
+    Some("\{dir}\{stem}.gmbt")
+  } else {
+    None
+  }
+}
+
+///|
+/// Maps a Graft-emitted MoonBit `file://` URI back to its originating `.gmbt` URI.
+fn emitted_mbt_uri_to_gmbt_uri(uri : String) -> String? {
+  if !uri.has_prefix("file://") {
+    return None
+  }
+  match emitted_mbt_path_to_gmbt_path(uri_to_path(uri)) {
+    Some(gmbt_path) => Some(path_to_uri(gmbt_path))
+    None => None
+  }
+}

@@ -1,0 +1,1048 @@
+///|
+fn emit_args_doc(args : Array[(String?, @elab.CoreExpr)]) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> Array[@emit.Doc] {
+  let out : Array[@emit.Doc] = []
+  for pair in args {
+    let (lbl, expr) = pair
+    let doc : @emit.Doc = match lbl {
+      None => emit_call_arg_expr_doc(expr)
+      Some(l) =>
+        if l.has_suffix("?") {
+          let base = l.clamped_view(start=0, end=l.length() - 1).to_owned()
+          if can_pun_local(env, base, expr) {
+            .Text("\{base}?")
+          } else {
+            match expr {
+              Ctor(name="Some", args=[(None, inner)], ..) =>
+                if can_pun_local(env, base, inner) {
+                  .Text("\{base}~")
+                } else {
+                  doc_concat([.Text("\{base}="), emit_call_arg_expr_doc(inner)])
+                }
+              _ =>
+                doc_concat([.Text("\{base}?="), emit_expr_doc(expr, 0, false)])
+            }
+          }
+        } else if l.has_suffix("~") {
+          let base = l.clamped_view(start=0, end=l.length() - 1).to_owned()
+          if can_pun_local(env, base, expr) {
+            .Text("\{base}~")
+          } else {
+            doc_concat([.Text("\{base}="), emit_call_arg_expr_doc(expr)])
+          }
+        } else if can_pun_local(env, l, expr) {
+          .Text("\{l}~")
+        } else {
+          doc_concat([.Text("\{l}="), emit_call_arg_expr_doc(expr)])
+        }
+    }
+    out.push(doc)
+  }
+  out
+}
+
+///|
+fn collect_block_stmts_doc(
+  expr : @elab.CoreExpr,
+  out : Array[@emit.Doc],
+) using (b : DocBuilder, env : NameEnv, mode : EmitMode) -> Unit {
+  match expr {
+    Seq(stmts~, last~, ..) => {
+      for s in stmts {
+        let sdoc = emit_expr_doc(s, 0, false)
+        if s is Passthrough(..) {
+          out.push(sdoc)
+        } else {
+          out.push(b.mark_stmt(s.span(), sdoc))
+        }
+      }
+      collect_block_stmts_doc(last, out)
+    }
+    Block(stmts~, last~, ..) => {
+      for s in stmts {
+        let sdoc = emit_expr_doc(s, 0, false)
+        if s is Passthrough(..) {
+          out.push(sdoc)
+        } else {
+          out.push(b.mark_stmt(s.span(), sdoc))
+        }
+      }
+      collect_block_stmts_doc(last, out)
+    }
+    Let(binder~, mutable~, ty~, val~, body~, span~, ..) => {
+      let kw = if mutable { "let mut" } else { "let" }
+      let name = env.bind(binder)
+      let omit_ty = is_omittable_ty_env(ty) ||
+        ty_contains_maybe_error(ty) ||
+        can_omit_let_ty(val, ty)
+      let raw_val_doc : @emit.Doc = match val {
+        Array(elems=[], ..) =>
+          if !omit_ty { .Text("[]") } else { emit_value_expr_doc(val) }
+        Ascribe(expr=inner, target_ty~, ..) =>
+          if !omit_ty && target_ty == ty {
+            emit_value_expr_doc(inner)
+          } else {
+            emit_value_expr_doc(val)
+          }
+        _ => emit_value_expr_doc(val)
+      }
+      let val_sp = val.span()
+      let val_doc : @emit.Doc = if !(val is Passthrough(..)) &&
+        val_sp.line > 0 &&
+        (val_sp.line != span.line || val_sp.col != span.col) {
+        b.mark_stmt(val_sp, raw_val_doc)
+      } else {
+        raw_val_doc
+      }
+      let stmt_doc : @emit.Doc = if omit_ty {
+        doc_concat([.Text("\{kw} \{name} = "), val_doc])
+      } else {
+        doc_concat(
+          [.Text("\{kw} \{name} : "), emit_ty_doc(ty), .Text(" = "), val_doc],
+        )
+      }
+      out.push(b.mark_stmt(span, stmt_doc))
+      collect_block_stmts_doc(body, out)
+    }
+    LetPat(pat~, val~, body~, span~, ..) => {
+      let pat_str = render_pat_with_builder(pat)
+      let stmt_doc = match val {
+        Ascribe(expr=inner, target_ty~, ..) if !is_omittable_ty_env(
+          target_ty,
+        ) => {
+          let inner_doc : @emit.Doc = match inner {
+            Array(elems=[], ..) => .Text("[]")
+            _ => emit_value_expr_doc(inner)
+          }
+          doc_concat(
+            [
+              .Text("let \{pat_str} : "),
+              emit_ty_doc(target_ty),
+              .Text(" = "),
+              inner_doc,
+            ],
+          )
+        }
+        _ => doc_concat([.Text("let \{pat_str} = "), emit_value_expr_doc(val)])
+      }
+      out.push(b.mark_stmt(span, stmt_doc))
+      collect_block_stmts_doc(body, out)
+    }
+    LetFn(
+      binder~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      fn_body~,
+      body~,
+      span~,
+      ..
+    ) => {
+      let fn_name = env.bind(binder)
+      env.push()
+      let param_docs = params.map(fn(p) { emit_param_doc(p, false) })
+      let eff_err : @sema.ErrTy = match err {
+        Some(e) => e
+        None =>
+          if expr_has_unhandled_raise(fn_body) { DefaultError } else { None }
+      }
+      if is_async && eff_err is MaybeError(_) {
+        b.record_error(
+          "E-ASYNC-RAISE-POLY: MoonBit does not allow `async` with error-polymorphic `raise?` on local function '\{fn_name}'",
+        )
+      }
+      let eff_s = format_effect_suffix_env(eff_err, is_async, is_nocancel)
+      let ret_part = if !is_omittable_ty_env(ret) {
+        let raw_ret = render_ty_safe_env(ret)
+        let ret_s = if !eff_s.is_empty() && is_fn_ty(ret) {
+          "(\{raw_ret})"
+        } else {
+          raw_ret
+        }
+        " -> \{ret_s}\{eff_s}"
+      } else {
+        eff_s
+      }
+      let async_kw = if is_async { "async " } else { "" }
+      let body_doc = emit_block_doc(fn_body)
+      env.pop()
+      let stmt_doc = doc_concat(
+        [
+          .Text("\{async_kw}fn \{fn_name}"),
+          @emit.Doc::delimited(
+            "(",
+            ")",
+            param_docs,
+            space_inside=false,
+            trailing_comma=true,
+          ),
+          .Text("\{ret_part} "),
+          body_doc,
+        ],
+      )
+      out.push(b.mark_stmt(span, stmt_doc))
+      collect_block_stmts_doc(body, out)
+    }
+    Guard(cond~, otherwise~, body~, span~, ..) => {
+      let parts : Array[@emit.Doc] = [
+        .Text("guard "),
+        emit_expr_doc(cond, 0, false),
+      ]
+      if otherwise is Some(o) {
+        push_doc(parts, .Text(" else "))
+        parts.push(emit_block_doc(o))
+      }
+      out.push(b.mark_stmt(span, doc_concat(parts)))
+      collect_block_stmts_doc(body, out)
+    }
+    Defer(is_err~, expr=d, body~, span~, ..) => {
+      let kw = if is_err { "errdefer " } else { "defer " }
+      let inner_doc = match d {
+        Try(..) =>
+          doc_concat([.Text("("), emit_expr_doc(d, 0, true), .Text(")")])
+        Assign(..)
+        | Block(..)
+        | Seq(..)
+        | Let(..)
+        | LetPat(..)
+        | LetFn(..)
+        | Guard(..)
+        | Defer(..)
+        | If(..)
+        | Match(..)
+        | While(..)
+        | For(..)
+        | ForEach(..)
+        | TryBang(..) => emit_block_doc(d)
+        _ => emit_expr_doc(d, 0, true)
+      }
+      out.push(b.mark_stmt(span, doc_concat([.Text(kw), inner_doc])))
+      collect_block_stmts_doc(body, out)
+    }
+    _ => {
+      let edoc = emit_expr_doc(expr, 0, false)
+      if expr is Passthrough(..) {
+        out.push(edoc)
+      } else {
+        out.push(b.mark_stmt(expr.span(), edoc))
+      }
+    }
+  }
+}
+
+///|
+fn emit_block_doc(expr : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  env.push()
+  defer env.pop()
+  let stmts : Array[@emit.Doc] = []
+  collect_block_stmts_doc(expr, stmts)
+  doc_block(stmts, allow_single_line=mode.is_compact())
+}
+
+///|
+fn emit_arm_doc(arm : @elab.CoreArm) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  env.push()
+  defer env.pop()
+  let pat_doc = emit_pat_doc(arm.pat)
+  let head_parts : Array[@emit.Doc] = [pat_doc]
+  if arm.guard_ is Some(ge) {
+    push_doc(head_parts, .Text(" if "))
+    head_parts.push(emit_expr_doc(ge, 0, false))
+  }
+  let head_doc = doc_concat(head_parts)
+  if is_stmt_chain_expr(arm.body) {
+    doc_concat([head_doc, .Text(" => "), emit_block_doc(arm.body)])
+  } else if is_multiline_arm_body(arm.body) {
+    let body_doc = emit_expr_doc(arm.body, 0, false)
+    if mode.is_compact() {
+      doc_concat([head_doc, .Text(" => "), body_doc])
+    } else {
+      doc_concat(
+        [head_doc, .Text(" =>"), .Indent(2, doc_concat([.HardLine, body_doc]))],
+      )
+    }
+  } else {
+    let body_doc = emit_expr_doc(arm.body, 0, false)
+    Group(
+      doc_concat(
+        [head_doc, .Text(" =>"), .Indent(2, doc_concat([.SoftLine, body_doc]))],
+      ),
+    )
+  }
+}
+
+///|
+fn is_inline_catch_arm(arm : @elab.CoreArm) -> Bool {
+  !is_stmt_chain_expr(arm.body) && !is_multiline_arm_body(arm.body)
+}
+
+///|
+fn emit_arms_block_doc(
+  arms : Array[@elab.CoreArm],
+  allow_single_arm_inline : Bool,
+) using (b : DocBuilder, env : NameEnv, mode : EmitMode) -> @emit.Doc {
+  if arms.is_empty() {
+    return Text("{}")
+  }
+  let arm_docs = arms.map(fn(a) { b.mark_stmt(a.span, emit_arm_doc(a)) })
+  let single_inline = arms.length() == 1 &&
+    (mode.is_compact() ||
+      (allow_single_arm_inline && is_inline_catch_arm(arms[0])))
+  doc_block(arm_docs, allow_single_line=single_inline)
+}
+
+///|
+fn emit_from_struct_doc(s : @elab.CoreExpr, proj_ty : @sema.Ty) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  match proj_ty {
+    NamedTuple(fields) => {
+      let n = fields.length()
+      if n == 0 {
+        if is_immut_simple_atom(s) {
+          .Text("()")
+        } else {
+          let s_doc = emit_expr_doc(s, 0, false)
+          doc_block(
+            [doc_concat([.Text("let _ = "), s_doc]), .Text("()")],
+            allow_single_line=false,
+          )
+        }
+      } else if n == 1 {
+        doc_concat([emit_dot_receiver_doc(s), .Text(".\{fields[0].0}")])
+      } else if is_immut_simple_atom(s) {
+        let items = fields.map(
+          fn(f) { doc_concat([emit_dot_receiver_doc(s), .Text(".\{f.0}")]) },
+        )
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        )
+      } else {
+        env.push()
+        defer env.pop()
+        let tmp = env.fresh_tmp("__t_fs")
+        let s_doc = emit_expr_doc(s, 0, false)
+        let items = fields.map(fn(f) { @emit.Doc::Text("\{tmp}.\{f.0}") })
+        doc_block(
+          [
+            doc_concat([.Text("let \{tmp} = "), s_doc]),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              items,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+          allow_single_line=false,
+        )
+      }
+    }
+    Tuple(elems) => {
+      let n = elems.length()
+      if n == 0 {
+        if is_immut_simple_atom(s) {
+          .Text("()")
+        } else {
+          let s_doc = emit_expr_doc(s, 0, false)
+          doc_block(
+            [doc_concat([.Text("let _ = "), s_doc]), .Text("()")],
+            allow_single_line=false,
+          )
+        }
+      } else if n == 1 {
+        doc_concat([emit_dot_receiver_doc(s), .Text(".0")])
+      } else if is_immut_simple_atom(s) {
+        let items : Array[@emit.Doc] = []
+        for i in 0..<n {
+          items.push(doc_concat([emit_dot_receiver_doc(s), .Text(".\{i}")]))
+        }
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        )
+      } else {
+        env.push()
+        defer env.pop()
+        let tmp = env.fresh_tmp("__t_fs")
+        let s_doc = emit_expr_doc(s, 0, false)
+        let items : Array[@emit.Doc] = []
+        for i in 0..<n {
+          push_doc(items, .Text("\{tmp}.\{i}"))
+        }
+        doc_block(
+          [
+            doc_concat([.Text("let \{tmp} = "), s_doc]),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              items,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+          allow_single_line=false,
+        )
+      }
+    }
+    Error => {
+      b.record_error(
+        "cannot infer concrete struct type for `from_struct`",
+        span=s.span(),
+      )
+      Empty
+    }
+    _ => {
+      b.record_error(
+        "cannot lower `from_struct` for non-concrete projection type `\{proj_ty.to_gmbt_source()}`",
+        span=s.span(),
+      )
+      Empty
+    }
+  }
+}
+
+///|
+fn emit_to_struct_doc(
+  struct_ty : @sema.Ty,
+  r : @elab.CoreExpr,
+  row_ty : @sema.Ty,
+) using (b : DocBuilder, env : NameEnv, mode : EmitMode) -> @emit.Doc {
+  let head = match struct_ty {
+    Named(def~, ..) if !def.name.is_empty() => "\{qual_type_env(def)}::"
+    _ => ""
+  }
+  match row_ty {
+    NamedTuple(fields) => {
+      let n = fields.length()
+      if n == 0 {
+        if is_immut_simple_atom(r) {
+          .Text("\{head}{ }")
+        } else {
+          let r_doc = emit_expr_doc(r, 0, false)
+          doc_block(
+            [doc_concat([.Text("let _ = "), r_doc]), .Text("\{head}{ }")],
+            allow_single_line=false,
+          )
+        }
+      } else if n == 1 {
+        let fname = fields[0].0
+        let val_doc = emit_expr_doc(r, 0, false)
+        let item_doc : @emit.Doc = if r is Local(id, ..) &&
+          env.lookup(id) == fname {
+          .Text(fname)
+        } else {
+          doc_concat([.Text("\{fname}: "), val_doc])
+        }
+        doc_concat([.Text(head), emit_record_braces([item_doc])])
+      } else if is_immut_simple_atom(r) {
+        let items : Array[@emit.Doc] = []
+        for i, f in fields {
+          items.push(
+            doc_concat(
+              [.Text("\{f.0}: "), emit_dot_receiver_doc(r), .Text(".\{i}")],
+            ),
+          )
+        }
+        doc_concat([.Text(head), emit_record_braces(items)])
+      } else {
+        env.push()
+        defer env.pop()
+        let tmp = env.fresh_tmp("__t_ts")
+        let r_doc = emit_expr_doc(r, 0, false)
+        let items : Array[@emit.Doc] = []
+        for i, f in fields {
+          push_doc(items, .Text("\{f.0}: \{tmp}.\{i}"))
+        }
+        doc_block(
+          [
+            doc_concat([.Text("let \{tmp} = "), r_doc]),
+            doc_concat([.Text(head), emit_record_braces(items)]),
+          ],
+          allow_single_line=false,
+        )
+      }
+    }
+    Tuple(elems) => {
+      let ctor = match struct_ty {
+        Named(def~, ..) if !def.name.is_empty() => qual_type_env(def)
+        _ => ""
+      }
+      let n = elems.length()
+      if n == 0 {
+        if is_immut_simple_atom(r) {
+          .Text("\{ctor}()")
+        } else {
+          let r_doc = emit_expr_doc(r, 0, false)
+          doc_block(
+            [doc_concat([.Text("let _ = "), r_doc]), .Text("\{ctor}()")],
+            allow_single_line=false,
+          )
+        }
+      } else if n == 1 {
+        doc_concat([.Text("\{ctor}("), emit_expr_doc(r, 0, false), .Text(")")])
+      } else if is_immut_simple_atom(r) {
+        let items : Array[@emit.Doc] = []
+        for i in 0..<n {
+          items.push(doc_concat([emit_dot_receiver_doc(r), .Text(".\{i}")]))
+        }
+        doc_concat(
+          [
+            .Text(ctor),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              items,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+          ],
+        )
+      } else {
+        env.push()
+        defer env.pop()
+        let tmp = env.fresh_tmp("__t_ts")
+        let r_doc = emit_expr_doc(r, 0, false)
+        let items : Array[@emit.Doc] = []
+        for i in 0..<n {
+          push_doc(items, .Text("\{tmp}.\{i}"))
+        }
+        doc_block(
+          [
+            doc_concat([.Text("let \{tmp} = "), r_doc]),
+            doc_concat(
+              [
+                .Text(ctor),
+                @emit.Doc::delimited(
+                  "(",
+                  ")",
+                  items,
+                  space_inside=false,
+                  trailing_comma=true,
+                ),
+              ],
+            ),
+          ],
+          allow_single_line=false,
+        )
+      }
+    }
+    Error => {
+      b.record_error(
+        "cannot infer concrete row type for `to_struct`",
+        span=r.span(),
+      )
+      Empty
+    }
+    _ => {
+      b.record_error(
+        "cannot lower `to_struct` for non-concrete row type `\{row_ty.to_gmbt_source()}`",
+        span=r.span(),
+      )
+      Empty
+    }
+  }
+}
+
+///|
+fn emit_call_tupled_doc(f : @elab.CoreExpr, args : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  let norm_arg_ty = normalize_spine_for_lower(args.ty())
+  if norm_arg_ty is NamedTuple(_) || norm_arg_ty is RowSpine(_) {
+    b.record_error(
+      "E-FN-ARGS-NOT-TUPLE: call_tupled requires a positional Tuple, not NamedTuple",
+      span=args.span(),
+    )
+    return Empty
+  }
+  let arity : Int32 = match norm_arg_ty {
+    Tuple(elems) => elems.length()
+    Prim(Unit) => 0
+    _ =>
+      match normalize_spine_for_lower(f.ty()) {
+        Arrow(params~, using_tys~, ..) => params.length() + using_tys.length()
+        FnFromTuple(args=fargs, ..) =>
+          match normalize_spine_for_lower(fargs) {
+            Tuple(elems) => elems.length()
+            Prim(Unit) => 0
+            NamedTuple(_) | RowSpine(_) => {
+              b.record_error(
+                "E-FN-ARGS-NOT-TUPLE: Fn[Args, R] requires a positional Tuple, not NamedTuple",
+                span=f.span(),
+              )
+              return Empty
+            }
+            _ => 1
+          }
+        _ => 1
+      }
+  }
+  if arity == 0 {
+    if is_immut_simple_atom(args) {
+      doc_concat([emit_expr_doc(f, 12, false), .Text("()")])
+    } else if is_immut_simple_atom(f) {
+      doc_block(
+        [
+          doc_concat([.Text("let _ = "), emit_expr_doc(args, 0, false)]),
+          doc_concat([emit_expr_doc(f, 12, false), .Text("()")]),
+        ],
+        allow_single_line=false,
+      )
+    } else {
+      env.push()
+      defer env.pop()
+      let tf = env.fresh_tmp("__t_fn")
+      doc_block(
+        [
+          doc_concat([.Text("let \{tf} = "), emit_expr_doc(f, 0, false)]),
+          doc_concat([.Text("let _ = "), emit_expr_doc(args, 0, false)]),
+          .Text("\{tf}()"),
+        ],
+        allow_single_line=false,
+      )
+    }
+  } else if arity == 1 {
+    doc_concat(
+      [
+        emit_expr_doc(f, 12, false),
+        .Text("("),
+        emit_expr_doc(args, 0, false),
+        .Text(")"),
+      ],
+    )
+  } else if is_immut_simple_atom(args) {
+    let items : Array[@emit.Doc] = []
+    for i in 0..<arity {
+      items.push(doc_concat([emit_dot_receiver_doc(args), .Text(".\{i}")]))
+    }
+    doc_concat(
+      [
+        emit_expr_doc(f, 12, false),
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        ),
+      ],
+    )
+  } else {
+    env.push()
+    defer env.pop()
+    let ta = env.fresh_tmp("__t_args")
+    let items : Array[@emit.Doc] = []
+    for i in 0..<arity {
+      push_doc(items, .Text("\{ta}.\{i}"))
+    }
+    let call_args = @emit.Doc::delimited(
+      "(",
+      ")",
+      items,
+      space_inside=false,
+      trailing_comma=true,
+    )
+    if is_immut_simple_atom(f) {
+      doc_block(
+        [
+          doc_concat([.Text("let \{ta} = "), emit_expr_doc(args, 0, false)]),
+          doc_concat([emit_expr_doc(f, 12, false), call_args]),
+        ],
+        allow_single_line=false,
+      )
+    } else {
+      let tf = env.fresh_tmp("__t_fn")
+      doc_block(
+        [
+          doc_concat([.Text("let \{tf} = "), emit_expr_doc(f, 0, false)]),
+          doc_concat([.Text("let \{ta} = "), emit_expr_doc(args, 0, false)]),
+          doc_concat([.Text(tf), call_args]),
+        ],
+        allow_single_line=false,
+      )
+    }
+  }
+}
+
+///|
+fn resolve_untuple_arg_list(
+  raw_arg_ty : @sema.Ty,
+  ret_ty : @sema.Ty,
+  err_ty : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+) using (b : DocBuilder) -> #(
+  param_tys : Array[@sema.Ty],
+  ret_ty : @sema.Ty,
+  err_ty : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+)? {
+  let nargs = normalize_spine_for_lower(raw_arg_ty)
+  match nargs {
+    Tuple(items) =>
+      Some(#(param_tys = items, ret_ty~, err_ty~, is_async~, is_nocancel~))
+    Prim(Unit) =>
+      Some(#(param_tys = [], ret_ty~, err_ty~, is_async~, is_nocancel~))
+    NamedTuple(_) | RowSpine(_) => {
+      b.record_error(
+        "E-FN-ARGS-NOT-TUPLE: untuple requires a positional Tuple, not NamedTuple",
+      )
+      None
+    }
+    Error
+    | Meta(_)
+    | TupleSpine(_)
+    | MatchTypeApp(..)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | CompileError(_)
+    | AssocProj(..) => {
+      b.record_error(
+        "E-LOWER-UNTUPLE: cannot lower `untuple` for non-concrete argument type '\{nargs.to_gmbt_source()}'",
+      )
+      None
+    }
+    other =>
+      Some(#(param_tys = [other], ret_ty~, err_ty~, is_async~, is_nocancel~))
+  }
+}
+
+///|
+fn emit_untuple_doc(callee : @elab.CoreExpr, ty : @sema.Ty) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  let norm_ty = normalize_spine_for_lower(ty)
+  let sig_opt : #(
+    param_tys : Array[@sema.Ty],
+    ret_ty : @sema.Ty,
+    err_ty : @sema.ErrTy,
+    is_async : Bool,
+    is_nocancel : Bool,
+  )? = match norm_ty {
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let all_params : Array[@sema.Ty] = []
+      for p in params {
+        all_params.push(p)
+      }
+      for u in using_tys {
+        all_params.push(u)
+      }
+      Some(
+        #(
+          param_tys = all_params,
+          ret_ty = ret,
+          err_ty = err,
+          is_async~,
+          is_nocancel~,
+        ),
+      )
+    }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) =>
+      resolve_untuple_arg_list(args, ret, err, is_async, is_nocancel)
+    _ =>
+      match normalize_spine_for_lower(callee.ty()) {
+        Arrow(params=[arg_ty], using_tys=[], ret~, err~, is_async~, is_nocancel~) =>
+          resolve_untuple_arg_list(arg_ty, ret, err, is_async, is_nocancel)
+        _ => {
+          b.record_error(
+            "E-LOWER-UNTUPLE: cannot lower `untuple` for non-arrow or unsolved callee type '\{callee.ty().to_gmbt_source()}' (expected '\{ty.to_gmbt_source()}')",
+          )
+          None
+        }
+      }
+  }
+  let #(param_tys~, ret_ty~, err_ty~, is_async~, is_nocancel~) : #(
+    param_tys : Array[@sema.Ty],
+    ret_ty : @sema.Ty,
+    err_ty : @sema.ErrTy,
+    is_async : Bool,
+    is_nocancel : Bool,
+  ) = match sig_opt {
+    Some(s) => s
+    None => return Empty
+  }
+  if is_async && err_ty is MaybeError(_) {
+    b.record_error(
+      "E-ASYNC-RAISE-POLY: MoonBit does not allow `async` with error-polymorphic `raise?` in `untuple`",
+    )
+    return Empty
+  }
+  let async_prefix = if is_async { "async " } else { "" }
+  // MoonBit 1.0 forbids `raise?` on anonymous `fn(...)` (`E4168`):
+  // resolve error-polymorphic `MaybeError` to a concrete error clause.
+  let eff_err : @sema.ErrTy = match err_ty {
+    MaybeError(t) =>
+      match normalize_spine_for_lower(callee.ty()) {
+        Arrow(err=None | Noraise, ..) | FnFromTuple(err=None | Noraise, ..) =>
+          None
+        Arrow(err=Typed(et), ..) | FnFromTuple(err=Typed(et), ..) => Typed(et)
+        Arrow(err=DefaultError, ..) | FnFromTuple(err=DefaultError, ..) =>
+          DefaultError
+        _ =>
+          match t {
+            Named(def~, args=[]) if def.is_builtin("Error") => DefaultError
+            Error | Meta(_) | Param(_) | Skolem(..) | Quant(_) => DefaultError
+            _ => Typed(t)
+          }
+      }
+    other => other
+  }
+  let eff_s = format_effect_suffix_env(eff_err, is_async, is_nocancel)
+  let raw_ret = render_ty_safe_env(ret_ty)
+  let ret_s = if !eff_s.is_empty() && is_fn_ty(ret_ty) {
+    "(\{raw_ret})"
+  } else {
+    raw_ret
+  }
+  let ret_part = " -> \{ret_s}\{eff_s}"
+  env.push()
+  defer env.pop()
+  let param_decls : Array[String] = []
+  let param_names : Array[String] = []
+  for pt in param_tys {
+    let pn = env.fresh_tmp("__a")
+    param_names.push(pn)
+    param_decls.push("\{pn} : \{render_ty_safe_env(pt)}")
+  }
+  let call_arg = match param_names.length() {
+    0 => "()"
+    1 => param_names[0]
+    _ => "(\{param_names.join(", ")})"
+  }
+  if is_immut_simple_atom(callee) {
+    doc_concat(
+      [
+        .Text("\{async_prefix}fn(\{param_decls.join(", ")})\{ret_part} { "),
+        emit_expr_doc(callee, 12, false),
+        .Text("(\{call_arg}) }"),
+      ],
+    )
+  } else {
+    let tf = env.fresh_tmp("__t_fn")
+    doc_block(
+      [
+        doc_concat([.Text("let \{tf} = "), emit_expr_doc(callee, 0, false)]),
+        .Text(
+          "\{async_prefix}fn(\{param_decls.join(", ")})\{ret_part} { \{tf}(\{call_arg}) }",
+        ),
+      ],
+      allow_single_line=false,
+    )
+  }
+}
+
+///|
+fn emit_split_head_doc(target : @elab.CoreExpr, call_span : @syn.Span) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  let n : Int32 = match normalize_spine_for_lower(target.ty()) {
+    Tuple(elems) => elems.length()
+    NamedTuple(fields) => fields.length()
+    _ => -1
+  }
+  if n < 1 {
+    b.record_error(
+      "E-LOWER-SPLIT-HEAD: cannot lower `split_head` at \{call_span.file}:\{call_span.line}:\{call_span.col} (arg at \{target.span().file}:\{target.span().line}:\{target.span().col}) for non-concrete or empty type '\{target.ty().to_gmbt_source()}'",
+    )
+    return Empty
+  }
+  if n == 1 {
+    doc_concat([.Text("("), emit_expr_doc(target, 0, false), .Text(", ())")])
+  } else if n == 2 && is_immut_simple_atom(target) {
+    doc_concat(
+      [
+        .Text("("),
+        emit_dot_receiver_doc(target),
+        .Text(".0, "),
+        emit_dot_receiver_doc(target),
+        .Text(".1)"),
+      ],
+    )
+  } else if is_immut_simple_atom(target) {
+    let rest : Array[@emit.Doc] = []
+    for i in 1..<n {
+      rest.push(doc_concat([emit_dot_receiver_doc(target), .Text(".\{i}")]))
+    }
+    doc_concat(
+      [
+        .Text("("),
+        emit_dot_receiver_doc(target),
+        .Text(".0, "),
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          rest,
+          space_inside=false,
+          trailing_comma=true,
+        ),
+        .Text(")"),
+      ],
+    )
+  } else {
+    env.push()
+    defer env.pop()
+    let tmp = env.fresh_tmp("__t_sh")
+    let res_doc : @emit.Doc = if n == 2 {
+      .Text("(\{tmp}.0, \{tmp}.1)")
+    } else {
+      let rest : Array[String] = []
+      for i in 1..<n {
+        rest.push("\{tmp}.\{i}")
+      }
+      Text("(\{tmp}.0, (\{rest.join(", ")}))")
+    }
+    doc_block(
+      [
+        doc_concat([.Text("let \{tmp} = "), emit_expr_doc(target, 0, false)]),
+        res_doc,
+      ],
+      allow_single_line=false,
+    )
+  }
+}
+
+///|
+fn emit_cons_head_doc(
+  head : @elab.CoreExpr,
+  tail : @elab.CoreExpr,
+  parent_prec : Int32,
+) using (b : DocBuilder, env : NameEnv, mode : EmitMode) -> @emit.Doc {
+  let tail_n : Int32 = match normalize_spine_for_lower(tail.ty()) {
+    Tuple(elems) => elems.length()
+    NamedTuple(fields) => fields.length()
+    Prim(Unit) => 0
+    _ => -1
+  }
+  if tail_n < 0 {
+    b.record_error(
+      "E-LOWER-CONS-HEAD: cannot lower `cons_head` for non-concrete tail type '\{tail.ty().to_gmbt_source()}'",
+    )
+    return Empty
+  }
+  if tail_n == 0 {
+    if is_immut_simple_atom(tail) {
+      emit_expr_doc(head, parent_prec, false)
+    } else {
+      env.push()
+      defer env.pop()
+      let th = env.fresh_tmp("__t_ch")
+      doc_block(
+        [
+          doc_concat([.Text("let \{th} = "), emit_expr_doc(head, 0, false)]),
+          doc_concat([.Text("let _ = "), emit_expr_doc(tail, 0, false)]),
+          .Text(th),
+        ],
+        allow_single_line=false,
+      )
+    }
+  } else if tail_n == 1 {
+    @emit.Doc::delimited(
+      "(",
+      ")",
+      [emit_expr_doc(head, 0, false), emit_expr_doc(tail, 0, false)],
+      space_inside=false,
+      trailing_comma=true,
+    )
+  } else if is_immut_simple_atom(tail) {
+    let items : Array[@emit.Doc] = [emit_expr_doc(head, 0, false)]
+    for i in 0..<tail_n {
+      items.push(doc_concat([emit_dot_receiver_doc(tail), .Text(".\{i}")]))
+    }
+    @emit.Doc::delimited(
+      "(",
+      ")",
+      items,
+      space_inside=false,
+      trailing_comma=true,
+    )
+  } else {
+    env.push()
+    defer env.pop()
+    let th = env.fresh_tmp("__t_ch")
+    let tt = env.fresh_tmp("__t_ct")
+    let items : Array[@emit.Doc] = [.Text(th)]
+    for i in 0..<tail_n {
+      push_doc(items, .Text("\{tt}.\{i}"))
+    }
+    doc_block(
+      [
+        doc_concat([.Text("let \{th} = "), emit_expr_doc(head, 0, false)]),
+        doc_concat([.Text("let \{tt} = "), emit_expr_doc(tail, 0, false)]),
+        @emit.Doc::delimited(
+          "(",
+          ")",
+          items,
+          space_inside=false,
+          trailing_comma=true,
+        ),
+      ],
+      allow_single_line=false,
+    )
+  }
+}
+
+///|
+fn collect_logical_chain(
+  expr : @elab.CoreExpr,
+  op : String,
+  out : Array[@elab.CoreExpr],
+) -> Unit {
+  match expr {
+    Binary(op=cop, lhs~, rhs~, ..) =>
+      if cop == op {
+        collect_logical_chain(lhs, op, out)
+        collect_logical_chain(rhs, op, out)
+      } else {
+        out.push(expr)
+      }
+    _ => out.push(expr)
+  }
+}
+
+///|
+fn collect_left_arith_chain(
+  expr : @elab.CoreExpr,
+  op : String,
+  out : Array[@elab.CoreExpr],
+) -> Unit {
+  match expr {
+    Binary(op=cop, lhs~, rhs~, ..) =>
+      if cop == op {
+        collect_left_arith_chain(lhs, op, out)
+        out.push(rhs)
+      } else {
+        out.push(expr)
+      }
+    _ => out.push(expr)
+  }
+}

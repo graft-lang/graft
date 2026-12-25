@@ -1,0 +1,936 @@
+///|
+/// Rearranges positional/labelled/optional arguments to match a known parameter list.
+fn compile_ordered_args(
+  args : @list.List[@syntax.Argument],
+  params : Array[ParamDesc],
+) using (state : CompilerState, ctx : FnCtx) -> #(
+  start : Int32,
+  count : Int32,
+) raise VmError {
+  let arr = args.to_array()
+  if params.is_empty() {
+    let start = ctx.alloc_block(arr.length())
+    for i, a in arr {
+      compile_expr(a.value, start + i)
+    }
+    return #(start~, count = arr.length())
+  }
+  let count = params.length()
+  let start = ctx.alloc_block(count)
+  let filled : Array[Bool] = Array::make(count, false)
+  let mut pos_cursor : Int32 = 0
+  for a in arr {
+    match a.kind {
+      Positional => {
+        while pos_cursor < count &&
+          (filled[pos_cursor] || params[pos_cursor].is_labelled) {
+          pos_cursor += 1
+        }
+        if pos_cursor < count {
+          compile_expr(a.value, start + pos_cursor)
+          filled[pos_cursor] = true
+          pos_cursor += 1
+        } else {
+          // Extra positional argument (rare); evaluate into discarded slot.
+          let tmp = ctx.alloc_reg()
+          compile_expr(a.value, tmp)
+        }
+      }
+      Labelled(lbl) | LabelledPun(lbl) => {
+        let mut matched = false
+        for pi, pd in params {
+          if pd.name == lbl.name {
+            if pd.is_question_opt {
+              let tmp = ctx.alloc_reg()
+              compile_expr(a.value, tmp)
+              ignore(
+                ctx.emit(
+                  MakeCtor(
+                    dst=start + pi,
+                    type_key="Option",
+                    name="Some",
+                    pos_start=tmp,
+                    pos_count=1,
+                    named_names=[],
+                    named_start=0,
+                  ),
+                ),
+              )
+            } else {
+              compile_expr(a.value, start + pi)
+            }
+            filled[pi] = true
+            matched = true
+            break
+          }
+        }
+        if !matched {
+          let tmp = ctx.alloc_reg()
+          compile_expr(a.value, tmp)
+        }
+      }
+      LabelledOption(label=lbl, ..) | LabelledOptionPun(label=lbl, ..) => {
+        let mut matched = false
+        for pi, pd in params {
+          if pd.name == lbl.name {
+            if pd.is_question_opt {
+              compile_expr(a.value, start + pi)
+            } else {
+              let opt_r = ctx.alloc_reg()
+              compile_expr(a.value, opt_r)
+              let is_some = ctx.alloc_reg()
+              ignore(
+                ctx.emit(
+                  TestCtor(
+                    dst=is_some,
+                    target=opt_r,
+                    type_key="Option",
+                    name="Some",
+                  ),
+                ),
+              )
+              let jmp_none = ctx.emit(JumpIfFalse(cond=is_some, target=0))
+              ignore(
+                ctx.emit(GetCtorPos(dst=start + pi, target=opt_r, index=0)),
+              )
+              let jmp_done = ctx.emit(Jump(target=0))
+              ctx.patch_jump(jmp_none, ctx.code.length())
+              ignore(ctx.emit(LoadMissing(dst=start + pi)))
+              ctx.patch_jump(jmp_done, ctx.code.length())
+            }
+            filled[pi] = true
+            matched = true
+            break
+          }
+        }
+        if !matched {
+          let tmp = ctx.alloc_reg()
+          compile_expr(a.value, tmp)
+        }
+      }
+    }
+  }
+  for pi in 0..<count {
+    if !filled[pi] {
+      if params[pi].is_question_opt {
+        ignore(
+          ctx.emit(
+            MakeCtor(
+              dst=start + pi,
+              type_key="Option",
+              name="None",
+              pos_start=0,
+              pos_count=0,
+              named_names=[],
+              named_start=0,
+            ),
+          ),
+        )
+      } else {
+        ignore(ctx.emit(LoadMissing(dst=start + pi)))
+      }
+    }
+  }
+  #(start~, count~)
+}
+
+///|
+fn compile_raw_args(args : @list.List[@syntax.Argument]) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> #(start : Int32, count : Int32) raise VmError {
+  let arr = args.to_array()
+  let start = ctx.alloc_block(arr.length())
+  for i, a in arr {
+    compile_expr(a.value, start + i)
+  }
+  #(start~, count = arr.length())
+}
+
+///|
+/// Compiles arguments preserving labelled (`k=v`, `k~`) and optional (`k?=v`, `k?`)
+/// tags for dynamic `DotApply`, indirect `Call`, and builtin dispatch.
+/// Falls back to `compile_raw_args` when all arguments are positional.
+fn compile_call_args(args : @list.List[@syntax.Argument]) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> #(start : Int32, count : Int32) raise VmError {
+  let arr = args.to_array()
+  let mut has_named = false
+  for a in arr {
+    if !(a.kind is Positional) {
+      has_named = true
+      break
+    }
+  }
+  if !has_named {
+    return compile_raw_args(args)
+  }
+  let start = ctx.alloc_block(arr.length())
+  for i, a in arr {
+    match a.kind {
+      Positional => compile_expr(a.value, start + i)
+      Labelled(lbl) | LabelledPun(lbl) => {
+        let pair_start = ctx.alloc_block(2)
+        ignore(
+          ctx.emit(LoadConst(dst=pair_start, idx=ctx.add_const(Str(lbl.name)))),
+        )
+        compile_expr(a.value, pair_start + 1)
+        ignore(
+          ctx.emit(
+            MakeCtor(
+              dst=start + i,
+              type_key="",
+              name="__arg_lbl",
+              pos_start=pair_start,
+              pos_count=2,
+              named_names=[],
+              named_start=0,
+            ),
+          ),
+        )
+      }
+      LabelledOption(label=lbl, ..) | LabelledOptionPun(label=lbl, ..) => {
+        let pair_start = ctx.alloc_block(2)
+        ignore(
+          ctx.emit(LoadConst(dst=pair_start, idx=ctx.add_const(Str(lbl.name)))),
+        )
+        compile_expr(a.value, pair_start + 1)
+        ignore(
+          ctx.emit(
+            MakeCtor(
+              dst=start + i,
+              type_key="",
+              name="__arg_opt",
+              pos_start=pair_start,
+              pos_count=2,
+              named_names=[],
+              named_start=0,
+            ),
+          ),
+        )
+      }
+    }
+  }
+  #(start~, count = arr.length())
+}
+
+///|
+fn compile_head_lit_spread(
+  lit : String,
+  val_reg : Int32,
+  head_r : Int32,
+  len_r : Int32,
+  fail_jumps : Array[Int32],
+) using (ctx : FnCtx) -> Unit {
+  let slen = lit.length()
+  let slen_r = ctx.alloc_reg()
+  let next_h = ctx.alloc_reg()
+  let in_bounds = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=slen_r, val=slen)))
+  ignore(ctx.emit(Binary(dst=next_h, op=Add, lhs=head_r, rhs=slen_r)))
+  ignore(ctx.emit(Binary(dst=in_bounds, op=Le, lhs=next_h, rhs=len_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=in_bounds, target=0)))
+  let args2 = ctx.alloc_block(2)
+  ignore(ctx.emit(Move(dst=args2, src=head_r)))
+  ignore(ctx.emit(Move(dst=args2 + 1, src=next_h)))
+  let sl_r = ctx.alloc_reg()
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=sl_r,
+        recv=val_reg,
+        name="__slice",
+        arg_start=args2,
+        arg_count=2,
+      ),
+    ),
+  )
+  let lit_r = ctx.alloc_reg()
+  let eq_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadConst(dst=lit_r, idx=ctx.add_const(Str(lit)))))
+  ignore(ctx.emit(Binary(dst=eq_r, op=Eq, lhs=sl_r, rhs=lit_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=eq_r, target=0)))
+  ignore(ctx.emit(Move(dst=head_r, src=next_h)))
+}
+
+///|
+fn compile_tail_lit_spread(
+  lit : String,
+  val_reg : Int32,
+  head_r : Int32,
+  tail_r : Int32,
+  fail_jumps : Array[Int32],
+) using (ctx : FnCtx) -> Unit {
+  let slen = lit.length()
+  let slen_r = ctx.alloc_reg()
+  let prev_t = ctx.alloc_reg()
+  let in_bounds = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=slen_r, val=slen)))
+  ignore(ctx.emit(Binary(dst=prev_t, op=Sub, lhs=tail_r, rhs=slen_r)))
+  ignore(ctx.emit(Binary(dst=in_bounds, op=Ge, lhs=prev_t, rhs=head_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=in_bounds, target=0)))
+  let args2 = ctx.alloc_block(2)
+  ignore(ctx.emit(Move(dst=args2, src=prev_t)))
+  ignore(ctx.emit(Move(dst=args2 + 1, src=tail_r)))
+  let sl_r = ctx.alloc_reg()
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=sl_r,
+        recv=val_reg,
+        name="__slice",
+        arg_start=args2,
+        arg_count=2,
+      ),
+    ),
+  )
+  let lit_r = ctx.alloc_reg()
+  let eq_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadConst(dst=lit_r, idx=ctx.add_const(Str(lit)))))
+  ignore(ctx.emit(Binary(dst=eq_r, op=Eq, lhs=sl_r, rhs=lit_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=eq_r, target=0)))
+  ignore(ctx.emit(Move(dst=tail_r, src=prev_t)))
+}
+
+///|
+fn compile_head_bytes_spread(
+  bs : Bytes,
+  val_reg : Int32,
+  head_r : Int32,
+  len_r : Int32,
+  fail_jumps : Array[Int32],
+) using (ctx : FnCtx) -> Unit {
+  let blen = bs.length()
+  let blen_r = ctx.alloc_reg()
+  let next_h = ctx.alloc_reg()
+  let in_bounds = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=blen_r, val=blen)))
+  ignore(ctx.emit(Binary(dst=next_h, op=Add, lhs=head_r, rhs=blen_r)))
+  ignore(ctx.emit(Binary(dst=in_bounds, op=Le, lhs=next_h, rhs=len_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=in_bounds, target=0)))
+  let args2 = ctx.alloc_block(2)
+  ignore(ctx.emit(Move(dst=args2, src=head_r)))
+  ignore(ctx.emit(Move(dst=args2 + 1, src=next_h)))
+  let sl_r = ctx.alloc_reg()
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=sl_r,
+        recv=val_reg,
+        name="__slice",
+        arg_start=args2,
+        arg_count=2,
+      ),
+    ),
+  )
+  let lit_r = ctx.alloc_reg()
+  let eq_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadConst(dst=lit_r, idx=ctx.add_const(Bytes(bs)))))
+  ignore(ctx.emit(Binary(dst=eq_r, op=Eq, lhs=sl_r, rhs=lit_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=eq_r, target=0)))
+  ignore(ctx.emit(Move(dst=head_r, src=next_h)))
+}
+
+///|
+fn compile_tail_bytes_spread(
+  bs : Bytes,
+  val_reg : Int32,
+  head_r : Int32,
+  tail_r : Int32,
+  fail_jumps : Array[Int32],
+) using (ctx : FnCtx) -> Unit {
+  let blen = bs.length()
+  let blen_r = ctx.alloc_reg()
+  let prev_t = ctx.alloc_reg()
+  let in_bounds = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=blen_r, val=blen)))
+  ignore(ctx.emit(Binary(dst=prev_t, op=Sub, lhs=tail_r, rhs=blen_r)))
+  ignore(ctx.emit(Binary(dst=in_bounds, op=Ge, lhs=prev_t, rhs=head_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=in_bounds, target=0)))
+  let args2 = ctx.alloc_block(2)
+  ignore(ctx.emit(Move(dst=args2, src=prev_t)))
+  ignore(ctx.emit(Move(dst=args2 + 1, src=tail_r)))
+  let sl_r = ctx.alloc_reg()
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=sl_r,
+        recv=val_reg,
+        name="__slice",
+        arg_start=args2,
+        arg_count=2,
+      ),
+    ),
+  )
+  let lit_r = ctx.alloc_reg()
+  let eq_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadConst(dst=lit_r, idx=ctx.add_const(Bytes(bs)))))
+  ignore(ctx.emit(Binary(dst=eq_r, op=Eq, lhs=sl_r, rhs=lit_r)))
+  fail_jumps.push(ctx.emit(JumpIfFalse(cond=eq_r, target=0)))
+  ignore(ctx.emit(Move(dst=tail_r, src=prev_t)))
+}
+
+///|
+fn compile_head_array_pats(
+  items : Array[@syntax.ArrayPattern],
+  val_reg : Int32,
+  head_r : Int32,
+  len_r : Int32,
+  fail_jumps : Array[Int32],
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  for ap in items {
+    match ap {
+      Pattern(subp) => {
+        let step_r = ctx.alloc_reg()
+        ignore(
+          ctx.emit(
+            CallMethod(
+              dst=step_r,
+              recv=val_reg,
+              name="__pat_step_fwd",
+              arg_start=head_r,
+              arg_count=1,
+            ),
+          ),
+        )
+        let ok_jmp = ctx.emit(JumpIfNotMissing(src=step_r, target=0))
+        fail_jumps.push(ctx.emit(Jump(target=0)))
+        ctx.patch_jump(ok_jmp, ctx.code.length())
+        let elem = ctx.alloc_reg()
+        ignore(ctx.emit(GetTupleIdx(dst=elem, target=step_r, index=0)))
+        ignore(ctx.emit(GetTupleIdx(dst=head_r, target=step_r, index=1)))
+        compile_pat_match(subp, elem, fail_jumps)
+      }
+      StringSpread(str~, ..) =>
+        compile_head_lit_spread(
+          unescape_str(str),
+          val_reg,
+          head_r,
+          len_r,
+          fail_jumps,
+        )
+      BytesSpread(bytes~, ..) =>
+        compile_head_bytes_spread(
+          unescape_bytes_val(bytes),
+          val_reg,
+          head_r,
+          len_r,
+          fail_jumps,
+        )
+      ConstSpread(loc~, ..) =>
+        raise CompileError(
+          message="unsupported const spread pattern in VM compiler",
+          span=span_of(loc),
+        )
+    }
+  }
+}
+
+///|
+/// Emits code testing whether `val_reg` matches `pat`.
+/// On match, jumps through (leaving any bound locals valid); on mismatch, emits a jump whose PC is pushed to `fail_jumps`.
+fn resolve_const_pat(
+  constr : @syntax.Constructor,
+) using (state : CompilerState, ctx : FnCtx) -> #(
+  is_pi : Bool,
+  global_name : String,
+)? {
+  let cname = constr.name.name
+  match constr.extra_info {
+    Package(p) => {
+      let real_pkg = ctx.imports.get(p).unwrap_or(p)
+      if (real_pkg == "moonbitlang/core/math" || real_pkg == "math") &&
+        cname == "PI" {
+        return Some(#(is_pi = true, global_name = ""))
+      }
+      let gname = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, cname)
+      if state.known_globals.contains(gname) {
+        return Some(#(is_pi = false, global_name = gname))
+      }
+      None
+    }
+    NoExtraInfo => {
+      let local_g = if !ctx.pkg.is_empty() {
+        @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, cname)
+      } else {
+        cname
+      }
+      if state.known_globals.contains(local_g) {
+        return Some(#(is_pi = false, global_name = local_g))
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn emit_const_pat_value(
+  resolved : #(is_pi : Bool, global_name : String),
+  dst : Int32,
+) using (ctx : FnCtx) -> Unit {
+  if resolved.is_pi {
+    ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(Double(@math.PI)))))
+  } else {
+    ignore(ctx.emit(LoadGlobal(dst~, name=resolved.global_name)))
+  }
+}
+
+///|
+fn compile_pat_match(
+  pat : @syntax.Pattern,
+  val_reg : Int32,
+  fail_jumps : Array[Int32],
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  ctx.cur_span = span_of(pat.loc())
+  match pat {
+    Any(..) => ()
+    Var(binder) =>
+      if binder.name != "_" {
+        let r = ctx.alloc_reg()
+        ignore(ctx.emit(Move(dst=r, src=val_reg)))
+        ctx.push_local(binder.name, r)
+      }
+    Alias(pat=inner, alias_~, ..) => {
+      compile_pat_match(inner, val_reg, fail_jumps)
+      if alias_.name != "_" {
+        let r = ctx.alloc_reg()
+        ignore(ctx.emit(Move(dst=r, src=val_reg)))
+        ctx.push_local(alias_.name, r)
+      }
+    }
+    Constraint(pat=inner, ..) => compile_pat_match(inner, val_reg, fail_jumps)
+    Constant(c~, ..) => {
+      let cv = constant_to_value(c, span=ctx.cur_span)
+      let tmp = ctx.alloc_reg()
+      let cond = ctx.alloc_reg()
+      let ci = ctx.add_const(cv)
+      ignore(ctx.emit(LoadConst(dst=tmp, idx=ci)))
+      ignore(ctx.emit(Binary(dst=cond, op=Eq, lhs=val_reg, rhs=tmp)))
+      fail_jumps.push(ctx.emit(JumpIfFalse(cond~, target=0)))
+    }
+    Range(lhs~, rhs~, kind~, ..) => {
+      let ops : #(lo_op : BinOp, hi_op : BinOp) = match kind {
+        Exclusive => #(lo_op = .Ge, hi_op = .Lt)
+        Inclusive | InclusiveMissingEqual => #(lo_op = .Ge, hi_op = .Le)
+        ExclusiveReverse => #(lo_op = .Le, hi_op = .Gt)
+        InclusiveReverse => #(lo_op = .Le, hi_op = .Ge)
+      }
+      let #(lo_op~, hi_op~) = ops
+      match lhs {
+        Any(..) => ()
+        Var(b) if b.name == "_" => ()
+        Constant(c~, ..) => {
+          let lo_reg = ctx.alloc_reg()
+          let lo_ok = ctx.alloc_reg()
+          ignore(
+            ctx.emit(
+              LoadConst(
+                dst=lo_reg,
+                idx=ctx.add_const(constant_to_value(c, span=ctx.cur_span)),
+              ),
+            ),
+          )
+          ignore(ctx.emit(Binary(dst=lo_ok, op=lo_op, lhs=val_reg, rhs=lo_reg)))
+          fail_jumps.push(ctx.emit(JumpIfFalse(cond=lo_ok, target=0)))
+        }
+        Constr(constr~, args=None, ..) =>
+          match resolve_const_pat(constr) {
+            Some(resolved) => {
+              let lo_reg = ctx.alloc_reg()
+              let lo_ok = ctx.alloc_reg()
+              emit_const_pat_value(resolved, lo_reg)
+              ignore(
+                ctx.emit(Binary(dst=lo_ok, op=lo_op, lhs=val_reg, rhs=lo_reg)),
+              )
+              fail_jumps.push(ctx.emit(JumpIfFalse(cond=lo_ok, target=0)))
+            }
+            None =>
+              raise CompileError(
+                message="unsupported non-constant range pattern bound",
+                span=span_of(lhs.loc()),
+              )
+          }
+        _ =>
+          raise CompileError(
+            message="unsupported non-constant range pattern bound",
+            span=span_of(lhs.loc()),
+          )
+      }
+      match rhs {
+        Any(..) => ()
+        Var(b) if b.name == "_" => ()
+        Constant(c~, ..) => {
+          let hi_reg = ctx.alloc_reg()
+          let hi_ok = ctx.alloc_reg()
+          ignore(
+            ctx.emit(
+              LoadConst(
+                dst=hi_reg,
+                idx=ctx.add_const(constant_to_value(c, span=ctx.cur_span)),
+              ),
+            ),
+          )
+          ignore(ctx.emit(Binary(dst=hi_ok, op=hi_op, lhs=val_reg, rhs=hi_reg)))
+          fail_jumps.push(ctx.emit(JumpIfFalse(cond=hi_ok, target=0)))
+        }
+        Constr(constr~, args=None, ..) =>
+          match resolve_const_pat(constr) {
+            Some(resolved) => {
+              let hi_reg = ctx.alloc_reg()
+              let hi_ok = ctx.alloc_reg()
+              emit_const_pat_value(resolved, hi_reg)
+              ignore(
+                ctx.emit(Binary(dst=hi_ok, op=hi_op, lhs=val_reg, rhs=hi_reg)),
+              )
+              fail_jumps.push(ctx.emit(JumpIfFalse(cond=hi_ok, target=0)))
+            }
+            None =>
+              raise CompileError(
+                message="unsupported non-constant range pattern bound",
+                span=span_of(rhs.loc()),
+              )
+          }
+        _ =>
+          raise CompileError(
+            message="unsupported non-constant range pattern bound",
+            span=span_of(rhs.loc()),
+          )
+      }
+    }
+    Tuple(pats~, ..) => {
+      let arr = pats.to_array()
+      let ok = ctx.alloc_reg()
+      ignore(ctx.emit(TestTupleLen(dst=ok, target=val_reg, len=arr.length())))
+      fail_jumps.push(ctx.emit(JumpIfFalse(cond=ok, target=0)))
+      for i, p in arr {
+        let elem = ctx.alloc_reg()
+        ignore(ctx.emit(GetTupleIdx(dst=elem, target=val_reg, index=i)))
+        compile_pat_match(p, elem, fail_jumps)
+      }
+    }
+    Record(fields~, ..) =>
+      for fp in fields {
+        let fval = ctx.alloc_reg()
+        ignore(
+          ctx.emit(GetField(dst=fval, target=val_reg, field=fp.label.name)),
+        )
+        compile_pat_match(fp.pattern, fval, fail_jumps)
+      }
+    Constr(constr~, args~, ..) => {
+      if args is None && resolve_const_pat(constr) is Some(resolved) {
+        let const_r = ctx.alloc_reg()
+        let eq_r = ctx.alloc_reg()
+        emit_const_pat_value(resolved, const_r)
+        ignore(ctx.emit(Binary(dst=eq_r, op=Eq, lhs=val_reg, rhs=const_r)))
+        fail_jumps.push(ctx.emit(JumpIfFalse(cond=eq_r, target=0)))
+        return
+      }
+      let ok = ctx.alloc_reg()
+      let pat_tk = resolve_ctor_pat_type_key(constr)
+      ignore(
+        ctx.emit(
+          TestCtor(dst=ok, target=val_reg, type_key=pat_tk, name=constr.name.name),
+        ),
+      )
+      fail_jumps.push(ctx.emit(JumpIfFalse(cond=ok, target=0)))
+      if args is Some(arg_list) {
+        let mut pos_idx : Int32 = 0
+        for arg in arg_list {
+          match arg.kind {
+            Positional => {
+              if !(arg.pat is Any(..)) {
+                let pv = ctx.alloc_reg()
+                ignore(
+                  ctx.emit(GetCtorPos(dst=pv, target=val_reg, index=pos_idx)),
+                )
+                compile_pat_match(arg.pat, pv, fail_jumps)
+              }
+              pos_idx += 1
+            }
+            Labelled(lbl)
+            | LabelledPun(lbl)
+            | LabelledOption(label=lbl, ..)
+            | LabelledOptionPun(label=lbl, ..) => {
+              let nv = ctx.alloc_reg()
+              ignore(
+                ctx.emit(GetCtorNamed(dst=nv, target=val_reg, name=lbl.name)),
+              )
+              compile_pat_match(arg.pat, nv, fail_jumps)
+            }
+          }
+        }
+      }
+    }
+    Array(pats~, ..) => {
+      // Dynamic UTF-16 scalar-aware cursor matching for both `Array` and `String` patterns.
+      let len_r = ctx.alloc_reg()
+      ignore(
+        ctx.emit(
+          CallMethod(
+            dst=len_r,
+            recv=val_reg,
+            name="__pat_len",
+            arg_start=0,
+            arg_count=0,
+          ),
+        ),
+      )
+      let zero_r = ctx.alloc_reg()
+      let is_seq = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=zero_r, val=0)))
+      ignore(ctx.emit(Binary(dst=is_seq, op=Ge, lhs=len_r, rhs=zero_r)))
+      fail_jumps.push(ctx.emit(JumpIfFalse(cond=is_seq, target=0)))
+      let head_r = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=head_r, val=0)))
+      match pats {
+        Closed(items) => {
+          compile_head_array_pats(
+            items.to_array(),
+            val_reg,
+            head_r,
+            len_r,
+            fail_jumps,
+          )
+          let exact = ctx.alloc_reg()
+          ignore(ctx.emit(Binary(dst=exact, op=Eq, lhs=head_r, rhs=len_r)))
+          fail_jumps.push(ctx.emit(JumpIfFalse(cond=exact, target=0)))
+        }
+        Open(head, tail, rest_binder) => {
+          compile_head_array_pats(
+            head.to_array(),
+            val_reg,
+            head_r,
+            len_r,
+            fail_jumps,
+          )
+          let tail_r = ctx.alloc_reg()
+          ignore(ctx.emit(Move(dst=tail_r, src=len_r)))
+          let t_arr = tail.to_array()
+          let tail_bindings : Array[#(pat : @syntax.Pattern, reg : Int32)] = []
+          let mut ti = t_arr.length() - 1
+          while ti >= 0 {
+            match t_arr[ti] {
+              Pattern(subp) => {
+                let args2 = ctx.alloc_block(2)
+                ignore(ctx.emit(Move(dst=args2, src=tail_r)))
+                ignore(ctx.emit(Move(dst=args2 + 1, src=head_r)))
+                let step_r = ctx.alloc_reg()
+                ignore(
+                  ctx.emit(
+                    CallMethod(
+                      dst=step_r,
+                      recv=val_reg,
+                      name="__pat_step_bwd",
+                      arg_start=args2,
+                      arg_count=2,
+                    ),
+                  ),
+                )
+                let ok_jmp = ctx.emit(JumpIfNotMissing(src=step_r, target=0))
+                fail_jumps.push(ctx.emit(Jump(target=0)))
+                ctx.patch_jump(ok_jmp, ctx.code.length())
+                let elem = ctx.alloc_reg()
+                ignore(ctx.emit(GetTupleIdx(dst=elem, target=step_r, index=0)))
+                ignore(
+                  ctx.emit(GetTupleIdx(dst=tail_r, target=step_r, index=1)),
+                )
+                tail_bindings.push(#(pat = subp, reg = elem))
+              }
+              StringSpread(str~, ..) =>
+                compile_tail_lit_spread(
+                  unescape_str(str),
+                  val_reg,
+                  head_r,
+                  tail_r,
+                  fail_jumps,
+                )
+              BytesSpread(bytes~, ..) =>
+                compile_tail_bytes_spread(
+                  unescape_bytes_val(bytes),
+                  val_reg,
+                  head_r,
+                  tail_r,
+                  fail_jumps,
+                )
+              ConstSpread(loc~, ..) =>
+                raise CompileError(
+                  message="unsupported const spread pattern in VM compiler",
+                  span=span_of(loc),
+                )
+            }
+            ti -= 1
+          }
+          match rest_binder {
+            Binder(b) | BinderAs(b) if b.name != "_" => {
+              let args2 = ctx.alloc_block(2)
+              ignore(ctx.emit(Move(dst=args2, src=head_r)))
+              ignore(ctx.emit(Move(dst=args2 + 1, src=tail_r)))
+              let sl = ctx.alloc_reg()
+              ignore(
+                ctx.emit(
+                  CallMethod(
+                    dst=sl,
+                    recv=val_reg,
+                    name="__slice",
+                    arg_start=args2,
+                    arg_count=2,
+                  ),
+                ),
+              )
+              ctx.push_local(b.name, sl)
+            }
+            _ => ()
+          }
+          // Match tail sub-patterns in left-to-right order.
+          let mut bi = tail_bindings.length() - 1
+          while bi >= 0 {
+            let #(pat = subp, reg = elem) = tail_bindings[bi]
+            compile_pat_match(subp, elem, fail_jumps)
+            bi -= 1
+          }
+        }
+      }
+    }
+    Map(elems~, ..) =>
+      for el in elems {
+        let key_r = ctx.alloc_reg()
+        ignore(
+          ctx.emit(
+            LoadConst(
+              dst=key_r,
+              idx=ctx.add_const(constant_to_value(el.key, span=ctx.cur_span)),
+            ),
+          ),
+        )
+        let got_r = ctx.alloc_reg()
+        ignore(
+          ctx.emit(
+            CallMethod(
+              dst=got_r,
+              recv=val_reg,
+              name="get",
+              arg_start=key_r,
+              arg_count=1,
+            ),
+          ),
+        )
+        if el.match_absent {
+          compile_pat_match(el.pat, got_r, fail_jumps)
+        } else {
+          let is_some = ctx.alloc_reg()
+          ignore(
+            ctx.emit(
+              TestCtor(
+                dst=is_some,
+                target=got_r,
+                type_key="Option",
+                name="Some",
+              ),
+            ),
+          )
+          fail_jumps.push(ctx.emit(JumpIfFalse(cond=is_some, target=0)))
+          let inner = ctx.alloc_reg()
+          ignore(ctx.emit(GetCtorPos(dst=inner, target=got_r, index=0)))
+          compile_pat_match(el.pat, inner, fail_jumps)
+        }
+      }
+    Or(pat1~, pat2~, ..) => {
+      let saved_locals = ctx.locals.length()
+      let f1 : Array[Int32] = []
+      compile_pat_match(pat1, val_reg, f1)
+      let p1_locals : Array[LocalSlot] = []
+      for i in saved_locals..<ctx.locals.length() {
+        p1_locals.push(ctx.locals[i])
+      }
+      let ok_jmp = ctx.emit(Jump(target=0))
+      let p2_pc = ctx.code.length()
+      for jpc in f1 {
+        ctx.patch_jump(jpc, p2_pc)
+      }
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      compile_pat_match(pat2, val_reg, fail_jumps)
+      let p2_locals : Array[LocalSlot] = []
+      for i in saved_locals..<ctx.locals.length() {
+        p2_locals.push(ctx.locals[i])
+      }
+      // Copy pat2's matched bindings into pat1's canonical registers so the arm body
+      // sees the same register regardless of which branch of the Or-pattern matched.
+      for slot1 in p1_locals {
+        for slot2 in p2_locals {
+          if slot2.name == slot1.name && slot2.reg != slot1.reg {
+            ignore(ctx.emit(Move(dst=slot1.reg, src=slot2.reg)))
+            break
+          }
+        }
+      }
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      for slot1 in p1_locals {
+        ctx.locals.push(slot1)
+      }
+      let after_pc = ctx.code.length()
+      ctx.patch_jump(ok_jmp, after_pc)
+    }
+    _ =>
+      raise CompileError(
+        message="unsupported pattern in VM compiler",
+        span=span_of(pat.loc()),
+      )
+  }
+}
+
+///|
+fn compile_simple_let_pat(pat : @syntax.Pattern, val_reg : Int32) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> Unit raise VmError {
+  match pat {
+    Any(..) => ()
+    Var(binder) =>
+      if binder.name != "_" {
+        ctx.push_local(binder.name, val_reg)
+      }
+    Constraint(pat=inner, ..) => compile_simple_let_pat(inner, val_reg)
+    Tuple(pats~, ..) => {
+      let arr = pats.to_array()
+      for i, p in arr {
+        let elem = ctx.alloc_reg()
+        ignore(ctx.emit(GetTupleIdx(dst=elem, target=val_reg, index=i)))
+        compile_simple_let_pat(p, elem)
+      }
+    }
+    Record(fields~, ..) =>
+      for fp in fields {
+        let fval = ctx.alloc_reg()
+        ignore(
+          ctx.emit(GetField(dst=fval, target=val_reg, field=fp.label.name)),
+        )
+        compile_simple_let_pat(fp.pattern, fval)
+      }
+    _ => {
+      let fails : Array[Int32] = []
+      compile_pat_match(pat, val_reg, fails)
+      let ok_jmp = ctx.emit(Jump(target=0))
+      let fail_pc = ctx.code.length()
+      for j in fails {
+        ctx.patch_jump(j, fail_pc)
+      }
+      let msg_r = ctx.alloc_reg()
+      ignore(
+        ctx.emit(
+          LoadConst(
+            dst=msg_r,
+            idx=ctx.add_const(Str("let pattern match failed")),
+          ),
+        ),
+      )
+      ignore(ctx.emit(Raise(val=msg_r)))
+      ctx.patch_jump(ok_jmp, ctx.code.length())
+    }
+  }
+}

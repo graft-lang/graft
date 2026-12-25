@@ -1,0 +1,637 @@
+///|
+/// Pure, zero-I/O `#@graft.ide_elab` formatting, span-selection, snippet
+/// stripping, and query-input helpers shared by the LSP macro IDE fast path,
+/// reusing cached `@coppice.LineIndex` across all items.
+
+///|
+fn last_path_segment(path : String) -> String {
+  let mut last : Int32 = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2f {
+      last = i
+    }
+  }
+  if last < 0 {
+    path
+  } else {
+    path.clamped_view(start=last + 1, end=path.length()).to_owned()
+  }
+}
+
+///|
+/// Converts a client-encoded 0-based `(line, col)` position into a UTF-16
+/// offset using the already-cached `line_index`.
+pub fn client_pos_to_utf16_offset(
+  text : String,
+  line_index : @coppice.LineIndex,
+  line : Int32,
+  col : Int32,
+  encoding : PositionEncoding,
+) -> Int32 {
+  let u16_col = col_client_to_utf16(text, line_index, line, col, encoding)
+  line_index.offset_clamped({ line, col: u16_col, }).to_int()
+}
+
+///|
+/// Converts a UTF-16 offset span `[start_off, end_off)` into a client-encoded
+/// LSP `Range` JSON object using the already-cached `line_index`.
+pub fn utf16_range_to_lsp_range(
+  text : String,
+  line_index : @coppice.LineIndex,
+  start_off : Int32,
+  end_off : Int32,
+  encoding : PositionEncoding,
+) -> Json {
+  let clamped_s = if start_off < 0 {
+    0
+  } else if start_off > text.length() { text.length() } else { start_off }
+  let clamped_e = if end_off < clamped_s {
+    clamped_s
+  } else if end_off > text.length() { text.length() } else { end_off }
+  let slc = line_index.line_col(@coppice.TextSize::from_int(clamped_s))
+  let elc = line_index.line_col(@coppice.TextSize::from_int(clamped_e))
+  let sc = col_utf16_to_client(text, line_index, slc.line, slc.col, encoding)
+  let ec = col_utf16_to_client(text, line_index, elc.line, elc.col, encoding)
+  lsp_range_json(slc.line, sc, elc.line, ec)
+}
+
+///|
+/// Splits a macro call or attribute argument body at top-level commas using
+/// `@cst.lex_cst` so nested delimiters, strings, and comments stay intact.
+pub fn split_top_level_comma_args(body : String) -> Array[String] {
+  let trimmed = body.trim().to_owned()
+  if trimmed.is_empty() {
+    return []
+  }
+  let out : Array[String] = []
+  let mut cur = StringBuilder()
+  let mut depth : Int32 = 0
+  for tok in @cst.lex_cst(trimmed) {
+    let (kind, text) = tok
+    match kind {
+      LParen | LBracket | LBrace => {
+        depth += 1
+        cur.write_string(text)
+      }
+      RParen | RBracket | RBrace => {
+        if depth > 0 {
+          depth -= 1
+        }
+        cur.write_string(text)
+      }
+      Comma if depth == 0 => {
+        let seg = cur.to_string().trim().to_owned()
+        if !seg.is_empty() {
+          out.push(seg)
+        }
+        cur = StringBuilder()
+      }
+      _ => cur.write_string(text)
+    }
+  }
+  let last = cur.to_string().trim().to_owned()
+  if !last.is_empty() {
+    out.push(last)
+  }
+  out
+}
+
+///|
+pub fn extract_completion_trigger_char(params : Json) -> String {
+  guard params is Object(obj) else { return "" }
+  guard obj.get("context") is Some(Object(ctx)) else { return "" }
+  match ctx.get("triggerCharacter") {
+    Some(String(s)) => s
+    _ => ""
+  }
+}
+
+///|
+pub fn macro_completion_kind_to_lsp(kind : String) -> Int32 {
+  match kind {
+    "text" => 1
+    "method" => 2
+    "function" | "aggregate" => 3
+    "constructor" => 4
+    "field" | "column" => 5
+    "variable" | "param" | "alias" => 6
+    "class" | "table" => 7
+    "interface" | "trait" => 8
+    "module" | "namespace" => 9
+    "property" => 10
+    "unit" => 11
+    "value" => 12
+    "enum" => 13
+    "keyword" | "clause" | "dialect" => 14
+    "snippet" => 15
+    "color" => 16
+    "file" => 17
+    "reference" => 18
+    "folder" => 19
+    "enum_member" => 20
+    "constant" | "const" | "query" => 21
+    "struct" => 22
+    "event" => 23
+    "operator" => 24
+    "type_parameter" => 25
+    _ => 6
+  }
+}
+
+///|
+pub fn format_sort_priority(priority : Int32, label : String) -> String {
+  let clamped = if priority < 0 {
+    0
+  } else if priority > 9999 { 9999 } else { priority }
+  let s = clamped.to_string()
+  let padded = if s.length() == 1 {
+    "000\{s}"
+  } else if s.length() == 2 {
+    "00\{s}"
+  } else if s.length() == 3 { "0\{s}" } else { s }
+  "\{padded}_\{label}"
+}
+
+///|
+/// Strips LSP snippet syntax (`$0`, `$1`, `${1:default}`, `\$`, `\}`) so
+/// completions fall back to plain text when the client lacks `snippetSupport`.
+pub fn strip_snippet_syntax(s : String) -> String {
+  if !s.contains("$") && !s.contains("\\") {
+    return s
+  }
+  let n = s.length()
+  let sb = StringBuilder()
+  let mut i : Int32 = 0
+  let mut run_start : Int32 = 0
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5c && i + 1 < n {
+      let next = s.code_unit_at(i + 1).to_int()
+      if next == 0x24 || next == 0x7d || next == 0x5c {
+        if i > run_start {
+          sb.write_view(s.clamped_view(start=run_start, end=i))
+        }
+        sb.write_view(s.clamped_view(start=i + 1, end=i + 2))
+        i += 2
+        run_start = i
+        continue
+      }
+    } else if cu == 0x24 && i + 1 < n {
+      let next = s.code_unit_at(i + 1).to_int()
+      if next == 0x7b {
+        let mut j = i + 2
+        while j < n {
+          let dc = s.code_unit_at(j).to_int()
+          if dc >= 0x30 && dc <= 0x39 {
+            j += 1
+          } else {
+            break
+          }
+        }
+        if j > i + 2 && j < n && s.code_unit_at(j).to_int() == 0x3a {
+          let mut k = j + 1
+          let mut depth : Int32 = 1
+          while k < n && depth > 0 {
+            let kc = s.code_unit_at(k).to_int()
+            if kc == 0x5c && k + 1 < n {
+              k += 2
+              continue
+            }
+            if kc == 0x7b {
+              depth += 1
+            } else if kc == 0x7d {
+              depth -= 1
+              if depth == 0 {
+                break
+              }
+            }
+            k += 1
+          }
+          if depth == 0 {
+            if i > run_start {
+              sb.write_view(s.clamped_view(start=run_start, end=i))
+            }
+            sb.write_string(
+              strip_snippet_syntax(
+                s.clamped_view(start=j + 1, end=k).to_owned(),
+              ),
+            )
+            i = k + 1
+            run_start = i
+            continue
+          }
+        } else if j > i + 2 && j < n && s.code_unit_at(j).to_int() == 0x7d {
+          if i > run_start {
+            sb.write_view(s.clamped_view(start=run_start, end=i))
+          }
+          i = j + 1
+          run_start = i
+          continue
+        }
+      } else if next >= 0x30 && next <= 0x39 {
+        let mut j = i + 1
+        while j < n {
+          let dc = s.code_unit_at(j).to_int()
+          if dc >= 0x30 && dc <= 0x39 {
+            j += 1
+          } else {
+            break
+          }
+        }
+        if i > run_start {
+          sb.write_view(s.clamped_view(start=run_start, end=i))
+        }
+        i = j
+        run_start = i
+        continue
+      }
+    }
+    i += 1
+  }
+  if n > run_start {
+    sb.write_view(s.clamped_view(start=run_start, end=n))
+  }
+  sb.to_string()
+}
+
+///|
+pub fn split_qualified_splice_name(qname : String) -> (String, String) {
+  if qname.has_prefix("@") {
+    match qname.find(".") {
+      Some(dot) if dot > 1 && dot + 1 < qname.length() =>
+        (
+          qname.clamped_view(start=1, end=dot).to_owned(),
+          qname.clamped_view(start=dot + 1, end=qname.length()).to_owned(),
+        )
+      _ => ("", qname)
+    }
+  } else {
+    ("", qname)
+  }
+}
+
+///|
+pub fn splice_ref_pkg_matches(qalias : String, target_pkg : String) -> Bool {
+  (qalias.is_empty() && target_pkg.is_empty()) ||
+  (!qalias.is_empty() &&
+    !target_pkg.is_empty() &&
+    (target_pkg == qalias || last_path_segment(target_pkg) == qalias))
+}
+
+///|
+pub fn resolve_cached_macro_def_at(
+  db : LspDb,
+  uri : String,
+  file_off : Int32,
+) -> Json? {
+  guard db.get_by_uri(uri) is Some(st) else { return None }
+  let mut best : MacroSymbolRef? = None
+  let mut best_len : Int32 = 2147483647
+  for r in st.macro_symbol_refs {
+    if r.target_item.is_empty() || r.end <= r.start {
+      continue
+    }
+    if file_off >= r.start && file_off <= r.end {
+      let len = r.end - r.start
+      if best is None || len < best_len {
+        best_len = len
+        best = Some(r)
+      }
+    }
+  }
+  match best {
+    Some(r) =>
+      resolve_macro_symbol_ref_loc(
+        db,
+        uri,
+        r.target_pkg,
+        r.target_item,
+        r.target_member,
+      )
+    None => None
+  }
+}
+
+///|
+pub fn find_target_decl_for_site(
+  pkg_decls : Array[@elab.PkgDeclEntry],
+  pkg_name : String,
+  item_name : String,
+) -> @elab.PkgDeclEntry? {
+  if item_name.is_empty() {
+    return None
+  }
+  let mut fallback : @elab.PkgDeclEntry? = None
+  for d in pkg_decls {
+    if d.name() == item_name {
+      if d.pkg() == pkg_name {
+        return Some(d)
+      }
+      if fallback is None {
+        fallback = Some(d)
+      }
+    }
+  }
+  fallback
+}
+
+///|
+fn is_macro_word_cu(cu : Int32) -> Bool {
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+pub fn resolve_macro_replace_bounds(
+  vmap : @cst.VirtualTextMap,
+  part : @cst.CursorPartition,
+  comp_part_idx : Int32,
+  raw_start : Int32,
+  raw_end : Int32,
+) -> (Int32, Int32) {
+  let (text_slice, cursor_voff) : (String, Int32) = if comp_part_idx >= 0 &&
+    comp_part_idx < vmap.parts.length() {
+    let ptext = vmap.parts[comp_part_idx].text
+    let coff = match part {
+      InStaticPart(part_idx~, part_offset~, ..) =>
+        if part_idx == comp_part_idx { part_offset } else { ptext.length() }
+      _ => ptext.length()
+    }
+    (ptext, coff)
+  } else {
+    let coff = match part {
+      InStaticPart(body_offset~, ..) => body_offset
+      _ => vmap.body.length()
+    }
+    (vmap.body, coff)
+  }
+  let rep_end = if raw_end < 0 { cursor_voff } else { raw_end }
+  let clamped_end = if rep_end < 0 {
+    0
+  } else if rep_end > text_slice.length() {
+    text_slice.length()
+  } else {
+    rep_end
+  }
+  let rep_start = if raw_start < 0 {
+    let mut s = clamped_end
+    while s > 0 && is_macro_word_cu(text_slice.code_unit_at(s - 1).to_int()) {
+      s -= 1
+    }
+    s
+  } else if raw_start > clamped_end { clamped_end } else { raw_start }
+  (rep_start, clamped_end)
+}
+
+///|
+/// Formats `@elab.MacroIdeResult.completions` as an LSP `CompletionList` JSON
+/// payload, reusing `line_index` across all items.
+pub fn macro_completions_to_lsp_json(
+  res : @elab.MacroIdeResult,
+  text : String,
+  line_index : @coppice.LineIndex,
+  vmap : @cst.VirtualTextMap,
+  part : @cst.CursorPartition,
+  encoding : PositionEncoding,
+  snippet_support : Bool,
+  splice_replace_range? : @coppice.TextRange,
+) -> Json {
+  let items : Array[Json] = []
+  for comp in res.completions {
+    let obj : Map[String, Json] = Map([])
+    obj["label"] = Json::string(comp.label)
+    obj["kind"] = Json::number(
+      macro_completion_kind_to_lsp(comp.kind).to_double(),
+    )
+    if !comp.detail.is_empty() {
+      obj["detail"] = Json::string(comp.detail)
+    }
+    if !comp.documentation.is_empty() {
+      obj["documentation"] = Json::object(
+        {
+          "kind": Json::string("markdown"),
+          "value": Json::string(comp.documentation),
+        },
+      )
+    }
+    obj["sortText"] = Json::string(
+      format_sort_priority(comp.sort_priority, comp.label),
+    )
+    let raw_new_text = comp.insert_text.unwrap_or(comp.label)
+    let new_text = if comp.is_snippet && !snippet_support {
+      strip_snippet_syntax(raw_new_text)
+    } else {
+      raw_new_text
+    }
+    if comp.is_snippet && snippet_support {
+      obj["insertTextFormat"] = Json::number(2.0)
+    }
+    let (span_start, span_end) : (Int32, Int32) = match splice_replace_range {
+      Some(sr) => (sr.start().to_int(), sr.end().to_int())
+      None => {
+        let (rep_start, rep_end) = resolve_macro_replace_bounds(
+          vmap,
+          part,
+          comp.part_idx,
+          comp.replace_start,
+          comp.replace_end,
+        )
+        let tr = vmap.to_file_range(comp.part_idx, rep_start, rep_end)
+        (tr.start().to_int(), tr.end().to_int())
+      }
+    }
+    let edit_range = utf16_range_to_lsp_range(
+      text,
+      line_index,
+      span_start,
+      span_end,
+      encoding,
+    )
+    obj["textEdit"] = Json::object(
+      { "range": edit_range, "newText": Json::string(new_text) },
+    )
+    items.push(Json::object(obj))
+  }
+  Json::object(
+    {
+      "isIncomplete": Json::boolean(res.is_incomplete),
+      "items": Json::array(items),
+    },
+  )
+}
+
+///|
+pub fn[T] pick_tightest_macro_span(
+  items : Array[T],
+  vmap : @cst.VirtualTextMap,
+  file_off : Int32,
+  cursor_part_idx : Int32,
+  cursor_part_off : Int32,
+  cursor_body_off : Int32,
+  get_span : (T) -> (Int32, Int32, Int32)?,
+) -> (T, Int32, Int32)? {
+  let mut best : (T, Int32, Int32)? = None
+  let mut best_len : Int32 = 2147483647
+  for item in items {
+    guard get_span(item) is Some((part_idx, start, end)) else { continue }
+    if end <= start {
+      continue
+    }
+    let tr = vmap.to_file_range(part_idx, start, end)
+    let fs = tr.start().to_int()
+    let fe = tr.end().to_int()
+    let matches_logical = if part_idx >= 0 {
+      part_idx == cursor_part_idx &&
+      cursor_part_off >= start &&
+      cursor_part_off <= end
+    } else {
+      cursor_body_off >= start && cursor_body_off <= end
+    }
+    let matches_file = file_off >= fs && file_off <= fe
+    if matches_logical || matches_file {
+      let span_len = if fe > fs { fe - fs } else { end - start }
+      if best is None || span_len < best_len {
+        best_len = span_len
+        best = Some((item, fs, fe))
+      }
+    }
+  }
+  best
+}
+
+///|
+/// Formats a hover result inside a `ConstTag`/`ConstExpr` host splice using the
+/// cached `line_index`.
+pub fn format_macro_splice_hover_json(
+  res : @elab.MacroIdeResult,
+  vmap : @cst.VirtualTextMap,
+  splice_idx : Int32,
+  text : String,
+  line_index : @coppice.LineIndex,
+  encoding : PositionEncoding,
+) -> Json {
+  let mut first_hv_md : String? = None
+  for cand in res.hovers {
+    if !cand.markdown.trim().is_empty() {
+      first_hv_md = Some(cand.markdown)
+      break
+    }
+  }
+  match first_hv_md {
+    Some(md) => {
+      let sr = if splice_idx >= 0 && splice_idx < vmap.splices.length() {
+        let sp = vmap.splices[splice_idx]
+        if sp.expr_range.end() > sp.expr_range.start() {
+          sp.expr_range
+        } else {
+          sp.inner_range
+        }
+      } else {
+        vmap.body_range
+      }
+      Json::object(
+        {
+          "contents": Json::object(
+            { "kind": Json::string("markdown"), "value": Json::string(md) },
+          ),
+          "range": utf16_range_to_lsp_range(
+            text,
+            line_index,
+            sr.start().to_int(),
+            sr.end().to_int(),
+            encoding,
+          ),
+        },
+      )
+    }
+    None => Json::null()
+  }
+}
+
+///|
+/// Formats the tightest hover match inside a static macro part using the cached
+/// `line_index`, returning `None` when no hover span covers the cursor.
+pub fn format_macro_static_hover_json(
+  res : @elab.MacroIdeResult,
+  vmap : @cst.VirtualTextMap,
+  file_off : Int32,
+  part_idx : Int32,
+  part_offset : Int32,
+  body_offset : Int32,
+  text : String,
+  line_index : @coppice.LineIndex,
+  encoding : PositionEncoding,
+) -> Json? {
+  match pick_tightest_macro_span(
+    res.hovers,
+    vmap,
+    file_off,
+    part_idx,
+    part_offset,
+    body_offset,
+    fn(hv : @elab.RawMacroHover) {
+      if hv.markdown.trim().is_empty() || hv.end <= hv.start {
+        None
+      } else {
+        Some((hv.part_idx, hv.start, hv.end))
+      }
+    },
+  ) {
+    Some(hit) => {
+      let (hv, h_start, h_end) = hit
+      Some(
+        Json::object(
+          {
+            "contents": Json::object(
+              {
+                "kind": Json::string("markdown"),
+                "value": Json::string(hv.markdown),
+              },
+            ),
+            "range": utf16_range_to_lsp_range(
+              text,
+              line_index,
+              h_start,
+              h_end,
+              encoding,
+            ),
+          },
+        ),
+      )
+    }
+    None => None
+  }
+}
+
+///|
+/// Picks the tightest declarative `RawMacroSymbolRef` covering the cursor in a
+/// static macro part.
+pub fn pick_macro_static_symbol_ref(
+  res : @elab.MacroIdeResult,
+  vmap : @cst.VirtualTextMap,
+  file_off : Int32,
+  part_idx : Int32,
+  part_offset : Int32,
+  body_offset : Int32,
+) -> @elab.RawMacroSymbolRef? {
+  match pick_tightest_macro_span(
+    res.symbol_refs,
+    vmap,
+    file_off,
+    part_idx,
+    part_offset,
+    body_offset,
+    fn(r : @elab.RawMacroSymbolRef) {
+      if r.target_item.is_empty() || r.src_end <= r.src_start {
+        None
+      } else {
+        Some((r.part_idx, r.src_start, r.src_end))
+      }
+    },
+  ) {
+    Some(hit) => Some(hit.0)
+    None => None
+  }
+}

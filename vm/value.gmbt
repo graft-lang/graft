@@ -1,0 +1,2060 @@
+///|
+/// Shared immutable empty containers and cached `None` value to avoid redundant heap
+/// allocations on nullary and positional ADT constructors.
+let empty_value_arr : Array[Value] = []
+
+///|
+let empty_named_map : Map[String, Value] = Map([])
+
+///|
+let value_none : Value = Ctor(
+  type_key="Option",
+  name="None",
+  pos=empty_value_arr,
+  named=empty_named_map,
+)
+
+///|
+const MAX_VALUE_HASH_DEPTH : Int32 = 16
+
+///|
+const MAX_VALUE_HASH_STEPS : Int32 = 4096
+
+///|
+const MAX_VALUE_EQ_DEPTH : Int32 = 256
+
+///|
+const MAX_VALUE_EQ_STEPS : Int32 = 65536
+
+///|
+const MAX_VALUE_DISPLAY_DEPTH : Int32 = 64
+
+///|
+const MAX_VALUE_DISPLAY_STEPS : Int32 = 16384
+
+///|
+const MAX_VALUE_DISPLAY_BYTES : Int32 = 1_048_576
+
+///|
+const MAX_VALUE_IMMUT_DEPTH : Int32 = 64
+
+///|
+const MAX_VALUE_IMMUT_STEPS : Int32 = 65536
+
+///|
+const MAX_VALUE_WALK_DEPTH : Int32 = 256
+
+///|
+const MAX_VALUE_WALK_STEPS : Int32 = 262144
+
+///|
+priv struct VmMapInner {
+  entries : Array[(Value, Value)?]
+  hashes : Array[UInt64]
+  next : Array[Int32]
+  mut heads : Array[Int32]
+  mut mask : Int32
+  mut count : Int32
+  mut all_entries_immutable : Bool
+}
+
+///|
+fn VmMapInner::new() -> VmMapInner {
+  {
+    entries: [],
+    hashes: [],
+    next: [],
+    heads: [],
+    mask: 0,
+    count: 0,
+    all_entries_immutable: true,
+  }
+}
+
+///|
+fn VmMapInner::clone_inner(self : VmMapInner) -> VmMapInner {
+  {
+    entries: self.entries.copy(),
+    hashes: self.hashes.copy(),
+    next: self.next.copy(),
+    heads: self.heads.copy(),
+    mask: self.mask,
+    count: self.count,
+    all_entries_immutable: self.all_entries_immutable,
+  }
+}
+
+///|
+fn VmMapInner::rehash(self : VmMapInner, new_cap : Int32) -> Unit {
+  let cap = if new_cap < 8 { 8 } else { new_cap }
+  let new_heads = Array::make(cap, -1)
+  let new_mask = cap - 1
+  let mask_u = new_mask.to_uint64()
+  for idx in 0..<self.entries.length() {
+    if self.entries[idx] is Some(_) {
+      let b = (self.hashes[idx] & mask_u).to_int()
+      self.next[idx] = new_heads[b]
+      new_heads[b] = idx
+    } else {
+      self.next[idx] = -1
+    }
+  }
+  self.heads = new_heads
+  self.mask = new_mask
+}
+
+///|
+fn VmMapInner::compact(self : VmMapInner) -> Int32 {
+  let work = self.entries.length()
+  let live_entries : Array[(Value, Value)?] = []
+  let live_hashes : Array[UInt64] = []
+  for idx in 0..<self.entries.length() {
+    if self.entries[idx] is Some(pair) {
+      live_entries.push(Some(pair))
+      live_hashes.push(self.hashes[idx])
+    }
+  }
+  let mut cap : Int32 = 8
+  while cap * 3 < (live_entries.length() + 1) * 4 {
+    cap = cap * 2
+  }
+  self.entries.clear()
+  self.hashes.clear()
+  self.next.clear()
+  for i in 0..<live_entries.length() {
+    self.entries.push(live_entries[i])
+    self.hashes.push(live_hashes[i])
+    self.next.push(-1)
+  }
+  self.rehash(cap)
+  work
+}
+
+///|
+/// Insertion-ordered map with structural `Value` keys (zero lossy string encoding).
+///
+/// Uses a flat power-of-2 intrusive hash chain (`heads`/`next`) over an insertion-ordered
+/// entry array with Copy-on-Write sharing for read-only snapshots and `copy()`.
+struct VmMap {
+  mut inner : VmMapInner
+  mut shared : Bool
+}
+
+///|
+fn VmMap::detach(self : VmMap) -> Unit {
+  if self.shared {
+    self.inner = self.inner.clone_inner()
+    self.shared = false
+  }
+}
+
+///|
+fn VmMap::cow_clone(self : VmMap) -> VmMap {
+  if !self.shared {
+    self.shared = true
+  }
+  { inner: self.inner, shared: true, }
+}
+
+///|
+fn VmMap::mark_entries_immutability(self : VmMap) -> Bool {
+  if !self.inner.all_entries_immutable {
+    return false
+  }
+  given st : ImmutWalkState = ImmutWalkState::new()
+  for entry in self.inner.entries {
+    if entry is Some((k, v)) {
+      if !is_deeply_immutable_inner(k, 0) || !is_deeply_immutable_inner(v, 0) {
+        self.inner.all_entries_immutable = false
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+fn vm_hash_mix(h : UInt64, v : UInt64) -> UInt64 {
+  let x = (h ^ v) * 0x100000001b3UL
+  x ^ (x >> 33)
+}
+
+///|
+fn vm_hash_str(h : UInt64, s : String) -> UInt64 {
+  let mut acc = vm_hash_mix(h, s.length().to_uint64())
+  let limit = if s.length() > 256 { 256 } else { s.length() }
+  for i in 0..<limit {
+    acc = vm_hash_mix(acc, s.code_unit_at(i).to_uint64())
+  }
+  if s.length() > 256 {
+    for i in (s.length() - 64)..<s.length() {
+      acc = vm_hash_mix(acc, s.code_unit_at(i).to_uint64())
+    }
+  }
+  acc
+}
+
+///|
+fn vm_hash_bytes(h : UInt64, bs : Bytes) -> UInt64 {
+  let mut acc = vm_hash_mix(h, bs.length().to_uint64())
+  let limit = if bs.length() > 256 { 256 } else { bs.length() }
+  for i in 0..<limit {
+    acc = vm_hash_mix(acc, bs[i].to_int().to_uint64())
+  }
+  if bs.length() > 256 {
+    for i in (bs.length() - 64)..<bs.length() {
+      acc = vm_hash_mix(acc, bs[i].to_int().to_uint64())
+    }
+  }
+  acc
+}
+
+///|
+priv struct HashState {
+  mut steps : Int32
+  arrs : Array[Array[Value]]
+  maps : Array[VmMapInner]
+  records : Array[Map[String, Value]]
+}
+
+///|
+fn HashState::new() -> HashState {
+  { steps: 0, arrs: [], maps: [], records: [], }
+}
+
+///|
+fn value_hash_inner(v : Value, depth : Int32) using (st : HashState) -> UInt64 {
+  if depth > MAX_VALUE_HASH_DEPTH || st.steps >= MAX_VALUE_HASH_STEPS {
+    return 0x9e3779b97f4a7c15UL
+  }
+  st.steps += 1
+  let base : UInt64 = 0xcbf29ce484222325UL
+  match v {
+    Unit => vm_hash_mix(base, 1UL)
+    Bool(b) => vm_hash_mix(vm_hash_mix(base, 2UL), if b { 1UL } else { 0UL })
+    Int32(n) =>
+      vm_hash_mix(vm_hash_mix(base, 3UL), n.reinterpret_as_uint().to_uint64())
+    Int64(n) => vm_hash_mix(vm_hash_mix(base, 4UL), n.reinterpret_as_uint64())
+    UInt32(n) => vm_hash_mix(vm_hash_mix(base, 5UL), n.to_uint64())
+    UInt64(n) => vm_hash_mix(vm_hash_mix(base, 6UL), n)
+    Double(d) => {
+      // Normalize -0.0 and +0.0 to the same hash since -0.0 == 0.0.
+      let bits = if d == 0.0 { 0UL } else { d.reinterpret_as_uint64() }
+      vm_hash_mix(vm_hash_mix(base, 7UL), bits)
+    }
+    Char(c) => vm_hash_mix(vm_hash_mix(base, 8UL), c.to_int().to_uint64())
+    Str(s) => vm_hash_str(vm_hash_mix(base, 9UL), s)
+    // StrBuf uses physical equality so its hash must stay invariant across mutations.
+    StrBuf(_) => vm_hash_mix(base, 10UL)
+    Arr(xs) => {
+      for active in st.arrs {
+        if physical_equal(active, xs) {
+          return vm_hash_mix(base, 0x1100UL)
+        }
+      }
+      st.arrs.push(xs)
+      let mut h = vm_hash_mix(vm_hash_mix(base, 11UL), xs.length().to_uint64())
+      let limit = if xs.length() > 32 { 32 } else { xs.length() }
+      for i in 0..<limit {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        h = vm_hash_mix(h, value_hash_inner(xs[i], depth + 1))
+      }
+      ignore(st.arrs.pop())
+      h
+    }
+    Tuple(xs) => {
+      let mut h = vm_hash_mix(vm_hash_mix(base, 12UL), xs.length().to_uint64())
+      for x in xs {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        h = vm_hash_mix(h, value_hash_inner(x, depth + 1))
+      }
+      h
+    }
+    MapVal(m) => {
+      let inner = m.inner
+      for active in st.maps {
+        if physical_equal(active, inner) {
+          return vm_hash_mix(base, 0x1300UL)
+        }
+      }
+      st.maps.push(inner)
+      // Order-independent hash across map entries so equal maps hash identically.
+      let mut sum : UInt64 = 0UL
+      for entry in inner.entries {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        if entry is Some((ek, ev)) {
+          let eh = vm_hash_mix(
+            value_hash_inner(ek, depth + 1),
+            value_hash_inner(ev, depth + 1),
+          )
+          sum = sum + eh
+        }
+      }
+      ignore(st.maps.pop())
+      vm_hash_mix(
+        vm_hash_mix(vm_hash_mix(base, 13UL), inner.count.to_uint64()),
+        sum,
+      )
+    }
+    Record(type_name~, fields~) => {
+      for active in st.records {
+        if physical_equal(active, fields) {
+          return vm_hash_mix(base, 0x1400UL)
+        }
+      }
+      st.records.push(fields)
+      let mut sum : UInt64 = 0UL
+      for fk, fv in fields {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        let fh = vm_hash_mix(
+          vm_hash_str(base, fk),
+          value_hash_inner(fv, depth + 1),
+        )
+        sum = sum + fh
+      }
+      ignore(st.records.pop())
+      vm_hash_mix(
+        vm_hash_str(vm_hash_mix(base, 14UL), type_name),
+        sum + fields.length().to_uint64(),
+      )
+    }
+    Ctor(name~, pos~, named~, ..) => {
+      let mut h = vm_hash_str(vm_hash_mix(base, 15UL), name)
+      h = vm_hash_mix(h, pos.length().to_uint64())
+      for p in pos {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        h = vm_hash_mix(h, value_hash_inner(p, depth + 1))
+      }
+      let mut nsum : UInt64 = 0UL
+      for nk, nv in named {
+        if st.steps >= MAX_VALUE_HASH_STEPS {
+          break
+        }
+        nsum = nsum +
+          vm_hash_mix(vm_hash_str(base, nk), value_hash_inner(nv, depth + 1))
+      }
+      vm_hash_mix(h, nsum + named.length().to_uint64())
+    }
+    Closure(fn_id~, ..) =>
+      vm_hash_mix(vm_hash_mix(base, 16UL), fn_id.to_uint64())
+    FnRef(fn_id~) => vm_hash_mix(vm_hash_mix(base, 17UL), fn_id.to_uint64())
+    HostFn(session_id~, op_id~) =>
+      vm_hash_mix(
+        vm_hash_mix(
+          vm_hash_mix(base, 18UL),
+          session_id.reinterpret_as_uint64(),
+        ),
+        op_id.reinterpret_as_uint().to_uint64(),
+      )
+    Missing => vm_hash_mix(base, 19UL)
+    SelfRec => vm_hash_mix(base, 20UL)
+    Byte(b) => vm_hash_mix(vm_hash_mix(base, 21UL), b.to_int().to_uint64())
+    Bytes(bs) => vm_hash_bytes(vm_hash_mix(base, 22UL), bs)
+  }
+}
+
+///|
+fn value_hash(v : Value) -> UInt64 {
+  given st : HashState = HashState::new()
+  value_hash_inner(v, 0)
+}
+
+///|
+/// Creates an empty `VmMap`.
+pub fn VmMap::new() -> VmMap {
+  { inner: VmMapInner::new(), shared: false, }
+}
+
+///|
+/// Creates a `VmMap` from an array of `(key, value)` pairs.
+pub fn VmMap::from_entries(pairs : Array[(Value, Value)]) -> VmMap {
+  let m = VmMap::new()
+  for pair in pairs {
+    m.set(pair.0, pair.1)
+  }
+  m
+}
+
+///|
+/// Returns the number of live entries in this `VmMap`.
+pub fn VmMap::length(self : VmMap) -> Int32 {
+  self.inner.count
+}
+
+///|
+/// Returns whether this `VmMap` has zero live entries.
+pub fn VmMap::is_empty(self : VmMap) -> Bool {
+  self.inner.count == 0
+}
+
+///|
+fn map_get_with_eq(m : VmMap, key : Value, depth : Int32) using (
+  st : EqState,
+) -> Value? {
+  let inner = m.inner
+  if inner.count == 0 || inner.heads.is_empty() {
+    return None
+  }
+  let h = value_hash(key)
+  let b = (h & inner.mask.to_uint64()).to_int()
+  let mut idx = inner.heads[b]
+  while idx >= 0 {
+    if inner.hashes[idx] == h &&
+      inner.entries[idx] is Some((k, v)) &&
+      equals_inner(k, key, depth + 1) {
+      return Some(v)
+    }
+    idx = inner.next[idx]
+  }
+  None
+}
+
+///|
+/// Looks up `key` by structural `Value::equals`.
+pub fn VmMap::get(self : VmMap, key : Value) -> Value? {
+  let inner = self.inner
+  if inner.count == 0 || inner.heads.is_empty() {
+    return None
+  }
+  let h = value_hash(key)
+  let b = (h & inner.mask.to_uint64()).to_int()
+  let mut idx = inner.heads[b]
+  while idx >= 0 {
+    if inner.hashes[idx] == h &&
+      inner.entries[idx] is Some((k, v)) &&
+      k.equals(key) {
+      return Some(v)
+    }
+    idx = inner.next[idx]
+  }
+  None
+}
+
+///|
+/// Inserts or updates `(key, val)` preserving insertion order for existing keys.
+/// Returns the approximate internal table work performed (non-zero on resize/detach).
+fn VmMap::set_work(self : VmMap, key : Value, val : Value) -> Int32 {
+  let mut work : Int32 = 0
+  if self.shared {
+    work += self.inner.entries.length()
+    self.detach()
+  }
+  let inner = self.inner
+  if inner.all_entries_immutable &&
+    (!key.is_deeply_immutable() || !val.is_deeply_immutable()) {
+    inner.all_entries_immutable = false
+  }
+  let h = value_hash(key)
+  if !inner.heads.is_empty() {
+    let b = (h & inner.mask.to_uint64()).to_int()
+    let mut idx = inner.heads[b]
+    while idx >= 0 {
+      if inner.hashes[idx] == h &&
+        inner.entries[idx] is Some((k, _)) &&
+        k.equals(key) {
+        inner.entries[idx] = Some((k, val))
+        return work
+      }
+      idx = inner.next[idx]
+    }
+  }
+  if inner.heads.is_empty() ||
+    (inner.entries.length() + 1) * 4 >= inner.heads.length() * 3 {
+    let new_cap = if inner.heads.is_empty() {
+      8
+    } else {
+      inner.heads.length() * 2
+    }
+    work += inner.entries.length()
+    inner.rehash(new_cap)
+  }
+  let idx = inner.entries.length()
+  let b = (h & inner.mask.to_uint64()).to_int()
+  inner.entries.push(Some((key, val)))
+  inner.hashes.push(h)
+  inner.next.push(inner.heads[b])
+  inner.heads[b] = idx
+  inner.count += 1
+  work
+}
+
+///|
+/// Inserts or updates `(key, val)` preserving insertion order for existing keys.
+pub fn VmMap::set(self : VmMap, key : Value, val : Value) -> Unit {
+  ignore(self.set_work(key, val))
+}
+
+///|
+/// Returns whether `key` is present in this `VmMap`.
+pub fn VmMap::contains(self : VmMap, key : Value) -> Bool {
+  self.get(key) is Some(_)
+}
+
+///|
+/// Removes `key` if present and returns compaction/detach work performed for fuel accounting.
+fn VmMap::remove_work(self : VmMap, key : Value) -> Int32 {
+  if self.inner.count == 0 || self.inner.heads.is_empty() {
+    return 0
+  }
+  let h = value_hash(key)
+  // Avoid detaching a shared map when the key is not present.
+  let b0 = (h & self.inner.mask.to_uint64()).to_int()
+  let mut probe = self.inner.heads[b0]
+  let mut found = false
+  while probe >= 0 {
+    if self.inner.hashes[probe] == h &&
+      self.inner.entries[probe] is Some((k, _)) &&
+      k.equals(key) {
+      found = true
+      break
+    }
+    probe = self.inner.next[probe]
+  }
+  if !found {
+    return 0
+  }
+  let mut work : Int32 = 0
+  if self.shared {
+    work += self.inner.entries.length()
+    self.detach()
+  }
+  let inner = self.inner
+  let b = (h & inner.mask.to_uint64()).to_int()
+  let mut prev : Int32 = -1
+  let mut idx = inner.heads[b]
+  while idx >= 0 {
+    if inner.hashes[idx] == h &&
+      inner.entries[idx] is Some((k, _)) &&
+      k.equals(key) {
+      let nxt = inner.next[idx]
+      if prev < 0 {
+        inner.heads[b] = nxt
+      } else {
+        inner.next[prev] = nxt
+      }
+      inner.entries[idx] = None
+      inner.next[idx] = -1
+      inner.count -= 1
+      if inner.entries.length() > 16 &&
+        inner.count * 2 < inner.entries.length() {
+        work += inner.compact()
+      }
+      return work
+    }
+    prev = idx
+    idx = inner.next[idx]
+  }
+  work
+}
+
+///|
+/// Removes `key` if present, preserving insertion order of all remaining entries.
+pub fn VmMap::remove(self : VmMap, key : Value) -> Unit {
+  ignore(self.remove_work(key))
+}
+
+///|
+/// Removes all entries from this `VmMap`.
+pub fn VmMap::clear(self : VmMap) -> Unit {
+  if self.shared {
+    self.inner = VmMapInner::new()
+    self.shared = false
+  } else {
+    self.inner.entries.clear()
+    self.inner.hashes.clear()
+    self.inner.next.clear()
+    self.inner.heads.clear()
+    self.inner.mask = 0
+    self.inner.count = 0
+    self.inner.all_entries_immutable = true
+  }
+}
+
+///|
+/// Returns a shallow Copy-on-Write copy of this `VmMap` in O(1).
+pub fn VmMap::copy(self : VmMap) -> VmMap {
+  self.cow_clone()
+}
+
+///|
+/// Returns all live `(key, value)` entries in insertion order.
+pub fn VmMap::entries(self : VmMap) -> Array[(Value, Value)] {
+  let out : Array[(Value, Value)] = []
+  for entry in self.inner.entries {
+    if entry is Some(pair) {
+      out.push(pair)
+    }
+  }
+  out
+}
+
+///|
+/// Iterates over all live `(key, value)` entries in insertion order.
+pub fn VmMap::iter_entries(self : VmMap) -> Iter[(Value, Value)] {
+  self.entries().iter()
+}
+
+///|
+/// Iterates over all live `(key, value)` pairs in insertion order with real `Value` keys.
+pub fn VmMap::iter2(self : VmMap) -> Iter2[Value, Value] {
+  Iter2(self.entries().iter())
+}
+
+///|
+/// Tracked string builder storing its UTF-16 code-unit length inline for O(1)
+/// allocation-budget enforcement without retaining strong references in `Vm`.
+struct VmStrBuf {
+  sb : StringBuilder
+  mut len : Int32
+}
+
+///|
+/// Creates an empty tracked `VmStrBuf`.
+pub fn VmStrBuf::new() -> VmStrBuf {
+  { sb: StringBuilder(), len: 0 }
+}
+
+///|
+/// Returns the current tracked UTF-16 code-unit length of this `VmStrBuf`.
+pub fn VmStrBuf::length(self : VmStrBuf) -> Int32 {
+  self.len
+}
+
+///|
+/// Returns whether this `VmStrBuf` is empty.
+pub fn VmStrBuf::is_empty(self : VmStrBuf) -> Bool {
+  self.sb.is_empty()
+}
+
+///|
+/// Materializes the contents of this `VmStrBuf` as a `String`.
+pub fn VmStrBuf::to_string(self : VmStrBuf) -> String {
+  self.sb.to_string()
+}
+
+///|
+/// Resets this `VmStrBuf` and its tracked length to empty.
+pub fn VmStrBuf::reset(self : VmStrBuf) -> Unit {
+  self.sb.reset()
+  self.len = 0
+}
+
+///|
+/// Runtime value representation for Graft's pure in-process register-bytecode macro VM.
+///
+/// Reuses host GC/RC memory directly (no custom GC heap or NaN-boxing) so macro execution
+/// stays pure, deterministic, and portable across `native`, `wasm-gc`, and `js`.
+pub(all) enum Value {
+  Unit
+  Bool(Bool)
+  Int32(Int32)
+  Int64(Int64)
+  UInt32(UInt32)
+  UInt64(UInt64)
+  Double(Double)
+  Char(Char)
+  Byte(Byte)
+  Str(String)
+  Bytes(Bytes)
+  StrBuf(VmStrBuf)
+  Arr(Array[Value])
+  Tuple(Array[Value])
+  MapVal(VmMap)
+  Record(type_name~ : String, fields~ : Map[String, Value])
+  Ctor(
+    type_key~ : String,
+    name~ : String,
+    pos~ : Array[Value],
+    named~ : Map[String, Value],
+  )
+  Closure(fn_id~ : Int32, captures~ : Array[Value])
+  FnRef(fn_id~ : Int32)
+  HostFn(session_id~ : Int64, op_id~ : Int32)
+  Missing
+  SelfRec
+}
+
+///|
+/// Convenience constructor for `Value::Ctor` with an optional owning enum `type_key`.
+pub fn Value::ctor(
+  name~ : String,
+  type_key~ : String = "",
+  pos~ : Array[Value] = [],
+  named~ : Map[String, Value] = Map([]),
+) -> Value {
+  .Ctor(type_key~, name~, pos~, named~)
+}
+
+///|
+priv struct ImmutWalkState {
+  arrs : Array[Array[Value]]
+  maps : Array[Map[String, Value]]
+  mut steps : Int32
+}
+
+///|
+fn ImmutWalkState::new() -> ImmutWalkState {
+  { arrs: [], maps: [], steps: 0, }
+}
+
+///|
+fn is_deeply_immutable_inner(
+  v : Value,
+  depth : Int32,
+) using (st : ImmutWalkState) -> Bool {
+  if depth > MAX_VALUE_IMMUT_DEPTH || st.steps >= MAX_VALUE_IMMUT_STEPS {
+    return false
+  }
+  st.steps += 1
+  match v {
+    Unit
+    | Bool(_)
+    | Int32(_)
+    | Int64(_)
+    | UInt32(_)
+    | UInt64(_)
+    | Double(_)
+    | Char(_)
+    | Byte(_)
+    | Str(_)
+    | Bytes(_)
+    | FnRef(_)
+    | Missing
+    | SelfRec => true
+    StrBuf(_) | Arr(_) | MapVal(_) | Record(_) | Closure(_) | HostFn(..) =>
+      false
+    Tuple(xs) => {
+      if xs.is_empty() {
+        return true
+      }
+      for seen in st.arrs {
+        if physical_equal(seen, xs) {
+          return true
+        }
+      }
+      for x in xs {
+        if !is_deeply_immutable_inner(x, depth + 1) {
+          return false
+        }
+      }
+      st.arrs.push(xs)
+      true
+    }
+    Ctor(pos~, named~, ..) => {
+      if !pos.is_empty() {
+        let mut seen_pos = false
+        for seen in st.arrs {
+          if physical_equal(seen, pos) {
+            seen_pos = true
+            break
+          }
+        }
+        if !seen_pos {
+          for x in pos {
+            if !is_deeply_immutable_inner(x, depth + 1) {
+              return false
+            }
+          }
+          st.arrs.push(pos)
+        }
+      }
+      if !named.is_empty() {
+        let mut seen_named = false
+        for seen in st.maps {
+          if physical_equal(seen, named) {
+            seen_named = true
+            break
+          }
+        }
+        if !seen_named {
+          for _, x in named {
+            if !is_deeply_immutable_inner(x, depth + 1) {
+              return false
+            }
+          }
+          st.maps.push(named)
+        }
+      }
+      true
+    }
+  }
+}
+
+///|
+fn Value::is_deeply_immutable(self : Value) -> Bool {
+  given st : ImmutWalkState = ImmutWalkState::new()
+  is_deeply_immutable_inner(self, 0)
+}
+
+///|
+priv struct ValueWalkState {
+  arrs : Array[Array[Value]]
+  tuples : Array[Array[Value]]
+  maps : Array[VmMapInner]
+  records : Array[Map[String, Value]]
+  ctor_pos : Array[Array[Value]]
+  ctor_named : Array[Map[String, Value]]
+  captures : Array[Array[Value]]
+  mut steps : Int32
+}
+
+///|
+fn ValueWalkState::new() -> ValueWalkState {
+  {
+    arrs: [],
+    tuples: [],
+    maps: [],
+    records: [],
+    ctor_pos: [],
+    ctor_named: [],
+    captures: [],
+    steps: 0,
+  }
+}
+
+///|
+fn contains_host_fn_inner(
+  v : Value,
+  depth : Int32,
+) using (st : ValueWalkState) -> Bool {
+  // Fail closed if depth or node budget is exceeded so transient handles cannot hide behind deep/huge graphs.
+  if depth > MAX_VALUE_WALK_DEPTH || st.steps >= MAX_VALUE_WALK_STEPS {
+    return true
+  }
+  st.steps += 1
+  match v {
+    HostFn(..) => true
+    Unit
+    | Bool(_)
+    | Int32(_)
+    | Int64(_)
+    | UInt32(_)
+    | UInt64(_)
+    | Double(_)
+    | Char(_)
+    | Byte(_)
+    | Str(_)
+    | Bytes(_)
+    | StrBuf(_)
+    | FnRef(_)
+    | Missing
+    | SelfRec => false
+    Tuple(xs) => {
+      if xs.is_empty() {
+        return false
+      }
+      for active in st.tuples {
+        if physical_equal(active, xs) {
+          return false
+        }
+      }
+      st.tuples.push(xs)
+      for x in xs {
+        if contains_host_fn_inner(x, depth + 1) {
+          return true
+        }
+      }
+      false
+    }
+    Arr(xs) => {
+      for active in st.arrs {
+        if physical_equal(active, xs) {
+          return false
+        }
+      }
+      st.arrs.push(xs)
+      for x in xs {
+        if contains_host_fn_inner(x, depth + 1) {
+          return true
+        }
+      }
+      false
+    }
+    MapVal(m) => {
+      let inner = m.inner
+      for active in st.maps {
+        if physical_equal(active, inner) {
+          return false
+        }
+      }
+      st.maps.push(inner)
+      for entry in inner.entries {
+        if entry is Some((ek, ev)) {
+          if contains_host_fn_inner(ek, depth + 1) ||
+            contains_host_fn_inner(ev, depth + 1) {
+            return true
+          }
+        }
+      }
+      false
+    }
+    Record(fields~, ..) => {
+      for active in st.records {
+        if physical_equal(active, fields) {
+          return false
+        }
+      }
+      st.records.push(fields)
+      for _, fv in fields {
+        if contains_host_fn_inner(fv, depth + 1) {
+          return true
+        }
+      }
+      false
+    }
+    Ctor(pos~, named~, ..) => {
+      if !pos.is_empty() {
+        let mut seen_pos = false
+        for active in st.ctor_pos {
+          if physical_equal(active, pos) {
+            seen_pos = true
+            break
+          }
+        }
+        if !seen_pos {
+          st.ctor_pos.push(pos)
+          for p in pos {
+            if contains_host_fn_inner(p, depth + 1) {
+              return true
+            }
+          }
+        }
+      }
+      if !named.is_empty() {
+        let mut seen_named = false
+        for active in st.ctor_named {
+          if physical_equal(active, named) {
+            seen_named = true
+            break
+          }
+        }
+        if !seen_named {
+          st.ctor_named.push(named)
+          for _, nv in named {
+            if contains_host_fn_inner(nv, depth + 1) {
+              return true
+            }
+          }
+        }
+      }
+      false
+    }
+    Closure(captures~, ..) => {
+      for active in st.captures {
+        if physical_equal(active, captures) {
+          return false
+        }
+      }
+      st.captures.push(captures)
+      for c in captures {
+        if contains_host_fn_inner(c, depth + 1) {
+          return true
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+fn Value::contains_host_fn(self : Value) -> Bool {
+  given st : ValueWalkState = ValueWalkState::new()
+  contains_host_fn_inner(self, 0)
+}
+
+///|
+fn freeze_snapshot_value_inner(
+  v : Value,
+  depth : Int32,
+) using (st : ValueWalkState) -> Unit {
+  if depth > MAX_VALUE_WALK_DEPTH || st.steps >= MAX_VALUE_WALK_STEPS {
+    return
+  }
+  st.steps += 1
+  match v {
+    Unit
+    | Bool(_)
+    | Int32(_)
+    | Int64(_)
+    | UInt32(_)
+    | UInt64(_)
+    | Double(_)
+    | Char(_)
+    | Byte(_)
+    | Str(_)
+    | Bytes(_)
+    | StrBuf(_)
+    | FnRef(_)
+    | HostFn(..)
+    | Missing
+    | SelfRec => ()
+    Tuple(xs) => {
+      if xs.is_empty() {
+        return
+      }
+      for active in st.tuples {
+        if physical_equal(active, xs) {
+          return
+        }
+      }
+      st.tuples.push(xs)
+      for x in xs {
+        freeze_snapshot_value_inner(x, depth + 1)
+      }
+    }
+    Arr(xs) => {
+      for active in st.arrs {
+        if physical_equal(active, xs) {
+          return
+        }
+      }
+      st.arrs.push(xs)
+      for x in xs {
+        freeze_snapshot_value_inner(x, depth + 1)
+      }
+    }
+    MapVal(m) => {
+      let inner = m.inner
+      m.shared = true
+      for active in st.maps {
+        if physical_equal(active, inner) {
+          return
+        }
+      }
+      st.maps.push(inner)
+      ignore(m.mark_entries_immutability())
+      for entry in inner.entries {
+        if entry is Some((ek, ev)) {
+          freeze_snapshot_value_inner(ek, depth + 1)
+          freeze_snapshot_value_inner(ev, depth + 1)
+        }
+      }
+    }
+    Record(fields~, ..) => {
+      for active in st.records {
+        if physical_equal(active, fields) {
+          return
+        }
+      }
+      st.records.push(fields)
+      for _, fv in fields {
+        freeze_snapshot_value_inner(fv, depth + 1)
+      }
+    }
+    Ctor(pos~, named~, ..) => {
+      if !pos.is_empty() {
+        let mut seen_pos = false
+        for active in st.ctor_pos {
+          if physical_equal(active, pos) {
+            seen_pos = true
+            break
+          }
+        }
+        if !seen_pos {
+          st.ctor_pos.push(pos)
+          for p in pos {
+            freeze_snapshot_value_inner(p, depth + 1)
+          }
+        }
+      }
+      if !named.is_empty() {
+        let mut seen_named = false
+        for active in st.ctor_named {
+          if physical_equal(active, named) {
+            seen_named = true
+            break
+          }
+        }
+        if !seen_named {
+          st.ctor_named.push(named)
+          for _, nv in named {
+            freeze_snapshot_value_inner(nv, depth + 1)
+          }
+        }
+      }
+    }
+    Closure(captures~, ..) => {
+      for active in st.captures {
+        if physical_equal(active, captures) {
+          return
+        }
+      }
+      st.captures.push(captures)
+      for c in captures {
+        freeze_snapshot_value_inner(c, depth + 1)
+      }
+    }
+  }
+}
+
+///|
+fn freeze_snapshot_value(v : Value) -> Unit {
+  given st : ValueWalkState = ValueWalkState::new()
+  freeze_snapshot_value_inner(v, 0)
+}
+
+///|
+priv struct CloneMemo {
+  arrs : Array[#(src : Array[Value], dst : Array[Value])]
+  tuples : Array[#(src : Array[Value], dst : Array[Value], unchanged : Bool)]
+  maps : Array[#(src : VmMap, dst : VmMap)]
+  records : Array[#(src : Map[String, Value], dst : Map[String, Value])]
+  ctor_pos : Array[#(src : Array[Value], dst : Array[Value], unchanged : Bool)]
+  ctor_named : Array[#(
+    src : Map[String, Value],
+    dst : Map[String, Value],
+    unchanged : Bool,
+  )]
+  strbufs : Array[#(src : VmStrBuf, dst : VmStrBuf)]
+  captures : Array[#(src : Array[Value], dst : Array[Value])]
+}
+
+///|
+fn CloneMemo::new() -> CloneMemo {
+  {
+    arrs: [],
+    tuples: [],
+    maps: [],
+    records: [],
+    ctor_pos: [],
+    ctor_named: [],
+    strbufs: [],
+    captures: [],
+  }
+}
+
+///|
+fn CloneMemo::find_arr(self : CloneMemo, src : Array[Value]) -> Array[Value]? {
+  for entry in self.arrs {
+    if physical_equal(entry.src, src) {
+      return Some(entry.dst)
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_tuple(
+  self : CloneMemo,
+  src : Array[Value],
+) -> #(dst : Array[Value], unchanged : Bool)? {
+  for entry in self.tuples {
+    if physical_equal(entry.src, src) {
+      return Some(#(dst = entry.dst, unchanged = entry.unchanged))
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_map(self : CloneMemo, src : VmMap) -> VmMap? {
+  for entry in self.maps {
+    if physical_equal(entry.src, src) {
+      return Some(entry.dst)
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_record(
+  self : CloneMemo,
+  src : Map[String, Value],
+) -> Map[String, Value]? {
+  for entry in self.records {
+    if physical_equal(entry.src, src) {
+      return Some(entry.dst)
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_ctor_pos(
+  self : CloneMemo,
+  src : Array[Value],
+) -> #(dst : Array[Value], unchanged : Bool)? {
+  for entry in self.ctor_pos {
+    if physical_equal(entry.src, src) {
+      return Some(#(dst = entry.dst, unchanged = entry.unchanged))
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_ctor_named(
+  self : CloneMemo,
+  src : Map[String, Value],
+) -> #(dst : Map[String, Value], unchanged : Bool)? {
+  for entry in self.ctor_named {
+    if physical_equal(entry.src, src) {
+      return Some(#(dst = entry.dst, unchanged = entry.unchanged))
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_strbuf(
+  self : CloneMemo,
+  src : VmStrBuf,
+) -> VmStrBuf? {
+  for entry in self.strbufs {
+    if physical_equal(entry.src, src) {
+      return Some(entry.dst)
+    }
+  }
+  None
+}
+
+///|
+fn CloneMemo::find_captures(
+  self : CloneMemo,
+  src : Array[Value],
+) -> Array[Value]? {
+  for entry in self.captures {
+    if physical_equal(entry.src, src) {
+      return Some(entry.dst)
+    }
+  }
+  None
+}
+
+///|
+fn deep_clone_inner(
+  v : Value,
+  depth : Int32,
+) using (memo : CloneMemo) -> #(val : Value, unchanged : Bool) {
+  if depth > MAX_VALUE_WALK_DEPTH {
+    return #(val = v, unchanged = true)
+  }
+  match v {
+    Unit
+    | Bool(_)
+    | Int32(_)
+    | Int64(_)
+    | UInt32(_)
+    | UInt64(_)
+    | Double(_)
+    | Char(_)
+    | Byte(_)
+    | Str(_)
+    | Bytes(_)
+    | FnRef(_)
+    | HostFn(..)
+    | Missing
+    | SelfRec => #(val = v, unchanged = true)
+    StrBuf(sb) =>
+      match memo.find_strbuf(sb) {
+        Some(cloned) => #(val = StrBuf(cloned), unchanged = false)
+        None => {
+          let s = sb.to_string()
+          let next = VmStrBuf::new()
+          next.sb.write_string(s)
+          next.len = s.length()
+          memo.strbufs.push(#(src = sb, dst = next))
+          #(val = StrBuf(next), unchanged = false)
+        }
+      }
+    Arr(xs) =>
+      match memo.find_arr(xs) {
+        Some(cloned) => #(val = Arr(cloned), unchanged = false)
+        None => {
+          let cloned : Array[Value] = []
+          memo.arrs.push(#(src = xs, dst = cloned))
+          for x in xs {
+            cloned.push(deep_clone_inner(x, depth + 1).val)
+          }
+          #(val = Arr(cloned), unchanged = false)
+        }
+      }
+    Tuple(xs) => {
+      if xs.is_empty() {
+        return #(val = v, unchanged = true)
+      }
+      match memo.find_tuple(xs) {
+        Some(hit) => #(val = Tuple(hit.dst), unchanged = hit.unchanged)
+        None => {
+          let cloned : Array[Value] = []
+          let mut all_unchanged = true
+          for x in xs {
+            let r = deep_clone_inner(x, depth + 1)
+            if !r.unchanged {
+              all_unchanged = false
+            }
+            cloned.push(r.val)
+          }
+          // Re-check memo in case a cycle through a mutable descendant already cloned `xs`.
+          if memo.find_tuple(xs) is Some(hit) {
+            return #(val = Tuple(hit.dst), unchanged = hit.unchanged)
+          }
+          if all_unchanged {
+            memo.tuples.push(#(src = xs, dst = xs, unchanged = true))
+            #(val = v, unchanged = true)
+          } else {
+            memo.tuples.push(#(src = xs, dst = cloned, unchanged = false))
+            #(val = Tuple(cloned), unchanged = false)
+          }
+        }
+      }
+    }
+    MapVal(m) =>
+      match memo.find_map(m) {
+        Some(cloned) => #(val = MapVal(cloned), unchanged = false)
+        None =>
+          if m.inner.all_entries_immutable {
+            let cow = m.cow_clone()
+            memo.maps.push(#(src = m, dst = cow))
+            #(val = MapVal(cow), unchanged = false)
+          } else {
+            let cloned = VmMap::new()
+            memo.maps.push(#(src = m, dst = cloned))
+            for entry in m.inner.entries {
+              if entry is Some((k, val)) {
+                cloned.set(
+                  deep_clone_inner(k, depth + 1).val,
+                  deep_clone_inner(val, depth + 1).val,
+                )
+              }
+            }
+            #(val = MapVal(cloned), unchanged = false)
+          }
+      }
+    Record(type_name~, fields~) =>
+      match memo.find_record(fields) {
+        Some(cloned) =>
+          #(val = Record(type_name~, fields=cloned), unchanged = false)
+        None => {
+          let cloned : Map[String, Value] = Map([])
+          memo.records.push(#(src = fields, dst = cloned))
+          for k, fv in fields {
+            cloned[k] = deep_clone_inner(fv, depth + 1).val
+          }
+          #(val = Record(type_name~, fields=cloned), unchanged = false)
+        }
+      }
+    Ctor(type_key~, name~, pos~, named~) => {
+      let mut pos_unchanged = true
+      let cloned_pos = if pos.is_empty() {
+        empty_value_arr
+      } else {
+        match memo.find_ctor_pos(pos) {
+          Some(hit) => {
+            pos_unchanged = hit.unchanged
+            hit.dst
+          }
+          None => {
+            let arr : Array[Value] = []
+            let mut u = true
+            for x in pos {
+              let r = deep_clone_inner(x, depth + 1)
+              if !r.unchanged {
+                u = false
+              }
+              arr.push(r.val)
+            }
+            if memo.find_ctor_pos(pos) is Some(hit) {
+              pos_unchanged = hit.unchanged
+              hit.dst
+            } else if u {
+              memo.ctor_pos.push(#(src = pos, dst = pos, unchanged = true))
+              pos
+            } else {
+              pos_unchanged = false
+              memo.ctor_pos.push(#(src = pos, dst = arr, unchanged = false))
+              arr
+            }
+          }
+        }
+      }
+      let mut named_unchanged = true
+      let cloned_named = if named.is_empty() {
+        empty_named_map
+      } else {
+        match memo.find_ctor_named(named) {
+          Some(hit) => {
+            named_unchanged = hit.unchanged
+            hit.dst
+          }
+          None => {
+            let nm : Map[String, Value] = Map([])
+            let mut u = true
+            for k, nv in named {
+              let r = deep_clone_inner(nv, depth + 1)
+              if !r.unchanged {
+                u = false
+              }
+              nm[k] = r.val
+            }
+            if memo.find_ctor_named(named) is Some(hit) {
+              named_unchanged = hit.unchanged
+              hit.dst
+            } else if u {
+              memo.ctor_named.push(
+                #(src = named, dst = named, unchanged = true),
+              )
+              named
+            } else {
+              named_unchanged = false
+              memo.ctor_named.push(
+                #(src = named, dst = nm, unchanged = false),
+              )
+              nm
+            }
+          }
+        }
+      }
+      if pos_unchanged && named_unchanged {
+        #(val = v, unchanged = true)
+      } else {
+        #(
+          val = Ctor(type_key~, name~, pos=cloned_pos, named=cloned_named),
+          unchanged = false,
+        )
+      }
+    }
+    Closure(fn_id~, captures~) =>
+      match memo.find_captures(captures) {
+        Some(cloned) =>
+          #(val = Closure(fn_id~, captures=cloned), unchanged = false)
+        None => {
+          let cloned : Array[Value] = []
+          memo.captures.push(#(src = captures, dst = cloned))
+          for x in captures {
+            cloned.push(deep_clone_inner(x, depth + 1).val)
+          }
+          #(val = Closure(fn_id~, captures=cloned), unchanged = false)
+        }
+      }
+  }
+}
+
+///|
+fn Value::deep_clone_with(self : Value, memo : CloneMemo) -> Value {
+  given memo : CloneMemo = memo
+  deep_clone_inner(self, 0).val
+}
+
+///|
+/// Deeply clones a `Value`, copying all mutable containers (`Array`, `Map`, `Record`,
+/// `StringBuilder`, and closure capture arrays) while preserving shared aliasing
+/// and safely handling cyclic object graphs.
+pub fn Value::deep_clone(self : Value) -> Value {
+  given memo : CloneMemo = CloneMemo::new()
+  deep_clone_inner(self, 0).val
+}
+
+///|
+priv struct EqState {
+  mut steps : Int32
+  arrs : Array[#(lhs : Array[Value], rhs : Array[Value])]
+  maps : Array[#(lhs : VmMapInner, rhs : VmMapInner)]
+  records : Array[#(lhs : Map[String, Value], rhs : Map[String, Value])]
+}
+
+///|
+fn EqState::new() -> EqState {
+  { steps: 0, arrs: [], maps: [], records: [], }
+}
+
+///|
+fn equals_inner(a : Value, b : Value, depth : Int32) using (
+  st : EqState,
+) -> Bool {
+  if depth > MAX_VALUE_EQ_DEPTH || st.steps >= MAX_VALUE_EQ_STEPS {
+    return false
+  }
+  st.steps += 1
+  match (a, b) {
+    (Unit, Unit) | (Missing, Missing) | (SelfRec, SelfRec) => true
+    (Bool(x), Bool(y)) => x == y
+    (Int32(x), Int32(y)) => x == y
+    (Int64(x), Int64(y)) => x == y
+    (UInt32(x), UInt32(y)) => x == y
+    (UInt64(x), UInt64(y)) => x == y
+    (Double(x), Double(y)) => x == y
+    (Char(x), Char(y)) => x == y
+    (Byte(x), Byte(y)) => x == y
+    (Str(x), Str(y)) => x == y
+    (Bytes(x), Bytes(y)) => x == y
+    (StrBuf(x), StrBuf(y)) => physical_equal(x, y)
+    (Closure(fn_id=fx, captures=cx), Closure(fn_id=fy, captures=cy)) =>
+      fx == fy && physical_equal(cx, cy)
+    (FnRef(fn_id=x), FnRef(fn_id=y)) => x == y
+    (HostFn(session_id=sx, op_id=ox), HostFn(session_id=sy, op_id=oy)) =>
+      sx == sy && ox == oy
+    (Arr(xs), Arr(ys)) => {
+      if physical_equal(xs, ys) {
+        return true
+      }
+      if xs.length() != ys.length() {
+        return false
+      }
+      for pair in st.arrs {
+        if physical_equal(pair.lhs, xs) && physical_equal(pair.rhs, ys) {
+          return true
+        }
+      }
+      st.arrs.push(#(lhs = xs, rhs = ys))
+      let mut ok = true
+      for i in 0..<xs.length() {
+        if !equals_inner(xs[i], ys[i], depth + 1) {
+          ok = false
+          break
+        }
+      }
+      ignore(st.arrs.pop())
+      ok
+    }
+    (Tuple(xs), Tuple(ys)) => {
+      if physical_equal(xs, ys) {
+        return true
+      }
+      if xs.length() != ys.length() {
+        return false
+      }
+      for i in 0..<xs.length() {
+        if !equals_inner(xs[i], ys[i], depth + 1) {
+          return false
+        }
+      }
+      true
+    }
+    (MapVal(ma), MapVal(mb)) => {
+      let ia = ma.inner
+      let ib = mb.inner
+      if physical_equal(ia, ib) {
+        return true
+      }
+      if ia.count != ib.count {
+        return false
+      }
+      for pair in st.maps {
+        if physical_equal(pair.lhs, ia) && physical_equal(pair.rhs, ib) {
+          return true
+        }
+      }
+      st.maps.push(#(lhs = ia, rhs = ib))
+      let mut ok = true
+      for entry in ia.entries {
+        if entry is Some((k, v)) {
+          match map_get_with_eq(mb, k, depth) {
+            Some(ov) =>
+              if !equals_inner(v, ov, depth + 1) {
+                ok = false
+                break
+              }
+            None => {
+              ok = false
+              break
+            }
+          }
+        }
+      }
+      ignore(st.maps.pop())
+      ok
+    }
+    (Record(type_name=ta, fields=fa), Record(type_name=tb, fields=fb)) => {
+      if ta != tb || fa.length() != fb.length() {
+        return false
+      }
+      if physical_equal(fa, fb) {
+        return true
+      }
+      for pair in st.records {
+        if physical_equal(pair.lhs, fa) && physical_equal(pair.rhs, fb) {
+          return true
+        }
+      }
+      st.records.push(#(lhs = fa, rhs = fb))
+      let mut ok = true
+      for k, v in fa {
+        match fb.get(k) {
+          Some(ov) =>
+            if !equals_inner(v, ov, depth + 1) {
+              ok = false
+              break
+            }
+          None => {
+            ok = false
+            break
+          }
+        }
+      }
+      ignore(st.records.pop())
+      ok
+    }
+    (
+      Ctor(type_key=ta, name=na, pos=pa, named=ma),
+      Ctor(type_key=tb, name=nb, pos=pb, named=mb),
+    ) => {
+      if na != nb ||
+        (!ta.is_empty() && !tb.is_empty() && ta != tb) ||
+        pa.length() != pb.length() ||
+        ma.length() != mb.length() {
+        return false
+      }
+      for i in 0..<pa.length() {
+        if !equals_inner(pa[i], pb[i], depth + 1) {
+          return false
+        }
+      }
+      for k, v in ma {
+        match mb.get(k) {
+          Some(ov) => if !equals_inner(v, ov, depth + 1) { return false }
+          None => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Cycle-safe, work-bounded structural equality over VM values.
+pub fn Value::equals(self : Value, other : Value) -> Bool {
+  given st : EqState = EqState::new()
+  equals_inner(self, other, 0)
+}
+
+///|
+pub impl Eq for Value with fn equal(self, other) {
+  self.equals(other)
+}
+
+///|
+priv struct DisplayState {
+  buf : StringBuilder
+  mut written : Int32
+  mut steps : Int32
+  mut truncated : Bool
+  arrs : Array[Array[Value]]
+  maps : Array[VmMapInner]
+  records : Array[Map[String, Value]]
+}
+
+///|
+fn DisplayState::new() -> DisplayState {
+  {
+    buf: StringBuilder(),
+    written: 0,
+    steps: 0,
+    truncated: false,
+    arrs: [],
+    maps: [],
+    records: [],
+  }
+}
+
+///|
+fn DisplayState::write_str(self : DisplayState, s : String) -> Unit {
+  if self.truncated {
+    return
+  }
+  let slen = s.length()
+  if self.written + slen > MAX_VALUE_DISPLAY_BYTES {
+    let rem = MAX_VALUE_DISPLAY_BYTES - self.written
+    if rem > 0 {
+      self.buf.write_view(s.clamped_view(start=0, end=rem))
+      self.written += rem
+    }
+    self.buf.write_string("<...>")
+    self.truncated = true
+    return
+  }
+  self.buf.write_string(s)
+  self.written += slen
+}
+
+///|
+fn vm_hex_nibble(n : Int32) -> Char {
+  let d = n & 0xf
+  if d < 10 {
+    (0x30 + d).unsafe_to_char()
+  } else {
+    (0x61 + d - 10).unsafe_to_char()
+  }
+}
+
+///|
+fn format_vm_bytes_display(bs : Bytes, max_chars : Int32) -> String {
+  let buf = StringBuilder()
+  buf.write_string("b\"")
+  let mut written : Int32 = 2
+  for i in 0..<bs.length() {
+    let v = bs[i].to_int()
+    let need : Int32 = if v >= 0x20 && v <= 0x7e && v != 0x22 && v != 0x5c {
+      1
+    } else {
+      4
+    }
+    if written + need + 1 > max_chars {
+      buf.write_string("<...>")
+      return buf.to_string()
+    }
+    if need == 1 {
+      buf.write_char(v.unsafe_to_char())
+    } else {
+      buf.write_string("\\x")
+      buf.write_char(vm_hex_nibble((v >> 4) & 0xf))
+      buf.write_char(vm_hex_nibble(v & 0xf))
+    }
+    written += need
+  }
+  buf.write_char('"')
+  buf.to_string()
+}
+
+///|
+fn display_inner(v : Value, depth : Int32) using (st : DisplayState) -> Unit {
+  if st.truncated {
+    return
+  }
+  if depth > MAX_VALUE_DISPLAY_DEPTH {
+    st.write_str("<...>")
+    return
+  }
+  if st.steps >= MAX_VALUE_DISPLAY_STEPS {
+    st.write_str("<...>")
+    st.truncated = true
+    return
+  }
+  st.steps += 1
+  match v {
+    Unit => st.write_str("()")
+    Missing => st.write_str("<missing>")
+    SelfRec => st.write_str("<self>")
+    Bool(b) => st.write_str(b.to_string())
+    Int32(n) => st.write_str(n.to_string())
+    Int64(n) => st.write_str(n.to_string())
+    UInt32(n) => st.write_str(n.to_string())
+    UInt64(n) => st.write_str(n.to_string())
+    Double(d) => st.write_str(d.to_string())
+    Char(c) => st.write_str(c.to_string())
+    Byte(b) => st.write_str(b.to_string())
+    Str(s) => st.write_str(s)
+    Bytes(bs) => {
+      let rem = MAX_VALUE_DISPLAY_BYTES - st.written
+      st.write_str(
+        format_vm_bytes_display(bs, if rem > 0 { rem + 1 } else { 1 }),
+      )
+    }
+    StrBuf(sb) => st.write_str(sb.to_string())
+    Arr(xs) => {
+      for active in st.arrs {
+        if physical_equal(active, xs) {
+          st.write_str("[<cycle>]")
+          return
+        }
+      }
+      st.arrs.push(xs)
+      st.write_str("[")
+      for i, x in xs {
+        if st.truncated {
+          break
+        }
+        if i > 0 {
+          st.write_str(", ")
+        }
+        display_inner(x, depth + 1)
+      }
+      st.write_str("]")
+      ignore(st.arrs.pop())
+    }
+    Tuple(xs) => {
+      st.write_str("(")
+      for i, x in xs {
+        if st.truncated {
+          break
+        }
+        if i > 0 {
+          st.write_str(", ")
+        }
+        display_inner(x, depth + 1)
+      }
+      st.write_str(")")
+    }
+    MapVal(m) => {
+      let inner = m.inner
+      for active in st.maps {
+        if physical_equal(active, inner) {
+          st.write_str("{<cycle>}")
+          return
+        }
+      }
+      st.maps.push(inner)
+      st.write_str("{")
+      let mut first = true
+      for entry in inner.entries {
+        if st.truncated {
+          break
+        }
+        if entry is Some((k, val)) {
+          if !first {
+            st.write_str(", ")
+          }
+          first = false
+          match k {
+            Str(s) => {
+              st.write_str("\"")
+              st.write_str(s)
+              st.write_str("\": ")
+            }
+            _ => {
+              display_inner(k, depth + 1)
+              st.write_str(": ")
+            }
+          }
+          display_inner(val, depth + 1)
+        }
+      }
+      st.write_str("}")
+      ignore(st.maps.pop())
+    }
+    Record(type_name~, fields~) => {
+      for active in st.records {
+        if physical_equal(active, fields) {
+          if type_name.is_empty() {
+            st.write_str("{<cycle>}")
+          } else {
+            st.write_str(@graft_macros.fmt_str!("{:s} {{<cycle>}}", type_name))
+          }
+          return
+        }
+      }
+      st.records.push(fields)
+      if type_name.is_empty() {
+        st.write_str("{")
+      } else {
+        st.write_str(type_name)
+        st.write_str(" {")
+      }
+      let mut first = true
+      for k, fv in fields {
+        if st.truncated {
+          break
+        }
+        if !first {
+          st.write_str(", ")
+        }
+        first = false
+        st.write_str(k)
+        st.write_str(": ")
+        display_inner(fv, depth + 1)
+      }
+      st.write_str("}")
+      ignore(st.records.pop())
+    }
+    Ctor(name~, pos~, named~, ..) => {
+      st.write_str(name)
+      if !pos.is_empty() || !named.is_empty() {
+        st.write_str("(")
+        let mut first = true
+        for p in pos {
+          if st.truncated {
+            break
+          }
+          if !first {
+            st.write_str(", ")
+          }
+          first = false
+          display_inner(p, depth + 1)
+        }
+        for k, nv in named {
+          if st.truncated {
+            break
+          }
+          if !first {
+            st.write_str(", ")
+          }
+          first = false
+          st.write_str(k)
+          st.write_str("=")
+          display_inner(nv, depth + 1)
+        }
+        st.write_str(")")
+      }
+    }
+    Closure(fn_id~, ..) =>
+      st.write_str(@graft_macros.fmt_str!("<closure#{}>", fn_id))
+    FnRef(fn_id~) => st.write_str(@graft_macros.fmt_str!("<fn#{}>", fn_id))
+    HostFn(session_id~, op_id~) =>
+      st.write_str(@graft_macros.fmt_str!("<host_fn#{}:{}>", session_id, op_id))
+  }
+}
+
+///|
+/// Cycle-safe, work- and size-bounded human-readable display string for `Value`.
+pub fn Value::display(self : Value) -> String {
+  match self {
+    Str(s) => s
+    Unit => "()"
+    Bool(b) => b.to_string()
+    Int32(n) => n.to_string()
+    Int64(n) => n.to_string()
+    UInt32(n) => n.to_string()
+    UInt64(n) => n.to_string()
+    Double(d) => d.to_string()
+    Char(c) => c.to_string()
+    Byte(b) => b.to_string()
+    Bytes(bs) => format_vm_bytes_display(bs, MAX_VALUE_DISPLAY_BYTES)
+    _ => {
+      given st : DisplayState = DisplayState::new()
+      display_inner(self, 0)
+      st.buf.to_string()
+    }
+  }
+}
+
+///|
+pub impl Show for Value with fn output(self, logger) {
+  logger.write_string(self.display())
+}
+
+///|
+pub impl @debug.Debug for Value with fn to_repr(self) {
+  @debug.Repr::literal(self.display())
+}
+
+///|
+pub extend Value with @debug.Debug::{to_repr}
+
+///|
+/// Returns a concise runtime type name for error messages.
+pub fn Value::kind_name(self : Value) -> String {
+  match self {
+    Unit => "Unit"
+    Missing => "Missing"
+    SelfRec => "SelfRec"
+    Bool(_) => "Bool"
+    Int32(_) => "Int"
+    Int64(_) => "Int64"
+    UInt32(_) => "UInt"
+    UInt64(_) => "UInt64"
+    Double(_) => "Double"
+    Char(_) => "Char"
+    Byte(_) => "Byte"
+    Str(_) => "String"
+    Bytes(_) => "Bytes"
+    StrBuf(_) => "StringBuilder"
+    Arr(_) => "Array"
+    Tuple(_) => "Tuple"
+    MapVal(_) => "Map"
+    Record(type_name~, ..) =>
+      if type_name.is_empty() { "Record" } else { type_name }
+    Ctor(name~, ..) => name
+    Closure(..) => "Closure"
+    FnRef(..) => "Fn"
+    HostFn(..) => "HostFn"
+  }
+}
+
+///|
+/// A single stack frame recorded in VM unwind traces.
+#derive(Eq, Debug)
+pub(all) struct TraceFrame {
+  func_name : String
+  span : @syn.Span
+}
+
+///|
+pub extend TraceFrame with Eq::{equal, not_equal}
+
+///|
+pub extend TraceFrame with Debug::{to_repr}
+
+///|
+fn format_trace(trace : Array[TraceFrame]) -> String {
+  if trace.is_empty() {
+    return ""
+  }
+  let buf = StringBuilder()
+  for f in trace {
+    @graft_macros.sb_fmt!(buf, "\n  at {:s} ({})", f.func_name, f.span)
+  }
+  buf.to_string()
+}
+
+///|
+/// Errors raised during VM parsing, bytecode compilation, or execution.
+pub(all) suberror VmError {
+  ParseError(message~ : String, file~ : String)
+  CompileError(message~ : String, span~ : @syn.Span)
+  RuntimeError(message~ : String, trace~ : Array[TraceFrame])
+  UnhandledRaise(value~ : Value, trace~ : Array[TraceFrame])
+  FuelExhausted(limit~ : Int32, trace~ : Array[TraceFrame])
+  HostPostponed(
+    wake_is_all~ : Bool,
+    meta_ids~ : Array[Int32],
+    known_ty~ : Value,
+    span~ : Value,
+    reason~ : String,
+  )
+  HostStaleHandle(message~ : String)
+}
+
+///|
+pub impl Show for VmError with fn output(self, logger) {
+  match self {
+    ParseError(message~, file~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!("vm parse error in '{:s}': {:s}", file, message),
+      )
+    CompileError(message~, span~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!("vm compile error at {}: {:s}", span, message),
+      )
+    RuntimeError(message~, trace~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "vm runtime error: {:s}{:s}",
+          message,
+          format_trace(trace),
+        ),
+      )
+    UnhandledRaise(value~, trace~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "vm unhandled raise: {:s}{:s}",
+          value.display(),
+          format_trace(trace),
+        ),
+      )
+    FuelExhausted(limit~, trace~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "vm fuel exhausted (limit={}){:s}",
+          limit,
+          format_trace(trace),
+        ),
+      )
+    HostPostponed(wake_is_all~, meta_ids~, reason~, ..) => {
+      let mode = if wake_is_all { "all" } else { "any" }
+      let ids = meta_ids.map(fn(id) { id.to_string() }).join(",")
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "vm host postponed ({:s}:[{:s}]): {:s}",
+          mode,
+          ids,
+          reason,
+        ),
+      )
+    }
+    HostStaleHandle(message~) =>
+      logger.write_string(
+        @graft_macros.fmt_str!("vm stale host handle: {:s}", message),
+      )
+  }
+}

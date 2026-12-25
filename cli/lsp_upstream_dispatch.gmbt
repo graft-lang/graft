@@ -1,0 +1,347 @@
+///|
+/// Upstream `moon lsp --stdio` -> client dispatch: response remapping,
+/// generation-fenced diagnostics, server-to-client request interception,
+/// and lazy background indexing of emitted `_gmbt_*.mbt` URIs.
+
+///|
+fn method_needs_bg_index(method_name : String) -> Bool {
+  match method_name {
+    "textDocument/definition"
+    | "textDocument/declaration"
+    | "textDocument/typeDefinition"
+    | "textDocument/implementation"
+    | "textDocument/references"
+    | "textDocument/rename"
+    | "textDocument/codeAction"
+    | "textDocument/inlayHint"
+    | "textDocument/documentLink"
+    | "textDocument/diagnostic"
+    | "workspace/diagnostic"
+    | "textDocument/prepareCallHierarchy"
+    | "callHierarchy/incomingCalls"
+    | "callHierarchy/outgoingCalls"
+    | "textDocument/prepareTypeHierarchy"
+    | "typeHierarchy/supertypes"
+    | "typeHierarchy/subtypes"
+    | "textDocument/codeLens"
+    | "workspace/symbol"
+    | "completionItem/resolve"
+    | "codeAction/resolve"
+    | "codeLens/resolve"
+    | "inlayHint/resolve"
+    | "documentLink/resolve"
+    | "workspaceSymbol/resolve" => true
+    _ => false
+  }
+}
+
+///|
+fn extract_diag_uri_and_version(params : Json) -> #(
+  uri : String?,
+  version : Int32?,
+) {
+  guard params is Object(obj) else { return #(uri = None, version = None) }
+  let uri = match obj.get("uri") {
+    Some(String(u)) => Some(u)
+    _ => None
+  }
+  let version = match obj.get("version") {
+    Some(Number(n, ..)) => Some(n.to_int())
+    _ => None
+  }
+  #(uri~, version~)
+}
+
+///|
+async fn handle_upstream_diagnostics(params : Json, raw_msg : Json) using (
+  session : LspSession,
+) -> Unit noraise {
+  let meta_diag = extract_diag_uri_and_version(params)
+  let is_emitted_target = match meta_diag.uri {
+    Some(u) => @lsp.is_emitted_mbt_uri(u)
+    None => false
+  }
+  if is_emitted_target && meta_diag.uri is Some(out_uri) {
+    let norm_out = @lsp.normalize_uri(out_uri)
+    session.state_mu.acquire()
+    let suppressed_closed = session.db.get_by_out_uri(out_uri) is None &&
+      session.closed_out_uris.contains(norm_out)
+    session.state_mu.release()
+    if suppressed_closed {
+      return
+    }
+  }
+  ensure_emitted_uris_indexed(params)
+  session.state_mu.acquire()
+  if meta_diag.uri is Some(out_uri) {
+    match session.db.get_by_out_uri(out_uri) {
+      Some(st) => {
+        let meta = session.doc_meta_for(st.uri)
+        let version_stale = match meta_diag.version {
+          Some(v) => v < meta.moon_version
+          None => false
+        }
+        if st.dirty ||
+          meta.generation != meta.last_synced_gen ||
+          version_stale {
+          session.state_mu.release()
+          return
+        }
+        meta.last_upstream_diag_params = Some(params)
+      }
+      None =>
+        if is_emitted_target &&
+          session.closed_out_uris.contains(@lsp.normalize_uri(out_uri)) {
+          session.state_mu.release()
+          return
+        }
+    }
+  }
+  let remapped_opt = @lsp.rewrite_publish_diagnostics(session.db, params)
+  session.state_mu.release()
+  match remapped_opt {
+    Some(remapped) =>
+      send_client_msg(
+        @lsp.make_notification(
+          "textDocument/publishDiagnostics",
+          params=remapped,
+        ),
+      )
+    None =>
+      if !is_emitted_target {
+        send_client_msg(raw_msg)
+      }
+  }
+}
+
+///|
+/// Delegates upstream error and stderr sanitization to `@lsp.sanitize_emitted_text`
+/// so `_gmbt_*`, `#doc(hidden)`, `__monomorph_*`, `__graft_*`, `_sylquel_*`, and
+/// synthesized dict markers share one source of truth.
+fn sanitize_internal_text(msg : String) -> String {
+  @lsp.sanitize_emitted_text(msg)
+}
+
+///|
+fn sanitize_json_strings(val : Json) -> Json {
+  match val {
+    String(s) => Json::string(@lsp.sanitize_emitted_text(s))
+    Array(items) => Json::array(items.map(sanitize_json_strings))
+    Object(map) => {
+      let next : Map[String, Json] = Map([])
+      for k, v in map {
+        next[k] = sanitize_json_strings(v)
+      }
+      Json::object(next)
+    }
+    _ => val
+  }
+}
+
+///|
+fn sanitize_upstream_error_json(
+  raw_msg : Json,
+  obj : Map[String, Json],
+) -> Json {
+  guard obj.get("error") is Some(Object(err_obj)) else { return raw_msg }
+  let next_err : Map[String, Json] = Map([])
+  for k, v in err_obj {
+    next_err[k] = if k == "message" || k == "data" {
+      sanitize_json_strings(v)
+    } else {
+      v
+    }
+  }
+  let next_msg : Map[String, Json] = Map([])
+  for k, v in obj {
+    next_msg[k] = if k == "error" { Json::object(next_err) } else { v }
+  }
+  Json::object(next_msg)
+}
+
+///|
+async fn handle_upstream_response(
+  id_j : Json,
+  obj : Map[String, Json],
+  raw_msg : Json,
+) using (session : LspSession) -> Unit noraise {
+  let key = @lsp.json_id_key(id_j).unwrap_or("")
+  session.state_mu.acquire()
+  let internal_method = session.internal_req_ids.get(key)
+  if internal_method is Some(_) {
+    session.internal_req_ids.remove(key)
+    let pending_up_opt = session.pending_upstream
+    session.state_mu.release()
+    if internal_method is Some("initialize") {
+      match (obj.get("result"), pending_up_opt) {
+        (Some(res), Some(target_up)) => {
+          session.state_mu.acquire()
+          let init_meta = match @lsp.rewrite_client_request(
+            session.db,
+            "initialize",
+            Json::object(Map([])),
+          ) {
+            Forward(_, m) => m
+            ShortCircuit(_) => abort("unreachable")
+          }
+          ignore(
+            @lsp.rewrite_server_response(
+              session.db,
+              "initialize",
+              init_meta,
+              res,
+            ),
+          )
+          session.state_mu.release()
+          target_up.enqueue(
+            @lsp.make_notification("initialized", params=Json::object(Map([]))),
+          )
+          reopen_docs_on_upstream_restart(target_up=Some(target_up))
+        }
+        (None, Some(target_up)) => {
+          // Reconnect `initialize` failed: reset cleanly so supervisor doesn't stall.
+          session.state_mu.acquire()
+          if session.pending_upstream is Some(p) && p.gen == target_up.gen {
+            session.pending_upstream = None
+          }
+          session.state_mu.release()
+          target_up.close_queue()
+        }
+        _ => ()
+      }
+    }
+    return
+  }
+  let pr_opt = session.pending.get(key)
+  if pr_opt is Some(_) {
+    session.pending.remove(key)
+  }
+  let was_cancelled = session.take_request_cancelled(key)
+  session.state_mu.release()
+  match pr_opt {
+    Some(pr) => {
+      if was_cancelled {
+        send_client_err(id_j, -32800, "Request cancelled")
+        return
+      }
+      match obj.get("result") {
+        Some(res) => {
+          if method_needs_bg_index(pr.method_name) {
+            ensure_emitted_uris_indexed(res)
+          }
+          session.state_mu.acquire()
+          let remapped = @lsp.rewrite_server_response(
+            session.db,
+            pr.method_name,
+            pr.meta,
+            res,
+          )
+          session.state_mu.release()
+          let safe_res = sanitize_lsp_317_result(
+            pr.method_name,
+            remapped,
+            pr.orig_params,
+          )
+          send_client_ok(id_j, safe_res)
+        }
+        None => send_client_msg(sanitize_upstream_error_json(raw_msg, obj))
+      }
+    }
+    None => send_client_msg(sanitize_upstream_error_json(raw_msg, obj))
+  }
+}
+
+///|
+async fn handle_upstream_request(
+  id_j : Json,
+  method_name : String,
+  params_opt : Json?,
+) using (session : LspSession) -> Unit noraise {
+  let params = params_opt.unwrap_or(Json::object(Map([])))
+  if method_name == "workspace/applyEdit" ||
+    method_name == "window/showDocument" {
+    ensure_emitted_uris_indexed(params)
+  }
+  session.state_mu.acquire()
+  let remapped_opt = @lsp.rewrite_server_request(
+    session.db,
+    method_name,
+    params,
+  )
+  session.state_mu.release()
+  match remapped_opt {
+    Some(remapped) => {
+      let fwd_params : Json? = match params_opt {
+        None => None
+        Some(_) => Some(remapped)
+      }
+      send_client_msg(@lsp.make_request(id_j, method_name, params?=fwd_params))
+    }
+    None =>
+      if method_name == "workspace/applyEdit" {
+        send_upstream_msg(
+          @lsp.make_response_ok(
+            id_j,
+            Json::object(
+              {
+                "applied": Json::boolean(false),
+                "failureReason": Json::string(
+                  "Edit targets synthesized Graft code",
+                ),
+              },
+            ),
+          ),
+        )
+      } else {
+        send_upstream_msg(@lsp.make_response_ok(id_j, Json::null()))
+      }
+  }
+}
+
+///|
+async fn handle_upstream_notification(
+  method_name : String,
+  params_opt : Json?,
+  raw_msg : Json,
+) using (session : LspSession) -> Unit noraise {
+  match params_opt {
+    Some(params) => {
+      session.state_mu.acquire()
+      let remapped_opt = @lsp.rewrite_server_request(
+        session.db,
+        method_name,
+        params,
+      )
+      session.state_mu.release()
+      match remapped_opt {
+        Some(remapped) =>
+          send_client_msg(@lsp.make_notification(method_name, params=remapped))
+        None => ()
+      }
+    }
+    None => send_client_msg(raw_msg)
+  }
+}
+
+///|
+/// Routes one incoming JSON-RPC message from upstream `moon lsp --stdio`.
+async fn handle_upstream_message(msg : Json) using (
+  session : LspSession,
+) -> Unit noraise {
+  guard msg is Object(obj) else {
+    send_client_msg(msg)
+    return
+  }
+  match (obj.get("id"), obj.get("method")) {
+    (None, Some(String("textDocument/publishDiagnostics"))) => {
+      let params = obj.get("params").unwrap_or(Json::object(Map([])))
+      handle_upstream_diagnostics(params, msg)
+    }
+    (Some(id_j), None) => handle_upstream_response(id_j, obj, msg)
+    (Some(id_j), Some(String(method_name))) =>
+      handle_upstream_request(id_j, method_name, obj.get("params"))
+    (None, Some(String(method_name))) =>
+      handle_upstream_notification(method_name, obj.get("params"), msg)
+    _ => send_client_msg(msg)
+  }
+}

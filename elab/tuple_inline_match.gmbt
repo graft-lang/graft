@@ -1,0 +1,689 @@
+///|
+/// Input specification for a single arm of `inline match T { Pat_i => e_i }`.
+/// The `elaborate` callback receives `(ctx, refined_expected, bound_skolems)` inside the
+/// arm's `ElabCheckpoint`-scoped refinement environment.
+pub(all) struct InlineMatchArmInput {
+  pat : @sema.MatchTyPat
+  span : @syn.Span
+  elaborate : (BodyElabCtx, @sema.Ty?, Array[(
+    String,
+    @sema.Ty,
+  )]) -> CoreExpr raise ElabError
+}
+
+///|
+priv struct InlinePatCtx {
+  arm_level : Int32
+  bound_skolems : Array[(String, SkolemId)]
+  bound_skolem_tys : Array[(String, @sema.Ty)]
+  pat_bounds : Array[(@sema.Ty, @sema.TraitId)]
+  span : @syn.Span
+}
+
+///|
+priv struct SkolemFloor {
+  min_level : Int32
+}
+
+///|
+fn instantiate_match_ty_pat(pat : @sema.MatchTyPat) using (
+  ctx : BodyElabCtx,
+  pctx : InlinePatCtx,
+) -> @sema.Ty raise ElabError {
+  match pat {
+    Wildcard => ctx.fresh_skolem("_")
+    Var(name~, bound~) => {
+      let sk = ctx.meta_ctx.fresh_skolem(name, level=pctx.arm_level)
+      if sk is Skolem(id~, ..) {
+        ctx.skolem_tys[id] = sk
+        pctx.bound_skolems.push((name, id))
+      }
+      pctx.bound_skolem_tys.push((name, sk))
+      if bound is Some(b) {
+        if @sema.sealed_intrinsic_trait_by_name(b) is Some(st) {
+          pctx.pat_bounds.push((sk, st.trait_id()))
+        }
+      }
+      sk
+    }
+    Prim(p) => .Prim(p)
+    Label(k) => .Label(k)
+    ConstBool(b) => .ConstBool(b)
+    ConstInt(n) => .ConstInt(n)
+    Option(inner) => .Option(instantiate_match_ty_pat(inner))
+    Nominal(def~, args~) => {
+      let out : Array[@sema.Ty] = []
+      for a in args {
+        out.push(instantiate_match_ty_pat(a))
+      }
+      let res : @sema.Ty =.Named(def~, args=out)
+      res
+    }
+    TupleEmpty => .Tuple([])
+    TupleCons(head~, tail~) => {
+      let h_ty = instantiate_match_ty_pat(head)
+      let t_ty = instantiate_match_ty_pat(tail)
+      pctx.pat_bounds.push((t_ty, @sema.SealedIntrinsicTrait::Tuple.trait_id()))
+      @sema.normalize_tuple_spine([Elem(h_ty), Splice(t_ty)])
+    }
+    TupleExact(ps) => {
+      let out : Array[@sema.Ty] = []
+      for p in ps {
+        out.push(instantiate_match_ty_pat(p))
+      }
+      let res : @sema.Ty =.Tuple(out)
+      res
+    }
+    NamedEmpty => .NamedTuple([])
+    NamedCons(key~, val~, rest~) => {
+      let k_ty = instantiate_match_ty_pat(key)
+      let v_ty = instantiate_match_ty_pat(val)
+      let r_ty = instantiate_match_ty_pat(rest)
+      pctx.pat_bounds.push((k_ty, @sema.SealedIntrinsicTrait::Label.trait_id()))
+      pctx.pat_bounds.push(
+        (r_ty, @sema.SealedIntrinsicTrait::NamedTuple.trait_id()),
+      )
+      @sema.normalize_row_spine(
+        [Field(k_ty, v_ty), Splice(r_ty)],
+        span=pctx.span,
+      ) catch {
+        e => raise SemaFailed(e)
+      }
+    }
+    NamedExact(fields) => {
+      let out : Array[(String, @sema.Ty)] = []
+      for f in fields {
+        let v_ty = instantiate_match_ty_pat(f.1)
+        out.push((f.0, v_ty))
+      }
+      @sema.make_named_tuple(out, span=pctx.span) catch {
+        e => raise SemaFailed(e)
+      }
+    }
+  }
+}
+
+///|
+fn find_escaped_skolem(ty : @sema.Ty) using (floor : SkolemFloor) -> String? {
+  match ty {
+    Skolem(name~, level~, ..) =>
+      if level >= floor.min_level { Some(name) } else { None }
+    Option(inner) => find_escaped_skolem(inner)
+    FromStructApp(inner) => find_escaped_skolem(inner)
+    LabelEqApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelLtApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelConcatApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelStripPrefixApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelSplitOnceApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    Named(args~, ..) => {
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    MatchTypeApp(args~, ..) => {
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    AssocProj(base~, args~, ..) => {
+      if find_escaped_skolem(base) is Some(n) {
+        return Some(n)
+      }
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    Tuple(items) => {
+      for it in items {
+        if find_escaped_skolem(it) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        if find_escaped_skolem(f.1) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    TupleSpine(segs) => {
+      for s in segs {
+        match s {
+          Elem(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Splice(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Mapped(r, f) => {
+            if find_escaped_skolem(r) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(f) is Some(n) {
+              return Some(n)
+            }
+          }
+        }
+      }
+      None
+    }
+    RowSpine(segs) => {
+      for s in segs {
+        match s {
+          Field(k, t) => {
+            if find_escaped_skolem(k) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          }
+          Splice(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Mapped(r, f) => {
+            if find_escaped_skolem(r) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(f) is Some(n) {
+              return Some(n)
+            }
+          }
+        }
+      }
+      None
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        if find_escaped_skolem(p) is Some(n) {
+          return Some(n)
+        }
+      }
+      for u in using_tys {
+        if find_escaped_skolem(u) is Some(n) {
+          return Some(n)
+        }
+      }
+      if find_escaped_skolem(ret) is Some(n) {
+        return Some(n)
+      }
+      match err {
+        Typed(t) => find_escaped_skolem(t)
+        MaybeError(t) => find_escaped_skolem(t)
+        _ => None
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      if find_escaped_skolem(args) is Some(n) {
+        return Some(n)
+      }
+      if find_escaped_skolem(ret) is Some(n) {
+        return Some(n)
+      }
+      match err {
+        Typed(t) => find_escaped_skolem(t)
+        MaybeError(t) => find_escaped_skolem(t)
+        _ => None
+      }
+    }
+    CompileError(parts) => {
+      for p in parts {
+        if p is Type(t) && find_escaped_skolem(t) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Quant(_)
+    | Meta(_)
+    | Error => None
+  }
+}
+
+///|
+/// Splits all active `All[X, C]` assumptions under current branch-local equalities using
+/// `@sema.elim_all_constraints`, pushing derived element bounds and tail `All` constraints into `self`.
+fn BodyElabCtx::split_local_all_constraints(self : BodyElabCtx) -> Unit {
+  let rewritten : Array[@sema.AllConstraint] = []
+  for ac in self.local_all {
+    let rt = self.refine_ty(ac.target) catch {
+      _ =>
+        apply_local_eq_inner(
+          self.meta_ctx.zonk(ac.target),
+          self.local_eq,
+          self.local_ty_eq,
+          [],
+        )
+    }
+    let next : @sema.AllConstraint = { target: rt, trait_id: ac.trait_id, }
+    if !rewritten.contains(next) {
+      rewritten.push(next)
+    }
+  }
+  let (elem_bounds, tail_all) = @sema.elim_all_constraints(rewritten)
+  for eb in elem_bounds {
+    self.push_local_bound(eb.0, eb.1)
+  }
+  for ta in tail_all {
+    self.push_local_all(ta)
+  }
+}
+
+///|
+fn push_local_ty_eq_decomp(lhs : @sema.Ty, rhs : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> Unit {
+  if lhs is Skolem(id~, ..) {
+    ctx.local_eq.push((id, rhs))
+  } else {
+    ctx.local_ty_eq.push((lhs, rhs))
+  }
+  match (lhs, rhs) {
+    (Tuple(la), Tuple(rb)) if la.length() == rb.length() =>
+      for i in 0..<la.length() {
+        push_local_ty_eq_decomp(la[i], rb[i])
+      }
+    (NamedTuple(la), NamedTuple(rb)) if la.length() == rb.length() =>
+      for i in 0..<la.length() {
+        if la[i].0 == rb[i].0 {
+          push_local_ty_eq_decomp(la[i].1, rb[i].1)
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+fn ty_has_abstract_deferred_redex(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(..)
+    | AssocProj(..)
+    | FromStructApp(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _) => true
+    Option(inner) => ty_has_abstract_deferred_redex(inner)
+    Named(args~, ..) | Tuple(args) =>
+      args.any(fn(a) { ty_has_abstract_deferred_redex(a) })
+    NamedTuple(fs) => fs.any(fn(f) { ty_has_abstract_deferred_redex(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_has_abstract_deferred_redex(t)
+            Mapped(r, f) =>
+              ty_has_abstract_deferred_redex(r) ||
+              ty_has_abstract_deferred_redex(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) =>
+              ty_has_abstract_deferred_redex(k) ||
+              ty_has_abstract_deferred_redex(v)
+            Splice(t) => ty_has_abstract_deferred_redex(t)
+            Mapped(r, f) =>
+              ty_has_abstract_deferred_redex(r) ||
+              ty_has_abstract_deferred_redex(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, ..) =>
+      ty_has_abstract_deferred_redex(ret) ||
+      params.any(fn(p) { ty_has_abstract_deferred_redex(p) }) ||
+      using_tys.any(fn(u) { ty_has_abstract_deferred_redex(u) })
+    FnFromTuple(args~, ret~, ..) =>
+      ty_has_abstract_deferred_redex(args) ||
+      ty_has_abstract_deferred_redex(ret)
+    _ => false
+  }
+}
+
+///|
+/// Elaborates `inline match scrutinee { Pat_i => e_i }` at definition site with strict
+/// branch-local refinement scoping (zero GADTs, untouchable outer metas):
+/// - Validates every `Pat_i` (`E-MATCH-TY-OPEN-TRAIT`, `E-MATCH-TY-NONLINEAR`).
+/// - Scopes ONLY branch-local refinement facts (`local_eq`, `local_ty_eq`, `local_apart`,
+///   `local_bounds`, `local_all`, `cur_level`, `untouchable_level`, `LocalEnv`) per arm —
+///   NEVER rolling back `MetaCtx`/`ConstraintStore`/`deferred_distinct` across committed arm bodies.
+/// - Introduces fresh `level + 1` Skolems for pattern variables in `Pat_i` and marks outer
+///   metas (`level <= outer_level`) untouchable whenever branch refinements are active.
+/// - Records `local_eq`/`local_ty_eq` and `@sema.Ty`-keyed `local_apart` facts, and splits
+///   in-scope `All[R, C]` constraints after full `refine_ty` reduction.
+/// - Drains arm-local constraints before exiting the arm and enforces zero arm-level `Skolem`
+///   escape in `body_ty`, `expected`, and any outer solved metavariables.
+pub fn BodyElabCtx::elab_inline_match(
+  self : BodyElabCtx,
+  scrutinee~ : @sema.Ty,
+  arms~ : Array[InlineMatchArmInput],
+  expected? : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> CoreExpr raise ElabError {
+  given cur_ctx : BodyElabCtx = self
+  let zscrut = self.meta_ctx.zonk(scrutinee)
+  let refined_scrut = apply_local_eq_inner(
+    zscrut,
+    self.local_eq,
+    self.local_ty_eq,
+    [],
+  )
+  let scrut_skolem : SkolemId? = match zscrut {
+    Skolem(id~, ..) => {
+      self.skolem_tys[id] = zscrut
+      Some(id)
+    }
+    _ => None
+  }
+  let outer_level = self.cur_level
+  let arm_level = outer_level + 1
+  let outer_meta_count = self.meta_ctx.slots.length()
+  given cur_floor : SkolemFloor = { min_level: arm_level, }
+  let raw_core_arms : Array[CoreInlineArm] = []
+  let prev_pats : Array[@sema.MatchTyPat] = []
+  let arm_synth_tys : Array[@sema.Ty] = []
+
+  for arm in arms {
+    @sema.validate_match_ty_pat(arm.pat, span=arm.span) catch {
+      e => raise SemaFailed(e)
+    }
+    if !(zscrut is Meta(_)) &&
+      !(zscrut is Error) &&
+      @sema.apart(
+        zscrut,
+        arm.pat,
+        local_apart=self.local_apart,
+        local_bounds=self.local_bounds,
+        env=self.sema_env,
+        match_env=self.match_env,
+      ) is Disjoint {
+      continue
+    }
+    let saved = #(
+      local_env = self.local_env,
+      cur_level = self.cur_level,
+      untouchable = self.untouchable_level,
+      local_eq_mark = self.local_eq.length(),
+      local_ty_eq_mark = self.local_ty_eq.length(),
+      local_apart_mark = self.local_apart.length(),
+      local_bounds_mark = self.local_bounds.length(),
+      local_all_mark = self.local_all.length(),
+    )
+    defer {
+      while self.local_eq.length() > saved.local_eq_mark {
+        ignore(self.local_eq.pop())
+      }
+      while self.local_ty_eq.length() > saved.local_ty_eq_mark {
+        ignore(self.local_ty_eq.pop())
+      }
+      while self.local_apart.length() > saved.local_apart_mark {
+        ignore(self.local_apart.pop())
+      }
+      while self.local_bounds.length() > saved.local_bounds_mark {
+        ignore(self.local_bounds.pop())
+      }
+      while self.local_all.length() > saved.local_all_mark {
+        ignore(self.local_all.pop())
+      }
+      self.local_env = saved.local_env
+      self.cur_level = saved.cur_level
+      self.untouchable_level = saved.untouchable
+    }
+
+    self.cur_level = arm_level
+    let bound_skolems : Array[(String, SkolemId)] = []
+    let bound_skolem_tys : Array[(String, @sema.Ty)] = []
+    let pat_bounds : Array[(@sema.Ty, @sema.TraitId)] = []
+    let mut push_eq : @sema.Ty? = None
+    match arm.pat {
+      Wildcard => ()
+      Var(name~, bound~) => {
+        if scrut_skolem is Some(sk_id) {
+          bound_skolems.push((name, sk_id))
+        }
+        bound_skolem_tys.push((name, zscrut))
+        if bound is Some(b) &&
+          @sema.sealed_intrinsic_trait_by_name(b) is Some(st) {
+          pat_bounds.push((zscrut, st.trait_id()))
+        }
+      }
+      _ => {
+        given cur_pctx : InlinePatCtx = {
+          arm_level,
+          bound_skolems,
+          bound_skolem_tys,
+          pat_bounds,
+          span: arm.span,
+        }
+        push_eq = Some(instantiate_match_ty_pat(arm.pat))
+      }
+    }
+    for pb in pat_bounds {
+      self.push_local_bound(pb.0, pb.1)
+      if pb.0 == zscrut && refined_scrut != zscrut {
+        self.push_local_bound(refined_scrut, pb.1)
+      }
+    }
+    match scrut_skolem {
+      Some(sk_id) =>
+        if push_eq is Some(pat_ty) {
+          self.local_eq.push((sk_id, pat_ty))
+          if refined_scrut != zscrut {
+            push_local_ty_eq_decomp(refined_scrut, pat_ty)
+          }
+        }
+      None =>
+        if push_eq is Some(pat_ty) {
+          push_local_ty_eq_decomp(zscrut, pat_ty)
+          if refined_scrut != zscrut {
+            push_local_ty_eq_decomp(refined_scrut, pat_ty)
+          }
+        }
+    }
+    for prev in prev_pats {
+      self.local_apart.push((zscrut, prev))
+      if refined_scrut != zscrut {
+        self.local_apart.push((refined_scrut, prev))
+      }
+    }
+    // When branch-local refinement facts exist, outer-level metas
+    // (`level <= outer_level`) become untouchable inside this arm.
+    let has_branch_refinement = push_eq is Some(_) ||
+      !prev_pats.is_empty() ||
+      !pat_bounds.is_empty()
+    if has_branch_refinement && arm_level > self.untouchable_level {
+      self.untouchable_level = arm_level
+    }
+    self.split_local_all_constraints()
+
+    let mut refined_exp_err : ElabError? = None
+    let refined_expected : @sema.Ty? = match expected {
+      Some(exp) =>
+        try {
+          Some(self.refine_ty(exp, span=arm.span))
+        } catch {
+          SemaFailed(MatchTyNoBranch(..)) as e => {
+            refined_exp_err = Some(e)
+            None
+          }
+          e => raise e
+        }
+      None => None
+    }
+    let raw_body = (arm.elaborate)(self, refined_expected, bound_skolem_tys)
+    if refined_exp_err is Some(e) &&
+      !(raw_body is TuplePrim(op=CompileError(..), ..)) {
+      raise e
+    }
+    let body_ty = self.refine_ty(raw_body.ty(), span=arm.span)
+    match refined_expected {
+      Some(rexp) =>
+        // `@graft.compile_error!(...)` arms diverge at definition site.
+        if !(raw_body is TuplePrim(op=CompileError(..), ..)) &&
+          !(rexp is CompileError(_)) &&
+          !(rexp is ConstBool(_) && body_ty is Prim(Bool)) &&
+          !(rexp is ConstInt(_) && body_ty is Prim(Int32)) {
+          let has_deferred_redex = (ty_has_abstract_deferred_redex(rexp) ||
+            ty_has_abstract_deferred_redex(body_ty)) &&
+            !rexp.contains_meta() &&
+            !body_ty.contains_meta()
+          if has_deferred_redex {
+            self.unify(rexp, body_ty, span=arm.span) catch {
+              TypeMismatch(..) => ()
+              e => raise e
+            }
+          } else {
+            self.unify(rexp, body_ty, span=arm.span)
+          }
+        }
+      None =>
+        if !(raw_body is TuplePrim(op=CompileError(..), ..)) {
+          if find_escaped_skolem(body_ty) is Some(sk_name) {
+            raise ScopeEscape(
+              meta_id=@sema.MetaId::from_raw(-1),
+              skolem=sk_name,
+              ty=body_ty,
+              span=arm.span,
+            )
+          }
+          arm_synth_tys.push(body_ty)
+        }
+    }
+    // Drain arm-local ready constraints while branch refinements are still active.
+    // Numeric literal metas (`NumLit`) stay flexible until all arms unify below.
+    let _ = self.drain_ready_postponed()
+    let zonked_body = zonk_expr(
+      raw_body,
+      self.meta_ctx,
+      self.holes,
+      strict_holes=false,
+    )
+    // Verify zero arm-level Skolem escape in outer expected type and outer metavariables.
+    if expected is Some(exp) {
+      let zouter = self.meta_ctx.zonk(exp)
+      if find_escaped_skolem(zouter) is Some(sk_name) {
+        raise ScopeEscape(
+          meta_id=@sema.MetaId::from_raw(-1),
+          skolem=sk_name,
+          ty=zouter,
+          span=arm.span,
+        )
+      }
+    }
+    for i in 0..<outer_meta_count {
+      if self.meta_ctx.slots[i] is Solved(sol) {
+        let zsol = self.meta_ctx.zonk(sol)
+        if find_escaped_skolem(zsol) is Some(sk_name) {
+          raise ScopeEscape(
+            meta_id=@sema.MetaId::from_raw(i),
+            skolem=sk_name,
+            ty=zsol,
+            span=arm.span,
+          )
+        }
+      }
+    }
+    raw_core_arms.push(
+      { pat: arm.pat, bound_skolems, body: zonked_body, span: arm.span, },
+    )
+    prev_pats.push(arm.pat)
+  }
+
+  let unified_ty : @sema.Ty = match expected {
+    Some(exp) => exp
+    None =>
+      if arm_synth_tys.is_empty() {
+        .Prim(Unit)
+      } else {
+        let first = arm_synth_tys[0]
+        let mut heterogeneous = false
+        for i in 1..<arm_synth_tys.length() {
+          let cur_arm_ty = arm_synth_tys[i]
+          let has_deferred_redex = (ty_has_abstract_deferred_redex(first) ||
+            ty_has_abstract_deferred_redex(cur_arm_ty)) &&
+            !first.contains_meta() &&
+            !cur_arm_ty.contains_meta()
+          if has_deferred_redex {
+            self.unify(first, cur_arm_ty, span~) catch {
+              TypeMismatch(..) => heterogeneous = true
+              e => raise e
+            }
+          } else {
+            self.unify(first, cur_arm_ty, span~)
+          }
+        }
+        if heterogeneous { .Error } else { first }
+      }
+  }
+  if self.meta_ctx.default_numeric_metas(min_level=arm_level) > 0 {
+    let _ = self.drain_ready_postponed()
+  }
+  let final_ty = self.meta_ctx.zonk(unified_ty)
+  let core_arms : Array[CoreInlineArm] = []
+  for arm in raw_core_arms {
+    core_arms.push(
+      {
+        ..arm,
+        body: zonk_expr(
+          arm.body,
+          self.meta_ctx,
+          self.holes,
+          strict_holes=false,
+        ),
+      },
+    )
+  }
+  self.record_info(span, TermTy(final_ty))
+  let res : CoreExpr =.InlineMatch(
+    scrutinee=zscrut,
+    arms=core_arms,
+    ty=final_ty,
+    span~,
+  )
+  res
+}

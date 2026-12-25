@@ -1,0 +1,1126 @@
+///|
+const WORKSPACE_IO_CONCURRENCY : Int32 = 16
+
+///|
+const DOCTEST_MAX_CONCURRENCY : Int32 = 4
+
+///|
+/// Executes `f` across `items` with at most `max_concurrency` tasks in flight
+/// using `@async.with_task_group` and `@async.Semaphore`, returning results in
+/// exact input order regardless of completion order.
+async fn[T, R] map_bounded_ordered(
+  items : Array[T],
+  max_concurrency : Int32,
+  f : async (T) -> R,
+) -> Array[R] {
+  let n = items.length()
+  if n == 0 {
+    return []
+  }
+  let limit = if max_concurrency < 1 {
+    1
+  } else if max_concurrency > n { n } else { max_concurrency }
+  if limit == 1 || n == 1 {
+    let out : Array[R] = []
+    for item in items {
+      out.push(f(item))
+    }
+    return out
+  }
+  let slots : Array[R?] = Array::make(n, None)
+  let sem = @async.Semaphore(limit)
+  @async.with_task_group(
+    group => {
+      for i in 0..<n {
+        let idx = i
+        let item = items[i]
+        sem.acquire()
+        group.spawn_bg(
+          () => {
+            defer sem.release()
+            slots[idx] = Some(f(item))
+          },
+        )
+      }
+    },
+  )
+  let out : Array[R] = []
+  for slot in slots {
+    if slot is Some(val) {
+      out.push(val)
+    }
+  }
+  out
+}
+
+///|
+/// Non-raising bounded-concurrency ordered map over `items` backed by
+/// `@async.with_task_group` and `@async.Semaphore`.
+async fn[T, R] map_bounded_ordered_noraise(
+  items : Array[T],
+  max_concurrency : Int32,
+  f : async (T) -> R noraise,
+) -> Array[R] noraise {
+  let n = items.length()
+  if n == 0 {
+    return []
+  }
+  let limit = if max_concurrency < 1 {
+    1
+  } else if max_concurrency > n { n } else { max_concurrency }
+  if limit == 1 || n == 1 {
+    let out : Array[R] = []
+    for item in items {
+      out.push(f(item))
+    }
+    return out
+  }
+  let slots : Array[R?] = Array::make(n, None)
+  let sem = @async.Semaphore(limit)
+  @async.with_task_group(
+    group => {
+      for i in 0..<n {
+        let idx = i
+        let item = items[i]
+        sem.acquire()
+        group.spawn_bg(
+          () => {
+            defer sem.release()
+            slots[idx] = Some(f(item))
+          },
+        )
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+  let out : Array[R] = []
+  for slot in slots {
+    if slot is Some(val) {
+      out.push(val)
+    }
+  }
+  out
+}
+
+///|
+priv struct SyncedFileMeta {
+  src_path : String
+  plugins : Array[String]
+  segment_map : @lower.SegmentMap
+  out_text : String
+}
+
+///|
+priv struct SyncReport {
+  mut pkg_count : Int32
+  mut cache_hits : Int32
+  files : Map[String, SyncedFileMeta]
+  sources : Array[(String, String)]
+}
+
+///|
+fn SyncReport::empty() -> SyncReport {
+  { pkg_count: 0, cache_hits: 0, files: Map([]), sources: [], }
+}
+
+///|
+fn SyncReport::merge(self : SyncReport, other : SyncReport) -> Unit {
+  self.pkg_count += other.pkg_count
+  self.cache_hits += other.cache_hits
+  for k, v in other.files {
+    self.files[k] = v
+  }
+  for pair in other.sources {
+    self.sources.push(pair)
+  }
+}
+
+///|
+fn parse_cache_i32(raw : String) -> Int32? {
+  if raw.is_empty() {
+    return None
+  }
+  let mut neg = false
+  let mut idx : Int32 = 0
+  if raw.code_unit_at(0) == 0x2d {
+    neg = true
+    idx = 1
+  }
+  if idx >= raw.length() {
+    return None
+  }
+  let limit : Int64 = if neg { 2147483648L } else { 2147483647L }
+  let mut acc : Int64 = 0L
+  while idx < raw.length() {
+    let cu = raw.code_unit_at(idx)
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    let digit = (cu - 0x30).to_int64()
+    if acc > (limit - digit) / 10L {
+      return None
+    }
+    acc = acc * 10L + digit
+    idx += 1
+  }
+  let signed = if neg { -acc } else { acc }
+  Some(signed.to_int())
+}
+
+///|
+fn parse_cache_u32(raw : String) -> UInt32? {
+  if raw.is_empty() {
+    return None
+  }
+  let limit : UInt64 = 4294967295UL
+  let mut acc : UInt64 = 0UL
+  for i in 0..<raw.length() {
+    let cu = raw.code_unit_at(i)
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    let digit = (cu - 0x30).to_uint64()
+    if acc > (limit - digit) / 10UL {
+      return None
+    }
+    acc = acc * 10UL + digit
+  }
+  Some(acc.to_uint())
+}
+
+///|
+fn parse_cache_record_line(line : String) -> #(
+  out_name : String,
+  src_path : String,
+  expected_hash : String,
+)? {
+  let cols : Array[String] = []
+  for c in line.split("\t") {
+    cols.push(c.to_owned())
+  }
+  if cols.length() == 4 && cols[0] == "R" {
+    Some(#(out_name = cols[1], src_path = cols[2], expected_hash = cols[3]))
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_cache_segment_line(line : String) -> (String, @lower.SegmentEntry)? {
+  let cols : Array[String] = []
+  for c in line.split("\t") {
+    cols.push(c.to_owned())
+  }
+  if cols.length() != 11 || cols[0] != "S" {
+    return None
+  }
+  guard parse_cache_i32(cols[3]) is Some(src_start) else { return None }
+  guard parse_cache_i32(cols[4]) is Some(src_end) else { return None }
+  guard parse_cache_i32(cols[5]) is Some(out_start) else { return None }
+  guard parse_cache_i32(cols[6]) is Some(out_end) else { return None }
+  guard parse_cache_i32(cols[7]) is Some(kind_tag) else { return None }
+  guard parse_cache_i32(cols[8]) is Some(orig_start) else { return None }
+  guard parse_cache_i32(cols[9]) is Some(orig_end) else { return None }
+  guard parse_cache_u32(cols[10]) is Some(caps_bits) else { return None }
+  let kind : @lower.SegmentKind = match kind_tag {
+    0 => .Exact
+    1 => .Projected
+    2 => .Synthesized(origin=@lower.TextRange::new(orig_start, orig_end))
+    _ => return None
+  }
+  Some(
+    (
+      cols[1],
+      @lower.SegmentEntry::new(
+        src_file=cols[2],
+        src_range=@lower.TextRange::new(src_start, src_end),
+        out_range=@lower.TextRange::new(out_start, out_end),
+        kind~,
+        caps=@lower.SegmentCaps::from_bits(caps_bits),
+      ),
+    ),
+  )
+}
+
+///|
+/// Returns `true` exclusively for files emitted by the `graft` `.gmbt` compiler (`_gmbt_*.mbt`).
+/// Domain/script codegen outputs such as `*.gen.mbt` or custom `*.generated.mbt` are never matched.
+fn is_graft_emitted_mbt(name : String) -> Bool {
+  let base = last_segment(name)
+  base.has_prefix("_gmbt_") && base.has_suffix(".mbt") && base.length() > 10
+}
+
+///|
+async fn load_pkg_manifest(pkg_dir : String) -> @manifest.PkgManifest? {
+  let manifest_path = join_path(pkg_dir, "graft.pkg")
+  let exists = @fs.exists(manifest_path) catch {
+    _ => false
+  }
+  if !exists {
+    return None
+  }
+  let msrc = @fs.read_text(manifest_path) catch {
+    e => raise DriverError::Io("cannot read '\{manifest_path}': \{e}")
+  }
+  Some(@manifest.parse_pkg_manifest(msrc, path=manifest_path))
+}
+
+///|
+/// Workspace-wide `.gmbt` discovery, topological sync, and cleanup helpers.
+fn should_skip_dir(name : String) -> Bool {
+  match name {
+    "_build" | ".mooncakes" | ".git" | ".jj" | "target" | "node_modules" => true
+    _ => false
+  }
+}
+
+///|
+async fn collect_gmbt_packages_under_bounded(
+  root : String,
+  sem : @async.Semaphore,
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit noraise {
+  sem.acquire()
+  let abs = @fs.realpath(root) catch {
+    _ => root
+  }
+  let dir_ok = is_dir(abs)
+  if !dir_ok {
+    sem.release()
+    return
+  }
+  let entries = @fs.readdir(abs, sort=true) catch {
+    _ => {
+      sem.release()
+      return
+    }
+  }
+  let mut has_gmbt = false
+  let mut has_graft_pkg = false
+  let sub_candidates : Array[String] = []
+  for name in entries {
+    if name.has_suffix(".gmbt") && !has_gmbt {
+      let full = join_path(abs, name)
+      if !is_dir(full) {
+        has_gmbt = true
+      }
+    } else if name == "graft.pkg" {
+      let full = join_path(abs, name)
+      if !is_dir(full) {
+        has_graft_pkg = true
+      }
+    }
+    if !should_skip_dir(name) {
+      sub_candidates.push(join_path(abs, name))
+    }
+  }
+  let has_export_macros = if !has_gmbt && has_graft_pkg {
+    let gsrc = @fs.read_text(join_path(abs, "graft.pkg")) catch {
+      _ => ""
+    }
+    if gsrc.contains("export_macros") {
+      let pm = @manifest.parse_pkg_manifest(
+        gsrc,
+        path=join_path(abs, "graft.pkg"),
+      ) catch {
+        _ => @manifest.PkgManifest::default()
+      }
+      pm.export_macros is Some(_)
+    } else {
+      false
+    }
+  } else {
+    false
+  }
+  if (has_gmbt || has_export_macros) && !seen.contains(abs) {
+    seen[abs] = true
+    out.push(abs)
+  }
+  let child_dirs : Array[String] = []
+  for full in sub_candidates {
+    if is_dir(full) {
+      let has_nested_boundary = (@fs.exists(
+        join_path(full, "moon.work"),
+      ) catch {
+        _ => false
+      }) ||
+        (@fs.exists(join_path(full, "moon.mod")) catch {
+          _ => false
+        })
+      if !has_nested_boundary {
+        child_dirs.push(full)
+      }
+    }
+  }
+  sem.release()
+  if child_dirs.is_empty() {
+    return
+  }
+  if child_dirs.length() == 1 {
+    collect_gmbt_packages_under_bounded(child_dirs[0], sem, seen, out)
+    return
+  }
+  @async.with_task_group(
+    group => {
+      for child in child_dirs {
+        let c = child
+        group.spawn_bg(
+          () => { collect_gmbt_packages_under_bounded(c, sem, seen, out) },
+        )
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+}
+
+///|
+async fn collect_gmbt_packages_under(
+  root : String,
+  out : Array[String],
+) -> Unit noraise {
+  let seen : Map[String, Bool] = Map([])
+  for existing in out {
+    seen[existing] = true
+  }
+  let sem = @async.Semaphore(WORKSPACE_IO_CONCURRENCY)
+  collect_gmbt_packages_under_bounded(root, sem, seen, out)
+  out.sort()
+}
+
+///|
+/// Traces a concrete dependency cycle among unplaced nodes in `dir_to_deps`.
+fn find_topo_cycle(
+  unplaced : Array[String],
+  dir_to_deps : Map[String, Array[String]],
+) -> Array[String] {
+  let unplaced_set : Map[String, Bool] = Map([])
+  for u in unplaced {
+    unplaced_set[u] = true
+  }
+  let color : Map[String, Int32] = Map([])
+  let stack : Array[String] = []
+  let found : Ref[Array[String]?] = { val: None }
+  fn dfs(node : String) -> Unit {
+    if found.val is Some(_) {
+      return
+    }
+    color[node] = 1
+    stack.push(node)
+    if dir_to_deps.get(node) is Some(deps) {
+      for dep in deps {
+        if !unplaced_set.contains(dep) || dep == node {
+          continue
+        }
+        match color.get(dep) {
+          Some(1) => {
+            found.val = Some(format_cycle_path(stack, dep))
+            return
+          }
+          Some(2) => ()
+          _ => dfs(dep)
+        }
+        if found.val is Some(_) {
+          return
+        }
+      }
+    }
+    ignore(stack.pop())
+    color[node] = 2
+  }
+  for u in unplaced {
+    if !color.contains(u) {
+      dfs(u)
+      if found.val is Some(_) {
+        break
+      }
+    }
+  }
+  match found.val {
+    Some(c) => c
+    None => unplaced
+  }
+}
+
+///|
+/// Computes Kahn topological dependency levels for deterministic workspace compilation.
+/// Packages within the same level have zero inter-dependencies.
+/// Raises `DriverError::Io` on any dependency cycle across `import`, `uses`,
+/// `macros`, or `export_macros`.
+fn compute_topo_levels(
+  dirs : Array[String],
+  dir_to_deps : Map[String, Array[String]],
+) -> Array[Array[String]] raise DriverError {
+  let sorted_dirs = dirs.copy()
+  sorted_dirs.sort()
+  let in_deg : Map[String, Int32] = Map([])
+  let dependents : Map[String, Array[String]] = Map([])
+  let dir_set : Map[String, Bool] = Map([])
+  for d in sorted_dirs {
+    dir_set[d] = true
+    in_deg[d] = 0
+    dependents[d] = []
+  }
+  for d in sorted_dirs {
+    if dir_to_deps.get(d) is Some(deps) {
+      let mut deg : Int32 = 0
+      for dep in deps {
+        if dir_set.contains(dep) && dep != d {
+          deg += 1
+          if dependents.get(dep) is Some(list) {
+            list.push(d)
+          }
+        }
+      }
+      in_deg[d] = deg
+    }
+  }
+  let levels : Array[Array[String]] = []
+  let placed : Map[String, Bool] = Map([])
+  while placed.length() < sorted_dirs.length() {
+    let cur_level : Array[String] = []
+    for d in sorted_dirs {
+      if !placed.contains(d) && in_deg.get(d).unwrap_or(0) == 0 {
+        cur_level.push(d)
+      }
+    }
+    if cur_level.is_empty() {
+      let remaining : Array[String] = []
+      for d in sorted_dirs {
+        if !placed.contains(d) {
+          remaining.push(d)
+        }
+      }
+      remaining.sort()
+      let cycle = find_topo_cycle(remaining, dir_to_deps)
+      raise DriverError::Io(
+        "cyclic package dependency detected across import/uses/macros/export_macros: \{cycle.join(" -> ")}",
+      )
+    }
+    cur_level.sort()
+    for d in cur_level {
+      placed[d] = true
+    }
+    for d in cur_level {
+      if dependents.get(d) is Some(list) {
+        for next in list {
+          let prev = in_deg.get(next).unwrap_or(0)
+          if prev > 0 {
+            in_deg[next] = prev - 1
+          }
+        }
+      }
+    }
+    levels.push(cur_level)
+  }
+  levels
+}
+
+///|
+/// Lexically normalizes a POSIX path by collapsing redundant slashes, dropping `.`
+/// segments, and resolving `..` segments cleanly.
+fn normalize_posix_path(path : String) -> String {
+  if path.is_empty() {
+    return "."
+  }
+  let is_abs = path.has_prefix("/")
+  let stack : Array[String] = []
+  for part_view in path.split("/") {
+    let seg = part_view.to_owned()
+    if seg.is_empty() || seg == "." {
+      continue
+    }
+    if seg == ".." {
+      if !stack.is_empty() && stack[stack.length() - 1] != ".." {
+        ignore(stack.pop())
+      } else if !is_abs {
+        stack.push("..")
+      }
+    } else {
+      stack.push(seg)
+    }
+  }
+  if is_abs {
+    if stack.is_empty() {
+      "/"
+    } else {
+      "/" + stack.join("/")
+    }
+  } else if stack.is_empty() {
+    "."
+  } else {
+    stack.join("/")
+  }
+}
+
+///|
+/// Resolves a macro/plugin dependency reference `source` from `base_dir` to a
+/// workspace package directory present in `pkg_to_dir` or `dir_lookup`, handling
+/// package names, relative paths (`./...`, `../...`, `.`, `..`), absolute paths,
+/// and (when `allow_bare_relpath=true`) module-relative plugin subpaths.
+async fn resolve_topo_dep_dir(
+  source : String,
+  base_dir : String,
+  pkg_to_dir : Map[String, String],
+  dir_lookup : Map[String, String],
+  allow_bare_relpath~ : Bool = false,
+) -> String? noraise {
+  if pkg_to_dir.get(source) is Some(dep_dir) {
+    return Some(dep_dir)
+  }
+  let is_explicit_path = source.has_prefix("./") ||
+    source.has_prefix("../") ||
+    source.has_prefix("/") ||
+    source == "." ||
+    source == ".."
+  if !is_explicit_path && !allow_bare_relpath {
+    return None
+  }
+  let raw_target = if source.has_prefix("/") {
+    source
+  } else {
+    join_path(base_dir, source)
+  }
+  let norm_target = normalize_posix_path(raw_target)
+  if dir_lookup.get(norm_target) is Some(dep_dir) {
+    return Some(dep_dir)
+  }
+  let real_target = @fs.realpath(norm_target) catch {
+    _ => ""
+  }
+  if !real_target.is_empty() {
+    if dir_lookup.get(real_target) is Some(dep_dir) {
+      return Some(dep_dir)
+    }
+  }
+  None
+}
+
+///|
+async fn topo_levels_gmbt_packages(
+  dirs : Array[String],
+) -> Array[Array[String]] raise DriverError {
+  if dirs.is_empty() {
+    return []
+  }
+  if dirs.length() == 1 {
+    return [dirs]
+  }
+  let sorted_dirs = dirs.copy()
+  sorted_dirs.sort()
+  let dir_meta = map_bounded_ordered_noraise(
+    sorted_dirs,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(d) noraise {
+      let mut mod_dir : String? = None
+      let mut psrc = ""
+      let mut gsrc = ""
+      let mut real_dir = normalize_posix_path(d)
+      @async.with_task_group(
+        group => {
+          group.spawn_bg(() => { mod_dir = find_ancestor_with(d, "moon.mod") })
+          group.spawn_bg(
+            () => {
+              psrc = @fs.read_text(join_path(d, "moon.pkg")) catch {
+                _ => ""
+              }
+            },
+          )
+          group.spawn_bg(
+            () => {
+              gsrc = @fs.read_text(join_path(d, "graft.pkg")) catch {
+                _ => ""
+              }
+            },
+          )
+          group.spawn_bg(
+            () => {
+              real_dir = @fs.realpath(d) catch {
+                _ => normalize_posix_path(d)
+              }
+            },
+          )
+        },
+      ) catch {
+        _ => ()
+      }
+      #(dir = d, real_dir~, mod_dir~, psrc~, gsrc~)
+    },
+  )
+  let dir_lookup : Map[String, String] = Map([])
+  for dm in dir_meta {
+    dir_lookup[dm.dir] = dm.dir
+    dir_lookup[normalize_posix_path(dm.dir)] = dm.dir
+    dir_lookup[dm.real_dir] = dm.dir
+  }
+  let unique_mod_dirs : Array[String] = []
+  let seen_mods : Map[String, Bool] = Map([])
+  for dm in dir_meta {
+    if dm.mod_dir is Some(md) && !seen_mods.contains(md) {
+      seen_mods[md] = true
+      unique_mod_dirs.push(md)
+    }
+  }
+  unique_mod_dirs.sort()
+  let mod_infos = map_bounded_ordered_noraise(
+    unique_mod_dirs,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(md) noraise {
+      let msrc = @fs.read_text(join_path(md, "moon.mod")) catch {
+        _ => ""
+      }
+      let mod_name = parse_moon_mod_name(msrc)
+      let abs_sroot = match mod_name {
+        Some(_) => {
+          let sroot = mod_source_root(md, msrc)
+          @fs.realpath(sroot) catch {
+            _ => sroot
+          }
+        }
+        None => md
+      }
+      #(mod_dir = md, mod_name~, abs_sroot~)
+    },
+  )
+  let mod_info_by_dir : Map[String, #(
+    mod_dir : String,
+    mod_name : String?,
+    abs_sroot : String,
+  )] = Map([])
+  for mi in mod_infos {
+    mod_info_by_dir[mi.mod_dir] = mi
+  }
+  let pkg_to_dir : Map[String, String] = Map([])
+  let export_macros_by_dir : Map[String, String] = Map([])
+  for dm in dir_meta {
+    if dm.mod_dir is Some(md) &&
+      mod_info_by_dir.get(md) is Some(mi) &&
+      mi.mod_name is Some(mname) {
+      let base = if is_path_within_root(mi.abs_sroot, dm.dir) {
+        mi.abs_sroot
+      } else {
+        md
+      }
+      match relative_subpath_opt(base, dm.dir) {
+        Some(sub) => {
+          let pkg_name = if sub.is_empty() { mname } else { "\{mname}/\{sub}" }
+          pkg_to_dir[pkg_name] = dm.dir
+        }
+        None => ()
+      }
+    }
+    if !dm.gsrc.is_empty() {
+      let pm = @manifest.parse_pkg_manifest(
+        dm.gsrc,
+        path=join_path(dm.dir, "graft.pkg"),
+      ) catch {
+        _ => @manifest.PkgManifest::default()
+      }
+      if pm.export_macros is Some(rel_mac) {
+        export_macros_by_dir[dm.dir] = rel_mac
+      }
+    }
+  }
+  // Helper resolving any imported workspace package's `export_macros` directory
+  // (including pure `.mbt` packages that may not be listed in `dirs`).
+  let extra_export_cache : Map[String, (String, String)?] = Map([])
+  let resolve_import_export_macro_target = async fn(
+    imp_pkg : String,
+  ) -> String? noraise {
+    if pkg_to_dir.get(imp_pkg) is Some(dep_dir) {
+      if export_macros_by_dir.get(dep_dir) is Some(rel_mac) {
+        return resolve_topo_dep_dir(rel_mac, dep_dir, pkg_to_dir, dir_lookup)
+      }
+      return None
+    }
+    if extra_export_cache.get(imp_pkg) is Some(cached) {
+      return match cached {
+        Some((dep_dir, rel_mac)) =>
+          resolve_topo_dep_dir(rel_mac, dep_dir, pkg_to_dir, dir_lookup)
+        None => None
+      }
+    }
+    let mut found : (String, String)? = None
+    for mi in mod_infos {
+      if mi.mod_name is Some(mname) &&
+        strip_mod_prefix(imp_pkg, mname) is Some(sub) {
+        let cand_dir = if sub.is_empty() {
+          mi.abs_sroot
+        } else {
+          join_path(mi.abs_sroot, sub)
+        }
+        let gsrc = @fs.read_text(join_path(cand_dir, "graft.pkg")) catch {
+          _ => ""
+        }
+        if !gsrc.is_empty() && gsrc.contains("export_macros") {
+          let pm = @manifest.parse_pkg_manifest(
+            gsrc,
+            path=join_path(cand_dir, "graft.pkg"),
+          ) catch {
+            _ => @manifest.PkgManifest::default()
+          }
+          if pm.export_macros is Some(rel_mac) {
+            found = Some((cand_dir, rel_mac))
+            break
+          }
+        }
+      }
+    }
+    extra_export_cache[imp_pkg] = found
+    match found {
+      Some((dep_dir, rel_mac)) =>
+        resolve_topo_dep_dir(rel_mac, dep_dir, pkg_to_dir, dir_lookup)
+      None => None
+    }
+  }
+  let dir_to_deps : Map[String, Array[String]] = Map([])
+  for dm in dir_meta {
+    let d = dm.dir
+    let deps : Array[String] = []
+    if !dm.psrc.is_empty() {
+      for imp in parse_moon_pkg_imports(dm.psrc) {
+        if pkg_to_dir.get(imp.package_name) is Some(dep_dir) && dep_dir != d {
+          if !deps.contains(dep_dir) {
+            deps.push(dep_dir)
+          }
+        }
+        if resolve_import_export_macro_target(imp.package_name) is Some(mac_dir) &&
+          mac_dir != d {
+          if !deps.contains(mac_dir) {
+            deps.push(mac_dir)
+          }
+        }
+      }
+      for scope in ["test", "wbtest"] {
+        let (u_imps, _) = parse_moon_pkg_imports_for_scope(dm.psrc, scope)
+        for imp in u_imps {
+          if pkg_to_dir.get(imp.package_name) is Some(dep_dir) && dep_dir != d {
+            if !deps.contains(dep_dir) {
+              deps.push(dep_dir)
+            }
+          }
+          if resolve_import_export_macro_target(imp.package_name) is Some(
+              mac_dir,
+            ) &&
+            mac_dir != d {
+            if !deps.contains(mac_dir) {
+              deps.push(mac_dir)
+            }
+          }
+        }
+      }
+    }
+    if !dm.gsrc.is_empty() {
+      for scope in ["", "test", "wbtest"] {
+        let (uses_imps, _) = parse_graft_pkg_uses_for_scope(dm.gsrc, scope)
+        for imp in uses_imps {
+          if pkg_to_dir.get(imp.package_name) is Some(dep_dir) && dep_dir != d {
+            if !deps.contains(dep_dir) {
+              deps.push(dep_dir)
+            }
+          }
+        }
+      }
+      let mf = @manifest.parse_pkg_manifest(
+        dm.gsrc,
+        path=join_path(d, "graft.pkg"),
+      ) catch {
+        _ => @manifest.PkgManifest::default()
+      }
+      for mb in mf.macros {
+        if resolve_topo_dep_dir(mb.source, d, pkg_to_dir, dir_lookup) is Some(
+            dep_dir,
+          ) &&
+          dep_dir != d {
+          if !deps.contains(dep_dir) {
+            deps.push(dep_dir)
+          }
+        }
+      }
+    }
+    deps.sort()
+    dir_to_deps[d] = deps
+  }
+  compute_topo_levels(sorted_dirs, dir_to_deps)
+}
+
+///|
+/// Returns `true` when `candidate` is `root` itself or strictly inside `root`.
+fn is_path_within_root(root : String, candidate : String) -> Bool {
+  let norm_root = if root.length() > 1 && root.has_suffix("/") {
+    root.clamped_view(start=0, end=root.length() - 1).to_owned()
+  } else {
+    root
+  }
+  let norm_cand = if candidate.length() > 1 && candidate.has_suffix("/") {
+    candidate.clamped_view(start=0, end=candidate.length() - 1).to_owned()
+  } else {
+    candidate
+  }
+  if norm_root == "/" {
+    return norm_cand.has_prefix("/")
+  }
+  norm_cand == norm_root || norm_cand.has_prefix("\{norm_root}/")
+}
+
+///|
+async fn discover_gmbt_packages_raw(cwd : String) -> Array[String] noraise {
+  let abs_cwd = @fs.realpath(cwd) catch {
+    _ => cwd
+  }
+  let raw : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let sem = @async.Semaphore(WORKSPACE_IO_CONCURRENCY)
+  let work_path = join_path(abs_cwd, "moon.work")
+  let has_work = @fs.exists(work_path) catch {
+    _ => false
+  }
+  if has_work {
+    let wsrc = @fs.read_text(work_path) catch {
+      _ => ""
+    }
+    let members = parse_moon_work_members(wsrc)
+    let member_roots = map_bounded_ordered_noraise(
+      members,
+      WORKSPACE_IO_CONCURRENCY,
+      async fn(rel) noraise {
+        let member_path = join_path(abs_cwd, rel)
+        let member_abs = @fs.realpath(member_path) catch {
+          _ => member_path
+        }
+        if is_path_within_root(abs_cwd, member_abs) {
+          Some(member_abs)
+        } else {
+          None
+        }
+      },
+    )
+    let valid_roots : Array[String] = []
+    for opt_root in member_roots {
+      if opt_root is Some(r) && !valid_roots.contains(r) {
+        valid_roots.push(r)
+      }
+    }
+    @async.with_task_group(
+      group => {
+        for r in valid_roots {
+          let root_dir = r
+          group.spawn_bg(
+            () => {
+              collect_gmbt_packages_under_bounded(root_dir, sem, seen, raw)
+            },
+          )
+        }
+      },
+    ) catch {
+      _ => ()
+    }
+  } else {
+    collect_gmbt_packages_under(abs_cwd, raw)
+  }
+  raw.sort()
+  let within_root : Array[String] = []
+  for d in raw {
+    if is_path_within_root(abs_cwd, d) {
+      within_root.push(d)
+    }
+  }
+  let keep_flags = map_bounded_ordered_noraise(
+    within_root,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(d) noraise {
+      let has_pkg = @fs.exists(join_path(d, "moon.pkg")) catch {
+        _ => false
+      }
+      if has_pkg {
+        return true
+      }
+      @fs.exists(join_path(d, "moon.mod")) catch {
+        _ => false
+      }
+    },
+  )
+  let filtered : Array[String] = []
+  for i in 0..<within_root.length() {
+    if keep_flags[i] {
+      filtered.push(within_root[i])
+    }
+  }
+  filtered.sort()
+  filtered
+}
+
+///|
+async fn scan_test_sources_with_suffix(
+  pkg_dir : String,
+  suffix : String,
+  active_target~ : String = "native",
+) -> Array[(String, String)] {
+  let mpkg_path = join_path(pkg_dir, "moon.pkg")
+  let targets_map = if (@fs.exists(mpkg_path) catch {
+    _ => false
+  }) {
+    let psrc = @fs.read_text(mpkg_path) catch {
+      _ => ""
+    }
+    parse_moon_pkg_targets(psrc)
+  } else {
+    Map([])
+  }
+  let entries = @fs.readdir(pkg_dir, sort=true) catch {
+    _ => return []
+  }
+  let candidate_paths : Array[String] = []
+  for name in entries {
+    if is_graft_emitted_mbt(name) {
+      continue
+    }
+    if name.has_suffix(suffix) {
+      if !file_matches_target(name, targets_map, active_target) {
+        continue
+      }
+      candidate_paths.push(join_path(pkg_dir, name))
+    }
+  }
+  let loaded = map_bounded_ordered(
+    candidate_paths,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(full) {
+      if is_dir(full) {
+        return None
+      }
+      let content = @fs.read_text(full) catch {
+        e => raise DriverError::Io("cannot read '\{full}': \{e}")
+      }
+      Some((full, content))
+    },
+  )
+  let out : Array[(String, String)] = []
+  for item in loaded {
+    if item is Some(pair) {
+      out.push(pair)
+    }
+  }
+  out
+}
+
+///|
+priv struct PkgCompileCtx {
+  pkg_deps : PkgDeps
+  manifest : @manifest.PkgManifest?
+  macro_snaps : Map[String, @vm.ModuleSnapshot]
+}
+
+///|
+async fn load_pkg_compile_ctx(
+  pkg_dir : String,
+  pkg_name~ : String = "",
+  include_locations~ : Bool = false,
+  active_target~ : String = "native",
+) -> PkgCompileCtx {
+  let pkg_deps = discover_pkg_deps(pkg_dir, pkg_name, active_target~)
+  let pkg_manifest = load_pkg_manifest(pkg_dir)
+  let mpkg_src = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+    _ => ""
+  }
+  let manifest : @manifest.PkgManifest? = Some(
+    @manifest.resolve_effective_manifest(pkg_manifest, moon_pkg_src=mpkg_src),
+  )
+  let macro_snaps : Map[String, @vm.ModuleSnapshot] = match manifest {
+    Some(m) =>
+      load_manifest_macro_snapshots_for_manifest(
+        m,
+        pkg_dir,
+        pkg_deps,
+        include_locations~,
+      ).0
+    None => Map([])
+  }
+  { pkg_deps, manifest, macro_snaps, }
+}
+
+///|
+async fn collect_clean_targets_under_bounded(
+  root : String,
+  sem : @async.Semaphore,
+  out : Array[String],
+) -> Unit noraise {
+  sem.acquire()
+  let abs = @fs.realpath(root) catch {
+    _ => root
+  }
+  if !is_dir(abs) {
+    sem.release()
+    return
+  }
+  let entries = @fs.readdir(abs, sort=true) catch {
+    _ => {
+      sem.release()
+      return
+    }
+  }
+  let subdirs : Array[String] = []
+  for name in entries {
+    if should_skip_dir(name) {
+      continue
+    }
+    let full = join_path(abs, name)
+    if is_dir(full) {
+      subdirs.push(full)
+    } else if is_graft_emitted_mbt(name) || name == "pkg.generated.gmbti" {
+      out.push(full)
+    }
+  }
+  sem.release()
+  if subdirs.is_empty() {
+    return
+  }
+  if subdirs.length() == 1 {
+    collect_clean_targets_under_bounded(subdirs[0], sem, out)
+    return
+  }
+  @async.with_task_group(
+    group => {
+      for sd in subdirs {
+        let dir = sd
+        group.spawn_bg(
+          () => { collect_clean_targets_under_bounded(dir, sem, out) },
+        )
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+}
+
+///|
+async fn clean_gmbt_under(root : String) -> Int32 noraise {
+  let targets : Array[String] = []
+  let sem = @async.Semaphore(WORKSPACE_IO_CONCURRENCY)
+  collect_clean_targets_under_bounded(root, sem, targets)
+  targets.sort()
+  let removed_flags = map_bounded_ordered_noraise(
+    targets,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(full) noraise {
+      try {
+        @fs.remove(full, allow_missing=true)
+        true
+      } catch {
+        _ => false
+      }
+    },
+  )
+  let mut removed : Int32 = 0
+  for i in 0..<targets.length() {
+    if removed_flags[i] {
+      if !cli_quiet.val {
+        println(@graft_macros.fmt_str!("graft clean: removed {:s}", targets[i]))
+      }
+      removed += 1
+    }
+  }
+  removed
+}

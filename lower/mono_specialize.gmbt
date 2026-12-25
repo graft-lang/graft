@@ -1,0 +1,1706 @@
+///|
+priv struct FreeTParamCollectCtx {
+  sema_env : @sema.Env?
+  current_pkg : String
+  out : Array[String]
+  seen : Map[String, Bool]
+}
+
+///|
+priv struct SpecEmitCtx {
+  tmpl : MonoFnTemplate
+  mono_fns : Map[String, MonoFnTemplate]
+  match_env : @sema.MatchTypeEnv?
+  sema_env : @sema.Env?
+  assoc_hkt_env : AssocHktEnv
+  pending_specs : Map[String, PendingMonoSpec]
+  current_pkg : String
+  pkg_aliases : Map[String, String]
+  span : @syn.Span
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum ExportCompatKind {
+  Param
+  Return
+  ErrType
+}
+
+///|
+fn mk_mono_arm(
+  pat : @elab.CorePat,
+  body : @elab.CoreExpr,
+  span : @syn.Span,
+) -> @elab.CoreArm {
+  { pat, guard_:.None, body, span, }
+}
+
+///|
+fn push_decl(out : Array[@elab.CoreDecl], decl : @elab.CoreDecl) -> Unit {
+  out.push(decl)
+}
+
+///|
+/// β-reduces a pure positional `Lambda` against already-reduced `merged_args`
+/// in strict ANF order.
+fn TupleLowerCtx::try_beta_reduce_lambda(
+  self : TupleLowerCtx,
+  lam : @elab.CoreExpr,
+  merged_args : Array[ReducedVal],
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+  from_caller_value~ : Bool,
+  sp : @syn.Span,
+) -> ReducedVal? raise TupleLowerError {
+  guard lam is Lambda(params=lparams, body=lbody, ..) else { return.None }
+  guard lparams.length() == merged_args.length() &&
+    lparams.all(fn(p) { p.kind is Positional }) &&
+    !expr_contains_return(lbody) else {
+    return.None
+  }
+  let next_env = val_env.copy()
+  for i, p in lparams {
+    let av = merged_args[i]
+    let pty_raw = self.subst_and_eval_ty(p.ty, param_subst, skolem_subst, sp)
+    let pty = if (ty_contains_error(pty_raw) || !ty_is_concrete(pty_raw)) &&
+      !ty_contains_error(av.ty()) {
+      av.ty()
+    } else {
+      pty_raw
+    }
+    match av {
+      TupleElems(..) | NamedElems(..) =>
+        if p.id.hint().has_prefix("_") && !expr_uses_local(lbody, p.id.id()) {
+          self.discard_val(av, bindings)
+        } else {
+          next_env[p.id.id()] = self.atomize(av, bindings)
+        }
+      Expr(ae) =>
+        if p.id.hint().has_prefix("_") && !expr_uses_local(lbody, p.id.id()) {
+          self.discard_val(av, bindings)
+        } else if self.is_pure_atom(ae) &&
+          (ty_contains_error(pty) ||
+            (normalize_spine_for_lower(pty) ==
+              normalize_spine_for_lower(ae.ty()) &&
+              !let_val_needs_type_anchor(ae, pty))) {
+          bind_val_expr(next_env, p.id.id(), ae)
+        } else {
+          let fresh_id = self.fresh_clone_local(p.id)
+          bindings.push({ id: fresh_id, ty: pty, val: ae, span: sp, })
+          let local_e : @elab.CoreExpr =.Local(fresh_id, ty=pty, span=sp)
+          bind_val_expr(next_env, p.id.id(), local_e)
+        }
+    }
+  }
+  if from_caller_value {
+    self.active_calls.push(
+      {
+        fn_name: "__beta_lambda",
+        origin_pkg_prefix: "",
+        arg_sizes: [],
+        scrutinee_param_indices: [],
+        resolved_maybe_err: None,
+      },
+    )
+    defer ignore(self.active_calls.pop())
+    return.Some(
+      self.reduce_expr(lbody, next_env, param_subst, skolem_subst, bindings),
+    )
+  }
+  return.Some(
+    self.reduce_expr(lbody, next_env, param_subst, skolem_subst, bindings),
+  )
+}
+
+///|
+/// Inlines a matched `AssocImpl` or `HktImpl` method body directly at the call
+/// site with an isolated value environment (closed top-level impl method),
+/// direct closure parameter forwarding for zero-overhead β-reduction, and
+/// re-entrancy guarding (`active_impl_inlines`) so inherent-method delegation
+/// (e.g. `impl Seq for Array[T] { fn length(self) { self.length() } }`) lowers
+/// directly to the native method without recursion or hardcoded whitelists.
+fn TupleLowerCtx::try_inline_impl_method(
+  self : TupleLowerCtx,
+  inline_key : String,
+  origin_pkg_prefix : String,
+  params : Array[@elab.CoreParam],
+  body : @elab.CoreExpr,
+  merged_args : Array[ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  bindings : Array[AnfBinding],
+  rty : @sema.Ty,
+  sp : @syn.Span,
+) -> ReducedVal? raise TupleLowerError {
+  if params.length() != merged_args.length() || expr_contains_return(body) {
+    return None
+  }
+  if self.active_impl_inlines.contains(inline_key) ||
+    self.inline_steps >= MAX_INLINE_STEPS {
+    return None
+  }
+  self.inline_steps += 1
+  let next_val_env : Map[Int32, ReducedVal] = Map([])
+  for i, p in params {
+    let av = merged_args[i]
+    match av {
+      Expr(Lambda(..)) => next_val_env[p.id.id()] = av
+      _ => next_val_env[p.id.id()] = self.atomize(av, bindings)
+    }
+  }
+  self.active_impl_inlines.push(inline_key)
+  defer ignore(self.active_impl_inlines.pop())
+  self.active_calls.push(
+    {
+      fn_name: inline_key,
+      origin_pkg_prefix,
+      arg_sizes: [],
+      scrutinee_param_indices: [],
+      resolved_maybe_err: None,
+    },
+  )
+  defer ignore(self.active_calls.pop())
+  self.call_site_spans.push(sp)
+  defer ignore(self.call_site_spans.pop())
+  errdefer self.capture_error_call_site()
+  let reduced = self.reduce_expr(
+    body,
+    next_val_env,
+    param_subst,
+    Map([]),
+    bindings,
+  )
+  let typed_reduced : ReducedVal = match reduced {
+    Expr(e) if !ty_contains_error(rty) &&
+      (ty_contains_error(e.ty()) ||
+        !ty_is_concrete(e.ty()) ||
+        (e.ty() is Prim(Unit) && !(rty is Prim(Unit)))) =>
+      .Expr(with_expr_ty(e, rty))
+    _ => reduced
+  }
+  Some(typed_reduced)
+}
+
+///|
+/// Records a pending out-of-line monomorphization request so the caller/package
+/// driver emits a `#doc(hidden)` specialized `.mbt` function (no dangling calls).
+fn TupleLowerCtx::enqueue_mono_spec(
+  self : TupleLowerCtx,
+  tmpl : MonoFnTemplate,
+  key : @elab.MonoKey,
+  mangled : String,
+  span : @syn.Span,
+) -> Unit {
+  if self.pending_specs is Some(sink) {
+    if !sink.contains(mangled) {
+      let mut prefix = extract_pkg_prefix(key.def_id)
+      if prefix.is_empty() {
+        prefix = self.current_origin_pkg_prefix()
+      }
+      if prefix.is_empty() && !self.blackbox_pkg_alias.is_empty() {
+        prefix = @graft_macros.fmt_str!("@{:s}.", self.blackbox_pkg_alias)
+      }
+      sink[mangled] = { tmpl, key, origin_pkg_prefix: prefix, span, }
+    }
+  }
+}
+
+///|
+fn atomize_reordered_args(
+  args : Array[(String?, @elab.CoreExpr)],
+  merged_args : Array[ReducedVal],
+  bindings : Array[AnfBinding],
+) using (ctx : TupleLowerCtx) -> Array[ReducedVal] raise TupleLowerError {
+  let has_reordered_labeled = args.any(fn(a) { a.0 is Some(_) })
+  if !has_reordered_labeled {
+    return merged_args
+  }
+  let out : Array[ReducedVal] = []
+  for rv in merged_args {
+    match rv {
+      Expr(Lambda(..)) => out.push(rv)
+      _ =>
+        if ctx.val_is_pure_atom(rv) {
+          out.push(rv)
+        } else {
+          out.push(ctx.atomize(rv, bindings))
+        }
+    }
+  }
+  out
+}
+
+///|
+fn collect_mono_arg_tys(
+  tmpl : MonoFnTemplate,
+  bound_args : Array[BoundMonoArg],
+  sp : @syn.Span,
+) using (ctx : TupleLowerCtx) -> Array[@sema.Ty] {
+  let arg_tys : Array[@sema.Ty] = []
+  for i, ba in bound_args {
+    match ba {
+      Provided(rv, is_opt_fwd) => {
+        let mut aty = rv.ty()
+        // Recover concrete `Arrow` signature for bare top-level function refs
+        // (e.g. `@tuple.partial(safe_div_tuple, (10,))`).
+        if rv is Expr(Global(name=gname, ..)) &&
+          (ty_contains_error(aty) ||
+            !(normalize_spine_for_lower(aty) is Arrow(..))) {
+          if ctx.lookup_global_fn_arrow_ty(gname, sp) is Some(found_ty) {
+            aty = found_ty
+          }
+        }
+        if tmpl.params[i].kind is Optional &&
+          is_opt_fwd &&
+          !(tmpl.params[i].ty is Option(_)) {
+          match aty {
+            Option(inner) => arg_tys.push(inner)
+            Named(def~, args=[inner]) if def.is_builtin("Option") =>
+              arg_tys.push(inner)
+            other => arg_tys.push(other)
+          }
+        } else {
+          arg_tys.push(aty)
+        }
+      }
+      OmitOptional | OmitDefault(_) => {
+        let err_ty : @sema.Ty =.Error
+        arg_tys.push(err_ty)
+      }
+    }
+  }
+  arg_tys
+}
+
+///|
+fn bind_inlined_mono_params(
+  tmpl : MonoFnTemplate,
+  bound_args : Array[BoundMonoArg],
+  arg_tys : Array[@sema.Ty],
+  next_ps : Map[String, @sema.Ty],
+  bindings : Array[AnfBinding],
+  sp : @syn.Span,
+) using (ctx : TupleLowerCtx) -> Map[Int32, ReducedVal] raise TupleLowerError {
+  let next_val_env : Map[Int32, ReducedVal] = Map([])
+  for i, p in tmpl.params {
+    match bound_args[i] {
+      Provided(rv, is_opt_fwd) => {
+        // If a bare global fn had its Arrow type recovered above, attach it
+        // so downstream `CallTupled`/`Untuple` see the exact raising/non-raising effect.
+        let typed_rv : ReducedVal = match rv {
+          Expr(Global(name=gname, ty=gty, span=gsp)) if i < arg_tys.length() &&
+            !ty_contains_error(arg_tys[i]) &&
+            ty_contains_error(gty) => {
+            let g : @elab.CoreExpr =.Global(name=gname, ty=arg_tys[i], span=gsp)
+            let wrapped : ReducedVal =.Expr(g)
+            wrapped
+          }
+          _ => rv
+        }
+        match p.kind {
+          Optional =>
+            if is_opt_fwd {
+              next_val_env[p.id.id()] = ctx.atomize(typed_rv, bindings)
+            } else {
+              let atom_inner = materialize(ctx.atomize(typed_rv, bindings))
+              let opt_ty : @sema.Ty =.Option(atom_inner.ty())
+              let ctor_e : @elab.CoreExpr =.Ctor(
+                def={ pkg: "", name: "", },
+                name="Some",
+                args=[(None, atom_inner)],
+                ty=opt_ty,
+                span=sp,
+              )
+              bind_val_expr(next_val_env, p.id.id(), ctor_e)
+            }
+          Defaulted(def_expr) =>
+            if is_opt_fwd {
+              let opt_atom = materialize(ctx.atomize(typed_rv, bindings))
+              let def_e = ctx.reduce_in_branch(
+                def_expr,
+                next_val_env,
+                next_ps,
+                Map([]),
+              )
+              let v_id = ctx.fresh_tmp()
+              let v_ty = ctx.subst_and_eval_ty(p.ty, next_ps, Map([]), sp)
+              let m_expr : @elab.CoreExpr =.Match(
+                scrut=opt_atom,
+                arms=[
+                  mk_mono_arm(
+                    .Ctor(
+                      def={ pkg: "", name: "", },
+                      name="Some",
+                      args=[(None, Bind(v_id, ty=v_ty))],
+                    ),
+                    .Local(v_id, ty=v_ty, span=sp),
+                    sp,
+                  ),
+                  mk_mono_arm(
+                    .Ctor(def={ pkg: "", name: "", }, name="None", args=[]),
+                    def_e,
+                    sp,
+                  ),
+                ],
+                ty=v_ty,
+                span=sp,
+              )
+              let m_val : ReducedVal =.Expr(m_expr)
+              next_val_env[p.id.id()] = ctx.atomize(m_val, bindings)
+            } else {
+              next_val_env[p.id.id()] = ctx.atomize(typed_rv, bindings)
+            }
+          Positional | Labelled =>
+            match typed_rv {
+              Expr(Lambda(..)) => next_val_env[p.id.id()] = typed_rv
+              _ => next_val_env[p.id.id()] = ctx.atomize(typed_rv, bindings)
+            }
+        }
+      }
+      OmitOptional => {
+        let p_ty = ctx.subst_and_eval_ty(p.ty, next_ps, Map([]), sp)
+        let opt_ty : @sema.Ty = match p_ty {
+          Option(_) => p_ty
+          Named(def~, ..) if def.is_builtin("Option") => p_ty
+          _ => .Option(p_ty)
+        }
+        let ctor_e : @elab.CoreExpr =.Ctor(
+          def={ pkg: "", name: "", },
+          name="None",
+          args=[],
+          ty=opt_ty,
+          span=sp,
+        )
+        bind_val_expr(next_val_env, p.id.id(), ctor_e)
+      }
+      OmitDefault(def_expr) => {
+        let dv = ctx.reduce_expr(
+          def_expr,
+          next_val_env,
+          next_ps,
+          Map([]),
+          bindings,
+        )
+        next_val_env[p.id.id()] = ctx.atomize(dv, bindings)
+      }
+    }
+  }
+  next_val_env
+}
+
+///|
+fn resolve_out_of_line_mono_target(
+  tmpl : MonoFnTemplate,
+  fn_name : String,
+  raw_callee_ty : @sema.Ty,
+  concrete_targs : Array[@sema.Ty],
+  inst_ret : @sema.Ty,
+  rty : @sema.Ty,
+  sp : @syn.Span,
+) using (ctx : TupleLowerCtx) -> #(
+  call_name : String,
+  callee_ty : @sema.Ty,
+  eff_rty : @sema.Ty,
+) raise TupleLowerError {
+  let should_mangle = (ctx.mangle_non_inlined ||
+    ctx.pending_specs is Some(_)) &&
+    concrete_targs.all(ty_is_concrete) &&
+    (!concrete_targs.is_empty() || expr_contains_return(tmpl.body))
+  let call_name = if should_mangle {
+    let key : @elab.MonoKey = {
+      def_id: fn_name,
+      concrete_args: concrete_targs,
+      trait_providers: [],
+    }
+    let mangled_name = mangle_mono_name(tmpl.name, mono_key_hash(key))
+    ctx.enqueue_mono_spec(tmpl, key, mangled_name, sp)
+    mangled_name
+  } else {
+    ctx.qualify_inlined_global(fn_name)
+  }
+  let callee_ty = ctx.eval_ty(raw_callee_ty, sp)
+  let eff_rty = if !ty_contains_error(inst_ret) && ty_is_concrete(inst_ret) {
+    inst_ret
+  } else {
+    rty
+  }
+  #(call_name~, callee_ty~, eff_rty~)
+}
+
+///|
+/// Shared `#graft.monomorph` instantiation & inlining engine for both free function
+/// `Call`s and inherent `MethodCall`s.
+fn TupleLowerCtx::try_invoke_mono_template(
+  self : TupleLowerCtx,
+  tmpl : MonoFnTemplate,
+  fn_name : String,
+  origin_pkg_prefix : String,
+  raw_callee_ty : @sema.Ty,
+  callee_span : @syn.Span,
+  args : Array[(String?, @elab.CoreExpr)],
+  merged_args : Array[ReducedVal],
+  raw_call_ty : @sema.Ty,
+  rty : @sema.Ty,
+  sp : @syn.Span,
+  bindings : Array[AnfBinding],
+) -> ReducedVal? raise TupleLowerError {
+  self.call_site_spans.push(sp)
+  defer ignore(self.call_site_spans.pop())
+  errdefer self.capture_error_call_site()
+  given ctx : TupleLowerCtx = self
+  // Atomize all non-Lambda, non-pure-atom caller arguments
+  // in exact call-site order before mapping to parameter declaration order so labeled
+  // arguments like `f(b=eff_b(), a=eff_a())` preserve evaluation order.
+  let ordered_args = atomize_reordered_args(args, merged_args, bindings)
+  guard match_mono_call_args(tmpl.params, args, ordered_args) is Some(
+    bound_args
+  ) else {
+    return.None
+  }
+  let arg_tys = collect_mono_arg_tys(tmpl, bound_args, sp)
+  guard self.extract_mono_type_args(
+    tmpl,
+    raw_callee_ty,
+    arg_tys,
+    raw_call_ty,
+    sp,
+  ) is Some(concrete_targs) else {
+    return.None
+  }
+  let next_ps : Map[String, @sema.Ty] = Map([])
+  for i, tp in tmpl.type_params {
+    next_ps[tp] = concrete_targs[i]
+  }
+  // Enforce MatchType / CompileError invariants in instantiated param & return types.
+  let inst_params : Array[@sema.Ty] = []
+  let mut params_ok = true
+  for p in tmpl.params {
+    let ev_p = self.subst_and_eval_ty(p.ty, next_ps, Map([]), sp)
+    if ev_p is Error {
+      params_ok = false
+    } else if params_ok {
+      inst_params.push(ev_p)
+    }
+  }
+  let resolved_maybe_err = extract_instantiated_maybe_err(tmpl, arg_tys)
+  let raw_inst_ret = self.subst_and_eval_ty(tmpl.ret, next_ps, Map([]), sp)
+  let inst_ret = match resolved_maybe_err {
+    Some(rerr) => instantiate_maybe_err_ty(raw_inst_ret, rerr)
+    None => raw_inst_ret
+  }
+  let inst_err : @sema.ErrTy = match tmpl.err {
+    Typed(t) => .Typed(self.subst_and_eval_ty(t, next_ps, Map([]), sp))
+    MaybeError(t) =>
+      match resolved_maybe_err {
+        Some(rerr) => rerr
+        None => .MaybeError(self.subst_and_eval_ty(t, next_ps, Map([]), sp))
+      }
+    other => other
+  }
+  let inst_ty : @sema.Ty = if params_ok {
+    @sema.Ty::arrow(
+      params=inst_params,
+      ret=inst_ret,
+      err=inst_err,
+      is_async=tmpl.is_async,
+      is_nocancel=tmpl.is_nocancel,
+    )
+  } else {
+    inst_ret
+  }
+  if self.should_inline_mono_call(tmpl, concrete_targs) {
+    let info : @elab.InfoKind =.MonoInstantiation(
+      template_name=fn_name,
+      type_args=concrete_targs,
+      instantiated_ty=inst_ty,
+      lowered_name="<inlined>",
+    )
+    self.record_info(sp, info)
+    let scrut_indices : Array[Int32] = []
+    collect_scrutinee_param_indices(tmpl.body, tmpl.type_params, scrut_indices)
+    self.inline_steps += 1
+    self.active_calls.push(
+      {
+        fn_name: tmpl.key(),
+        origin_pkg_prefix,
+        arg_sizes: concrete_targs.map(ty_structural_size),
+        scrutinee_param_indices: scrut_indices,
+        resolved_maybe_err,
+      },
+    )
+    defer ignore(self.active_calls.pop())
+    let next_val_env = bind_inlined_mono_params(
+      tmpl,
+      bound_args,
+      arg_tys,
+      next_ps,
+      bindings,
+      sp,
+    )
+    let local_bindings : Array[AnfBinding] = []
+    let res_val = self.reduce_expr(
+      tmpl.body,
+      next_val_env,
+      next_ps,
+      Map([]),
+      local_bindings,
+    )
+    if local_bindings.is_empty() {
+      return.Some(res_val)
+    }
+    match res_val {
+      TupleElems(..) | NamedElems(..) => {
+        for b in local_bindings {
+          bindings.push(b)
+        }
+        return.Some(res_val)
+      }
+      Expr(e) =>
+        some_expr(
+          wrap_anf_bindings(
+            local_bindings,
+            e,
+            inlined_locals=self.inlined_locals,
+          ),
+        )
+    }
+  } else {
+    // Inlining termination boundary OR early `return` in body:
+    // emit a specialized out-of-line `.mbt` function call and enqueue specialization.
+    let target = resolve_out_of_line_mono_target(
+      tmpl,
+      fn_name,
+      raw_callee_ty,
+      concrete_targs,
+      inst_ret,
+      rty,
+      sp,
+    )
+    let info : @elab.InfoKind =.MonoInstantiation(
+      template_name=fn_name,
+      type_args=concrete_targs,
+      instantiated_ty=inst_ty,
+      lowered_name=target.call_name,
+    )
+    self.record_info(sp, info)
+    let call_args : Array[(String?, @elab.CoreExpr)] = []
+    for i, a in args {
+      call_args.push((a.0, materialize(ordered_args[i])))
+    }
+    let callee : @elab.CoreExpr =.Global(
+      name=target.call_name,
+      ty=target.callee_ty,
+      span=callee_span,
+    )
+    let call_e : @elab.CoreExpr =.Call(
+      callee~,
+      args=call_args,
+      ty=target.eff_rty,
+      span=sp,
+    )
+    return some_expr(call_e)
+  }
+}
+
+///|
+/// Specializes a `#graft.monomorph` template for a canonical concrete `@elab.MonoKey`,
+/// producing a `#doc(hidden)` standalone `CoreDecl::Func` named `_gmbt_<name>__<hash>`,
+/// preserving `err`, `is_async`, `is_nocancel`, and `where_bounds`.
+pub fn specialize_mono_decl(
+  tmpl : MonoFnTemplate,
+  key : @elab.MonoKey,
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  vis~ : @syn.Visibility = Default,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> @elab.CoreDecl raise TupleLowerError {
+  specialize_mono_decl_internal(
+    tmpl,
+    key,
+    mono_fns~,
+    match_env?,
+    sema_env?,
+    vis~,
+    span~,
+  )
+}
+
+///|
+fn filter_non_erased_trait_constraints(
+  constraints : Array[String],
+  assoc_hkt_env : AssocHktEnv?,
+) -> Array[String] {
+  match assoc_hkt_env {
+    None => constraints.copy()
+    Some(ahe) =>
+      constraints.filter(
+        fn(c) {
+          let bare = match c.rev_find(".") {
+            Some(idx) =>
+              c.clamped_view(start=idx + 1, end=c.length()).to_owned()
+            None => c
+          }
+          !ahe.assoc_traits.contains(bare) && !ahe.hkt_traits.contains(bare)
+        },
+      )
+  }
+}
+
+///|
+fn merge_constraint_list(
+  dst : Map[String, Array[String]],
+  tp_name : String,
+  extra : Array[String],
+) -> Unit {
+  if extra.is_empty() {
+    return
+  }
+  let cur = match dst.get(tp_name) {
+    Some(existing) => existing.copy()
+    None => []
+  }
+  for c in extra {
+    if !cur.contains(c) {
+      cur.push(c)
+    }
+  }
+  dst[tp_name] = cur
+}
+
+///|
+fn recover_tmpl_type_param_constraints(
+  tmpl : MonoFnTemplate,
+  provided : Map[String, Array[String]],
+  sema_env : @sema.Env?,
+  assoc_hkt_env : AssocHktEnv?,
+  current_pkg : String,
+) -> Map[String, Array[String]] {
+  let out : Map[String, Array[String]] = Map([])
+  for k, v in provided {
+    let kept = filter_non_erased_trait_constraints(v, assoc_hkt_env)
+    if !kept.is_empty() {
+      out[k] = kept
+    }
+  }
+  if out.is_empty() && sema_env is Some(senv) {
+    let lookup_pkg = if current_pkg.is_empty() {
+      senv.root_pkg()
+    } else {
+      current_pkg
+    }
+    let fns = senv.lookup_funcs(tmpl.name, pkg=lookup_pkg)
+    for fd in fns {
+      if fd.type_params.length() == tmpl.type_params.length() {
+        for tp in fd.type_params {
+          let kept = filter_non_erased_trait_constraints(
+            tp.constraints,
+            assoc_hkt_env,
+          )
+          if !kept.is_empty() {
+            merge_constraint_list(out, tp.name, kept)
+          }
+        }
+        break
+      }
+    }
+  }
+  out
+}
+
+///|
+fn specialize_mono_decl_internal(
+  tmpl : MonoFnTemplate,
+  key : @elab.MonoKey,
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  assoc_hkt_env? : AssocHktEnv,
+  pending_specs? : Map[String, PendingMonoSpec],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  origin_pkg_prefix~ : String = "",
+  vis~ : @syn.Visibility = Default,
+  span~ : @syn.Span = @syn.Span::empty(),
+  skip_simplify~ : Bool = false,
+  originally_used_out? : Map[Int32, Bool],
+  type_param_constraints~ : Map[String, Array[String]] = Map([]),
+) -> @elab.CoreDecl raise TupleLowerError {
+  let ty_subst : Map[String, @sema.Ty] = Map([])
+  for i, tp in tmpl.type_params {
+    if i < key.concrete_args.length() {
+      ty_subst[tp] = key.concrete_args[i]
+    }
+  }
+  let all_fns = mono_fns.copy()
+  all_fns[tmpl.key()] = tmpl
+  let origin_name = if !extract_pkg_prefix(key.def_id).is_empty() {
+    key.def_id
+  } else if !origin_pkg_prefix.is_empty() && !tmpl.name.has_prefix("@") {
+    @graft_macros.fmt_str!("{:s}{:s}", origin_pkg_prefix, tmpl.name)
+  } else {
+    tmpl.name
+  }
+  let eff_constraints = recover_tmpl_type_param_constraints(
+    tmpl,
+    type_param_constraints,
+    sema_env,
+    assoc_hkt_env,
+    current_pkg,
+  )
+  let base_decl : @elab.CoreDecl =.Func(
+    vis~,
+    owner=None,
+    name=origin_name,
+    type_params=tmpl.type_params.map(
+      fn(n) { { name: n, constraints: eff_constraints.get(n).unwrap_or([]), } },
+    ),
+    where_bounds=tmpl.where_bounds,
+    params=tmpl.params,
+    ret=tmpl.ret,
+    err=tmpl.err,
+    is_async=tmpl.is_async,
+    is_nocancel=tmpl.is_nocancel,
+    body=tmpl.body,
+    attrs=ensure_doc_hidden(tmpl.attrs),
+    docs=[],
+    span~,
+  )
+  let spec_used : Map[Int32, Bool] = match originally_used_out {
+    Some(dst) => dst
+    None => Map([])
+  }
+  let lowered_raw = lower_tuple_decl_internal(
+    base_decl,
+    mono_fns=all_fns,
+    match_env?,
+    sema_env?,
+    assoc_hkt_env?,
+    pending_specs?,
+    ty_subst~,
+    mangle_non_inlined=true,
+    current_pkg~,
+    pkg_aliases~,
+    blackbox_pkg_alias~,
+    blackbox_base_pkg~,
+    originally_used_out=spec_used,
+  )
+  let lowered = if skip_simplify {
+    lowered_raw
+  } else {
+    simplify_core_decl(lowered_raw, sema_env, originally_used=spec_used)
+  }
+  let mangled = mangle_mono_name(tmpl.name, mono_key_hash(key))
+  match lowered {
+    Func(
+      vis~,
+      owner~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+      ..
+    ) =>
+      .Func(
+        vis~,
+        owner~,
+        name=mangled,
+        type_params~,
+        where_bounds~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        body~,
+        attrs~,
+        docs~,
+        span~,
+      )
+    other => other
+  }
+}
+
+///|
+/// Drains a `pending_specs` out-of-line specialization worklist to a fixed point
+/// (capped at `@elab.MAX_MONO_INSTANCES`), returning deterministically sorted
+/// `#doc(hidden)` `CoreDecl::Func` declarations paired with their originally-used locals.
+fn drain_mono_spec_worklist(
+  pending : Map[String, PendingMonoSpec],
+  mono_fns : Map[String, MonoFnTemplate],
+  match_env : @sema.MatchTypeEnv?,
+  sema_env : @sema.Env?,
+  assoc_hkt_env : AssocHktEnv?,
+  current_pkg : String,
+  pkg_aliases : Map[String, String],
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+) -> Array[(@elab.CoreDecl, Map[Int32, Bool])] raise TupleLowerError {
+  let emitted : Map[String, (@elab.CoreDecl, Map[Int32, Bool])] = Map([])
+  let mut steps = 0
+  while true {
+    // Collect un-emitted keys in sorted order for determinism.
+    let todo : Array[String] = []
+    for mangled, _ in pending {
+      if !emitted.contains(mangled) {
+        todo.push(mangled)
+      }
+    }
+    if todo.is_empty() {
+      break
+    }
+    todo.sort_by(fn(a, b) { a.compare(b) })
+    for mangled in todo {
+      steps += 1
+      if steps > @elab.MAX_MONO_INSTANCES {
+        let req = pending[mangled]
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "E-MONO-INSTANCE-LIMIT: exceeded {} monomorphized instances while specializing '{:s}'",
+            @elab.MAX_MONO_INSTANCES,
+            req.tmpl.name,
+          ),
+          span=req.span,
+        )
+      }
+      let req = pending[mangled]
+      let spec_used : Map[Int32, Bool] = Map([])
+      let spec_decl = specialize_mono_decl_internal(
+        req.tmpl,
+        req.key,
+        mono_fns~,
+        match_env?,
+        sema_env?,
+        assoc_hkt_env?,
+        pending_specs=pending,
+        current_pkg~,
+        pkg_aliases~,
+        blackbox_pkg_alias~,
+        blackbox_base_pkg~,
+        origin_pkg_prefix=req.origin_pkg_prefix,
+        vis=Default,
+        span=req.span,
+        skip_simplify=true,
+        originally_used_out=spec_used,
+      )
+      emitted[mangled] = (spec_decl, spec_used)
+    }
+  }
+  let keys : Array[String] = []
+  for k, _ in emitted {
+    keys.push(k)
+  }
+  keys.sort_by(fn(a, b) { a.compare(b) })
+  let out : Array[(@elab.CoreDecl, Map[Int32, Bool])] = []
+  for k in keys {
+    out.push(emitted[k])
+  }
+  out
+}
+
+///|
+fn collect_spec_free_tparams_in(ty : @sema.Ty) using (
+  cctx : FreeTParamCollectCtx,
+) -> Unit {
+  match ty {
+    Param(name) if name != "_" =>
+      if !cctx.seen.contains(name) {
+        cctx.seen[name] = true
+        cctx.out.push(name)
+      }
+    Named(def~, args=[]) if def.pkg.is_empty() &&
+      !def.name.is_empty() &&
+      !is_moonbit_builtin_type(def.name) => {
+      let is_known_nominal = match cctx.sema_env {
+        Some(senv) => {
+          let tid : @sema.TypeId = { pkg: cctx.current_pkg, name: def.name, }
+          senv.lookup_struct(tid) is Some(_) || senv.lookup_enum(tid) is Some(_)
+        }
+        None => false
+      }
+      if !is_known_nominal && !cctx.seen.contains(def.name) {
+        cctx.seen[def.name] = true
+        cctx.out.push(def.name)
+      }
+    }
+    _ => visit_ty_children(ty, fn(child) { collect_spec_free_tparams_in(child) })
+  }
+}
+
+///|
+fn format_specialize_name(name : String, targs : Array[@sema.Ty]) -> String {
+  let sb = StringBuilder()
+  sb.write_string(name)
+  if targs.is_empty() {
+    sb.write_string("__")
+  } else {
+    for ta in targs {
+      @graft_macros.sb_fmt!(sb, "__{:s}", mangle_ty_fragment(ta))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn audit_export_mbt_ty(
+  ty : @sema.Ty,
+  exp_name : String,
+  kind : ExportCompatKind,
+  span : @syn.Span,
+) using (sctx : SpecEmitCtx) -> Unit raise LowerError {
+  if find_export_mbt_ty_violation(ty, sctx.assoc_hkt_env, sctx.current_pkg) is Some(
+    msg
+  ) {
+    let message = if kind.is_err_type() {
+      @graft_macros.fmt_str!(
+        "E-EXPORT-MBT-COMPAT in '{:s}' error type: {:s}",
+        exp_name,
+        msg,
+      )
+    } else {
+      @graft_macros.fmt_str!(
+        "E-EXPORT-MBT-COMPAT in '{:s}': {:s}",
+        exp_name,
+        msg,
+      )
+    }
+    raise ExportMbtFailed(code="E-EXPORT-MBT-COMPAT", message~, span~)
+  }
+}
+
+///|
+type SpecEntry = #(
+  spec_name : String,
+  targs : Array[@sema.Ty],
+  free_tps : Array[String],
+)
+
+///|
+type ExportEntry = #(export_name : String, targs : Array[@sema.Ty])
+
+///|
+fn norm_where_eq_ty(ty : @sema.Ty) -> @sema.Ty {
+  match normalize_spine_for_lower(ty) {
+    Tuple([]) | NamedTuple([]) => .Prim(.Unit)
+    other => other
+  }
+}
+
+///|
+fn validate_spec_where_bounds(
+  target_name : String,
+  targs : Array[@sema.Ty],
+  type_params : Array[@syn.TypeParam],
+  is_export : Bool,
+  extra_param_constraints : Map[String, Array[String]],
+) using (sctx : SpecEmitCtx) -> Unit raise LowerError {
+  if sctx.tmpl.where_bounds.is_empty() {
+    return
+  }
+  let ty_subst : Map[String, @sema.Ty] = Map([])
+  for i, tp in type_params {
+    if i < targs.length() {
+      ty_subst[tp.name] = targs[i]
+    }
+  }
+  let eval_ctx = make_lower_ctx(
+    .Lit(.Unit, ty=.Prim(.Unit), span=sctx.span),
+    sctx.mono_fns,
+    sctx.match_env,
+    sctx.sema_env,
+    @elab.MAX_TUPLE_ARITY,
+    false,
+    None,
+    assoc_hkt_env=sctx.assoc_hkt_env,
+    current_pkg=sctx.current_pkg,
+    pkg_aliases=sctx.pkg_aliases,
+  )
+  fn raise_where_err(msg : String) -> Unit raise LowerError {
+    if is_export {
+      raise ExportMbtFailed(
+        code="E-EXPORT-MBT-WHERE",
+        message=@graft_macros.fmt_str!(
+          "E-EXPORT-MBT-WHERE in '{:s}': {:s}",
+          target_name,
+          msg,
+        ),
+        span=sctx.span,
+      )
+    } else {
+      raise EmitFailed(
+        code="E-SPECIALIZE-WHERE",
+        message=@graft_macros.fmt_str!(
+          "E-SPECIALIZE-WHERE in '{:s}': {:s}",
+          target_name,
+          msg,
+        ),
+        span=sctx.span,
+      )
+    }
+  }
+  fn eval_bound_ty(raw : @sema.Ty) -> @sema.Ty raise LowerError {
+    let sub = raw.subst(ty_subst)
+    eval_ctx.eval_ty(sub, sctx.span) catch {
+      err => raise TupleLowerFailed(err~, span=sctx.span)
+    }
+  }
+  for wb in sctx.tmpl.where_bounds {
+    match wb {
+      AllDistinct(target~) => {
+        let et = normalize_spine_for_lower(eval_bound_ty(target))
+        match et {
+          NamedTuple(fields) => {
+            let seen : Map[String, Bool] = Map([])
+            for f in fields {
+              if seen.contains(f.0) {
+                raise_where_err(
+                  @graft_macros.fmt_str!(
+                    "AllDistinct bound violated: duplicate label '{:s}'",
+                    f.0,
+                  ),
+                )
+              }
+              seen[f.0] = true
+            }
+          }
+          Tuple(items) if items.all(fn(it) { it is Label(_) }) => {
+            let seen : Map[String, Bool] = Map([])
+            for it in items {
+              if it is Label(lbl) {
+                if seen.contains(lbl) {
+                  raise_where_err(
+                    @graft_macros.fmt_str!(
+                      "AllDistinct bound violated: duplicate label '{:s}'",
+                      lbl,
+                    ),
+                  )
+                }
+                seen[lbl] = true
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      ConstEq(lhs~, rhs~) => {
+        let el = eval_bound_ty(lhs)
+        let er = eval_bound_ty(rhs)
+        if ty_is_concrete(el) &&
+          ty_is_concrete(er) &&
+          !ty_contains_error(el) &&
+          !ty_contains_error(er) &&
+          norm_where_eq_ty(el) != norm_where_eq_ty(er) {
+          raise_where_err(
+            @graft_macros.fmt_str!(
+              "const equality bound violated: '{:s}' != '{:s}'",
+              el.to_gmbt_source(),
+              er.to_gmbt_source(),
+            ),
+          )
+        }
+      }
+      AssocEq(proj~, rhs~) => {
+        let sub_p = proj.subst(ty_subst)
+        let ep = eval_ctx.eval_ty(sub_p, sctx.span) catch {
+          err => raise TupleLowerFailed(err~, span=sctx.span)
+        }
+        let er = eval_bound_ty(rhs)
+        if ty_is_concrete(sub_p) && ep is AssocProj(..) {
+          raise_where_err(
+            @graft_macros.fmt_str!(
+              "associated type equality bound could not reduce '{:s}'",
+              ep.to_gmbt_source(),
+            ),
+          )
+        }
+        if ty_is_concrete(ep) &&
+          ty_is_concrete(er) &&
+          !ty_contains_error(ep) &&
+          !ty_contains_error(er) &&
+          norm_where_eq_ty(ep) != norm_where_eq_ty(er) {
+          raise_where_err(
+            @graft_macros.fmt_str!(
+              "associated type equality bound violated: '{:s}' != '{:s}'",
+              ep.to_gmbt_source(),
+              er.to_gmbt_source(),
+            ),
+          )
+        }
+      }
+      All(target~, trait_id~) => {
+        let et = eval_bound_ty(target)
+        if sctx.sema_env is Some(senv) &&
+          ty_is_concrete(et) &&
+          !ty_contains_error(et) {
+          let rtid = if trait_id.pkg.is_empty() {
+            senv.resolve_trait(trait_id.name, pkg=sctx.current_pkg)
+          } else {
+            trait_id
+          }
+          match senv.solve_all_constraint(
+            et,
+            rtid,
+            match_env?=sctx.match_env,
+          ) {
+            Failed(reason~) =>
+              raise_where_err(
+                @graft_macros.fmt_str!(
+                  "All[{:s}, {:s}] bound violated: {:s}",
+                  et.to_gmbt_source(),
+                  trait_id.name,
+                  reason,
+                ),
+              )
+            _ => ()
+          }
+        }
+      }
+      AssocBound(proj~, trait_id~) => {
+        let sub_p = proj.subst(ty_subst)
+        let ep = eval_ctx.eval_ty(sub_p, sctx.span) catch {
+          err => raise TupleLowerFailed(err~, span=sctx.span)
+        }
+        if ty_is_concrete(sub_p) && ep is AssocProj(..) {
+          raise_where_err(
+            @graft_macros.fmt_str!(
+              "associated type bound could not reduce '{:s}'",
+              ep.to_gmbt_source(),
+            ),
+          )
+        }
+        match normalize_spine_for_lower(ep) {
+          Param(pname) => {
+            let kept = filter_non_erased_trait_constraints(
+              [trait_id.name],
+              Some(sctx.assoc_hkt_env),
+            )
+            merge_constraint_list(extra_param_constraints, pname, kept)
+          }
+          _ =>
+            if sctx.sema_env is Some(senv) &&
+              ty_is_concrete(ep) &&
+              !ty_contains_error(ep) {
+              let rtid = if trait_id.pkg.is_empty() {
+                senv.resolve_trait(trait_id.name, pkg=sctx.current_pkg)
+              } else {
+                trait_id
+              }
+              if senv.search_instance(rtid, ep) is Missing {
+                raise_where_err(
+                  @graft_macros.fmt_str!(
+                    "associated type bound violated: '{:s}' does not implement '{:s}'",
+                    ep.to_gmbt_source(),
+                    trait_id.name,
+                  ),
+                )
+              }
+            }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn emit_specialize_decls(
+  spec_payloads : Array[String],
+  type_params : Array[@syn.TypeParam],
+  vis : @syn.Visibility,
+  out : Array[@elab.CoreDecl],
+) using (sctx : SpecEmitCtx) -> Unit raise LowerError {
+  let spec_entries : Array[SpecEntry] = []
+  let tp_names = type_params.map(fn(tp) { tp.name })
+  let orig_tp_constraints : Map[String, Array[String]] = Map([])
+  for tp in type_params {
+    let kept = filter_non_erased_trait_constraints(
+      tp.constraints,
+      Some(sctx.assoc_hkt_env),
+    )
+    if !kept.is_empty() {
+      orig_tp_constraints[tp.name] = kept
+    }
+  }
+  for payload in spec_payloads {
+    for item in split_top_level_commas(payload) {
+      if parse_spec_ty_args(item, type_params.length(), tp_names) is Some(
+        targs
+      ) {
+        let free_tps : Array[String] = []
+        let free_set : Map[String, Bool] = Map([])
+        given cctx : FreeTParamCollectCtx = {
+          sema_env: sctx.sema_env,
+          current_pkg: sctx.current_pkg,
+          out: free_tps,
+          seen: free_set,
+        }
+        for ta in targs {
+          collect_spec_free_tparams_in(ta)
+        }
+        let norm_targs = if free_tps.is_empty() {
+          targs
+        } else {
+          targs.map(fn(ta) { normalize_tparams_in_ty(ta, free_set) })
+        }
+        let spec_name = format_specialize_name(sctx.tmpl.name, norm_targs)
+        spec_entries.push(#(spec_name~, targs = norm_targs, free_tps~))
+      }
+    }
+  }
+  spec_entries.sort_by(
+    fn(a : SpecEntry, b : SpecEntry) { a.spec_name.compare(b.spec_name) },
+  )
+  for se in spec_entries {
+    let free_tp_constraints : Map[String, Array[String]] = Map([])
+    for i, tp in type_params {
+      if i < se.targs.length() && se.targs[i] is Param(pname) {
+        if orig_tp_constraints.get(tp.name) is Some(cs) {
+          merge_constraint_list(free_tp_constraints, pname, cs)
+        }
+      }
+    }
+    validate_spec_where_bounds(
+      se.spec_name,
+      se.targs,
+      type_params,
+      false,
+      free_tp_constraints,
+    )
+    let key : @elab.MonoKey = {
+      def_id: sctx.tmpl.name,
+      concrete_args: se.targs,
+      trait_providers: [],
+    }
+    let lowered_spec = specialize_mono_decl_internal(
+      sctx.tmpl,
+      key,
+      mono_fns=sctx.mono_fns,
+      match_env?=sctx.match_env,
+      sema_env?=sctx.sema_env,
+      assoc_hkt_env=sctx.assoc_hkt_env,
+      pending_specs=sctx.pending_specs,
+      current_pkg=sctx.current_pkg,
+      pkg_aliases=sctx.pkg_aliases,
+      vis~,
+      span=sctx.span,
+      type_param_constraints=orig_tp_constraints,
+    ) catch {
+      err => raise TupleLowerFailed(err~, span=sctx.span)
+    }
+    if lowered_spec is Func(
+      vis=sv,
+      type_params=stps,
+      where_bounds=swb,
+      params=sps,
+      ret=sret,
+      err=serr,
+      is_async=sasync,
+      is_nocancel=snc,
+      body=sbody,
+      attrs=sattrs,
+      span=ssp,
+      ..
+    ) {
+      let all_stps : Array[@syn.TypeParam] = []
+      for tp in stps {
+        let merged = tp.constraints.copy()
+        if free_tp_constraints.get(tp.name) is Some(extra) {
+          for c in extra {
+            if !merged.contains(c) {
+              merged.push(c)
+            }
+          }
+        }
+        all_stps.push({ name: tp.name, constraints: merged, })
+      }
+      for ftp in se.free_tps {
+        if !all_stps.any(fn(tp) { tp.name == ftp }) {
+          all_stps.push(
+            {
+              name: ftp,
+              constraints: free_tp_constraints.get(ftp).unwrap_or([]),
+            },
+          )
+        }
+      }
+      push_decl(
+        out,
+        .Func(
+          vis=sv,
+          owner=None,
+          name=se.spec_name,
+          type_params=all_stps,
+          where_bounds=swb,
+          params=sps,
+          ret=sret,
+          err=serr,
+          is_async=sasync,
+          is_nocancel=snc,
+          body=sbody,
+          attrs=ensure_doc_hidden(sattrs),
+          docs=[],
+          span=ssp,
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn emit_export_mbt_decls(
+  export_payloads : Array[String],
+  type_params : Array[@syn.TypeParam],
+  docs : Array[String],
+  exported_names : Map[String, Bool],
+  out : Array[@elab.CoreDecl],
+) using (sctx : SpecEmitCtx) -> Unit raise LowerError {
+  let export_entries : Array[ExportEntry] = []
+  for payload in export_payloads {
+    for entry_str in split_top_level_commas(payload) {
+      match entry_str.find(" as ") {
+        Some(as_idx) => {
+          let ty_part = entry_str.clamped_view(
+            start=0,
+            end=as_idx,
+          ).trim().to_owned()
+          let exp_name = entry_str.clamped_view(
+            start=as_idx + 4,
+            end=entry_str.length(),
+          ).trim().to_owned()
+          if !is_valid_export_mbt_ident(exp_name) {
+            raise ExportMbtFailed(
+              code="E-EXPORT-MBT-SYNTAX",
+              message=@graft_macros.fmt_str!(
+                "E-EXPORT-MBT-SYNTAX: invalid exported function name '{:s}'",
+                exp_name,
+              ),
+              span=sctx.span,
+            )
+          }
+          if exported_names.contains(exp_name) ||
+            sctx.assoc_hkt_env.existing_value_names.contains(exp_name) {
+            raise ExportMbtFailed(
+              code="E-EXPORT-MBT-COLLISION",
+              message=@graft_macros.fmt_str!(
+                "E-EXPORT-MBT-COLLISION: exported name '{:s}' collides with an existing package symbol",
+                exp_name,
+              ),
+              span=sctx.span,
+            )
+          }
+          let scope_tparams = type_params.map(fn(tp) { tp.name })
+          guard parse_spec_ty_args(
+            ty_part,
+            type_params.length(),
+            scope_tparams,
+          ) is Some(targs) else {
+            raise ExportMbtFailed(
+              code="E-EXPORT-MBT-SYNTAX",
+              message=@graft_macros.fmt_str!(
+                "E-EXPORT-MBT-SYNTAX: failed to parse type arguments '{:s}' for export '{:s}'",
+                ty_part,
+                exp_name,
+              ),
+              span=sctx.span,
+            )
+          }
+          if targs.length() != type_params.length() {
+            raise ExportMbtFailed(
+              code="E-EXPORT-MBT-PARTIAL",
+              message=@graft_macros.fmt_str!(
+                "E-EXPORT-MBT-PARTIAL: export '{:s}' expects {} concrete type args, got {}",
+                exp_name,
+                type_params.length(),
+                targs.length(),
+              ),
+              span=sctx.span,
+            )
+          }
+          for ta in targs {
+            if !ty_is_concrete(ta) {
+              raise ExportMbtFailed(
+                code="E-EXPORT-MBT-PARTIAL",
+                message=@graft_macros.fmt_str!(
+                  "E-EXPORT-MBT-PARTIAL: export '{:s}' has non-concrete type argument '{:s}'",
+                  exp_name,
+                  ta.to_gmbt_source(),
+                ),
+                span=sctx.span,
+              )
+            }
+          }
+          exported_names[exp_name] = true
+          export_entries.push(#(export_name = exp_name, targs~))
+        }
+        None =>
+          raise ExportMbtFailed(
+            code="E-EXPORT-MBT-SYNTAX",
+            message=@graft_macros.fmt_str!(
+              "E-EXPORT-MBT-SYNTAX: expected `Type as export_name` in `#graft.export_mbt(...)`, got '{:s}'",
+              entry_str,
+            ),
+            span=sctx.span,
+          )
+      }
+    }
+  }
+  export_entries.sort_by(
+    fn(a : ExportEntry, b : ExportEntry) {
+      a.export_name.compare(b.export_name)
+    },
+  )
+  let orig_tp_constraints : Map[String, Array[String]] = Map([])
+  for tp in type_params {
+    let kept = filter_non_erased_trait_constraints(
+      tp.constraints,
+      Some(sctx.assoc_hkt_env),
+    )
+    if !kept.is_empty() {
+      orig_tp_constraints[tp.name] = kept
+    }
+  }
+  for ee in export_entries {
+    let dummy_extra : Map[String, Array[String]] = Map([])
+    validate_spec_where_bounds(
+      ee.export_name,
+      ee.targs,
+      type_params,
+      true,
+      dummy_extra,
+    )
+    let key : @elab.MonoKey = {
+      def_id: sctx.tmpl.name,
+      concrete_args: ee.targs,
+      trait_providers: [],
+    }
+    let lowered_exp = specialize_mono_decl_internal(
+      sctx.tmpl,
+      key,
+      mono_fns=sctx.mono_fns,
+      match_env?=sctx.match_env,
+      sema_env?=sctx.sema_env,
+      assoc_hkt_env=sctx.assoc_hkt_env,
+      pending_specs=sctx.pending_specs,
+      current_pkg=sctx.current_pkg,
+      pkg_aliases=sctx.pkg_aliases,
+      vis=PubReadonly,
+      span=sctx.span,
+      type_param_constraints=orig_tp_constraints,
+    ) catch {
+      err => raise TupleLowerFailed(err~, span=sctx.span)
+    }
+    if lowered_exp is Func(
+      params=eps,
+      ret=eret,
+      err=eerr,
+      is_async=easync,
+      is_nocancel=enc,
+      body=ebody,
+      span=esp,
+      ..
+    ) {
+      // Invariant 3: strict pure-MoonBit exported signature audit.
+      for ep in eps {
+        audit_export_mbt_ty(ep.ty, ee.export_name, .Param, sctx.span)
+      }
+      audit_export_mbt_ty(eret, ee.export_name, .Return, sctx.span)
+      match eerr {
+        MaybeError(_) =>
+          raise ExportMbtFailed(
+            code="E-EXPORT-MBT-COMPAT",
+            message=@graft_macros.fmt_str!(
+              "E-EXPORT-MBT-COMPAT in '{:s}': error-polymorphic `raise?` is forbidden on exported function",
+              ee.export_name,
+            ),
+            span=sctx.span,
+          )
+        Typed(et) =>
+          audit_export_mbt_ty(et, ee.export_name, .ErrType, sctx.span)
+        _ => ()
+      }
+      push_decl(
+        out,
+        .Func(
+          vis=PubReadonly,
+          owner=None,
+          name=ee.export_name,
+          type_params=[],
+          where_bounds=[],
+          params=eps,
+          ret=eret,
+          err=eerr,
+          is_async=easync,
+          is_nocancel=enc,
+          body=ebody,
+          attrs=filter_native_attrs(sctx.tmpl.attrs),
+          docs~,
+          span=esp,
+        ),
+      )
+    }
+  }
+}
+
+///|
+/// Expands `#graft.specialize(...)` and `#graft.export_mbt(...)` on a `CoreDecl::Func`,
+/// returning all emitted `.mbt` declarations (source template marked `#doc(hidden)` when
+/// kept, plus deterministically sorted `#doc(hidden)` specializations and first-class
+/// `pub fn <export_name>` exports with preserved `///` docs).
+fn expand_func_specialize_and_export(
+  decl : @elab.CoreDecl,
+  mono_fns : Map[String, MonoFnTemplate],
+  match_env : @sema.MatchTypeEnv?,
+  sema_env : @sema.Env?,
+  assoc_hkt_env : AssocHktEnv,
+  pending_specs : Map[String, PendingMonoSpec],
+  exported_names : Map[String, Bool],
+  current_pkg : String,
+  pkg_aliases : Map[String, String],
+) -> Array[@elab.CoreDecl] raise LowerError {
+  guard decl is Func(
+    vis~,
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs~,
+    docs~,
+    span~,
+  ) else {
+    return [decl]
+  }
+  let is_mono = has_graft_attr(attrs, "monomorph")
+  let spec_payloads = extract_graft_attr_payload(attrs, "specialize")
+  let export_payloads = extract_graft_attr_payload(attrs, "export_mbt")
+  let has_spec = !spec_payloads.is_empty()
+  let has_export = !export_payloads.is_empty()
+  if !is_mono && !has_spec && !has_export {
+    return [decl]
+  }
+  if has_export {
+    // Invariant 1: top-level `pub fn` paired with `#graft.specialize` or `#graft.monomorph`.
+    if owner is Some(_) {
+      raise ExportMbtFailed(
+        code="E-EXPORT-MBT-NON-FN",
+        message=@graft_macros.fmt_str!(
+          "E-EXPORT-MBT-NON-FN: `#graft.export_mbt` is only allowed on top-level `pub fn`, not method '{:s}'",
+          name,
+        ),
+        span~,
+      )
+    }
+    match vis {
+      Private | Default =>
+        raise ExportMbtFailed(
+          code="E-EXPORT-MBT-VIS",
+          message=@graft_macros.fmt_str!(
+            "E-EXPORT-MBT-VIS: `#graft.export_mbt` requires a `pub fn` declaration on '{:s}'",
+            name,
+          ),
+          span~,
+        )
+      _ => ()
+    }
+    if !is_mono && !has_spec {
+      raise ExportMbtFailed(
+        code="E-EXPORT-MBT-ATTR",
+        message=@graft_macros.fmt_str!(
+          "E-EXPORT-MBT-ATTR: `#graft.export_mbt` on '{:s}' must be paired with `#graft.monomorph` or `#graft.specialize`",
+          name,
+        ),
+        span~,
+      )
+    }
+  }
+
+  let tmpl : MonoFnTemplate = {
+    owner,
+    name,
+    type_params: type_params.map(fn(tp) { tp.name }),
+    params,
+    ret,
+    err,
+    is_async,
+    is_nocancel,
+    where_bounds,
+    body,
+    attrs: filter_native_attrs(attrs),
+  }
+  let out : Array[@elab.CoreDecl] = []
+
+  let has_erased_trait_bound = type_params.any(
+    fn(tp) {
+      tp.constraints.any(
+        fn(c) {
+          let bare = match c.rev_find(".") {
+            Some(idx) =>
+              c.clamped_view(start=idx + 1, end=c.length()).to_owned()
+            None => c
+          }
+          assoc_hkt_env.assoc_traits.contains(bare) ||
+          assoc_hkt_env.hkt_traits.contains(bare)
+        },
+      )
+    },
+  )
+  // Source template policy:
+  // Any `#graft.monomorph`, `mono_fns`-tracked, `AssocTrait`/`HktTrait`-bounded, or
+  // `#graft.export_mbt`-backed generic template MUST NEVER leak a non-`#doc(hidden)`
+  // `*Dict` / generic wrapper or erased trait bound into emitted `.mbt` / `pkg.generated.mbti`.
+  if !is_mono &&
+    !has_export &&
+    !has_erased_trait_bound &&
+    !mono_fns.contains(fn_owner_key(owner, name)) {
+    let clean_attrs = filter_native_attrs(attrs)
+    push_decl(
+      out,
+      .Func(
+        vis~,
+        owner~,
+        name~,
+        type_params~,
+        where_bounds~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        body~,
+        attrs=clean_attrs,
+        docs~,
+        span~,
+      ),
+    )
+  }
+
+  given sctx : SpecEmitCtx = {
+    tmpl,
+    mono_fns,
+    match_env,
+    sema_env,
+    assoc_hkt_env,
+    pending_specs,
+    current_pkg,
+    pkg_aliases,
+    span,
+  }
+  emit_specialize_decls(spec_payloads, type_params, vis, out)
+  emit_export_mbt_decls(export_payloads, type_params, docs, exported_names, out)
+  out
+}

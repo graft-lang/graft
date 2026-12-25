@@ -1,0 +1,1130 @@
+///|
+priv struct BuildTables {
+  structs : Map[TypeId, StructEntry]
+  enums : Map[TypeId, EnumEntry]
+  aliases : Map[TypeId, AliasEntry]
+  traits : Map[TraitId, TraitEntry]
+  funcs : Map[String, Array[(String, @syn.FuncDecl)]]
+  active_target : String
+  active_platform : String?
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum SlotDecision {
+  Insert
+  Skip
+  ReplaceAbstract
+}
+
+///|
+priv struct ResolveCtx {
+  pkg : String
+  type_params : Array[String]
+  span : @syn.Span
+  expanding : Array[TypeId]
+  strict_unresolved : Bool
+}
+
+///|
+priv struct TarjanState {
+  ids : Array[TypeId]
+  adj : Array[Array[Int32]]
+  index_counter : Ref[Int32]
+  indices : Array[Int32]
+  lowlink : Array[Int32]
+  on_stack : Array[Bool]
+  stack : Array[Int32]
+  out : Array[Scc]
+}
+
+///|
+fn default_pkg_alias(package_name : StringView) -> String {
+  let parts = package_name.split("/").to_array()
+  if parts.is_empty() {
+    package_name.to_owned()
+  } else {
+    parts[parts.length() - 1].to_owned()
+  }
+}
+
+///|
+fn is_builtin_prelude_type(name : StringView) -> Bool {
+  match name {
+    "Array"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "BytesView"
+    | "StringView"
+    | "Map"
+    | "Result"
+    | "Iter"
+    | "Iter2"
+    | "Ref"
+    | "Error"
+    | "Failure"
+    | "InspectError"
+    | "SnapshotError"
+    | "SourceLoc"
+    | "ArgsLoc"
+    | "FuncRef"
+    | "UninitializedArray"
+    | "V128"
+    | "Set"
+    | "Hasher"
+    | "Repr"
+    | "StringBuilder"
+    | "BigInt"
+    | "Json" => true
+    _ => false
+  }
+}
+
+///|
+fn ensure_alias_map(
+  all : Map[String, Map[String, String]],
+  pkg : String,
+) -> Map[String, String] {
+  match all.get(pkg) {
+    Some(m) => m
+    None => {
+      let m : Map[String, String] = Map([])
+      all[pkg] = m
+      m
+    }
+  }
+}
+
+///|
+fn is_cfg_attr(a : @attr.Attr) -> Bool {
+  if a.ns is None && a.name == "cfg" {
+    return true
+  }
+  if a.ns is None && a.name.is_empty() {
+    let parsed = Some(@attr.parse_raw(a.raw)) catch { _ => None }
+    return match parsed {
+      Some(pa) => pa.ns is None && pa.name == "cfg"
+      None => false
+    }
+  }
+  false
+}
+
+///|
+fn has_cfg_attr(attrs : Array[@attr.Attr]) -> Bool {
+  attrs.any(is_cfg_attr)
+}
+
+///|
+fn existing_has_cfg(id : TypeId) using (tables : BuildTables) -> Bool {
+  if tables.structs.get(id) is Some(entry) {
+    return has_cfg_attr(entry.decl.attrs)
+  }
+  if tables.enums.get(id) is Some(entry) {
+    return has_cfg_attr(entry.decl.attrs)
+  }
+  if tables.aliases.get(id) is Some(entry) {
+    return has_cfg_attr(entry.decl.attrs)
+  }
+  false
+}
+
+///|
+fn eval_cfg_all(
+  args : Array[@attr.AttrArg],
+  active_target : String,
+  active_platform : String?,
+) -> Bool? {
+  let mut all_true = true
+  for arg in args {
+    match eval_cfg_arg(arg, active_target, active_platform) {
+      Some(false) => return Some(false)
+      Some(true) => ()
+      None => all_true = false
+    }
+  }
+  if all_true { Some(true) } else { None }
+}
+
+///|
+fn eval_cfg_any(
+  args : Array[@attr.AttrArg],
+  active_target : String,
+  active_platform : String?,
+) -> Bool? {
+  let mut all_false = true
+  for arg in args {
+    match eval_cfg_arg(arg, active_target, active_platform) {
+      Some(true) => return Some(true)
+      Some(false) => ()
+      None => all_false = false
+    }
+  }
+  if all_false { Some(false) } else { None }
+}
+
+///|
+fn eval_cfg_value(
+  val : @attr.AttrValue,
+  active_target : String,
+  active_platform : String?,
+) -> Bool? {
+  match val {
+    Bool(b) => Some(b)
+    Ident("true") => Some(true)
+    Ident("false") => Some(false)
+    Call("all", sub_args) =>
+      eval_cfg_all(sub_args, active_target, active_platform)
+    Call("any", sub_args) =>
+      eval_cfg_any(sub_args, active_target, active_platform)
+    Call("not", [single]) =>
+      match eval_cfg_arg(single, active_target, active_platform) {
+        Some(b) => Some(!b)
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn eval_cfg_arg(
+  arg : @attr.AttrArg,
+  active_target : String,
+  active_platform : String?,
+) -> Bool? {
+  match arg {
+    Positional(v) => eval_cfg_value(v, active_target, active_platform)
+    Named("target", String(t)) => Some(t == active_target)
+    Named("platform", String(p)) =>
+      match active_platform {
+        Some(ap) if !ap.is_empty() => Some(p == ap)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Evaluates `#cfg(...)` attributes on a declaration using structured boolean
+/// evaluation (`true`, `false`, `target = "..."`, `platform = "..."`, `all(...)`,
+/// `any(...)`, `not(...)`) with arbitrary whitespace. Returns `true` when the
+/// declaration is definitively excluded for `(active_target, active_platform)`.
+pub fn cfg_excluded_for_target(
+  attrs : Array[@attr.Attr],
+  active_target : String,
+  active_platform~ : String? = None,
+) -> Bool {
+  for a in attrs {
+    if !is_cfg_attr(a) {
+      continue
+    }
+    let eff_args = if !a.args.is_empty() {
+      a.args
+    } else {
+      let reparsed = Some(@attr.parse_raw(a.raw)) catch { _ => None }
+      match reparsed {
+        Some(pa) => pa.args
+        None => []
+      }
+    }
+    if eff_args.is_empty() {
+      continue
+    }
+    if eval_cfg_all(eff_args, active_target, active_platform) == Some(false) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn decide_type_slot(
+  id : TypeId,
+  attrs : Array[@attr.Attr],
+  span : @syn.Span,
+  is_abstract_struct : Bool,
+) using (tables : BuildTables) -> SlotDecision raise SemaError {
+  if !tables.structs.contains(id) &&
+    !tables.enums.contains(id) &&
+    !tables.aliases.contains(id) {
+    return Insert
+  }
+  if is_abstract_struct {
+    return Skip
+  }
+  if tables.structs.get(id) is Some(existing) &&
+    existing.decl.kind is Abstract {
+    return ReplaceAbstract
+  }
+  if has_cfg_attr(attrs) || existing_has_cfg(id) {
+    return Skip
+  }
+  raise DuplicateType(id~, span~)
+}
+
+///|
+fn register_decl(pkg : String, decl : @syn.Decl) using (
+  tables : BuildTables,
+) -> Unit raise SemaError {
+  match decl {
+    Struct(s) => {
+      if cfg_excluded_for_target(
+        s.attrs,
+        tables.active_target,
+        active_platform=tables.active_platform,
+      ) {
+        return ()
+      }
+      let id : TypeId = { pkg, name: s.name, }
+      let decision = decide_type_slot(id, s.attrs, s.span, s.kind is Abstract)
+      if decision.is_skip() {
+        return ()
+      }
+      tables.structs[id] = { pkg, decl: s, }
+    }
+    Enum(e) => {
+      if cfg_excluded_for_target(
+        e.attrs,
+        tables.active_target,
+        active_platform=tables.active_platform,
+      ) {
+        return ()
+      }
+      let id : TypeId = { pkg, name: e.name, }
+      let decision = decide_type_slot(id, e.attrs, e.span, false)
+      if decision.is_skip() {
+        return ()
+      }
+      if decision.is_replace_abstract() {
+        tables.structs.remove(id)
+      }
+      tables.enums[id] = { pkg, decl: e, }
+    }
+    TypeAlias(a) => {
+      if cfg_excluded_for_target(
+        a.attrs,
+        tables.active_target,
+        active_platform=tables.active_platform,
+      ) {
+        return ()
+      }
+      let id : TypeId = { pkg, name: a.name, }
+      let decision = decide_type_slot(id, a.attrs, a.span, false)
+      if decision.is_skip() {
+        return ()
+      }
+      if decision.is_replace_abstract() {
+        tables.structs.remove(id)
+      }
+      tables.aliases[id] = { pkg, decl: a, }
+    }
+    Trait(t) => {
+      if cfg_excluded_for_target(
+        t.attrs,
+        tables.active_target,
+        active_platform=tables.active_platform,
+      ) {
+        return ()
+      }
+      let id = normalize_trait_id({ pkg, name: t.name, })
+      tables.traits[id] = { decl: t, }
+    }
+    Func(f) => {
+      if cfg_excluded_for_target(
+        f.attrs,
+        tables.active_target,
+        active_platform=tables.active_platform,
+      ) {
+        return ()
+      }
+      match tables.funcs.get(pkg) {
+        Some(list) => list.push((f.name, f))
+        None => tables.funcs[pkg] = [(f.name, f)]
+      }
+    }
+    Impl(_) | Other => ()
+  }
+}
+
+///|
+fn alpha_normalize_self_ty(
+  type_params : Array[@syn.TypeParam],
+  self_ty : Ty,
+) -> Ty {
+  if type_params.is_empty() {
+    return self_ty
+  }
+  let bindings : Map[String, Ty] = Map([])
+  for i, tp in type_params {
+    bindings[tp.name] = Param(@graft_macros.fmt_str!("$alpha_{i}"))
+  }
+  self_ty.subst(bindings)
+}
+
+///|
+fn impl_rules_alpha_identical(a : ImplRule, b : ImplRule) -> Bool {
+  if a.pkg != b.pkg || !same_trait_id(a.trait_id, b.trait_id) {
+    return false
+  }
+  if a.type_params.length() != b.type_params.length() {
+    return false
+  }
+  for i in 0..<a.type_params.length() {
+    if a.type_params[i].constraints != b.type_params[i].constraints {
+      return false
+    }
+  }
+  same_ty_canonical(
+    alpha_normalize_self_ty(a.type_params, a.self_ty),
+    alpha_normalize_self_ty(b.type_params, b.self_ty),
+  )
+}
+
+///|
+fn has_identical_impl(impls : Array[ImplRule], rule : ImplRule) -> Bool {
+  for existing in impls {
+    if impl_rules_alpha_identical(existing, rule) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn push_unique_impl(env : Env, rule : ImplRule) -> Unit {
+  let key = canonicalize_trait_id(rule.trait_id)
+  if env.impls_by_trait.get(key) is Some(existing) &&
+    has_identical_impl(existing, rule) {
+    return
+  }
+  env.push_impl_indexed(rule)
+}
+
+///|
+fn split_trait_ref(raw : StringView) -> #(alias_opt : String?, name : String) {
+  let s = raw.to_owned()
+  if s.has_prefix("@") {
+    match s.find(".") {
+      Some(dot) => {
+        let alias_ = s[1:dot].to_owned()
+        let name = s[dot + 1:].to_owned()
+        #(alias_opt = Some(alias_), name = name)
+      }
+      None => #(alias_opt = None, name = s)
+    }
+  } else {
+    #(alias_opt = None, name = s)
+  }
+}
+
+///|
+/// Builds a semantic `Env` from current-package source files and dependency `.mbti` files.
+pub fn Env::build(
+  pkg_name~ : String = "",
+  imports~ : Array[PkgImport] = [],
+  sources~ : Array[@syn.SourceFile] = [],
+  deps_mbti~ : Array[@syn.MbtiFile] = [],
+  active_target~ : String = "native",
+  active_platform~ : String? = None,
+) -> Env raise SemaError {
+  let pkg_aliases : Map[String, Map[String, String]] = Map([])
+  let loaded_pkgs : Map[String, Bool] = Map([])
+  let root_aliases = ensure_alias_map(pkg_aliases, pkg_name)
+  for imp in imports {
+    root_aliases[imp.alias_] = imp.package_name
+  }
+  for mbti in deps_mbti {
+    let default_alias = default_pkg_alias(mbti.package_name)
+    if !root_aliases.contains(default_alias) {
+      root_aliases[default_alias] = mbti.package_name
+    }
+    let dep_aliases = ensure_alias_map(pkg_aliases, mbti.package_name)
+    for imp in mbti.imports {
+      let alias_ = match imp.alias_ {
+        Some(a) => a
+        None => default_pkg_alias(imp.package_name)
+      }
+      dep_aliases[alias_] = imp.package_name
+    }
+  }
+
+  given tables : BuildTables = {
+    structs: Map([]),
+    enums: Map([]),
+    aliases: Map([]),
+    traits: Map([]),
+    funcs: Map([]),
+    active_target,
+    active_platform,
+  }
+  let impls : Array[ImplRule] = []
+  let impl_errors : Array[SemaError] = []
+
+  // Pass 1: register all type/trait/func declarations before resolving impl self types.
+  let has_non_blackbox_source = sources.any(
+    fn(f) {
+      !f.path.has_suffix("_test.gmbt") && !f.path.has_suffix("_test.mbt")
+    },
+  )
+  let seen_mbti : Map[String, Bool] = Map([])
+  let unique_mbti : Array[@syn.MbtiFile] = []
+  for mbti in deps_mbti {
+    if has_non_blackbox_source &&
+      !pkg_name.is_empty() &&
+      mbti.package_name == pkg_name {
+      continue
+    }
+    if !mbti.package_name.is_empty() && seen_mbti.contains(mbti.package_name) {
+      continue
+    }
+    if !mbti.package_name.is_empty() {
+      seen_mbti[mbti.package_name] = true
+    }
+    unique_mbti.push(mbti)
+  }
+  for mbti in unique_mbti {
+    if !mbti.package_name.is_empty() {
+      loaded_pkgs[mbti.package_name] = true
+    }
+    for decl in mbti.decls {
+      register_decl(mbti.package_name, decl)
+    }
+  }
+  if !sources.is_empty() {
+    loaded_pkgs[pkg_name] = true
+  }
+  for file in sources {
+    for decl in file.decls {
+      register_decl(pkg_name, decl)
+    }
+  }
+
+  let env : Env = {
+    root_pkg: pkg_name,
+    pkg_aliases,
+    loaded_pkgs,
+    structs: tables.structs,
+    gmbt_structs: Map([]),
+    erased_types: Map([]),
+    gmbt_aliases: Map([]),
+    suppressed_aliases: Map([]),
+    enums: tables.enums,
+    gmbt_enums: Map([]),
+    aliases: tables.aliases,
+    resolved_mbti_aliases: Map([]),
+    traits: tables.traits,
+    funcs: tables.funcs,
+    impls,
+    impls_by_trait: Map([]),
+    impl_errors,
+  }
+
+  // Pass 2: index trait impl rules with resolved self types and trait IDs.
+  // Record any `.mbti` impl resolution errors rather than silently dropping them.
+  for mbti in unique_mbti {
+    for im in mbti.impls {
+      let param_names = im.type_params.map(fn(p) { p.name })
+      let self_ty = env.resolve_type(
+        im.self_ty,
+        pkg=mbti.package_name,
+        type_params=param_names,
+        strict_unresolved=false,
+      ) catch {
+        err => {
+          env.impl_errors.push(err)
+          continue
+        }
+      }
+      let trait_id = env.resolve_trait(im.trait_name, pkg=mbti.package_name)
+      if is_sealed_intrinsic_trait(trait_id) {
+        raise SealedTraitImpl(trait_id~, span=@syn.Span::empty())
+      }
+      push_unique_impl(
+        env,
+        {
+          pkg: mbti.package_name,
+          type_params: im.type_params,
+          self_ty,
+          trait_id,
+          span: @syn.Span::empty(),
+        },
+      )
+    }
+  }
+  for file in sources {
+    for im in file.impls() {
+      let param_names = im.type_params.map(fn(p) { p.name })
+      let self_ty = env.resolve_type(
+        im.self_ty,
+        pkg=pkg_name,
+        type_params=param_names,
+        span=im.span,
+      )
+      let trait_id = env.resolve_trait(im.trait_name, pkg=pkg_name)
+      if is_sealed_intrinsic_trait(trait_id) {
+        raise SealedTraitImpl(trait_id~, span=im.span)
+      }
+      let rule : ImplRule = {
+        pkg: pkg_name,
+        type_params: im.type_params,
+        self_ty,
+        trait_id,
+        span: im.span,
+      }
+      let trait_key = canonicalize_trait_id(trait_id)
+      let existing_for_trait = match env.impls_by_trait.get(trait_key) {
+        Some(list) => list
+        None => []
+      }
+      if has_identical_impl(existing_for_trait, rule) {
+        continue
+      }
+      // Cross-package impls require `pub(open) trait` when the trait's visibility is known.
+      if trait_id.pkg != pkg_name {
+        if env.traits.get(trait_id) is Some(entry) &&
+          !(entry.decl.vis is PubOpen) {
+          raise SealedTraitImpl(trait_id~, span=im.span)
+        }
+      }
+      if !pkg_name.is_empty() {
+        check_impl_orphan_and_sealed(rule)
+      }
+      for prev in existing_for_trait {
+        if impls_overlap(prev, rule, env~) {
+          raise ImplOverlap(trait_id~, first=prev, second=rule, span=im.span)
+        }
+      }
+      env.push_impl_indexed(rule)
+    }
+  }
+  env
+}
+
+///|
+fn check_nominal_arity(
+  id : TypeId,
+  expected : Int32,
+  actual : Int32,
+  span : @syn.Span,
+) -> Unit raise SemaError {
+  if actual != expected {
+    raise ArityMismatch(name=id.to_string(), expected~, actual~, span~)
+  }
+}
+
+///|
+fn resolve_type_ctx(expr : @syn.TypeExpr) using (
+  env : Env,
+  rctx : ResolveCtx,
+) -> Ty raise SemaError {
+  match expr {
+    Any =>
+      if rctx.strict_unresolved {
+        raise UnresolvedType(name="_", suggestions=[], span=rctx.span)
+      } else {
+        .Error
+      }
+    Option(inner) => .Option(resolve_type_ctx(inner))
+    Tuple(items) =>
+      .Tuple(items.map(fn(it) raise SemaError { resolve_type_ctx(it) }))
+    Arrow(params~, ret~, err~, is_async~) => {
+      let r_params = params.map(fn(p) raise SemaError { resolve_type_ctx(p) })
+      let r_ret = resolve_type_ctx(ret)
+      let r_err : ErrTy = match err {
+        None => ErrTy::None
+        DefaultError => ErrTy::DefaultError
+        Noraise => ErrTy::Noraise
+        Typed(t) => ErrTy::Typed(resolve_type_ctx(t))
+        MaybeError(t) => ErrTy::MaybeError(resolve_type_ctx(t))
+      }
+      Arrow(
+        params=r_params,
+        using_tys=[],
+        ret=r_ret,
+        err=r_err,
+        is_async~,
+        is_nocancel=false,
+      )
+    }
+    TraitObject(pkg=alias_opt, name~) =>
+      match alias_opt {
+        Some(a) => {
+          let target_pkg = match env.resolve_pkg_alias_opt(rctx.pkg, a) {
+            Some(full) => full
+            None =>
+              if rctx.strict_unresolved {
+                let suggestions = suggest_closest(
+                  a,
+                  env.known_pkg_aliases(pkg=rctx.pkg),
+                )
+                raise UnknownPackageAlias(
+                  alias_=a,
+                  suggestions~,
+                  span=rctx.span,
+                )
+              } else {
+                a
+              }
+          }
+          TraitObj(def=normalize_trait_id({ pkg: target_pkg, name, }))
+        }
+        None => TraitObj(def=env.resolve_trait(name, pkg=rctx.pkg))
+      }
+    Name(pkg=alias_opt, name~, args~) => {
+      let r_args = args.map(fn(a) raise SemaError { resolve_type_ctx(a) })
+      let target_pkg = match alias_opt {
+        Some(a) =>
+          match env.resolve_pkg_alias_opt(rctx.pkg, a) {
+            Some(full) => full
+            None =>
+              if rctx.strict_unresolved {
+                let suggestions = suggest_closest(
+                  a,
+                  env.known_pkg_aliases(pkg=rctx.pkg),
+                )
+                raise UnknownPackageAlias(
+                  alias_=a,
+                  suggestions~,
+                  span=rctx.span,
+                )
+              } else {
+                a
+              }
+          }
+        None => {
+          // In-scope generic type parameter.
+          if r_args.is_empty() && rctx.type_params.contains(name) {
+            return Param(name)
+          }
+          // Built-in scalar primitive.
+          if PrimTy::from_name(name) is Some(prim) {
+            check_nominal_arity(
+              { pkg: "", name, },
+              0,
+              r_args.length(),
+              rctx.span,
+            )
+            return Prim(prim)
+          }
+          // Option[T] syntax sugar normalization (only when not shadowed locally).
+          let local_id : TypeId = { pkg: rctx.pkg, name, }
+          if name == "Option" && !env.is_known_type(local_id) {
+            check_nominal_arity(
+              { pkg: "", name: "Option", },
+              1,
+              r_args.length(),
+              rctx.span,
+            )
+            return Option(r_args[0])
+          }
+          rctx.pkg
+        }
+      }
+      let id : TypeId = { pkg: target_pkg, name, }
+      // Transparent type alias expansion (`.gmbt`/`.gmbti` takes precedence over `.mbti`).
+      if env.gmbt_aliases.get(id) is Some((tp_names, target)) {
+        check_nominal_arity(id, tp_names.length(), r_args.length(), rctx.span)
+        let bindings : Map[String, Ty] = Map([])
+        for i, p in tp_names {
+          bindings[p] = r_args[i]
+        }
+        return target.subst(bindings)
+      }
+      if env.suppressed_aliases.contains(id) {
+        return Named(def=id, args=r_args)
+      }
+      if env.aliases.get(id) is Some(entry) {
+        if rctx.expanding.contains(id) {
+          let chain : Array[String] = []
+          for prev in rctx.expanding {
+            chain.push(prev.to_string())
+          }
+          chain.push(id.to_string())
+          raise AliasCycle(chain~, span=entry.decl.span)
+        }
+        check_nominal_arity(
+          id,
+          entry.decl.type_params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        let next_expanding = rctx.expanding.copy()
+        next_expanding.push(id)
+        let expanded = env.resolve_type_inner(
+          entry.decl.target,
+          entry.pkg,
+          entry.decl.type_params,
+          entry.decl.span,
+          next_expanding,
+          rctx.strict_unresolved,
+        )
+        let bindings : Map[String, Ty] = Map([])
+        for i, p in entry.decl.type_params {
+          bindings[p] = r_args[i]
+        }
+        return expanded.subst(bindings)
+      }
+      // Normalize explicit `@builtin.*` references after alias resolution.
+      if target_pkg == "moonbitlang/core/builtin" {
+        if PrimTy::from_name(name) is Some(prim) {
+          check_nominal_arity({ pkg: "", name, }, 0, r_args.length(), rctx.span)
+          return Prim(prim)
+        }
+        if name == "Option" {
+          check_nominal_arity(
+            { pkg: "", name: "Option", },
+            1,
+            r_args.length(),
+            rctx.span,
+          )
+          return Option(r_args[0])
+        }
+        if is_builtin_prelude_type(name) {
+          if builtin_prelude_type_arity(name) is Some(expected) {
+            check_nominal_arity(
+              { pkg: "", name, },
+              expected,
+              r_args.length(),
+              rctx.span,
+            )
+          }
+          return Named(def={ pkg: "", name, }, args=r_args)
+        }
+      }
+      // Known nominal struct/enum arity check.
+      if env.structs.get(id) is Some(se) {
+        check_nominal_arity(
+          id,
+          se.decl.type_params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        return Named(def=id, args=r_args)
+      }
+      if env.gmbt_enums.get(id) is Some(ge) {
+        check_nominal_arity(
+          id,
+          ge.type_params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        return Named(def=id, args=r_args)
+      }
+      if env.enums.get(id) is Some(ee) {
+        check_nominal_arity(
+          id,
+          ee.decl.type_params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        return Named(def=id, args=r_args)
+      }
+      if env.gmbt_structs.get(id) is Some(ge) {
+        check_nominal_arity(
+          id,
+          ge.type_params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        return Named(def=id, args=r_args)
+      }
+      if env.erased_types.get(id) is Some(er) {
+        check_nominal_arity(
+          id,
+          er.params.length(),
+          r_args.length(),
+          rctx.span,
+        )
+        return Named(def=id, args=r_args)
+      }
+      // Built-in prelude types (normalized to canonical empty package with arity enforcement).
+      if alias_opt is None && is_builtin_prelude_type(name) {
+        if builtin_prelude_type_arity(name) is Some(expected) {
+          check_nominal_arity(
+            { pkg: "", name, },
+            expected,
+            r_args.length(),
+            rctx.span,
+          )
+        }
+        return Named(def={ pkg: "", name, }, args=r_args)
+      }
+      // Report unresolved types when the target package is loaded or strict mode is active.
+      if rctx.strict_unresolved &&
+        (alias_opt is None || env.loaded_pkgs.contains(target_pkg)) {
+        let suggestions : Array[String] = match alias_opt {
+          Some(al) => {
+            let cands = env.known_type_names(
+              pkg=target_pkg,
+              type_params=[],
+              include_builtins=false,
+            )
+            suggest_closest(name, cands).map(fn(s) { "@\{al}.\{s}" })
+          }
+          None => {
+            let cands = env.known_type_names(
+              pkg=rctx.pkg,
+              type_params=rctx.type_params,
+              include_builtins=true,
+            )
+            suggest_closest(name, cands)
+          }
+        }
+        raise UnresolvedType(name=id.to_string(), suggestions~, span=rctx.span)
+      }
+      Named(def=id, args=r_args)
+    }
+  }
+}
+
+///|
+fn Env::resolve_type_inner(
+  self : Env,
+  expr : @syn.TypeExpr,
+  pkg : String,
+  type_params : Array[String],
+  span : @syn.Span,
+  expanding : Array[TypeId],
+  strict_unresolved : Bool,
+) -> Ty raise SemaError {
+  given env : Env = self
+  given rctx : ResolveCtx = {
+    pkg,
+    type_params,
+    span,
+    expanding,
+    strict_unresolved,
+  }
+  resolve_type_ctx(expr)
+}
+
+///|
+/// Resolves a syntactic `TypeExpr` into a canonical `Ty`, expanding transparent aliases.
+pub fn Env::resolve_type(
+  self : Env,
+  expr : @syn.TypeExpr,
+  pkg~ : String = "",
+  type_params~ : Array[String] = [],
+  span~ : @syn.Span = @syn.Span::empty(),
+  strict_unresolved~ : Bool = true,
+) -> Ty raise SemaError {
+  let effective_pkg = if pkg.is_empty() { self.root_pkg } else { pkg }
+  self.resolve_type_inner(
+    expr,
+    effective_pkg,
+    type_params,
+    span,
+    [],
+    strict_unresolved,
+  )
+}
+
+///|
+/// Returns the subset of `s.type_params` that actually occur in `s`'s alias-expanded fields.
+pub fn Env::used_type_params_struct(
+  self : Env,
+  s : @syn.StructDecl,
+  pkg~ : String = "",
+) -> Array[String] raise SemaError {
+  if s.type_params.is_empty() {
+    return []
+  }
+  let effective_pkg = if pkg.is_empty() { self.root_pkg } else { pkg }
+  let seen : Array[String] = []
+  match s.kind {
+    Abstract => ()
+    Record(fields) =>
+      for f in fields {
+        let ty = self.resolve_type(
+          f.ty,
+          pkg=effective_pkg,
+          type_params=s.type_params,
+          span=f.span,
+          strict_unresolved=false,
+        )
+        ty.collect_params(seen)
+      }
+    Tuple(elems) =>
+      for el in elems {
+        let ty = self.resolve_type(
+          el,
+          pkg=effective_pkg,
+          type_params=s.type_params,
+          span=s.span,
+          strict_unresolved=false,
+        )
+        ty.collect_params(seen)
+      }
+  }
+  let out : Array[String] = []
+  for p in s.type_params {
+    if seen.contains(p) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+/// Returns the subset of `e.type_params` that actually occur in `e`'s alias-expanded variants.
+pub fn Env::used_type_params_enum(
+  self : Env,
+  e : @syn.EnumDecl,
+  pkg~ : String = "",
+) -> Array[String] raise SemaError {
+  if e.type_params.is_empty() {
+    return []
+  }
+  let effective_pkg = if pkg.is_empty() { self.root_pkg } else { pkg }
+  let seen : Array[String] = []
+  for v in e.variants {
+    for p in v.params {
+      let ty = self.resolve_type(
+        p.ty,
+        pkg=effective_pkg,
+        type_params=e.type_params,
+        span=v.span,
+        strict_unresolved=false,
+      )
+      ty.collect_params(seen)
+    }
+  }
+  let out : Array[String] = []
+  for p in e.type_params {
+    if seen.contains(p) {
+      out.push(p)
+    }
+  }
+  out
+}
+
+///|
+fn Env::direct_deps(self : Env, id : TypeId) -> Array[TypeId] raise SemaError {
+  let deps : Array[TypeId] = []
+  if self.gmbt_structs.get(id) is Some(ge) {
+    for f in ge.fields {
+      f.ty.referenced_types(deps)
+    }
+  } else if self.structs.get(id) is Some(se) {
+    let s = se.decl
+    match s.kind {
+      Abstract => ()
+      Record(fields) =>
+        for f in fields {
+          let ty = self.resolve_type(
+            f.ty,
+            pkg=se.pkg,
+            type_params=s.type_params,
+            span=f.span,
+            strict_unresolved=false,
+          )
+          ty.referenced_types(deps)
+        }
+      Tuple(elems) =>
+        for el in elems {
+          let ty = self.resolve_type(
+            el,
+            pkg=se.pkg,
+            type_params=s.type_params,
+            span=s.span,
+            strict_unresolved=false,
+          )
+          ty.referenced_types(deps)
+        }
+    }
+  } else if self.gmbt_enums.get(id) is Some(ge) {
+    for v in ge.variants {
+      for p in v.params {
+        p.ty.referenced_types(deps)
+      }
+    }
+  } else if self.enums.get(id) is Some(ee) {
+    let e = ee.decl
+    for v in e.variants {
+      for p in v.params {
+        let ty = self.resolve_type(
+          p.ty,
+          pkg=ee.pkg,
+          type_params=e.type_params,
+          span=v.span,
+          strict_unresolved=false,
+        )
+        ty.referenced_types(deps)
+      }
+    }
+  }
+  deps
+}
+
+///|
+fn tarjan_strong_connect(v : Int32) using (ts : TarjanState) -> Unit {
+  ts.indices[v] = ts.index_counter.val
+  ts.lowlink[v] = ts.index_counter.val
+  ts.index_counter.val += 1
+  ts.stack.push(v)
+  ts.on_stack[v] = true
+  for w in ts.adj[v] {
+    if ts.indices[w] == -1 {
+      tarjan_strong_connect(w)
+      if ts.lowlink[w] < ts.lowlink[v] {
+        ts.lowlink[v] = ts.lowlink[w]
+      }
+    } else if ts.on_stack[w] && ts.indices[w] < ts.lowlink[v] {
+      ts.lowlink[v] = ts.indices[w]
+    }
+  }
+  if ts.lowlink[v] == ts.indices[v] {
+    let group : Array[Int32] = []
+    while true {
+      let w = ts.stack.pop().unwrap()
+      ts.on_stack[w] = false
+      group.push(w)
+      if w == v {
+        break
+      }
+    }
+    let is_cyclic = group.length() > 1 || ts.adj[v].contains(v)
+    let nodes = group.map(fn(idx) { ts.ids[idx] })
+    ts.out.push({ nodes, is_cyclic, })
+  }
+}
+
+///|
+/// Topologically sorts `ids` using Tarjan SCC so dependencies appear before dependents.
+pub fn Env::topo_sort(
+  self : Env,
+  ids : Array[TypeId],
+) -> Array[Scc] raise SemaError {
+  let id_set : Map[TypeId, Int32] = Map([])
+  for i, id in ids {
+    if !id_set.contains(id) {
+      id_set[id] = i
+    }
+  }
+  let n = ids.length()
+  let adj : Array[Array[Int32]] = Array::makei(n, fn(_) { [] })
+  for i, id in ids {
+    for dep in self.direct_deps(id) {
+      if id_set.get(dep) is Some(j) && !adj[i].contains(j) {
+        adj[i].push(j)
+      }
+    }
+  }
+  given ts : TarjanState = {
+    ids,
+    adj,
+    index_counter: { val: 0, },
+    indices: Array::make(n, -1),
+    lowlink: Array::make(n, 0),
+    on_stack: Array::make(n, false),
+    stack: [],
+    out: [],
+  }
+  for i in 0..<n {
+    if ts.indices[i] == -1 {
+      tarjan_strong_connect(i)
+    }
+  }
+  ts.out
+}

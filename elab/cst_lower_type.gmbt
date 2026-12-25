@@ -1,0 +1,1743 @@
+///|
+/// CST type, Match Type, associated-type projection, `where`-clause, and
+/// const-generic type expression lowering into `@sema.Ty` and `@sema.MatchTypeEnv`.
+
+///|
+fn cst_const_op_name(op : @cst.GKind) -> String? {
+  match op {
+    Plus => Some("ConstAdd")
+    Minus => Some("ConstSub")
+    Star => Some("ConstMul")
+    Slash => Some("ConstDiv")
+    Percent => Some("ConstMod")
+    EqEq => Some("ConstEq")
+    BangEq => Some("ConstNe")
+    Lt => Some("ConstIntLt")
+    LtEq => Some("ConstIntLe")
+    Gt => Some("ConstIntGt")
+    GtEq => Some("ConstIntGe")
+    AmpAmp => Some("ConstAnd")
+    PipePipe => Some("ConstOr")
+    Shl => Some("ConstShl")
+    Shr => Some("ConstShr")
+    Amp => Some("ConstBitAnd")
+    Pipe => Some("ConstBitOr")
+    Caret => Some("ConstBitXor")
+    _ => None
+  }
+}
+
+///|
+fn cst_fold_const_bin_ty(
+  op_name : String,
+  lhs : @sema.Ty,
+  rhs : @sema.Ty,
+) -> @sema.Ty {
+  match (lhs, rhs) {
+    (ConstInt(a), ConstInt(b)) =>
+      match op_name {
+        "ConstShl" =>
+          if b >= 0L && b < 64L {
+            .ConstInt(a << b.to_int())
+          } else {
+            .CompileError(
+              [
+                Text(
+                  "ConstShl shift count out of range (expected 0..63), got ",
+                ),
+                Type(rhs),
+              ],
+            )
+          }
+        "ConstShr" =>
+          if b >= 0L && b < 64L {
+            .ConstInt(a >> b.to_int())
+          } else {
+            .CompileError(
+              [
+                Text(
+                  "ConstShr shift count out of range (expected 0..63), got ",
+                ),
+                Type(rhs),
+              ],
+            )
+          }
+        "ConstBitAnd" => .ConstInt(a & b)
+        "ConstBitOr" => .ConstInt(a | b)
+        "ConstBitXor" => .ConstInt(a ^ b)
+        _ => .MatchTypeApp(def={ pkg: "", name: op_name, }, args=[lhs, rhs])
+      }
+    _ => .MatchTypeApp(def={ pkg: "", name: op_name, }, args=[lhs, rhs])
+  }
+}
+
+///|
+fn cst_collect_free_params_pat(
+  pat : @sema.MatchTyPat,
+  bound : Array[String],
+) -> Unit {
+  match pat {
+    Var(name~, ..) => if !bound.contains(name) { bound.push(name) }
+    Option(inner) => cst_collect_free_params_pat(inner, bound)
+    Nominal(args~, ..) | TupleExact(args) =>
+      for a in args {
+        cst_collect_free_params_pat(a, bound)
+      }
+    TupleCons(head~, tail~) => {
+      cst_collect_free_params_pat(head, bound)
+      cst_collect_free_params_pat(tail, bound)
+    }
+    NamedCons(key~, val~, rest~) => {
+      cst_collect_free_params_pat(key, bound)
+      cst_collect_free_params_pat(val, bound)
+      cst_collect_free_params_pat(rest, bound)
+    }
+    NamedExact(fields) =>
+      for f in fields {
+        cst_collect_free_params_pat(f.1, bound)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn ty_mentions_unbound_inner(ty : @sema.Ty) using (
+  callee_tps : Array[String],
+  bindings : Map[String, @sema.Ty],
+) -> Bool {
+  match ty {
+    Param(p) => callee_tps.contains(p) && !bindings.contains(p)
+    Option(inner) => ty_mentions_unbound_inner(inner)
+    Named(args~, ..) => args.any(fn(a) { ty_mentions_unbound_inner(a) })
+    AssocProj(base~, args~, ..) =>
+      ty_mentions_unbound_inner(base) ||
+        args.any(fn(a) { ty_mentions_unbound_inner(a) })
+    Tuple(elems) => elems.any(fn(e) { ty_mentions_unbound_inner(e) })
+    NamedTuple(fields) => fields.any(fn(f) { ty_mentions_unbound_inner(f.1) })
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.any(fn(p) { ty_mentions_unbound_inner(p) }) ||
+        using_tys.any(fn(u) { ty_mentions_unbound_inner(u) }) ||
+        ty_mentions_unbound_inner(ret)
+    FnFromTuple(args~, ret~, ..) =>
+      ty_mentions_unbound_inner(args) || ty_mentions_unbound_inner(ret)
+    MatchTypeApp(args~, ..) => args.any(fn(a) { ty_mentions_unbound_inner(a) })
+    FromStructApp(inner) => ty_mentions_unbound_inner(inner)
+    _ => false
+  }
+}
+
+///|
+fn cst_ty_mentions_unbound_param(
+  ty : @sema.Ty,
+  callee_tps : Array[String],
+  bindings : Map[String, @sema.Ty],
+) -> Bool {
+  if callee_tps.is_empty() {
+    return false
+  }
+  given _tps : Array[String] = callee_tps
+  given _b : Map[String, @sema.Ty] = bindings
+  ty_mentions_unbound_inner(ty)
+}
+
+///|
+fn BodyElabCtx::finalize_call_ret_ty(
+  self : BodyElabCtx,
+  raw_rt : @sema.Ty,
+  callee_tps : Array[String],
+  bindings : Map[String, @sema.Ty],
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) -> @sema.Ty? {
+  if expected is Some(exp_ty) && !(exp_ty is Error) {
+    self.match_sig_ty(raw_rt, exp_ty, bindings, sp)
+  }
+  let inst = self.eval_ty(raw_rt.subst(bindings), sp)
+  if cst_ty_mentions_unbound_param(inst, callee_tps, bindings) {
+    None
+  } else {
+    Some(inst)
+  }
+}
+
+///|
+fn lower_named_pat_field(fnode : @coppice.SyntaxNode) using (
+  ctx : BodyElabCtx,
+) -> #(key : @sema.MatchTyPat, val : @sema.MatchTyPat) raise ElabError {
+  let mut key : @sema.MatchTyPat =.Wildcard
+  let mut val : @sema.MatchTyPat =.Wildcard
+  let mut saw_colon = false
+  for el in cst_sig_elements(fnode) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon {
+          saw_colon = true
+        } else if !saw_colon {
+          if tk == StringLit {
+            key = Label(cst_strip_quotes(tok.text()))
+          } else if tk == UpperIdent {
+            key = Var(name=tok.text(), bound=Some("Label"))
+          } else if tk == Ident {
+            key = Label(tok.text())
+          } else if tk == KwUnderscore {
+            key = Wildcard
+          }
+        }
+      }
+      Node(sub) => if saw_colon { val = ctx.lower_match_ty_pat(sub) }
+    }
+  }
+  #(key~, val~)
+}
+
+///|
+/// Lowers a CST `MatchTyPat` node into `@sema.MatchTyPat`.
+fn BodyElabCtx::lower_match_ty_pat(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  top_rhs_text? : String,
+) -> @sema.MatchTyPat raise ElabError {
+  ignore(top_rhs_text)
+  given ctx : BodyElabCtx = self
+  let kind = @cst.GKind::from_raw(node.kind())
+  match kind {
+    MatchTyPat => {
+      let els = cst_sig_elements(node)
+      if els.is_empty() {
+        return Wildcard
+      }
+      let mut bound_opt : String? = None
+      let mut saw_colon = false
+      let mut primary_node : @coppice.SyntaxNode? = None
+      for el in els {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwUnderscore && primary_node is None {
+              return Wildcard
+            } else if tk == Colon {
+              saw_colon = true
+            }
+          }
+          Node(sub) =>
+            if saw_colon {
+              let btxt = sub.text().trim().to_owned()
+              if bound_opt is None {
+                bound_opt = Some(btxt)
+              }
+            } else if primary_node is None {
+              primary_node = Some(sub)
+            }
+        }
+      }
+      match primary_node {
+        None => .Wildcard
+        Some(pnode) => {
+          let base = ctx.lower_match_ty_pat(
+            pnode,
+            top_rhs_text?=if bound_opt is None { top_rhs_text } else { None },
+          )
+          match (base, bound_opt) {
+            (Var(name~, ..), Some(b)) => .Var(name~, bound=Some(b))
+            _ => base
+          }
+        }
+      }
+    }
+    LabelType =>
+      match cst_extract_label_type(node) {
+        Ok(s) => .Label(s)
+        Err(msg) => raise UnsupportedSyntax(kind=msg, span=ctx.span_of(node))
+      }
+    ConstLitType => {
+      let txt = node.text().trim().to_owned()
+      if txt == "true" {
+        .ConstBool(true)
+      } else if txt == "false" {
+        .ConstBool(false)
+      } else {
+        match cst_parse_int64_text(txt) {
+          Some(n) => .ConstInt(n)
+          None => .Wildcard
+        }
+      }
+    }
+    OptionType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        .Option(Wildcard)
+      } else {
+        .Option(ctx.lower_match_ty_pat(chs[0]))
+      }
+    }
+    ParenType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        .TupleEmpty
+      } else {
+        ctx.lower_match_ty_pat(chs[0])
+      }
+    }
+    TupleType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return TupleEmpty
+      }
+      let last = chs[chs.length() - 1]
+      if @cst.GKind::from_raw(last.kind()) == SpliceType {
+        let splice_chs = cst_child_nodes(last)
+        let mut acc : @sema.MatchTyPat = if splice_chs.is_empty() {
+          .Wildcard
+        } else {
+          ctx.lower_match_ty_pat(splice_chs[0])
+        }
+        let mut i = chs.length() - 2
+        while i >= 0 {
+          let head_pat = ctx.lower_match_ty_pat(chs[i])
+          acc = TupleCons(head=head_pat, tail=acc)
+          i -= 1
+        }
+        acc
+      } else {
+        let pats : Array[@sema.MatchTyPat] = []
+        for ch in chs {
+          pats.push(ctx.lower_match_ty_pat(ch))
+        }
+        let res : @sema.MatchTyPat =.TupleExact(pats)
+        res
+      }
+    }
+    NamedTupleType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return NamedEmpty
+      }
+      let last = chs[chs.length() - 1]
+      if @cst.GKind::from_raw(last.kind()) == SpliceType {
+        let splice_chs = cst_child_nodes(last)
+        let mut acc : @sema.MatchTyPat = if splice_chs.is_empty() {
+          .Wildcard
+        } else {
+          ctx.lower_match_ty_pat(splice_chs[0])
+        }
+        let mut i = chs.length() - 2
+        while i >= 0 {
+          let #(key = kpat, val = vpat) = lower_named_pat_field(chs[i])
+          acc = NamedCons(key=kpat, val=vpat, rest=acc)
+          i -= 1
+        }
+        acc
+      } else {
+        let raw_fields : Array[(@sema.MatchTyPat, @sema.MatchTyPat)] = []
+        let mut all_concrete = true
+        for ch in chs {
+          let #(key = kpat, val = vpat) = lower_named_pat_field(ch)
+          if !(kpat is Label(_)) {
+            all_concrete = false
+          }
+          raw_fields.push((kpat, vpat))
+        }
+        if all_concrete {
+          let fields : Array[(String, @sema.MatchTyPat)] = []
+          for rf in raw_fields {
+            if rf.0 is Label(s) {
+              fields.push((s, rf.1))
+            }
+          }
+          let res : @sema.MatchTyPat =.NamedExact(fields)
+          res
+        } else {
+          let mut acc : @sema.MatchTyPat =.NamedEmpty
+          let mut i = raw_fields.length() - 1
+          while i >= 0 {
+            acc = NamedCons(key=raw_fields[i].0, val=raw_fields[i].1, rest=acc)
+            i -= 1
+          }
+          acc
+        }
+      }
+    }
+    NamedType => {
+      let sp = ctx.span_of(node)
+      let (pkg_opt, name, arg_nodes) = cst_parse_named_type_parts(node)
+      if name == "_" {
+        return Wildcard
+      }
+      if pkg_opt is None && arg_nodes.is_empty() {
+        if cst_prim_by_name(name) is Some(p) {
+          return Prim(p)
+        }
+        let local_tid : @sema.TypeId = { pkg: ctx.pkg_name, name, }
+        if ctx.sema_env.lookup_erased_type(local_tid) is Some(entry) {
+          validate_erased_pat_app(entry, [], sp)
+          return Nominal(def=local_tid, args=[])
+        }
+        if ctx.sema_env.is_known_type(local_tid) ||
+          ctx.sema_env.lookup_struct(local_tid) is Some(_) ||
+          ctx.sema_env.lookup_enum(local_tid) is Some(_) {
+          return Nominal(def=local_tid, args=[])
+        }
+        let builtin_tid : @sema.TypeId = { pkg: "", name, }
+        if ctx.sema_env.is_known_type(builtin_tid) ||
+          @sema.is_builtin_prelude_type_name(name) ||
+          cst_is_builtin_generic_name(name) {
+          return Nominal(def=builtin_tid, args=[])
+        }
+        return Var(name~, bound=None)
+      }
+      if pkg_opt is None && name == "Option" && arg_nodes.length() == 1 {
+        return Option(ctx.lower_match_ty_pat(arg_nodes[0]))
+      }
+      let pkg = match pkg_opt {
+        Some(a) => ctx.resolve_pkg_alias(a)
+        None =>
+          if cst_is_builtin_generic_name(name) { "" } else { ctx.pkg_name }
+      }
+      let pats : Array[@sema.MatchTyPat] = []
+      for a in arg_nodes {
+        pats.push(ctx.lower_match_ty_pat(a))
+      }
+      let def : @sema.TypeId = { pkg, name, }
+      if ctx.sema_env.lookup_erased_type(def) is Some(entry) {
+        if entry.id.pkg != ctx.pkg_name && !entry.is_pub() {
+          let display_name = match pkg_opt {
+            Some(a) => "@\{a}.\{name}"
+            None => def.to_string()
+          }
+          raise SemaFailed(
+            @sema.SemaError::UnresolvedType(
+              name=display_name,
+              suggestions=[],
+              span=sp,
+            ),
+          )
+        }
+        validate_erased_pat_app(entry, pats, sp)
+      }
+      let res : @sema.MatchTyPat =.Nominal(def~, args=pats)
+      res
+    }
+    _ => .Wildcard
+  }
+}
+
+///|
+fn dec_elab_depth() using (ctx : BodyElabCtx) -> Unit {
+  ctx.elab_depth -= 1
+}
+
+///|
+/// Lowers a CST type expression node into `@sema.Ty`, auto-lifting any nested
+/// `MatchType` (`match Scrut { ... }`) into a synthetic `MatchTypeDecl` registered
+/// in `self.match_env`, and records `MatchTypeEval` info when a type-level expression reduces.
+fn BodyElabCtx::lower_ty(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String = "anon",
+) -> @sema.Ty raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  ctx.check_elab_depth(sp)
+  ctx.elab_depth += 1
+  defer dec_elab_depth()
+  let raw = lower_ty_raw(node, owner_hint~)
+  if ty_has_reducible_type_level(raw) {
+    let reduced = ctx.eval_ty_quiet(raw, sp)
+    if reduced != raw && !(reduced is Error) {
+      let expanded = expand_plain_aliases_in_ty(ctx, reduced)
+      if !(expanded is Error) {
+        validate_erased_apps_in_ty(ctx, expanded, sp)
+      }
+      if ctx.record_info_enabled {
+        ctx.record_node_info(node, MatchTypeEval(orig=raw, reduced~))
+      }
+    }
+  } else {
+    let expanded = expand_plain_aliases_in_ty(ctx, raw)
+    if expanded != raw && !(expanded is Error) {
+      let final_ty = if ty_has_reducible_type_level(expanded) {
+        expand_plain_aliases_in_ty(ctx, ctx.eval_ty_quiet(expanded, sp))
+      } else {
+        expanded
+      }
+      if !(final_ty is Error) {
+        validate_erased_apps_in_ty(ctx, final_ty, sp)
+      }
+    }
+  }
+  raw
+}
+
+///|
+fn resolve_assoc_trait_for_base(base : @sema.Ty, assoc_name : String) using (
+  ctx : BodyElabCtx,
+) -> @sema.TraitId? {
+  // Check active type-parameter bounds if `base` is `Param(tp)`.
+  if base is Param(tp) {
+    if ctx.type_param_bounds.get(tp) is Some(bounds) {
+      for tid in bounds {
+        if ctx.assoc_traits.get(tid) is Some(anames) &&
+          anames.contains(assoc_name) {
+          return Some(tid)
+        }
+      }
+    }
+  }
+  // Check registered assoc impls matching concrete `base`.
+  for rule in ctx.assoc_impl_rules {
+    for ad in rule.assoc_defs {
+      if ad.0 == assoc_name {
+        let subst : Map[String, @sema.Ty] = Map([])
+        if cst_match_assoc_self(rule.self_ty, base, rule.type_params, subst) {
+          return Some(rule.trait_id)
+        }
+      }
+    }
+  }
+  // Fall back to a unique trait declaring `assoc_name`.
+  let mut found : @sema.TraitId? = None
+  let mut count = 0
+  for tid, anames in ctx.assoc_traits {
+    if anames.contains(assoc_name) {
+      found = Some(tid)
+      count += 1
+    }
+  }
+  if count == 1 {
+    return found
+  }
+  None
+}
+
+///|
+fn cst_match_assoc_self(
+  pat : @sema.Ty,
+  actual : @sema.Ty,
+  rule_tps : Array[String],
+  subst : Map[String, @sema.Ty],
+) -> Bool {
+  match (pat, actual) {
+    (Param(p), _) if rule_tps.contains(p) =>
+      match subst.get(p) {
+        Some(prev) => prev == actual
+        None => {
+          subst[p] = actual
+          true
+        }
+      }
+    (Prim(a), Prim(b)) => a == b
+    (Option(a), Option(b)) => cst_match_assoc_self(a, b, rule_tps, subst)
+    (Option(a), Named(def~, args=[b])) if def.name == "Option" =>
+      cst_match_assoc_self(a, b, rule_tps, subst)
+    (Named(def~, args=[a]), Option(b)) if def.name == "Option" =>
+      cst_match_assoc_self(a, b, rule_tps, subst)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) =>
+      @sema.same_type_id(d1, d2) &&
+        a1.length() == a2.length() &&
+        ({
+          let mut ok = true
+          for i in 0..<a1.length() {
+            if !cst_match_assoc_self(a1[i], a2[i], rule_tps, subst) {
+              ok = false
+              break
+            }
+          }
+          ok
+        })
+    (Tuple(e1), Tuple(e2)) =>
+      e1.length() == e2.length() &&
+        ({
+          let mut ok = true
+          for i in 0..<e1.length() {
+            if !cst_match_assoc_self(e1[i], e2[i], rule_tps, subst) {
+              ok = false
+              break
+            }
+          }
+          ok
+        })
+    (NamedTuple(f1), NamedTuple(f2)) =>
+      f1.length() == f2.length() &&
+        ({
+          let mut ok = true
+          for i in 0..<f1.length() {
+            if f1[i].0 != f2[i].0 ||
+              !cst_match_assoc_self(f1[i].1, f2[i].1, rule_tps, subst) {
+              ok = false
+              break
+            }
+          }
+          ok
+        })
+    _ => pat == actual
+  }
+}
+
+///|
+fn err_ty_contains_maybe_error(err : @sema.ErrTy) -> Bool {
+  match err {
+    MaybeError(_) => true
+    Typed(t) => ty_contains_maybe_error(t)
+    _ => false
+  }
+}
+
+///|
+fn ty_contains_maybe_error(ty : @sema.Ty) -> Bool {
+  match ty {
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      err_ty_contains_maybe_error(err) ||
+      ty_contains_maybe_error(ret) ||
+      params.any(fn(p) { ty_contains_maybe_error(p) }) ||
+      using_tys.any(fn(u) { ty_contains_maybe_error(u) })
+    FnFromTuple(args~, ret~, err~, ..) =>
+      err_ty_contains_maybe_error(err) ||
+      ty_contains_maybe_error(args) ||
+      ty_contains_maybe_error(ret)
+    Option(inner) | FromStructApp(inner) => ty_contains_maybe_error(inner)
+    Named(args~, ..) | MatchTypeApp(args~, ..) | Tuple(args) =>
+      args.any(fn(a) { ty_contains_maybe_error(a) })
+    NamedTuple(fs) => fs.any(fn(f) { ty_contains_maybe_error(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(seg) {
+          match seg {
+            Elem(t) | Splice(t) => ty_contains_maybe_error(t)
+            Mapped(r, f) =>
+              ty_contains_maybe_error(r) || ty_contains_maybe_error(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(seg) {
+          match seg {
+            Field(k, v) =>
+              ty_contains_maybe_error(k) || ty_contains_maybe_error(v)
+            Splice(t) => ty_contains_maybe_error(t)
+            Mapped(r, f) =>
+              ty_contains_maybe_error(r) || ty_contains_maybe_error(f)
+          }
+        },
+      )
+    AssocProj(base~, args~, ..) =>
+      ty_contains_maybe_error(base) ||
+      args.any(fn(a) { ty_contains_maybe_error(a) })
+    _ => false
+  }
+}
+
+///|
+fn cst_find_unambiguous_assoc_pkg(
+  rules : Array[CstAssocImplRule],
+  trait_name : String,
+) -> String? {
+  let mut found : String? = None
+  for rule in rules {
+    let rtid = @sema.canonicalize_trait_id(rule.trait_id)
+    if rtid.name != trait_name {
+      continue
+    }
+    match found {
+      None => found = Some(rtid.pkg)
+      Some(prev) => if prev != rtid.pkg { return None }
+    }
+  }
+  found
+}
+
+///|
+fn cst_assoc_rule_matches_trait(
+  rule_tid : @sema.TraitId,
+  query_tid : @sema.TraitId,
+  current_pkg : String,
+  unambiguous_pkg : String?,
+) -> Bool {
+  let rtid = @sema.canonicalize_trait_id(rule_tid)
+  let qtid = @sema.canonicalize_trait_id(query_tid)
+  if rtid.name != qtid.name {
+    return false
+  }
+  if rtid.pkg == qtid.pkg {
+    return true
+  }
+  if !qtid.pkg.is_empty() {
+    return false
+  }
+  if !current_pkg.is_empty() {
+    return rtid.pkg == current_pkg
+  }
+  match unambiguous_pkg {
+    Some(p) => rtid.pkg == p
+    None => false
+  }
+}
+
+///|
+fn resolve_err_ty_projs(
+  err : @sema.ErrTy,
+  depth : Int32,
+  current_pkg~ : String = "",
+) using (rules : Array[CstAssocImplRule]) -> @sema.ErrTy {
+  match err {
+    Typed(t) => .Typed(resolve_assoc_projs_inner(t, depth~, current_pkg~))
+    MaybeError(t) =>
+      .MaybeError(resolve_assoc_projs_inner(t, depth~, current_pkg~))
+    other => other
+  }
+}
+
+///|
+fn resolve_assoc_projs_inner(
+  ty : @sema.Ty,
+  depth~ : Int32 = 0,
+  current_pkg~ : String = "",
+) using (rules : Array[CstAssocImplRule]) -> @sema.Ty {
+  if depth >= 32 {
+    return ty
+  }
+  let next_depth = depth + 1
+  match ty {
+    AssocProj(base~, trait_id~, assoc~, args~) => {
+      let rbase = resolve_assoc_projs_inner(
+        base,
+        depth=next_depth,
+        current_pkg~,
+      )
+      let rargs = args.map(
+        fn(a) { resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~) },
+      )
+      let unambiguous_pkg : String? = match trait_id {
+        Some(tid) => {
+          let qtid = @sema.canonicalize_trait_id({ pkg: tid.pkg, name: tid.name, })
+          if qtid.pkg.is_empty() && current_pkg.is_empty() {
+            cst_find_unambiguous_assoc_pkg(rules, qtid.name)
+          } else {
+            None
+          }
+        }
+        None => None
+      }
+      let matches : Array[@sema.Ty] = []
+      for rule in rules {
+        let trait_ok = match trait_id {
+          Some(tid) =>
+            cst_assoc_rule_matches_trait(
+              rule.trait_id,
+              { pkg: tid.pkg, name: tid.name, },
+              current_pkg,
+              unambiguous_pkg,
+            )
+          None => true
+        }
+        if !trait_ok {
+          continue
+        }
+        let subst : Map[String, @sema.Ty] = Map([])
+        if cst_match_assoc_self(rule.self_ty, rbase, rule.type_params, subst) {
+          if !subst.contains("Self") {
+            subst["Self"] = rbase
+          }
+          for ad in rule.assoc_defs {
+            if ad.0 == assoc {
+              let eff_subst : Map[String, @sema.Ty] = Map([])
+              for k, v in subst {
+                eff_subst[k] = v
+              }
+              let mut arity_ok = true
+              match rule.assoc_params.get(assoc) {
+                Some(gparams) if !gparams.is_empty() =>
+                  if rargs.length() == gparams.length() {
+                    for i in 0..<gparams.length() {
+                      eff_subst[gparams[i]] = rargs[i]
+                    }
+                  } else {
+                    arity_ok = false
+                  }
+                _ => ()
+              }
+              if arity_ok {
+                let resolved = ad.1.subst(eff_subst)
+                if !matches.contains(resolved) {
+                  matches.push(resolved)
+                }
+              }
+            }
+          }
+        }
+      }
+      if matches.length() == 1 {
+        return resolve_assoc_projs_inner(
+          matches[0],
+          depth=next_depth,
+          current_pkg~,
+        )
+      }
+      if matches.length() > 1 {
+        return @sema.Ty::CompileError(
+          [
+            Text("ambiguous associated type projection '"),
+            Text(
+              @sema.Ty::AssocProj(
+                base=rbase,
+                trait_id~,
+                assoc~,
+                args=rargs,
+              ).to_string(),
+            ),
+            Text("'"),
+          ],
+        )
+      }
+      let res : @sema.Ty =.AssocProj(base=rbase, trait_id~, assoc~, args=rargs)
+      res
+    }
+    Option(inner) =>
+      .Option(resolve_assoc_projs_inner(inner, depth=next_depth, current_pkg~))
+    Named(def~, args~) =>
+      .Named(
+        def~,
+        args=args.map(
+          fn(a) { resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~) },
+        ),
+      )
+    Tuple(es) =>
+      .Tuple(
+        es.map(
+          fn(e) { resolve_assoc_projs_inner(e, depth=next_depth, current_pkg~) },
+        ),
+      )
+    NamedTuple(fs) =>
+      .NamedTuple(
+        fs.map(
+          fn(f) {
+            (
+              f.0,
+              resolve_assoc_projs_inner(f.1, depth=next_depth, current_pkg~),
+            )
+          },
+        ),
+      )
+    TupleSpine(segs) => {
+      let nsegs : Array[@sema.TupleSeg] = segs.map(
+        fn(s) {
+          match s {
+            Elem(t) =>
+              Elem(resolve_assoc_projs_inner(t, depth=next_depth, current_pkg~))
+            Splice(t) =>
+              Splice(
+                resolve_assoc_projs_inner(t, depth=next_depth, current_pkg~),
+              )
+            Mapped(r, f) =>
+              Mapped(
+                resolve_assoc_projs_inner(r, depth=next_depth, current_pkg~),
+                resolve_assoc_projs_inner(f, depth=next_depth, current_pkg~),
+              )
+          }
+        },
+      )
+      @sema.normalize_tuple_spine(nsegs)
+    }
+    RowSpine(segs) => {
+      let nsegs : Array[@sema.RowSeg] = segs.map(
+        fn(s) {
+          match s {
+            Field(k, v) =>
+              Field(
+                resolve_assoc_projs_inner(k, depth=next_depth, current_pkg~),
+                resolve_assoc_projs_inner(v, depth=next_depth, current_pkg~),
+              )
+            Splice(t) =>
+              Splice(
+                resolve_assoc_projs_inner(t, depth=next_depth, current_pkg~),
+              )
+            Mapped(r, f) =>
+              Mapped(
+                resolve_assoc_projs_inner(r, depth=next_depth, current_pkg~),
+                resolve_assoc_projs_inner(f, depth=next_depth, current_pkg~),
+              )
+          }
+        },
+      )
+      @sema.normalize_row_spine(nsegs) catch {
+        _ => .RowSpine(nsegs)
+      }
+    }
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let rerr = resolve_err_ty_projs(err, next_depth, current_pkg~)
+      let res : @sema.Ty =.Arrow(
+        params=params.map(
+          fn(p) { resolve_assoc_projs_inner(p, depth=next_depth, current_pkg~) },
+        ),
+        using_tys=using_tys.map(
+          fn(u) { resolve_assoc_projs_inner(u, depth=next_depth, current_pkg~) },
+        ),
+        ret=resolve_assoc_projs_inner(ret, depth=next_depth, current_pkg~),
+        err=rerr,
+        is_async~,
+        is_nocancel~,
+      )
+      res
+    }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) => {
+      let rerr = resolve_err_ty_projs(err, next_depth, current_pkg~)
+      let res : @sema.Ty =.FnFromTuple(
+        args=resolve_assoc_projs_inner(args, depth=next_depth, current_pkg~),
+        ret=resolve_assoc_projs_inner(ret, depth=next_depth, current_pkg~),
+        err=rerr,
+        is_async~,
+        is_nocancel~,
+      )
+      res
+    }
+    MatchTypeApp(def~, args~) =>
+      .MatchTypeApp(
+        def~,
+        args=args.map(
+          fn(a) { resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~) },
+        ),
+      )
+    FromStructApp(inner) =>
+      .FromStructApp(
+        resolve_assoc_projs_inner(inner, depth=next_depth, current_pkg~),
+      )
+    LabelEqApp(a, b) =>
+      .LabelEqApp(
+        resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~),
+        resolve_assoc_projs_inner(b, depth=next_depth, current_pkg~),
+      )
+    LabelLtApp(a, b) =>
+      .LabelLtApp(
+        resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~),
+        resolve_assoc_projs_inner(b, depth=next_depth, current_pkg~),
+      )
+    LabelConcatApp(a, b) =>
+      .LabelConcatApp(
+        resolve_assoc_projs_inner(a, depth=next_depth, current_pkg~),
+        resolve_assoc_projs_inner(b, depth=next_depth, current_pkg~),
+      )
+    LabelStripPrefixApp(s, p) =>
+      .LabelStripPrefixApp(
+        resolve_assoc_projs_inner(s, depth=next_depth, current_pkg~),
+        resolve_assoc_projs_inner(p, depth=next_depth, current_pkg~),
+      )
+    LabelSplitOnceApp(s, d) =>
+      .LabelSplitOnceApp(
+        resolve_assoc_projs_inner(s, depth=next_depth, current_pkg~),
+        resolve_assoc_projs_inner(d, depth=next_depth, current_pkg~),
+      )
+    CompileError(parts) =>
+      @sema.Ty::CompileError(
+        parts.map(
+          fn(p) -> @sema.CompileErrorPart {
+            match p {
+              Text(_) | Label(_) => p
+              Type(t) =>
+                @sema.CompileErrorPart::Type(
+                  resolve_assoc_projs_inner(t, depth=next_depth, current_pkg~),
+                )
+            }
+          },
+        ),
+      )
+    _ => ty
+  }
+}
+
+///|
+/// Reduces concrete `@sema.Ty::AssocProj` nodes throughout `ty` using registered
+/// `rules` (including after Match Type reduction, e.g. `TaskOutputs[R]`).
+fn resolve_assoc_projs_with_rules(
+  ty : @sema.Ty,
+  rules : Array[CstAssocImplRule],
+  depth~ : Int32 = 0,
+  current_pkg~ : String = "",
+) -> @sema.Ty {
+  given _r : Array[CstAssocImplRule] = rules
+  resolve_assoc_projs_inner(ty, depth~, current_pkg~)
+}
+
+///|
+/// Reduces concrete `@sema.Ty::AssocProj` nodes throughout `ty` using registered
+/// `assoc_impl_rules` (including after Match Type reduction, e.g. `TaskOutputs[R]`).
+fn BodyElabCtx::resolve_assoc_projs(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  depth~ : Int32 = 0,
+) -> @sema.Ty {
+  resolve_assoc_projs_with_rules(
+    ty,
+    self.assoc_impl_rules,
+    depth~,
+    current_pkg=self.pkg_name,
+  )
+}
+
+///|
+fn lower_named_ty_field(
+  fnode : @coppice.SyntaxNode,
+  owner_hint~ : String,
+) using (ctx : BodyElabCtx) -> #(
+  key : @sema.Ty,
+  val : @sema.Ty,
+) raise ElabError {
+  let mut key : @sema.Ty =.Label("_")
+  let mut val : @sema.Ty =.Error
+  let mut saw_colon = false
+  for el in cst_sig_elements(fnode) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon {
+          saw_colon = true
+        } else if !saw_colon {
+          if tk == StringLit {
+            key = Label(cst_strip_quotes(tok.text()))
+          } else if tk == UpperIdent &&
+            (ctx.is_type_param_in_scope(tok.text()) ||
+              cst_is_upper_ident_str(tok.text())) {
+            key = Param(tok.text())
+          } else if tk == Ident {
+            key = Label(tok.text())
+          }
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          val = ctx.lower_ty(sub, owner_hint~)
+        } else {
+          key = ctx.lower_ty(sub, owner_hint~)
+        }
+    }
+  }
+  #(key~, val~)
+}
+
+///|
+fn lower_ty_raw(
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String = "anon",
+) using (ctx : BodyElabCtx) -> @sema.Ty raise ElabError {
+  let sp = ctx.span_of(node)
+  let kind = @cst.GKind::from_raw(node.kind())
+  match kind {
+    PreElabTy => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      if slot >= 0 && slot < ctx.quote_ty_slots.length() {
+        ctx.quote_ty_slots[slot]
+      } else {
+        .Error
+      }
+    }
+    LabelType =>
+      match cst_extract_label_type(node) {
+        Ok(s) => .Label(s)
+        Err(msg) => raise UnsupportedSyntax(kind=msg, span=sp)
+      }
+    ConstLitType => {
+      let txt = node.text().trim().to_owned()
+      if txt == "true" {
+        .ConstBool(true)
+      } else if txt == "false" {
+        .ConstBool(false)
+      } else {
+        match cst_parse_int64_text(txt) {
+          Some(n) => .ConstInt(n)
+          None => .Error
+        }
+      }
+    }
+    ConstArgType => {
+      // Handles Pratt-precedence binary `ConstArgType` (with arithmetic, logical,
+      // comparison, and bitwise `<<`, `>>`, `&`, `|`, `^`) AND unary `-N` / `!B`.
+      let els = cst_sig_elements(node)
+      let child_nodes : Array[@coppice.SyntaxNode] = []
+      let op_tokens : Array[@cst.GKind] = []
+      let mut leading_unary : @cst.GKind? = None
+      for el in els {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if child_nodes.is_empty() &&
+              (tk == Minus || tk == Bang || tk == Tilde) {
+              leading_unary = Some(tk)
+            } else {
+              op_tokens.push(tk)
+            }
+          }
+          Node(sub) => child_nodes.push(sub)
+        }
+      }
+      if leading_unary is Some(uop) && child_nodes.length() == 1 {
+        let inner = ctx.lower_ty(child_nodes[0], owner_hint~)
+        let unary_res : @sema.Ty = match uop {
+          Bang =>
+            match inner {
+              ConstBool(b) => .ConstBool(!b)
+              _ =>
+                .MatchTypeApp(def={ pkg: "", name: "ConstNot", }, args=[inner])
+            }
+          Tilde =>
+            match inner {
+              ConstInt(n) => .ConstInt(n ^ -1L)
+              _ =>
+                .MatchTypeApp(
+                  def={ pkg: "", name: "ConstBitNot", },
+                  args=[inner],
+                )
+            }
+          Minus =>
+            match inner {
+              ConstInt(n) =>
+                if n == -9223372036854775807L - 1L {
+                  .MatchTypeApp(
+                    def={ pkg: "", name: "ConstSub", },
+                    args=[ConstInt(0L), inner],
+                  )
+                } else {
+                  .ConstInt(-n)
+                }
+              _ =>
+                .MatchTypeApp(
+                  def={ pkg: "", name: "ConstSub", },
+                  args=[ConstInt(0L), inner],
+                )
+            }
+          _ => inner
+        }
+        return unary_res
+      }
+      if child_nodes.is_empty() {
+        return Error
+      }
+      let mut acc = ctx.lower_ty(child_nodes[0], owner_hint~)
+      for i in 1..<child_nodes.length() {
+        let rhs = ctx.lower_ty(child_nodes[i], owner_hint~)
+        let op_idx = i - 1
+        if op_idx < op_tokens.length() {
+          if cst_const_op_name(op_tokens[op_idx]) is Some(op_name) {
+            acc = cst_fold_const_bin_ty(op_name, acc, rhs)
+          }
+        }
+      }
+      acc
+    }
+    OptionType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        .Option(Error)
+      } else {
+        .Option(ctx.lower_ty(chs[0], owner_hint~))
+      }
+    }
+    ParenType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        .Tuple([])
+      } else {
+        ctx.lower_ty(chs[0], owner_hint~)
+      }
+    }
+    TupleType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return Tuple([])
+      }
+      if chs.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=chs.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      let has_splice = chs.any(
+        fn(c) { @cst.GKind::from_raw(c.kind()) == SpliceType },
+      )
+      if !has_splice {
+        let elems : Array[@sema.Ty] = []
+        for ch in chs {
+          elems.push(ctx.lower_ty(ch, owner_hint~))
+        }
+        let res : @sema.Ty =.Tuple(elems)
+        res
+      } else {
+        let segs : Array[@sema.TupleSeg] = []
+        for ch in chs {
+          if @cst.GKind::from_raw(ch.kind()) == SpliceType {
+            let sch = cst_child_nodes(ch)
+            if !sch.is_empty() {
+              segs.push(Splice(ctx.lower_ty(sch[0], owner_hint~)))
+            }
+          } else {
+            segs.push(Elem(ctx.lower_ty(ch, owner_hint~)))
+          }
+        }
+        @sema.normalize_tuple_spine(segs)
+      }
+    }
+    NamedTupleType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return NamedTuple([])
+      }
+      if chs.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=chs.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      let segs : Array[@sema.RowSeg] = []
+      for ch in chs {
+        let ck = @cst.GKind::from_raw(ch.kind())
+        if ck == SpliceType {
+          let sch = cst_child_nodes(ch)
+          if !sch.is_empty() {
+            segs.push(Splice(ctx.lower_ty(sch[0], owner_hint~)))
+          }
+        } else if ck == FieldDecl {
+          let #(key = k_ty, val = v_ty) = lower_named_ty_field(ch, owner_hint~)
+          segs.push(Field(k_ty, v_ty))
+        }
+      }
+      @sema.normalize_row_spine(segs, span=sp) catch {
+        e => raise SemaFailed(e)
+      }
+    }
+    FnType => {
+      let mut is_async = false
+      let mut has_arrow = false
+      let mut err : @sema.ErrTy =.None
+      let mut is_nocancel = false
+      let using_tys : Array[@sema.Ty] = []
+      let chs : Array[@coppice.SyntaxNode] = []
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwAsync {
+              is_async = true
+            } else if tk == KwNocancel {
+              is_nocancel = true
+            } else if tk == RArrow {
+              has_arrow = true
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == ErrorType {
+              if cst_error_type_has_nocancel(sub) {
+                is_nocancel = true
+              }
+              err = ctx.lower_error_type(sub, owner_hint~)
+            } else if sk == UsingClause {
+              let u_sp = ctx.span_of(sub)
+              let mut count = 0
+              for pnode in cst_child_nodes(sub) {
+                if @cst.GKind::from_raw(pnode.kind()) != Param {
+                  continue
+                }
+                count += 1
+                let p_sp = ctx.span_of(pnode)
+                let mut saw_colon = false
+                let mut uname = ""
+                let mut ty_sub : @coppice.SyntaxNode? = None
+                for pel in cst_sig_elements(pnode) {
+                  match pel {
+                    Token(ptok) => {
+                      let ptk = @cst.GKind::from_raw(ptok.kind())
+                      if ptk == Colon {
+                        saw_colon = true
+                      } else if !saw_colon &&
+                        uname.is_empty() &&
+                        (ptk == Ident ||
+                          ptk == UpperIdent ||
+                          ptk == KwUnderscore ||
+                          ptk == KwSelf) {
+                        uname = ptok.text()
+                      }
+                    }
+                    Node(tsub) => ty_sub = Some(tsub)
+                  }
+                }
+                if saw_colon {
+                  let display_name = if uname.is_empty() { "_" } else { uname }
+                  raise UsingNamedInType(name=display_name, span=p_sp)
+                }
+                match ty_sub {
+                  Some(tsub) =>
+                    using_tys.push(ctx.lower_ty(tsub, owner_hint~))
+                  None =>
+                    raise Custom(
+                      message="expected type inside `using (...)` clause of context function type",
+                      span=p_sp,
+                    )
+                }
+              }
+              if count == 0 {
+                raise UsingEmptyClause(in_closure=false, span=u_sp)
+              }
+              for i in 0..<using_tys.length() {
+                let ti = ctx.eval_ty_quiet(using_tys[i], u_sp)
+                let is_conc_i = !(ti is Error ||
+                  ti is Meta(_) ||
+                  ti is Param(_) ||
+                  ti is Skolem(..))
+                if !is_conc_i {
+                  continue
+                }
+                for j in (i + 1)..<using_tys.length() {
+                  let tj = ctx.eval_ty_quiet(using_tys[j], u_sp)
+                  let is_conc_j = !(tj is Error ||
+                    tj is Meta(_) ||
+                    tj is Param(_) ||
+                    tj is Skolem(..))
+                  if is_conc_j &&
+                    ctx.meta_ctx.zonk(ti) == ctx.meta_ctx.zonk(tj) {
+                    raise UsingDuplicateType(
+                      ty=ctx.meta_ctx.zonk(ti),
+                      span=u_sp,
+                    )
+                  }
+                }
+              }
+            } else {
+              chs.push(sub)
+            }
+          }
+        }
+      }
+      if is_async && err is MaybeError(_) {
+        raise EffectMismatch(
+          reason="E4188: async function type cannot use error polymorphism `raise?`",
+          span=ctx.span_of(node),
+        )
+      }
+      if chs.length() == 1 {
+        let inner = ctx.lower_ty(chs[0], owner_hint~)
+        if !has_arrow {
+          match inner {
+            FnFromTuple(args~, ret~, ..) =>
+              return FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~)
+            _ => return inner
+          }
+        }
+        return Arrow(
+          params=[],
+          using_tys~,
+          ret=inner,
+          err~,
+          is_async~,
+          is_nocancel~,
+        )
+      }
+      if chs.is_empty() {
+        return Arrow(
+          params=[],
+          using_tys~,
+          ret=Prim(Unit),
+          err~,
+          is_async~,
+          is_nocancel~,
+        )
+      }
+      let params : Array[@sema.Ty] = []
+      for i in 0..<(chs.length() - 1) {
+        params.push(ctx.lower_ty(chs[i], owner_hint~))
+      }
+      let ret = ctx.lower_ty(chs[chs.length() - 1], owner_hint~)
+      let res : @sema.Ty =.Arrow(
+        params~,
+        using_tys~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+      )
+      res
+    }
+    TraitObjType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return Error
+      }
+      let (pkg_opt, name, _) = cst_parse_named_type_parts(chs[0])
+      let tid : @sema.TraitId = match pkg_opt {
+        Some(a) => { pkg: ctx.resolve_pkg_alias(a), name, }
+        None => ctx.resolve_trait_ref(name)
+      }
+      let res : @sema.Ty =.TraitObj(def={ pkg: tid.pkg, name: tid.name, })
+      res
+    }
+    AssocProjType => {
+      let chs = cst_child_nodes(node)
+      let base : @sema.Ty = if chs.is_empty() {
+        .Error
+      } else {
+        ctx.lower_ty(chs[0], owner_hint~)
+      }
+      let mut assoc_name = ""
+      let mut saw_cc = false
+      let gat_args : Array[@sema.Ty] = []
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == ColonColon {
+              saw_cc = true
+            } else if saw_cc &&
+              assoc_name.is_empty() &&
+              (tk == UpperIdent || tk == Ident) {
+              assoc_name = tok.text()
+            }
+          }
+          Node(sub) =>
+            if saw_cc && @cst.GKind::from_raw(sub.kind()) == BracketGroup {
+              for ga in cst_child_nodes(sub) {
+                gat_args.push(ctx.lower_ty(ga, owner_hint~))
+              }
+            }
+        }
+      }
+      if assoc_name == "Values" && gat_args.is_empty() {
+        .MatchTypeApp(def={ pkg: "", name: "RowValues", }, args=[base])
+      } else if assoc_name == "Names" && gat_args.is_empty() {
+        .MatchTypeApp(def={ pkg: "", name: "RowNames", }, args=[base])
+      } else {
+        let trait_id : @sema.TypeId? = match resolve_assoc_trait_for_base(
+          base,
+          assoc_name,
+        ) {
+          Some(tid) => Some({ pkg: tid.pkg, name: tid.name, })
+          None => None
+        }
+        let res : @sema.Ty =.AssocProj(
+          base~,
+          trait_id~,
+          assoc=assoc_name,
+          args=gat_args,
+        )
+        res
+      }
+    }
+    MatchType => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        return Error
+      }
+      let scrut_ty = ctx.lower_ty(chs[0], owner_hint~)
+      let arms : Array[@sema.MatchTyArm] = []
+      let free_vars : Array[String] = []
+      scrut_ty.collect_params(free_vars)
+      for i in 1..<chs.length() {
+        if @cst.GKind::from_raw(chs[i].kind()) == MatchTyArm {
+          let arm = ctx.lower_match_ty_arm(chs[i], owner_hint~)
+          let pat_bound : Array[String] = []
+          cst_collect_free_params_pat(arm.pat, pat_bound)
+          let rhs_params : Array[String] = []
+          arm.rhs.collect_params(rhs_params)
+          for rp in rhs_params {
+            if !pat_bound.contains(rp) && !free_vars.contains(rp) && rp != "_" {
+              free_vars.push(rp)
+            }
+          }
+          arms.push(arm)
+        }
+      }
+      let synth_idx = ctx.next_synth_mt.val
+      ctx.next_synth_mt.val += 1
+      let synth_name = @graft_macros.fmt_str!(
+        "__mt_{:s}_{}",
+        owner_hint,
+        synth_idx,
+      )
+      let synth_id : @sema.TypeId = { pkg: ctx.pkg_name, name: synth_name, }
+      let tparams : Array[String] = ["__scrut"]
+      let call_args : Array[@sema.Ty] = [scrut_ty]
+      for fv in free_vars {
+        tparams.push(fv)
+        call_args.push(Param(fv))
+      }
+      let decl : @sema.MatchTypeDecl = {
+        id: synth_id,
+        type_params: tparams,
+        scrutinee: Param("__scrut"),
+        arms,
+        origin:.SyntheticInner(owner=owner_hint, span=sp),
+        span: sp,
+      }
+      ctx.match_env.register(decl) catch {
+        e => raise SemaFailed(e)
+      }
+      let res : @sema.Ty =.MatchTypeApp(def=synth_id, args=call_args)
+      res
+    }
+    NamedType => {
+      let (pkg_opt, name, arg_nodes) = cst_parse_named_type_parts(node)
+      if name == "_" {
+        return Param("_")
+      }
+      if pkg_opt is None && arg_nodes.is_empty() {
+        if ctx.is_type_param_in_scope(name) || ctx.is_hkt_param_in_scope(name) {
+          return Param(name)
+        }
+        if cst_prim_by_name(name) is Some(p) {
+          return Prim(p)
+        }
+        if ctx.match_type_names.get(name) is Some(mt_id) {
+          return Named(def=mt_id, args=[])
+        }
+      }
+      if name == "FromStruct" && arg_nodes.length() == 1 {
+        return FromStructApp(ctx.lower_ty(arg_nodes[0], owner_hint~))
+      }
+      if pkg_opt is None {
+        if name == "CompileError" {
+          let parts : Array[@sema.CompileErrorPart] = []
+          for a in arg_nodes {
+            let ak = @cst.GKind::from_raw(a.kind())
+            if ak == LabelType {
+              match cst_extract_label_type(a) {
+                Ok(s) => parts.push(Text(s))
+                Err(msg) =>
+                  raise UnsupportedSyntax(kind=msg, span=ctx.span_of(a))
+              }
+            } else {
+              parts.push(Type(ctx.lower_ty(a, owner_hint~)))
+            }
+          }
+          return CompileError(parts)
+        }
+        if name == "LabelEq" && arg_nodes.length() == 2 {
+          return LabelEqApp(
+            ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ctx.lower_ty(arg_nodes[1], owner_hint~),
+          )
+        }
+        if name == "LabelLt" && arg_nodes.length() == 2 {
+          return LabelLtApp(
+            ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ctx.lower_ty(arg_nodes[1], owner_hint~),
+          )
+        }
+        if name == "LabelConcat" && arg_nodes.length() == 2 {
+          return LabelConcatApp(
+            ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ctx.lower_ty(arg_nodes[1], owner_hint~),
+          )
+        }
+        if name == "LabelStripPrefix" && arg_nodes.length() == 2 {
+          return LabelStripPrefixApp(
+            ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ctx.lower_ty(arg_nodes[1], owner_hint~),
+          )
+        }
+        if name == "LabelSplitOnce" && arg_nodes.length() == 2 {
+          return LabelSplitOnceApp(
+            ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ctx.lower_ty(arg_nodes[1], owner_hint~),
+          )
+        }
+        if name == "Option" && arg_nodes.length() == 1 {
+          return Option(ctx.lower_ty(arg_nodes[0], owner_hint~))
+        }
+        if name == "Fn" && arg_nodes.length() == 2 {
+          return FnFromTuple(
+            args=ctx.lower_ty(arg_nodes[0], owner_hint~),
+            ret=ctx.lower_ty(arg_nodes[1], owner_hint~),
+            err=None,
+            is_async=false,
+            is_nocancel=false,
+          )
+        }
+        if name == "NamedTuple" && arg_nodes.length() == 2 {
+          return MatchTypeApp(
+            def={ pkg: "", name: "FromTuple", },
+            args=[
+              ctx.lower_ty(arg_nodes[0], owner_hint~),
+              ctx.lower_ty(arg_nodes[1], owner_hint~),
+            ],
+          )
+        }
+        if name == "TypeEq" && arg_nodes.length() == 2 {
+          return MatchTypeApp(
+            def={ pkg: "", name: "TypeEq", },
+            args=[
+              ctx.lower_ty(arg_nodes[0], owner_hint~),
+              ctx.lower_ty(arg_nodes[1], owner_hint~),
+            ],
+          )
+        }
+        if ctx.is_hkt_param_in_scope(name) && !arg_nodes.is_empty() {
+          if arg_nodes.length() == 1 {
+            return MatchTypeApp(
+              def={ pkg: "", name: "Apply", },
+              args=[Param(name), ctx.lower_ty(arg_nodes[0], owner_hint~)],
+            )
+          }
+          let hkt_args : Array[@sema.Ty] = []
+          for a in arg_nodes {
+            hkt_args.push(ctx.lower_ty(a, owner_hint~))
+          }
+          return Named(def={ pkg: "", name, }, args=hkt_args)
+        }
+      }
+      let lowered_args : Array[@sema.Ty] = []
+      for a in arg_nodes {
+        lowered_args.push(ctx.lower_ty(a, owner_hint~))
+      }
+      let resolved_pkg = match pkg_opt {
+        Some(a) => ctx.resolve_pkg_alias(a)
+        None =>
+          if cst_is_builtin_generic_name(name) { "" } else { ctx.pkg_name }
+      }
+      let cand_id : @sema.TypeId = { pkg: resolved_pkg, name, }
+      if @sema.is_tuple_intrinsic_pkg(resolved_pkg) &&
+        name == "TypeEq" &&
+        lowered_args.length() == 2 {
+        return MatchTypeApp(def=cand_id, args=lowered_args)
+      }
+      if ctx.match_env.lookup(cand_id) is Some(_) {
+        return MatchTypeApp(def=cand_id, args=lowered_args)
+      }
+      let lookup_key = match pkg_opt {
+        Some(a) => @graft_macros.fmt_str!("@{:s}.{:s}", a, name)
+        None => name
+      }
+      if ctx.match_type_names.get(lookup_key) is Some(mt_id) {
+        if lowered_args.is_empty() {
+          return Named(def=mt_id, args=[])
+        }
+        return MatchTypeApp(def=mt_id, args=lowered_args)
+      }
+      if pkg_opt is None && ctx.match_type_names.get(name) is Some(mt_id) {
+        if lowered_args.is_empty() {
+          return Named(def=mt_id, args=[])
+        }
+        return MatchTypeApp(def=mt_id, args=lowered_args)
+      }
+      if ctx.sema_env.lookup_erased_type(cand_id) is Some(entry) {
+        if entry.id.pkg != ctx.pkg_name && !entry.is_pub() {
+          let display_name = match pkg_opt {
+            Some(a) => "@\{a}.\{name}"
+            None => cand_id.to_string()
+          }
+          raise SemaFailed(
+            @sema.SemaError::UnresolvedType(
+              name=display_name,
+              suggestions=[],
+              span=sp,
+            ),
+          )
+        }
+        validate_erased_type_app(ctx, entry, lowered_args, sp)
+      }
+      let res : @sema.Ty =.Named(def=cand_id, args=lowered_args)
+      res
+    }
+    _ => .Error
+  }
+}
+
+///|
+fn cst_error_type_has_nocancel(node : @coppice.SyntaxNode) -> Bool {
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == KwNocancel {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn BodyElabCtx::lower_error_type(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String,
+) -> @sema.ErrTy raise ElabError {
+  let mut has_noraise = false
+  let mut has_raise = false
+  let mut has_question = false
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwNoraise {
+        has_noraise = true
+      } else if tk == KwRaise {
+        has_raise = true
+      } else if tk == Question {
+        has_question = true
+      }
+    }
+  }
+  if has_noraise {
+    return Noraise
+  }
+  let chs = cst_child_nodes(node)
+  if !chs.is_empty() {
+    let ety = self.lower_ty(chs[0], owner_hint~)
+    if has_question {
+      .MaybeError(ety)
+    } else {
+      .Typed(ety)
+    }
+  } else if has_raise && has_question {
+    .MaybeError(Named(def={ pkg: "", name: "Error", }, args=[]))
+  } else if has_raise { .DefaultError } else { .None }
+}
+
+///|
+fn BodyElabCtx::eval_ty_quiet(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @sema.Ty {
+  let mut cur = if self.meta_ctx.solve_count() > 0 {
+    self.meta_ctx.zonk(ty)
+  } else {
+    ty
+  }
+  for _ in 0..<16 {
+    let resolved = self.resolve_assoc_projs(cur)
+    let ev = self.match_env.eval(
+      resolved,
+      sema_env=self.sema_env,
+      span~,
+    ) catch {
+      _ => resolved
+    }
+    if ev == cur {
+      return ev
+    }
+    cur = ev
+  }
+  cur
+}
+
+///|
+fn BodyElabCtx::eval_ty(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @sema.Ty {
+  let reduced = self.eval_ty_quiet(ty, span)
+  let expanded = expand_plain_aliases_in_ty(self, reduced)
+  if !(expanded is Error) && (reduced != ty || expanded != reduced) {
+    validate_erased_apps_in_ty(self, expanded, span) catch {
+      e => {
+        if self.speculation_depth == 0 && self.first_eval_err.val is None {
+          self.first_eval_err.val = Some(e)
+        }
+        self.record_error_diagnostic(e)
+      }
+    }
+  }
+  if self.record_info_enabled &&
+    ty_has_reducible_type_level(ty) &&
+    reduced != ty &&
+    !(reduced is Error) {
+    self.record_info(span, MatchTypeEval(orig=ty, reduced~))
+  }
+  reduced
+}

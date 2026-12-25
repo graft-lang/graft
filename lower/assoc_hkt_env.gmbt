@@ -1,0 +1,1244 @@
+///|
+/// Unified lowering for associated-type traits/impls (`AssocTrait`, `AssocImpl`),
+/// Rank-1 HKT traits/impls (`HktTrait`, `HktImpl`), `#@graft.specialize(...)`,
+/// `#@graft.export_mbt(...)`, and `Ty::AssocProj` resolution.
+///
+/// No C FFI, async, or global mutable state.
+
+///|
+priv struct AssocTraitEntry {
+  assoc_names : Array[String]
+  method_rets : Map[String, @sema.Ty]
+  method_sigs : Map[String, @elab.CoreTraitMethodSig]
+  use_standalone_fns : Bool
+}
+
+///|
+priv struct HktTraitEntry {
+  supers : Array[@sema.TraitId]
+  methods : Array[@elab.CoreTraitMethodSig]
+}
+
+///|
+priv struct ImplMethodBody {
+  params : Array[@elab.CoreParam]
+  body : @elab.CoreExpr
+}
+
+///|
+priv struct AssocMethodHit {
+  inline_key : String
+  dict_ctor : String
+  standalone_fn : String?
+  is_generic : Bool
+  origin_pkg_prefix : String
+  type_subst : Map[String, @sema.Ty]
+  ret_ty : @sema.Ty
+  method_tparams : Array[String]
+  method_param_tys : Array[@sema.Ty]
+  body : ImplMethodBody?
+}
+
+///|
+priv struct HktMethodHit {
+  inline_key : String
+  fn_name : String
+  origin_pkg_prefix : String
+  type_subst : Map[String, @sema.Ty]
+  body : ImplMethodBody?
+}
+
+///|
+priv struct AssocImplEntry {
+  trait_id : @sema.TraitId
+  type_params : Array[@syn.TypeParam]
+  self_ty : @sema.Ty
+  assoc_bindings : Array[(String, @sema.Ty)]
+  dict_ctor : String
+  origin_pkg_prefix : String
+  method_names : Array[String]
+  method_bodies : Map[String, ImplMethodBody]
+  from_prod : Bool
+}
+
+///|
+priv struct HktImplEntry {
+  trait_id : @sema.TraitId
+  template : @sema.Ty
+  free_params : Array[String]
+  origin_pkg_prefix : String
+  method_fns : Map[String, String]
+  method_bodies : Map[String, ImplMethodBody]
+  from_prod : Bool
+}
+
+///|
+priv struct AssocHktEnv {
+  assoc_traits : Map[String, AssocTraitEntry]
+  hkt_traits : Map[String, HktTraitEntry]
+  assoc_impls : Array[AssocImplEntry]
+  hkt_impls : Array[HktImplEntry]
+  existing_value_names : Map[String, Bool]
+  user_types : Map[String, Bool]
+  local_fn_sigs : Map[String, @sema.Ty]
+  impl_index : @sema.PkgImplIndex?
+  sema_env : @sema.Env?
+}
+
+///|
+priv struct AssocSubstCtx {
+  self_ty : @sema.Ty
+  assoc_map : Map[String, @sema.Ty]
+}
+
+///|
+fn AssocHktEnv::new(
+  impl_index? : @sema.PkgImplIndex,
+  sema_env? : @sema.Env,
+) -> AssocHktEnv {
+  {
+    assoc_traits: Map([]),
+    hkt_traits: Map([]),
+    assoc_impls: [],
+    hkt_impls: [],
+    existing_value_names: Map([]),
+    user_types: Map([]),
+    local_fn_sigs: Map([]),
+    impl_index,
+    sema_env,
+  }
+}
+
+///|
+fn hex_nibble_lower(v : Int32) -> Char {
+  let d = v & 0xf
+  if d < 10 {
+    (0x30 + d).unsafe_to_char()
+  } else {
+    (0x61 + (d - 10)).unsafe_to_char()
+  }
+}
+
+///|
+/// Prefix-free injective identifier encoder that preserves full ASCII case
+/// distinctions (`FooBar` != `Foobar`) and NEVER emits `_` followed by an
+/// uppercase ASCII letter or digit (`_A`..`_Z`, `_0`..`_9`), leaving those
+/// sequences strictly reserved for structural type/pkg/method delimiters.
+fn mangle_raw_ident(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x30 && cu <= 0x39) {
+      sb.write_char(cu.unsafe_to_char())
+    } else if cu == 0x5f {
+      sb.write_string("_u")
+    } else if cu == 0x2f {
+      sb.write_string("_s")
+    } else if cu == 0x2d {
+      sb.write_string("_d")
+    } else {
+      sb.write_string("_x")
+      sb.write_char(hex_nibble_lower((cu >> 12) & 0xf))
+      sb.write_char(hex_nibble_lower((cu >> 8) & 0xf))
+      sb.write_char(hex_nibble_lower((cu >> 4) & 0xf))
+      sb.write_char(hex_nibble_lower(cu & 0xf))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Encodes a trait's `(pkg, name)` into a valid lowercase/underscore-leading
+/// MoonBit identifier while preserving case distinctions (`FooBar` != `Foobar`)
+/// and package identity (`@a.Tr` != `@b.Tr`).
+fn mangle_trait_head(trait_name : String, trait_pkg : String) -> String {
+  let enc_name = mangle_raw_ident(trait_name)
+  let fn_safe_name = if !enc_name.is_empty() &&
+    enc_name.code_unit_at(0) >= 0x41 &&
+    enc_name.code_unit_at(0) <= 0x5a {
+    let sb = StringBuilder()
+    sb.write_char((enc_name.code_unit_at(0).to_int() + 32).unsafe_to_char())
+    sb.write_string(
+      enc_name.clamped_view(start=1, end=enc_name.length()).to_owned(),
+    )
+    sb.to_string()
+  } else {
+    @graft_macros.fmt_str!("_t_{:s}", enc_name)
+  }
+  if trait_pkg.is_empty() || @sema.is_builtin_pkg(trait_pkg) {
+    fn_safe_name
+  } else {
+    @graft_macros.fmt_str!(
+      "_P{:s}_N{:s}",
+      mangle_raw_ident(trait_pkg),
+      fn_safe_name,
+    )
+  }
+}
+
+///|
+/// Mangles a concrete or template type into a collision-free, valid MoonBit
+/// identifier fragment preserving `def.pkg`, case, and type-argument arity
+/// and nesting (`Foo[Bar_Baz]` != `Foo[Bar, Baz]` != `Foo_Bar[Baz]`,
+/// `@a.Box` != `@b.Box`, `Tuple([])` != `NamedTuple([])` != `Unit`).
+fn mangle_ty_fragment(ty : @sema.Ty) -> String {
+  match normalize_spine_for_lower(ty) {
+    Prim(p) => mangle_raw_ident(p.to_source())
+    Option(Param("_")) => "Option_H1"
+    Option(inner) =>
+      @graft_macros.fmt_str!("Option_A1_{:s}_Z", mangle_ty_fragment(inner))
+    Named(def~, args~) => {
+      if def.is_builtin("Option") && args.length() == 1 {
+        return match args[0] {
+          Param("_") => "Option_H1"
+          inner =>
+            @graft_macros.fmt_str!(
+              "Option_A1_{:s}_Z",
+              mangle_ty_fragment(inner),
+            )
+        }
+      }
+      let enc_name = mangle_raw_ident(def.name)
+      let head = if def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg) {
+        enc_name
+      } else {
+        @graft_macros.fmt_str!(
+          "_P{:s}_N{:s}",
+          mangle_raw_ident(def.pkg),
+          enc_name,
+        )
+      }
+      if args.is_empty() {
+        head
+      } else if args.length() == 1 && args[0] is Param("_") {
+        @graft_macros.fmt_str!("{:s}_H1", head)
+      } else {
+        let sb = StringBuilder()
+        @graft_macros.sb_fmt!(sb, "{:s}_A{}_", head, args.length())
+        for i, a in args {
+          if i > 0 {
+            sb.write_string("_C")
+          }
+          let seg = if a is Param("_") {
+            "_H"
+          } else {
+            mangle_ty_fragment(a)
+          }
+          sb.write_string(seg)
+        }
+        sb.write_string("_Z")
+        sb.to_string()
+      }
+    }
+    Param("_") => "_H"
+    Param(name) => @graft_macros.fmt_str!("_V{:s}", mangle_raw_ident(name))
+    ConstInt(n) =>
+      if n == -9223372036854775808L {
+        "_In9223372036854775808"
+      } else if n < 0L {
+        @graft_macros.fmt_str!("_In{}", -n)
+      } else {
+        @graft_macros.fmt_str!("_I{}", n)
+      }
+    ConstBool(true) => "_Bt"
+    ConstBool(false) => "_Bf"
+    Label(s) => @graft_macros.fmt_str!("_L{:s}", mangle_raw_ident(s))
+    Tuple(items) => {
+      let sb = StringBuilder()
+      @graft_macros.sb_fmt!(sb, "_T{}_", items.length())
+      for i, it in items {
+        if i > 0 {
+          sb.write_string("_C")
+        }
+        sb.write_string(mangle_ty_fragment(it))
+      }
+      sb.write_string("_Z")
+      sb.to_string()
+    }
+    NamedTuple(fields) => {
+      let sb = StringBuilder()
+      @graft_macros.sb_fmt!(sb, "_R{}_", fields.length())
+      for i, f in fields {
+        if i > 0 {
+          sb.write_string("_C")
+        }
+        @graft_macros.sb_fmt!(
+          sb,
+          "{:s}_F{:s}",
+          mangle_raw_ident(f.0),
+          mangle_ty_fragment(f.1),
+        )
+      }
+      sb.write_string("_Z")
+      sb.to_string()
+    }
+    _ => @graft_macros.fmt_str!("_X{:s}", hash_mono_str(ty.to_gmbt_source()))
+  }
+}
+
+///|
+fn assoc_dict_struct_name(trait_name : String) -> String {
+  @graft_macros.fmt_str!("{:s}Dict", trait_name)
+}
+
+///|
+fn assoc_dict_ctor_name(
+  trait_name : String,
+  self_ty : @sema.Ty,
+  trait_pkg~ : String = "",
+) -> String {
+  @graft_macros.fmt_str!(
+    "{:s}_D_dict_{:s}",
+    mangle_trait_head(trait_name, trait_pkg),
+    mangle_ty_fragment(self_ty),
+  )
+}
+
+///|
+fn assoc_method_fn_name(dict_ctor : String, method_name : String) -> String {
+  @graft_macros.fmt_str!("{:s}_M{:s}", dict_ctor, mangle_raw_ident(method_name))
+}
+
+///|
+fn hkt_method_fn_name(
+  trait_name : String,
+  mangled_template : String,
+  method_name : String,
+  trait_pkg~ : String = "",
+) -> String {
+  @graft_macros.fmt_str!(
+    "{:s}_K{:s}_M{:s}",
+    mangle_trait_head(trait_name, trait_pkg),
+    mangled_template,
+    mangle_raw_ident(method_name),
+  )
+}
+
+///|
+fn parse_iface_impl_method_body(
+  pkg : String,
+  m : @iface.IfaceHktMethodBody,
+  type_params~ : Array[String] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  pkg_aliases~ : Map[String, String] = Map([]),
+) -> ImplMethodBody? {
+  if m.body.trim().is_empty() {
+    return None
+  }
+  let tp_s = if type_params.is_empty() {
+    ""
+  } else {
+    @graft_macros.fmt_str!("[{:s}]", type_params.join(", "))
+  }
+  let safe_params : Array[String] = []
+  for i, p in m.params {
+    if p.trim().is_empty() {
+      safe_params.push("_p\{i}")
+    } else {
+      safe_params.push(p)
+    }
+  }
+  let ps = safe_params.join(", ")
+  let src = @graft_macros.fmt_str!(
+    "fn{tp_s:s} __iface_impl() {{\n  fn({ps:s}) {{\n{m.body:s}\n  }}\n}}\n",
+  )
+  let imports : Array[@sema.PkgImport] = []
+  for dep_pkg, al in pkg_aliases {
+    if !dep_pkg.is_empty() && !al.is_empty() {
+      imports.push({ alias_: al, package_name: dep_pkg, })
+    }
+  }
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name=pkg,
+    files=[("<gmbti_impl>", src)],
+    imports~,
+    deps_gmbti~,
+    tolerant=true,
+  ) catch {
+    _ => return None
+  }
+  for f in elab.files {
+    for d in f.decls {
+      if d is Func(body=Lambda(params~, body~, ..), ..) {
+        return Some({ params, body, })
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Collects all `AssocTrait`, `AssocImpl`, `HktImpl`, and existing value declarations
+/// across a package's `CoreDecl` list (plus imported `deps_gmbti` assoc/HKT impls)
+/// into an `AssocHktEnv`.
+fn ty_has_gat_proj(ty : @sema.Ty) -> Bool {
+  match ty {
+    AssocProj(args~, ..) if !args.is_empty() => true
+    _ => any_ty_children(ty, ty_has_gat_proj)
+  }
+}
+
+///|
+fn assoc_trait_uses_standalone_fns(
+  methods : Array[@elab.CoreTraitMethodSig],
+) -> Bool {
+  methods.any(
+    fn(m) {
+      !m.type_params.is_empty() ||
+      m.params.any(fn(p) { ty_has_gat_proj(p.ty) }) ||
+      ty_has_gat_proj(m.ret)
+    },
+  )
+}
+
+///|
+fn iface_method_to_core_trait_sig(
+  m : @iface.IfaceMethodSig,
+) -> @elab.CoreTraitMethodSig {
+  let type_params : Array[@syn.TypeParam] = m.type_params.map(
+    fn(tp) { { name: tp.name(), constraints: [], } },
+  )
+  let params : Array[@elab.CoreParam] = []
+  for i, p in m.params {
+    let kind : @elab.CoreParamKind = match p.kind {
+      Positional => Positional
+      Labelled => Labelled
+      Optional => Optional
+    }
+    params.push(
+      { id: @elab.LocalId::synthetic(id=i, hint=p.name), ty: p.ty, kind, },
+    )
+  }
+  {
+    name: m.name,
+    type_params,
+    params,
+    ret: m.ret_ty,
+    err: m.err.unwrap_or(.None),
+    is_async: m.is_async,
+    is_nocancel: m.is_nocancel,
+    default_body: None,
+    attrs: [],
+    span: @syn.Span::empty(),
+  }
+}
+
+///|
+fn instantiate_assoc_hit_ret_ty(
+  hit : AssocMethodHit,
+  arg_tys : Array[@sema.Ty],
+) -> @sema.Ty {
+  if hit.method_tparams.is_empty() {
+    return hit.ret_ty
+  }
+  let mb : Map[String, @sema.Ty] = Map([])
+  let n = if hit.method_param_tys.length() < arg_tys.length() {
+    hit.method_param_tys.length()
+  } else {
+    arg_tys.length()
+  }
+  for i in 0..<n {
+    if !ty_contains_error(arg_tys[i]) {
+      match_template_ty(hit.method_param_tys[i], arg_tys[i], hit.method_tparams, mb)
+    }
+  }
+  subst_ty(hit.ret_ty, mb, Map([]))
+}
+
+///|
+fn AssocHktEnv::collect_from_decls(
+  decls : Array[@elab.CoreDecl],
+  impl_index? : @sema.PkgImplIndex,
+  sema_env? : @sema.Env,
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+) -> AssocHktEnv {
+  let env = AssocHktEnv::new(impl_index?, sema_env?)
+  for d in decls {
+    match d {
+      AssocTrait(name~, assoc_types~, methods~, ..) => {
+        let method_rets : Map[String, @sema.Ty] = Map([])
+        let method_sigs : Map[String, @elab.CoreTraitMethodSig] = Map([])
+        for m in methods {
+          method_rets[m.name] = m.ret
+          method_sigs[m.name] = m
+        }
+        let entry : AssocTraitEntry = {
+          assoc_names: assoc_types.map(fn(a) { a.name }),
+          method_rets,
+          method_sigs,
+          use_standalone_fns: assoc_trait_uses_standalone_fns(methods),
+        }
+        if !current_pkg.is_empty() {
+          env.assoc_traits[@graft_macros.fmt_str!(
+            "{:s}::{:s}",
+            current_pkg,
+            name,
+          )] = entry
+        }
+        env.assoc_traits[name] = entry
+      }
+      HktTrait(name~, supers~, methods~, ..) =>
+        env.hkt_traits[name] = { supers, methods, }
+      AssocImpl(
+        type_params~,
+        trait_id~,
+        self_ty~,
+        assoc_bindings~,
+        methods~,
+        span~,
+        ..
+      ) => {
+        let method_names : Array[String] = []
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        for m in methods {
+          if m is Func(name=mname, params=mparams, body=mbody, ..) {
+            method_names.push(mname)
+            method_bodies[mname] = { params: mparams, body: mbody, }
+          }
+        }
+        let dict_ctor = assoc_dict_ctor_name(
+          trait_id.name,
+          self_ty,
+          trait_pkg=trait_id.pkg,
+        )
+        env.existing_value_names[dict_ctor] = true
+        for mname in method_names {
+          env.existing_value_names[assoc_method_fn_name(dict_ctor, mname)] = true
+        }
+        env.assoc_impls.push(
+          {
+            trait_id,
+            type_params,
+            self_ty,
+            assoc_bindings,
+            dict_ctor,
+            origin_pkg_prefix: "",
+            method_names,
+            method_bodies,
+            from_prod: !is_blackbox_test_path(span.file),
+          },
+        )
+      }
+      HktImpl(type_params~, trait_id~, template~, methods~, span~, ..) => {
+        let mangled = mangle_ty_fragment(template)
+        let free_params = type_params.map(fn(tp) { tp.name })
+        let method_fns : Map[String, String] = Map([])
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        for m in methods {
+          if m is Func(name=mname, params=mparams, body=mbody, ..) {
+            let fn_name = hkt_method_fn_name(
+              trait_id.name,
+              mangled,
+              mname,
+              trait_pkg=trait_id.pkg,
+            )
+            method_fns[mname] = fn_name
+            env.existing_value_names[fn_name] = true
+            method_bodies[mname] = { params: mparams, body: mbody, }
+          }
+        }
+        env.hkt_impls.push(
+          {
+            trait_id,
+            template,
+            free_params,
+            origin_pkg_prefix: "",
+            method_fns,
+            method_bodies,
+            from_prod: !is_blackbox_test_path(span.file),
+          },
+        )
+      }
+      Func(
+        owner=None,
+        name~,
+        type_params~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        attrs~,
+        ..
+      ) => {
+        if !has_graft_attr(attrs, "monomorph") &&
+          !has_graft_attr(attrs, "export_mbt") {
+          env.existing_value_names[name] = true
+        }
+        if has_graft_attr(attrs, "specialize") {
+          let tp_names = type_params.map(fn(tp) { tp.name })
+          for payload in extract_graft_attr_payload(attrs, "specialize") {
+            for item in split_top_level_commas(payload) {
+              if parse_spec_ty_args(
+                item,
+                type_params.length(),
+                tp_names,
+              ) is Some(targs) {
+                let free_tps : Array[String] = []
+                let free_set : Map[String, Bool] = Map([])
+                given cctx : FreeTParamCollectCtx = {
+                  sema_env,
+                  current_pkg,
+                  out: free_tps,
+                  seen: free_set,
+                }
+                for ta in targs {
+                  collect_spec_free_tparams_in(ta)
+                }
+                let norm_targs = if free_tps.is_empty() {
+                  targs
+                } else {
+                  targs.map(fn(ta) { normalize_tparams_in_ty(ta, free_set) })
+                }
+                let spec_name = format_specialize_name(name, norm_targs)
+                env.existing_value_names[spec_name] = true
+              }
+            }
+          }
+        }
+        if type_params.is_empty() {
+          let sig : @sema.Ty =.Arrow(
+            params=params.map(fn(p) { p.ty }),
+            using_tys=[],
+            ret~,
+            err~,
+            is_async~,
+            is_nocancel~,
+          )
+          env.local_fn_sigs[name] = sig
+        }
+      }
+      ExternFunc(name~, params~, ret~, ..) => {
+        env.existing_value_names[name] = true
+        let sig : @sema.Ty =.Arrow(
+          params=params.map(fn(p) { p.ty }),
+          using_tys=[],
+          ret~,
+          err=.None,
+          is_async=false,
+          is_nocancel=false,
+        )
+        env.local_fn_sigs[name] = sig
+      }
+      Struct(name~, attrs~, ..)
+      | TupleStruct(name~, attrs~, ..)
+      | Enum(name~, attrs~, ..) =>
+        if !has_doc_hidden_attr(attrs) {
+          env.user_types[name] = true
+        }
+      TypeAlias(name~, ..) => env.user_types[name] = true
+      Const(name~, ..) | Let(name~, ..) => env.existing_value_names[name] = true
+      Using(items~, ..) =>
+        for it in items {
+          let entry = parse_reexport_entry(it.0)
+          let local_sym = entry.alias_.unwrap_or(entry.name)
+          if !local_sym.is_empty() {
+            match entry.kind {
+              Type => env.user_types[local_sym] = true
+              Value => env.existing_value_names[local_sym] = true
+              Trait => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  if !deps_gmbti.is_empty() {
+    let trait_methods : Map[String, Array[String]] = Map([])
+    for g in deps_gmbti {
+      for at in g.assoc_traits {
+        let mnames = at.methods.map(fn(m) { m.name })
+        let qk = @graft_macros.fmt_str!("{:s}::{:s}", g.pkg, at.name)
+        trait_methods[qk] = mnames
+        if !trait_methods.contains(at.name) {
+          trait_methods[at.name] = mnames
+        }
+        let method_rets : Map[String, @sema.Ty] = Map([])
+        let method_sigs : Map[String, @elab.CoreTraitMethodSig] = Map([])
+        for m in at.methods {
+          method_rets[m.name] = m.ret_ty
+          method_sigs[m.name] = iface_method_to_core_trait_sig(m)
+        }
+        let use_standalone_fns = at.is_gat ||
+          at.assoc_types.any(fn(a) { !a.type_params.is_empty() }) ||
+          at.methods.any(
+            fn(m) {
+              !m.type_params.is_empty() ||
+              m.params.any(fn(p) { ty_has_gat_proj(p.ty) }) ||
+              ty_has_gat_proj(m.ret_ty)
+            },
+          )
+        let entry : AssocTraitEntry = {
+          assoc_names: at.assoc_types.map(fn(a) { a.name }),
+          method_rets,
+          method_sigs,
+          use_standalone_fns,
+        }
+        env.assoc_traits[qk] = entry
+        if !env.assoc_traits.contains(at.name) {
+          env.assoc_traits[at.name] = entry
+        }
+      }
+    }
+    let seen_dict : Map[String, Bool] = Map([])
+    for imp in env.assoc_impls {
+      seen_dict[imp.dict_ctor] = true
+    }
+    let seen_hkt : Map[String, Bool] = Map([])
+    for imp in env.hkt_impls {
+      for _, fn_name in imp.method_fns {
+        seen_hkt[fn_name] = true
+      }
+    }
+    for g in deps_gmbti {
+      let is_self_pkg = !current_pkg.is_empty() && g.pkg == current_pkg
+      let pkg_prefix : String = if is_self_pkg {
+        ""
+      } else {
+        match pkg_aliases.get(g.pkg) {
+          Some(al) if !al.is_empty() => @graft_macros.fmt_str!("@{:s}.", al)
+          _ => {
+            let mut last = g.pkg
+            let mut slash = -1
+            for i in 0..<g.pkg.length() {
+              if g.pkg.code_unit_at(i) == 0x2f {
+                slash = i
+              }
+            }
+            if slash >= 0 && slash + 1 < g.pkg.length() {
+              last = g.pkg.clamped_view(start=slash + 1).to_owned()
+            }
+            if last.is_empty() {
+              ""
+            } else {
+              @graft_macros.fmt_str!("@{:s}.", last)
+            }
+          }
+        }
+      }
+      for ai in g.assoc_impls {
+        let dict_ctor = if pkg_prefix.is_empty() || ai.dict_fn.has_prefix("@") {
+          ai.dict_fn
+        } else {
+          @graft_macros.fmt_str!("{:s}{:s}", pkg_prefix, ai.dict_fn)
+        }
+        if seen_dict.contains(dict_ctor) {
+          continue
+        }
+        seen_dict[dict_ctor] = true
+        let qk = @graft_macros.fmt_str!(
+          "{:s}::{:s}",
+          ai.trait_id.pkg,
+          ai.trait_id.name,
+        )
+        let mnames : Array[String] = match trait_methods.get(qk) {
+          Some(ms) => ms.copy()
+          None => trait_methods.get(ai.trait_id.name).unwrap_or([]).copy()
+        }
+        let ai_tp_names = ai.type_params.map(fn(tp) { tp.name() })
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        for m in ai.methods {
+          if !mnames.contains(m.name) {
+            mnames.push(m.name)
+          }
+          if parse_iface_impl_method_body(
+            g.pkg,
+            m,
+            type_params=ai_tp_names,
+            deps_gmbti~,
+            pkg_aliases~,
+          ) is Some(mb) {
+            method_bodies[m.name] = mb
+          }
+        }
+        let syn_tps : Array[@syn.TypeParam] = if ai.is_static {
+          []
+        } else {
+          ai.type_params.map(fn(tp) { { name: tp.name(), constraints: [], } })
+        }
+        let assoc_bindings = ai.assoc_defs.map(fn(d) { (d.name, d.target) })
+        env.assoc_impls.push(
+          {
+            trait_id: ai.trait_id,
+            type_params: syn_tps,
+            self_ty: ai.target,
+            assoc_bindings,
+            dict_ctor,
+            origin_pkg_prefix: pkg_prefix,
+            method_names: mnames,
+            method_bodies,
+            from_prod: is_self_pkg,
+          },
+        )
+      }
+      for hi in g.hkt_impls {
+        let method_fns : Map[String, String] = Map([])
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        let mut dup = false
+        let hi_tp_names = hi.type_params.map(fn(tp) { tp.name() })
+        for fp in hi.free_params {
+          if !hi_tp_names.contains(fp) {
+            hi_tp_names.push(fp)
+          }
+        }
+        for m in hi.methods {
+          let raw_fn = hkt_method_fn_name(
+            hi.trait_id.name,
+            hi.mangled,
+            m.name,
+            trait_pkg=hi.trait_id.pkg,
+          )
+          let qfn = if pkg_prefix.is_empty() || raw_fn.has_prefix("@") {
+            raw_fn
+          } else {
+            @graft_macros.fmt_str!("{:s}{:s}", pkg_prefix, raw_fn)
+          }
+          if seen_hkt.contains(qfn) {
+            dup = true
+          }
+          method_fns[m.name] = qfn
+          if parse_iface_impl_method_body(
+            g.pkg,
+            m,
+            type_params=hi_tp_names,
+            deps_gmbti~,
+            pkg_aliases~,
+          ) is Some(mb) {
+            method_bodies[m.name] = mb
+          }
+        }
+        if !dup && !method_fns.is_empty() {
+          for _, fn_name in method_fns {
+            seen_hkt[fn_name] = true
+          }
+          env.hkt_impls.push(
+            {
+              trait_id: hi.trait_id,
+              template: hi.template,
+              free_params: hi.free_params,
+              origin_pkg_prefix: pkg_prefix,
+              method_fns,
+              method_bodies,
+              from_prod: is_self_pkg,
+            },
+          )
+        }
+      }
+    }
+  }
+  env
+}
+
+///|
+/// Structural type equality tolerating empty vs qualified `TypeId.pkg` and
+/// `Option(T)` vs `Named(Option, [T])` between elaborated CoreIR and parsed attr types.
+fn same_ty_compat(a : @sema.Ty, b : @sema.Ty) -> Bool {
+  if a == b {
+    return true
+  }
+  match (normalize_spine_for_lower(a), normalize_spine_for_lower(b)) {
+    (Option(x), Option(y)) => same_ty_compat(x, y)
+    (Option(x), Named(def~, args=[y])) if def.is_builtin("Option") =>
+      same_ty_compat(x, y)
+    (Named(def~, args=[x]), Option(y)) if def.is_builtin("Option") =>
+      same_ty_compat(x, y)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if same_type_id_compat(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() => {
+      for i in 0..<a1.length() {
+        if !same_ty_compat(a1[i], a2[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Tuple(t1), Tuple(t2)) if t1.length() == t2.length() => {
+      for i in 0..<t1.length() {
+        if !same_ty_compat(t1[i], t2[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (NamedTuple(f1), NamedTuple(f2)) if f1.length() == f2.length() => {
+      for i in 0..<f1.length() {
+        if f1[i].0 != f2[i].0 || !same_ty_compat(f1[i].1, f2[i].1) {
+          return false
+        }
+      }
+      true
+    }
+    (
+      Arrow(params=p1, using_tys=u1, ret=r1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, ..),
+    ) if p1.length() == p2.length() && u1.length() == u2.length() => {
+      for i in 0..<p1.length() {
+        if !same_ty_compat(p1[i], p2[i]) {
+          return false
+        }
+      }
+      for i in 0..<u1.length() {
+        if !same_ty_compat(u1[i], u2[i]) {
+          return false
+        }
+      }
+      same_ty_compat(r1, r2)
+    }
+    _ => false
+  }
+}
+
+///|
+fn fill_gat_holes_in_ty(
+  ty : @sema.Ty,
+  args : Array[@sema.Ty],
+  idx : Ref[Int32],
+) -> @sema.Ty {
+  match ty {
+    Param("_") =>
+      if idx.val < args.length() {
+        let a = args[idx.val]
+        idx.val += 1
+        a
+      } else {
+        ty
+      }
+    _ => map_ty_children(ty, fn(child) { fill_gat_holes_in_ty(child, args, idx) })
+  }
+}
+
+///|
+fn collect_free_gat_params(
+  ty : @sema.Ty,
+  bound : Array[String],
+  out : Array[String],
+) -> Unit {
+  if ty is Param(name) &&
+    name != "_" &&
+    name != "Self" &&
+    !bound.contains(name) &&
+    !out.contains(name) {
+    out.push(name)
+  }
+  visit_ty_children(ty, fn(child) { collect_free_gat_params(child, bound, out) })
+}
+
+///|
+fn apply_gat_args(
+  target : @sema.Ty,
+  args : Array[@sema.Ty],
+  bound_tps~ : Array[String] = [],
+) -> @sema.Ty? {
+  if args.is_empty() {
+    return Some(target)
+  }
+  let idx : Ref[Int32] = { val: 0, }
+  let filled = fill_gat_holes_in_ty(target, args, idx)
+  if idx.val == args.length() {
+    return Some(filled)
+  }
+  match target {
+    Named(def~, args=targs) if targs.is_empty() =>
+      return Some(.Named(def~, args~))
+    Param(_) => return None
+    _ => ()
+  }
+  let free_ps : Array[String] = []
+  collect_free_gat_params(target, bound_tps, free_ps)
+  if free_ps.length() == args.length() {
+    let subst : Map[String, @sema.Ty] = Map([])
+    for i, pname in free_ps {
+      subst[pname] = args[i]
+    }
+    return Some(subst_ty(target, subst, Map([])))
+  }
+  None
+}
+
+///|
+fn resolve_assoc_proj_in(
+  base : @sema.Ty,
+  trait_id : @sema.TypeId?,
+  assoc : String,
+  args : Array[@sema.Ty],
+) using (env : AssocHktEnv) -> @sema.Ty? {
+  let norm_base = normalize_spine_for_lower(base)
+  for imp in env.assoc_impls {
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let tp_names = imp.type_params.map(fn(tp) { tp.name })
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.self_ty, norm_base, tp_names, bindings)
+    let instantiated_self = subst_ty(imp.self_ty, bindings, Map([]))
+    if same_ty_compat(instantiated_self, norm_base) {
+      for ab in imp.assoc_bindings {
+        if ab.0 == assoc {
+          let resolved = subst_ty(ab.1, bindings, Map([]))
+          if args.is_empty() {
+            return.Some(resolved)
+          }
+          if apply_gat_args(resolved, args, bound_tps=tp_names) is Some(applied) {
+            return.Some(applied)
+          }
+          return.None
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Resolves `Ty::AssocProj(base~, trait_id~, assoc~, args~)` against registered
+/// `AssocImpl`s when `base` matches a concrete impl target.
+fn AssocHktEnv::resolve_assoc_proj(
+  self : AssocHktEnv,
+  base : @sema.Ty,
+  trait_id : @sema.TypeId?,
+  assoc : String,
+  args~ : Array[@sema.Ty] = [],
+) -> @sema.Ty? {
+  given env : AssocHktEnv = self
+  resolve_assoc_proj_in(base, trait_id, assoc, args)
+}
+
+///|
+fn qualify_prod_sym(
+  name : String,
+  from_prod : Bool,
+  blackbox_pkg_alias : String,
+) -> String {
+  if from_prod && !blackbox_pkg_alias.is_empty() && !name.has_prefix("@") {
+    @graft_macros.fmt_str!("@{:s}.{:s}", blackbox_pkg_alias, name)
+  } else {
+    name
+  }
+}
+
+///|
+fn resolve_impl_origin_prefix(
+  origin_pkg_prefix : String,
+  from_prod : Bool,
+  blackbox_pkg_alias : String,
+) -> String {
+  if from_prod && !blackbox_pkg_alias.is_empty() {
+    @graft_macros.fmt_str!("@{:s}.", blackbox_pkg_alias)
+  } else {
+    origin_pkg_prefix
+  }
+}
+
+///|
+fn lookup_assoc_method_in(
+  recv_ty : @sema.Ty,
+  method_name : String,
+  trait_id : @sema.TraitId?,
+  blackbox_pkg_alias : String,
+) using (env : AssocHktEnv) -> AssocMethodHit? {
+  let norm_recv = normalize_spine_for_lower(recv_ty)
+  for imp in env.assoc_impls {
+    if !imp.method_names.contains(method_name) {
+      continue
+    }
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let tp_names = imp.type_params.map(fn(tp) { tp.name })
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.self_ty, norm_recv, tp_names, bindings)
+    let instantiated_self = subst_ty(imp.self_ty, bindings, Map([]))
+    if same_ty_compat(instantiated_self, norm_recv) {
+      let dict_ctor = qualify_prod_sym(
+        imp.dict_ctor,
+        imp.from_prod,
+        blackbox_pkg_alias,
+      )
+      let inline_key = @graft_macros.fmt_str!(
+        "assoc::{:s}::{:s}::{:s}::{:s}",
+        imp.trait_id.pkg,
+        imp.trait_id.name,
+        imp.dict_ctor,
+        method_name,
+      )
+      let qtk = @graft_macros.fmt_str!(
+        "{:s}::{:s}",
+        imp.trait_id.pkg,
+        imp.trait_id.name,
+      )
+      let trait_entry = match env.assoc_traits.get(qtk) {
+        Some(te) => Some(te)
+        None => env.assoc_traits.get(imp.trait_id.name)
+      }
+      let assoc_map : Map[String, @sema.Ty] = Map([])
+      for ab in imp.assoc_bindings {
+        assoc_map[ab.0] = subst_ty(ab.1, bindings, Map([]))
+      }
+      given sctx : AssocSubstCtx = { self_ty: norm_recv, assoc_map, }
+      let ret_ty : @sema.Ty = match trait_entry {
+        Some(te) =>
+          match te.method_rets.get(method_name) {
+            Some(raw_ret) =>
+              subst_ty(replace_self_and_assoc_ty(raw_ret), bindings, Map([]))
+            None => .Error
+          }
+        None => .Error
+      }
+      let method_tparams : Array[String] = []
+      let method_param_tys : Array[@sema.Ty] = []
+      let standalone_fn : String? = match trait_entry {
+        Some(te) => {
+          if te.method_sigs.get(method_name) is Some(msig) {
+            for tp in msig.type_params {
+              method_tparams.push(tp.name)
+            }
+            for p in msig.params {
+              method_param_tys.push(
+                subst_ty(replace_self_and_assoc_ty(p.ty), bindings, Map([])),
+              )
+            }
+          }
+          if te.use_standalone_fns {
+            let raw_sfn = hkt_method_fn_name(
+              imp.trait_id.name,
+              mangle_ty_fragment(imp.self_ty),
+              method_name,
+              trait_pkg=imp.trait_id.pkg,
+            )
+            let prefixed = if imp.origin_pkg_prefix.is_empty() ||
+              raw_sfn.has_prefix("@") {
+              raw_sfn
+            } else {
+              @graft_macros.fmt_str!("{:s}{:s}", imp.origin_pkg_prefix, raw_sfn)
+            }
+            Some(qualify_prod_sym(prefixed, imp.from_prod, blackbox_pkg_alias))
+          } else {
+            Some(assoc_method_fn_name(dict_ctor, method_name))
+          }
+        }
+        None => Some(assoc_method_fn_name(dict_ctor, method_name))
+      }
+      return.Some(
+        {
+          inline_key,
+          dict_ctor,
+          standalone_fn,
+          is_generic: !imp.type_params.is_empty(),
+          origin_pkg_prefix: resolve_impl_origin_prefix(
+            imp.origin_pkg_prefix,
+            imp.from_prod,
+            blackbox_pkg_alias,
+          ),
+          type_subst: bindings,
+          ret_ty,
+          method_tparams,
+          method_param_tys,
+          body: imp.method_bodies.get(method_name),
+        },
+      )
+    }
+  }
+  None
+}
+
+///|
+/// Looks up an associated-type trait impl matching concrete receiver type `recv_ty`,
+/// `method_name`, and optional `trait_id`, returning both its inlineable method body
+/// (when available) and dictionary constructor fallback metadata.
+fn AssocHktEnv::lookup_assoc_method(
+  self : AssocHktEnv,
+  recv_ty : @sema.Ty,
+  method_name : String,
+  trait_id? : @sema.TraitId,
+  blackbox_pkg_alias~ : String = "",
+) -> AssocMethodHit? {
+  given env : AssocHktEnv = self
+  lookup_assoc_method_in(recv_ty, method_name, trait_id, blackbox_pkg_alias)
+}
+
+///|
+fn lookup_hkt_method_in(
+  ctor_ty : @sema.Ty,
+  method_name : String,
+  trait_id : @sema.TraitId?,
+  blackbox_pkg_alias : String,
+) using (env : AssocHktEnv) -> HktMethodHit? {
+  let norm_ctor = normalize_spine_for_lower(ctor_ty)
+  for imp in env.hkt_impls {
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.template, norm_ctor, imp.free_params, bindings)
+    let inst = subst_ty(imp.template, bindings, Map([]))
+    if same_ty_compat(inst, norm_ctor) {
+      if imp.method_fns.get(method_name) is Some(fn_name) {
+        let qfn = qualify_prod_sym(fn_name, imp.from_prod, blackbox_pkg_alias)
+        let inline_key = @graft_macros.fmt_str!(
+          "hkt::{:s}::{:s}::{:s}",
+          imp.trait_id.pkg,
+          fn_name,
+          method_name,
+        )
+        return.Some(
+          {
+            inline_key,
+            fn_name: qfn,
+            origin_pkg_prefix: resolve_impl_origin_prefix(
+              imp.origin_pkg_prefix,
+              imp.from_prod,
+              blackbox_pkg_alias,
+            ),
+            type_subst: bindings,
+            body: imp.method_bodies.get(method_name),
+          },
+        )
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Resolves a method call on ANY registered HKT constructor `ctor_ty`
+/// (`Option[_]`, `Result[_, E]`, `Array[_]`, or user `MyBox[_]`), optionally
+/// constrained to `trait_id`, to its inlineable method body and lowered
+/// `#doc(hidden)` impl fn fallback.
+fn AssocHktEnv::lookup_hkt_method(
+  self : AssocHktEnv,
+  ctor_ty : @sema.Ty,
+  method_name : String,
+  trait_id? : @sema.TraitId,
+  blackbox_pkg_alias~ : String = "",
+) -> HktMethodHit? {
+  given env : AssocHktEnv = self
+  lookup_hkt_method_in(ctor_ty, method_name, trait_id, blackbox_pkg_alias)
+}
+

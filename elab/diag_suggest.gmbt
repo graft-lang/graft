@@ -1,0 +1,973 @@
+///|
+/// Context-aware fuzzy suggestions ("did you mean ...?"), structural type-diff
+/// helpers, internal-leakage sanitization, and live-scope diagnostic enrichment
+/// for the Graft elaborator.
+
+///|
+/// Ranks candidate identifiers closest to `target` using restricted
+/// Damerau-Levenshtein edit distance (all-target pure MoonBit).
+fn suggest_closest(
+  target : StringView,
+  candidates : Array[String],
+  max_results~ : Int32 = 3,
+) -> Array[String] {
+  @sema.suggest_closest(target, candidates, max_results~)
+}
+
+///|
+/// Formats up to 3 suggestion candidates into a concise "did you mean ...?" help hint.
+fn format_did_you_mean(
+  candidates : Array[String],
+  prefix~ : String = "",
+) -> String? {
+  @sema.format_did_you_mean(candidates, prefix~)
+}
+
+///|
+fn is_ascii_digit_cu(cu : Int32) -> Bool {
+  cu >= 0x30 && cu <= 0x39
+}
+
+///|
+fn is_ident_cont_cu(cu : Int32) -> Bool {
+  (cu >= 0x30 && cu <= 0x39) ||
+  (cu >= 0x41 && cu <= 0x5A) ||
+  (cu >= 0x61 && cu <= 0x7A) ||
+  cu == 0x5F
+}
+
+///|
+/// Sanitizes compiler-internal tokens (`?mN`, `_gmbt_<stem>.mbt`, `__graft`)
+/// out of user-facing diagnostic strings.
+fn sanitize_diag_text(raw : String) -> String {
+  if raw.is_empty() {
+    return raw
+  }
+  let n = raw.length()
+  let sb = StringBuilder()
+  let mut i : Int32 = 0
+  while i < n {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu == 0x3F && i + 2 < n && raw.code_unit_at(i + 1).to_int() == 0x6D {
+      let mut j = i + 2
+      while j < n && is_ascii_digit_cu(raw.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      if j > i + 2 &&
+        (j == n || !is_ident_cont_cu(raw.code_unit_at(j).to_int())) {
+        sb.write_char('_')
+        i = j
+        continue
+      }
+    }
+    if i + 6 <= n && raw.clamped_view(start=i, end=i + 6) == "_gmbt_" {
+      let mut j = i + 6
+      while j < n {
+        let jc = raw.code_unit_at(j).to_int()
+        if !is_ident_cont_cu(jc) && jc != 0x2E {
+          break
+        }
+        j += 1
+      }
+      let seg = raw.clamped_view(start=i + 6, end=j).to_owned()
+      if seg.has_suffix(".mbt") {
+        let stem = seg.clamped_view(start=0, end=seg.length() - 4).to_owned()
+        sb.write_string(stem)
+        sb.write_string(".gmbt")
+      } else {
+        sb.write_string(seg)
+      }
+      i = j
+      continue
+    }
+    if i + 9 <= n && raw.clamped_view(start=i, end=i + 9) == "@__graft." {
+      i += 9
+      continue
+    }
+    if i + 9 <= n && raw.clamped_view(start=i, end=i + 9) == "__graft::" {
+      i += 9
+      continue
+    }
+    if i + 7 <= n && raw.clamped_view(start=i, end=i + 7) == "__graft" {
+      sb.write_string("graft")
+      i += 7
+      continue
+    }
+    sb.write_string(raw.clamped_view(start=i, end=i + 1).to_owned())
+    i += 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Formats a metavariable hint into a readable user-facing description without
+/// exposing raw metavariable IDs (`?mN`) or synthetic internal prefixes.
+fn describe_meta_hint(hint : String) -> String {
+  let clean = sanitize_diag_text(hint.trim().to_owned())
+  match clean {
+    "" | "_" => "inferred type"
+    "array_elem" => "element type of array literal"
+    "if_res" => "result type of `if` expression"
+    "match_res" => "result type of `match` expression"
+    "try_res" => "result type of `try` expression"
+    "for_elem" => "element type of `for` loop"
+    "local_fn_ret" => "return type of local function"
+    "result_ok" => "success type of `Result`"
+    "result_err" => "error type of `Result`"
+    "opt_pat_elem" => "element type of `Option` pattern"
+    "map_inv" => "mapped element type"
+    other =>
+      if other.has_prefix("__") {
+        "inferred type"
+      } else {
+        "type of `\{other}`"
+      }
+  }
+}
+
+///|
+fn format_unsolved_meta_help(hint : String) -> String {
+  let clean = sanitize_diag_text(hint.trim().to_owned())
+  match clean {
+    "array_elem" =>
+      "annotate the binding or array element type, e.g. `let xs : Array[Int] = []`"
+    "result_ok" | "result_err" =>
+      "annotate the expected `Result[T, E]` type on the binding or function return"
+    "if_res" | "match_res" | "try_res" =>
+      "add an explicit type annotation on the binding receiving this expression"
+    "local_fn_ret" =>
+      "add an explicit return type annotation `-> T` on the local function"
+    "" | "_" =>
+      "add an explicit type annotation on the binding or pass concrete type arguments to guide inference"
+    other =>
+      if other.has_prefix("__") {
+        "add an explicit type annotation to guide type inference"
+      } else {
+        "add an explicit type annotation for `\{other}` (e.g. `\{other} : ConcreteType`)"
+      }
+  }
+}
+
+///|
+fn format_stuck_meta_help(
+  metas : Array[UnsolvedMeta],
+  tasks : Array[BlockedTask],
+) -> String {
+  for t in tasks {
+    for r in t.stuck_reasons {
+      match r {
+        TwoUnknownConcat(..) =>
+          return "specify a concrete tuple or named-tuple type on one side of the splice so the split is unambiguous"
+        NonInjectiveMap(..) =>
+          return "provide a concrete source tuple/named-tuple type or use a nominal type constructor mapper"
+        AbstractMatchScrutinee(..) =>
+          return "provide a concrete scrutinee type annotation so the match type can reduce"
+        AbstractLabelEq(..)
+        | AbstractLabelLt(..)
+        | AbstractLabelConcat(..)
+        | AbstractLabelStripPrefix(..)
+        | AbstractLabelSplitOnce(..) =>
+          return "provide concrete singleton label type arguments"
+        AbstractFromStruct(..) =>
+          return "specify the concrete struct type argument (e.g. `to_struct[MyStruct](...)`)"
+        UnsolvedSpineFamily(..) =>
+          return "annotate whether the value is a positional tuple `(...)` or a named tuple `#(...)`"
+        UnsolvedMetaConstraint(..) => ()
+      }
+    }
+  }
+  if !metas.is_empty() {
+    format_unsolved_meta_help(metas[0].hint)
+  } else {
+    "add an explicit type annotation on the binding or pass concrete type arguments to guide inference"
+  }
+}
+
+///|
+fn extract_syn_error_span(err : @syn.SynError) -> @syn.Span? {
+  match err {
+    ParseFailed(path~, messages~) => {
+      for msg in messages {
+        if parse_leading_line_col(msg) is Some((line, col)) {
+          return Some(@syn.Span::point(path, line, col))
+        }
+      }
+      if !path.is_empty() {
+        Some(@syn.Span::point(path, 1, 1))
+      } else {
+        None
+      }
+    }
+    AttrFailed(path~, ..) =>
+      if !path.is_empty() { Some(@syn.Span::point(path, 1, 1)) } else { None }
+  }
+}
+
+///|
+fn parse_leading_line_col(msg : String) -> (Int32, Int32)? {
+  let n = msg.length()
+  let mut i : Int32 = 0
+  let mut line : Int32 = 0
+  let mut line_digits : Int32 = 0
+  while i < n && is_ascii_digit_cu(msg.code_unit_at(i).to_int()) {
+    line = line * 10 + (msg.code_unit_at(i).to_int() - 0x30)
+    line_digits += 1
+    i += 1
+  }
+  if line_digits == 0 || i >= n || msg.code_unit_at(i).to_int() != 0x3A {
+    return None
+  }
+  i += 1
+  let mut col : Int32 = 0
+  let mut col_digits : Int32 = 0
+  while i < n && is_ascii_digit_cu(msg.code_unit_at(i).to_int()) {
+    col = col * 10 + (msg.code_unit_at(i).to_int() - 0x30)
+    col_digits += 1
+    i += 1
+  }
+  if col_digits == 0 || i >= n || msg.code_unit_at(i).to_int() != 0x3A {
+    return None
+  }
+  if line > 0 && col > 0 {
+    Some((line, col))
+  } else {
+    None
+  }
+}
+
+///|
+fn strip_leading_line_col_prefix(msg : String) -> String {
+  let n = msg.length()
+  let mut i : Int32 = 0
+  while i < n && is_ascii_digit_cu(msg.code_unit_at(i).to_int()) {
+    i += 1
+  }
+  if i == 0 || i >= n || msg.code_unit_at(i).to_int() != 0x3A {
+    return msg
+  }
+  i += 1
+  let col_start = i
+  while i < n && is_ascii_digit_cu(msg.code_unit_at(i).to_int()) {
+    i += 1
+  }
+  if i == col_start || i >= n || msg.code_unit_at(i).to_int() != 0x3A {
+    return msg
+  }
+  i += 1
+  while i < n && msg.code_unit_at(i).to_int() == 0x20 {
+    i += 1
+  }
+  msg.clamped_view(start=i, end=n).to_owned()
+}
+
+///|
+fn format_syn_error_title(err : @syn.SynError) -> String {
+  match err {
+    ParseFailed(messages~, ..) =>
+      if !messages.is_empty() {
+        let first = strip_leading_line_col_prefix(messages[0])
+        "syntax error: \{sanitize_diag_text(first)}"
+      } else {
+        "syntax error"
+      }
+    AttrFailed(err=aerr, ..) =>
+      "invalid attribute: \{sanitize_diag_text(aerr.to_string())}"
+  }
+}
+
+///|
+fn analyze_type_mismatch(expected : @sema.Ty, actual : @sema.Ty) -> #(
+  primary_label : String,
+  notes : Array[String],
+  help : String?,
+  suggestions : Array[String],
+) {
+  let exp_s = expected.to_display_source()
+  let act_s = actual.to_display_source()
+  let notes : Array[String] = []
+  let mut help : String? = None
+  let mut suggestions : Array[String] = []
+  let mut primary = "expected `\{exp_s}`, found `\{act_s}`"
+  match (expected, actual) {
+    (Tuple(ea), Tuple(ab)) if ea.length() != ab.length() => {
+      primary = "expected \{ea.length()}-element tuple, found \{ab.length()}-element tuple"
+      notes.push("expected `\{exp_s}`, found `\{act_s}`")
+    }
+    (NamedTuple(ef), NamedTuple(af)) => {
+      let exp_map : Map[String, @sema.Ty] = Map([])
+      let exp_names : Array[String] = []
+      for f in ef {
+        exp_map[f.0] = f.1
+        exp_names.push(f.0)
+      }
+      let act_map : Map[String, @sema.Ty] = Map([])
+      for f in af {
+        act_map[f.0] = f.1
+      }
+      let missing : Array[String] = []
+      for f in ef {
+        if !act_map.contains(f.0) {
+          missing.push(f.0)
+        }
+      }
+      let extra : Array[String] = []
+      for f in af {
+        if !exp_map.contains(f.0) {
+          extra.push(f.0)
+        }
+      }
+      let wrong_tys : Array[String] = []
+      for f in ef {
+        if act_map.get(f.0) is Some(aty) && aty != f.1 {
+          wrong_tys.push(
+            "`\{f.0}` (expected `\{f.1.to_display_source()}`, found `\{aty.to_display_source()}`)",
+          )
+        }
+      }
+      if !missing.is_empty() {
+        notes.push("missing field(s): \{missing.join(", ")}")
+      }
+      if !extra.is_empty() {
+        notes.push("unexpected field(s): \{extra.join(", ")}")
+        if extra.length() == 1 && !missing.is_empty() {
+          let cands = suggest_closest(extra[0], missing)
+          if !cands.is_empty() {
+            suggestions = cands
+            help = format_did_you_mean(cands)
+          }
+        }
+      }
+      if !wrong_tys.is_empty() {
+        notes.push("incompatible field type(s): \{wrong_tys.join("; ")}")
+      }
+      if !missing.is_empty() || !extra.is_empty() {
+        primary = "named tuple fields do not match `\{exp_s}`"
+      } else if named_tuple_same_keys_different_order(ef, af) {
+        notes.push(
+          "named tuples `#(...)` are ordered by field declaration sequence",
+        )
+        if wrong_tys.is_empty() {
+          primary = "named tuple fields match `\{exp_s}` in a different order"
+          help = Some(
+            "fields match `\{exp_s}` in a different order; reorder fields or call `@tuple.align[_, \{exp_s}](expr)`",
+          )
+        } else {
+          help = Some(
+            "field order also differs from `\{exp_s}`; reorder fields or call `@tuple.align[_, \{exp_s}](expr)` after fixing field types",
+          )
+        }
+      }
+    }
+    (Tuple(_), NamedTuple(_)) => {
+      primary = "expected positional tuple `\{exp_s}`, found named tuple `\{act_s}`"
+      notes.push(
+        "positional tuples `(...)` and named tuples `#(...)` are distinct types",
+      )
+      help = Some(
+        "use `to_tuple(...)` to convert a named tuple to a positional tuple",
+      )
+    }
+    (NamedTuple(_), Tuple(_)) => {
+      primary = "expected named tuple `\{exp_s}`, found positional tuple `\{act_s}`"
+      notes.push(
+        "positional tuples `(...)` and named tuples `#(...)` are distinct types",
+      )
+    }
+    (
+      Arrow(
+        params=ep,
+        using_tys=eu,
+        ret=er,
+        err=ee,
+        is_async=ea,
+        is_nocancel=enc,
+      ),
+      Arrow(
+        params=ap,
+        using_tys=au,
+        ret=ar,
+        err=ae,
+        is_async=aa,
+        is_nocancel=anc,
+      ),
+    ) => {
+      if ep.length() != ap.length() {
+        primary = "expected function taking \{ep.length()} argument(s), found \{ap.length()}"
+      } else if eu != au {
+        primary = "function `using (...)` context parameters do not match (`\{exp_s}` vs `\{act_s}`)"
+      } else if ea != aa {
+        primary = if ea {
+          "expected an `async` function, found a synchronous function"
+        } else {
+          "expected a synchronous function, found an `async` function"
+        }
+      } else if enc != anc {
+        primary = if enc {
+          "expected a `nocancel` function"
+        } else {
+          "unexpected `nocancel` modifier on function"
+        }
+      } else if ee != ae {
+        primary = "function error effects do not match (`\{exp_s}` vs `\{act_s}`)"
+      } else if er != ar {
+        primary = "function return type mismatch: expected `\{er.to_display_source()}`, found `\{ar.to_display_source()}`"
+      }
+    }
+    (Option(inner), other) if inner == other => {
+      primary = "expected `\{exp_s}`, found `\{act_s}`"
+      help = Some("wrap this value in `Some(...)`")
+    }
+    (other, Option(inner)) if inner == other => {
+      primary = "expected `\{exp_s}`, found optional `\{act_s}`"
+      help = Some(
+        "unwrap the optional value with `match`, `guard ... is Some(v)`, or `.unwrap_or(...)`",
+      )
+    }
+    _ => ()
+  }
+  #(primary_label = primary, notes~, help~, suggestions~)
+}
+
+///|
+fn builtin_variant_names_for_ty(ty : @sema.Ty) -> Array[String] {
+  match ty {
+    Option(_) => ["Some", "None"]
+    Named(def~, ..) if def.is_builtin("Option") => ["Some", "None"]
+    Named(def~, ..) if def.is_builtin("Result") => ["Ok", "Err"]
+    _ => []
+  }
+}
+
+///|
+fn format_available_list_note(
+  label : String,
+  items : Array[String],
+) -> String? {
+  if items.is_empty() {
+    return None
+  }
+  let limit : Int32 = 8
+  if items.length() <= limit {
+    let rendered = items.map(fn(s) { "`\{s}`" }).join(", ")
+    Some("available \{label}: \{rendered}")
+  } else {
+    let head : Array[String] = []
+    for i in 0..<limit {
+      head.push("`\{items[i]}`")
+    }
+    Some(
+      "available \{label}: \{head.join(", ")} (+ \{items.length() - limit} more)",
+    )
+  }
+}
+
+///|
+/// Collects visible non-synthetic identifier names (locals, top-level functions,
+/// and imported package aliases) currently in scope for `UnboundIdent` suggestions.
+fn BodyElabCtx::in_scope_ident_names(self : BodyElabCtx) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let add = fn(name : String) -> Unit {
+    if !name.is_empty() &&
+      !name.has_prefix("__") &&
+      !name.has_prefix("_gmbt_") &&
+      name != "_" &&
+      !seen.contains(name) {
+      seen[name] = true
+      out.push(name)
+    }
+  }
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) {
+      add(b.name)
+    }
+    cur = parent
+  }
+  for fname, _ in self.fn_sigs {
+    if !fname.contains("::") && !fname.contains("/") {
+      add(fname)
+    }
+  }
+  for fname in self.sema_env.known_func_names(pkg=self.pkg_name) {
+    add(fname)
+  }
+  for alias_, _ in self.pkg_aliases {
+    add(alias_)
+    add("@\{alias_}")
+  }
+  for alias_ in self.sema_env.known_pkg_aliases(pkg=self.pkg_name) {
+    add(alias_)
+    add("@\{alias_}")
+  }
+  out.sort()
+  out
+}
+
+///|
+/// Collects readable descriptions (`name : Type`) of all active block-local
+/// `given` bindings visible in the current scope for `MissingImplicit` notes.
+fn BodyElabCtx::in_scope_given_descriptions(
+  self : BodyElabCtx,
+) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if b.scope_kind is Module || b.block == @sema.BlockId::module_block() {
+      break
+    }
+    if b.is_given &&
+      self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) {
+      let ty_s = self.meta_ctx.zonk(b.ty).to_display_source(
+        current_pkg=self.pkg_name,
+      )
+      let desc = if b.name.is_empty() || b.name.has_prefix("_given") {
+        "`\{ty_s}`"
+      } else {
+        "`\{b.name} : \{ty_s}`"
+      }
+      if !seen.contains(desc) {
+        seen[desc] = true
+        out.push(desc)
+      }
+    }
+    cur = parent
+  }
+  out
+}
+
+///|
+/// Collects secondary `DiagLabel`s pointing to the declaration span of each
+/// conflicting `given` binding in scope for `AmbiguousImplicit`.
+fn BodyElabCtx::given_candidate_labels_from_bindings(
+  self : BodyElabCtx,
+  bindings : Array[LocalBinding],
+  call_span : @syn.Span,
+) -> Array[DiagLabel] {
+  let labels : Array[DiagLabel] = []
+  let seen : Array[@syn.Span] = []
+  for b in bindings {
+    if b.span.is_valid() &&
+      !b.span.same_start(call_span) &&
+      !seen.contains(b.span) {
+      seen.push(b.span)
+      let ty_s = self.meta_ctx.zonk(b.ty).to_display_source(
+        current_pkg=self.pkg_name,
+      )
+      let disp = b.display_name()
+      labels.push(
+        {
+          span: b.span,
+          message: "candidate `given` binding `\{disp}` of type `\{ty_s}` declared here",
+        },
+      )
+    }
+  }
+  labels
+}
+
+///|
+fn BodyElabCtx::given_candidate_labels_by_name(
+  self : BodyElabCtx,
+  candidates : Array[String],
+  call_span : @syn.Span,
+) -> Array[DiagLabel] {
+  let matched : Array[LocalBinding] = []
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if b.scope_kind is Module || b.block == @sema.BlockId::module_block() {
+      break
+    }
+    if b.is_given &&
+      candidates.contains(b.display_name()) &&
+      self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) {
+      matched.push(b)
+    }
+    cur = parent
+  }
+  // Preserve declaration order (outer/earlier bindings first).
+  let ordered : Array[LocalBinding] = []
+  let mut i = matched.length() - 1
+  while i >= 0 {
+    ordered.push(matched[i])
+    i -= 1
+  }
+  self.given_candidate_labels_from_bindings(ordered, call_span)
+}
+
+///|
+/// Collects field names of a `NamedTuple` or record `struct` type for
+/// `UnknownField` suggestions.
+fn BodyElabCtx::struct_field_names(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> Array[String] {
+  given ctx : BodyElabCtx = self
+  let expanded = expand_alias_head(self.meta_ctx.zonk(ty), span)
+  match expanded {
+    NamedTuple(fields) => fields.map(fn(f) { f.0 })
+    Named(..) => {
+      let adt = self.sema_env.inspect_adt(
+        expanded,
+        from_pkg=self.pkg_name,
+        span~,
+      ) catch {
+        _ => OpaqueSealed
+      }
+      match adt {
+        Record(fields~, ..) => fields.map(fn(f) { f.name })
+        _ => []
+      }
+    }
+    _ => []
+  }
+}
+
+///|
+/// Collects variant names of an `Option`, `Result`, or `enum` type for
+/// `UnknownVariant` suggestions.
+fn BodyElabCtx::enum_variant_names(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> Array[String] {
+  given ctx : BodyElabCtx = self
+  let expanded = expand_alias_head(self.meta_ctx.zonk(ty), span)
+  let builtin = builtin_variant_names_for_ty(expanded)
+  if !builtin.is_empty() {
+    return builtin
+  }
+  if expanded is Named(..) {
+    let adt = self.sema_env.inspect_adt(
+      expanded,
+      from_pkg=self.pkg_name,
+      span~,
+    ) catch {
+      _ => OpaqueSealed
+    }
+    if adt is Enum(variants~, ..) {
+      return variants.map(fn(v) { v.name })
+    }
+  }
+  []
+}
+
+///|
+/// Collects labelled/optional/defaulted and `using` parameter names declared
+/// on `callee` for `UnknownLabel` suggestions.
+fn BodyElabCtx::callee_label_names(
+  self : BodyElabCtx,
+  callee : String,
+) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  let add = fn(name : String) -> Unit {
+    if !name.is_empty() && !seen.contains(name) {
+      seen[name] = true
+      out.push(name)
+    }
+  }
+  if self.fn_sigs.get(callee) is Some(sig) {
+    for i, pk in sig.param_kinds {
+      if !(pk is Positional) && i < sig.param_names.length() {
+        add(sig.param_names[i])
+      }
+    }
+    for up in sig.using_params {
+      if !up.0.is_empty() && up.0 != "_" {
+        add(up.0)
+      }
+    }
+  }
+  let bare = cst_bare_callee_name(callee)
+  if bare != callee && self.fn_sigs.get(bare) is Some(sig) {
+    for i, pk in sig.param_kinds {
+      if !(pk is Positional) && i < sig.param_names.length() {
+        add(sig.param_names[i])
+      }
+    }
+    for up in sig.using_params {
+      if !up.0.is_empty() && up.0 != "_" {
+        add(up.0)
+      }
+    }
+  }
+  for fdecl in self.sema_env.lookup_funcs(bare, pkg=self.pkg_name) {
+    for p in fdecl.params {
+      if !(p.kind is Positional) && p.name is Some(pname) {
+        add(pname)
+      }
+    }
+  }
+  out.sort()
+  out
+}
+
+///|
+/// Collects non-synthetic local bindings in scope whose type matches `target_ty`,
+/// used to enrich typed-hole (`_`) diagnostics with concrete suggestions.
+fn BodyElabCtx::matching_locals_for_type(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+) -> Array[(String, @sema.Ty)] {
+  let ztarget = self.meta_ctx.zonk(target_ty)
+  if ztarget is Error || ztarget is Meta(_) {
+    return []
+  }
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[(String, @sema.Ty)] = []
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if b.scope_kind is Module || b.block == @sema.BlockId::module_block() {
+      break
+    }
+    if !b.name.is_empty() &&
+      !b.name.has_prefix("_") &&
+      !seen.contains(b.name) &&
+      self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) {
+      seen[b.name] = true
+      let bty = self.meta_ctx.zonk(b.ty)
+      if !(bty is Error) && !(bty is Meta(_)) && bty == ztarget {
+        out.push((b.name, bty))
+      }
+    }
+    cur = parent
+  }
+  out
+}
+
+///|
+/// Builds a rich `G0213` diagnostic for an unfilled typed hole `_`, including
+/// the expected type and any type-compatible local bindings currently in scope.
+pub fn BodyElabCtx::hole_diagnostic(
+  self : BodyElabCtx,
+  hole_id : HoleId,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> Diagnostic {
+  let zty = self.meta_ctx.zonk(ty)
+  let base = ElabError::UnfilledHole(hole_id~, ty=zty, span~).to_diagnostic()
+  let matches = self.matching_locals_for_type(zty)
+  if matches.is_empty() {
+    return base
+  }
+  let notes = base.notes.copy()
+  let limit : Int32 = 5
+  let rendered : Array[String] = []
+  let suggs : Array[String] = []
+  for i, pair in matches {
+    if i >= limit {
+      break
+    }
+    let ty_s = pair.1.to_display_source(current_pkg=self.pkg_name)
+    rendered.push("`\{pair.0} : \{ty_s}`")
+    if i < 3 {
+      suggs.push(pair.0)
+    }
+  }
+  let suffix = if matches.length() > limit {
+    " (+ \{matches.length() - limit} more)"
+  } else {
+    ""
+  }
+  notes.push("matching local(s) in scope: \{rendered.join(", ")}\{suffix}")
+  let help : String? = if matches.length() == 1 {
+    Some(
+      "replace `_` with `\{matches[0].0}` or another expression of type `\{zty.to_display_source(current_pkg=self.pkg_name)}`",
+    )
+  } else {
+    base.help
+  }
+  { ..base, notes, help, suggestions: suggs, }
+}
+
+///|
+/// Converts an `ElabError` into a rich, context-aware `Diagnostic` using live
+/// scope and semantic environment information (fuzzy suggestions, in-scope
+/// `given` notes, conflicting `given` secondary spans, and typed-hole locals).
+pub fn BodyElabCtx::diagnostic_for_error(
+  self : BodyElabCtx,
+  err : ElabError,
+) -> Diagnostic {
+  let zerr = err.zonk(self.meta_ctx)
+  let base = zerr.to_diagnostic()
+  match zerr {
+    UnboundIdent(name~, ..) => {
+      let cands = suggest_closest(name, self.in_scope_ident_names())
+      if cands.is_empty() {
+        base
+      } else {
+        { ..base, help: format_did_you_mean(cands), suggestions: cands, }
+      }
+    }
+    UnknownField(ty~, field~, span~) => {
+      let all_fields = self.struct_field_names(ty, span)
+      if all_fields.is_empty() {
+        return base
+      }
+      let cands = suggest_closest(field, all_fields)
+      let notes = base.notes.copy()
+      if cands.is_empty() {
+        if format_available_list_note("field(s)", all_fields) is Some(n) {
+          notes.push(n)
+        }
+        { ..base, notes, }
+      } else {
+        { ..base, help: format_did_you_mean(cands), suggestions: cands, notes, }
+      }
+    }
+    UnknownVariant(ty~, variant~, span~) => {
+      let all_variants = self.enum_variant_names(ty, span)
+      if all_variants.is_empty() {
+        return base
+      }
+      let cands = suggest_closest(variant, all_variants)
+      let notes = base.notes.copy()
+      if cands.is_empty() {
+        if format_available_list_note("variant(s)", all_variants) is Some(n) {
+          notes.push(n)
+        }
+        { ..base, notes, }
+      } else {
+        { ..base, help: format_did_you_mean(cands), suggestions: cands, notes, }
+      }
+    }
+    UnknownLabel(callee~, label~, ..) => {
+      let all_labels = self.callee_label_names(callee)
+      if all_labels.is_empty() {
+        return base
+      }
+      let cands = suggest_closest(label, all_labels)
+      let notes = base.notes.copy()
+      if cands.is_empty() {
+        if format_available_list_note(
+          "labelled parameter(s)",
+          all_labels,
+        ) is Some(n) {
+          notes.push(n)
+        }
+        { ..base, notes, }
+      } else {
+        { ..base, help: format_did_you_mean(cands), suggestions: cands, notes, }
+      }
+    }
+    MissingImplicit(..) => {
+      let in_scope = self.in_scope_given_descriptions()
+      if in_scope.is_empty() {
+        base
+      } else {
+        let notes = base.notes.copy()
+        notes.push("in-scope `given` binding(s): \{in_scope.join(", ")}")
+        { ..base, notes, }
+      }
+    }
+    AmbiguousImplicit(candidates~, span~, ..) => {
+      let sec = self.given_candidate_labels_by_name(candidates, span)
+      if sec.is_empty() {
+        base
+      } else {
+        let merged = base.secondary_labels.copy()
+        for l in sec {
+          merged.push(l)
+        }
+        { ..base, secondary_labels: merged, }
+      }
+    }
+    UnfilledHole(hole_id~, ty~, span~) =>
+      self.hole_diagnostic(hole_id, ty, span)
+    _ => base
+  }
+}
+
+///|
+fn has_recorded_diag_for_error(
+  diags : Array[Diagnostic],
+  code : String,
+  span : @syn.Span,
+) -> Bool {
+  for d in diags {
+    if d.code == code && d.span == span {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Records an enriched `Diagnostic` for `err` on `self.diagnostics` unless an
+/// identical `(code, span)` diagnostic was already recorded in an inner scope
+/// (or elaboration is currently speculative).
+fn BodyElabCtx::record_error_diagnostic(
+  self : BodyElabCtx,
+  err : ElabError,
+) -> Unit {
+  if self.speculation_depth > 0 {
+    return
+  }
+  let code = err.code()
+  let sp = err.span().unwrap_or_else(fn() { @syn.Span::empty() })
+  if has_recorded_diag_for_error(self.diagnostics, code, sp) {
+    return
+  }
+  self.diagnostics.push(self.diagnostic_for_error(err))
+}
+
+///|
+fn BodyElabCtx::record_ambiguous_implicit_diag(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+  bindings : Array[LocalBinding],
+  span : @syn.Span,
+) -> Unit {
+  if self.speculation_depth > 0 {
+    return
+  }
+  let names = bindings.map(fn(b) { b.display_name() })
+  let err : ElabError =.AmbiguousImplicit(
+    ty=self.meta_ctx.zonk(target_ty),
+    candidates=names,
+    span~,
+  )
+  let code = err.code()
+  if has_recorded_diag_for_error(self.diagnostics, code, span) {
+    return
+  }
+  let base = err.to_diagnostic()
+  let sec = self.given_candidate_labels_from_bindings(bindings, span)
+  self.diagnostics.push({ ..base, secondary_labels: sec, })
+}
+
+///|
+fn BodyElabCtx::record_unknown_using_label_diag(
+  self : BodyElabCtx,
+  label : String,
+  using_params : Array[(String, @sema.Ty)],
+  span : @syn.Span,
+) -> Unit {
+  if self.speculation_depth > 0 {
+    return
+  }
+  let err : ElabError =.UnknownLabel(callee="using", label~, span~)
+  let code = err.code()
+  if has_recorded_diag_for_error(self.diagnostics, code, span) {
+    return
+  }
+  let base = err.to_diagnostic()
+  let names = using_params.filter(
+    fn(p) { !p.0.is_empty() && p.0 != "_" },
+  ).map(fn(p) { p.0 })
+  let cands = suggest_closest(label, names)
+  let notes = base.notes.copy()
+  if cands.is_empty() {
+    if format_available_list_note("`using` parameter(s)", names) is Some(n) {
+      notes.push(n)
+    }
+    self.diagnostics.push({ ..base, notes, })
+  } else {
+    self.diagnostics.push(
+      { ..base, help: format_did_you_mean(cands), suggestions: cands, notes, },
+    )
+  }
+}

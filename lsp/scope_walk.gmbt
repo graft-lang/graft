@@ -1,0 +1,776 @@
+///|
+/// Lexical value-scope traversal, destructuring-safe `LetStmt` extraction,
+/// O(log N) `InfoIndex` receiver queries, arbitrary dot-chain receiver lookup,
+/// and nominal owner resolution for erased `#@graft.monomorph` inherent methods.
+
+///|
+fn find_first_descendant_of_kind(
+  node : @coppice.SyntaxNode,
+  target : @cst.GKind,
+) -> @coppice.SyntaxNode? {
+  for el in node.descendants_with_tokens() {
+    if el is Node(sub) && @cst.GKind::from_raw(sub.kind()) == target {
+      return Some(sub)
+    }
+  }
+  None
+}
+
+///|
+fn split_field_expr(node : @coppice.SyntaxNode) -> (
+  @coppice.SyntaxNode,
+  String,
+)? {
+  if @cst.GKind::from_raw(node.kind()) != FieldExpr {
+    return None
+  }
+  let mut inner : @coppice.SyntaxNode? = None
+  let mut fname = ""
+  let mut saw_dot = false
+  for el in node.children_with_tokens() {
+    match el {
+      Node(sub) if !saw_dot && inner is None => inner = Some(sub)
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk == Dot {
+          saw_dot = true
+        } else if saw_dot && tk == Ident {
+          fname = t.text()
+        }
+      }
+      _ => ()
+    }
+  }
+  match inner {
+    Some(ir) if !fname.is_empty() => Some((ir, fname))
+    _ => None
+  }
+}
+
+///|
+fn extract_type_name_from_node(node : @coppice.SyntaxNode) -> String? {
+  let mut saw_colon = false
+  for el in node.descendants_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == Colon {
+        saw_colon = true
+      } else if saw_colon && tk == UpperIdent {
+        return Some(tok.text())
+      }
+    }
+  }
+  None
+}
+
+///|
+fn is_fn_type_using_param(node : @coppice.SyntaxNode) -> Bool {
+  match node.parent() {
+    Some(p) if @cst.GKind::from_raw(p.kind()) == UsingClause =>
+      match p.parent() {
+        Some(gp) => @cst.GKind::from_raw(gp.kind()) == FnType
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn is_lexically_visible_at(
+  decl_node : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+  enclosing_item : @coppice.SyntaxNode,
+) -> Bool {
+  if decl_node.text_range().start() > offset {
+    return false
+  }
+  let mut cur = decl_node.parent()
+  while cur is Some(anc) {
+    if anc == enclosing_item {
+      break
+    }
+    let is_scope = match @cst.GKind::from_raw(anc.kind()) {
+      BlockExpr
+      | TrailingBlock
+      | MatchArm
+      | CatchClause
+      | InlineMatchArm
+      | LambdaExpr
+      | ForExpr
+      | WhileExpr
+      | LoopExpr
+      | FnItem => true
+      _ => false
+    }
+    if is_scope && !anc.text_range().contains(offset) {
+      return false
+    }
+    cur = anc.parent()
+  }
+  true
+}
+
+///|
+fn find_enclosing_item(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+) -> @coppice.SyntaxNode? {
+  for child in root.children() {
+    let tr = child.text_range()
+    if offset >= tr.start() && offset <= tr.end() {
+      return Some(child)
+    }
+  }
+  None
+}
+
+///|
+/// Extracts `(name, tok)` ONLY for simple single-ident `LetStmt` (`let x = ...`).
+/// Stops before `:` / `=` so `let _ = people.foo()` and `let (a, b) = nt` never corrupt scope.
+fn extract_simple_let_binding(let_node : @coppice.SyntaxNode) -> (
+  String,
+  @coppice.SyntaxToken,
+)? {
+  for cel in let_node.children_with_tokens() {
+    match cel {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk.is_trivia() || tk == KwLet || tk == KwMut {
+          continue
+        }
+        if tk == Ident {
+          return Some((t.text(), t))
+        }
+        return None
+      }
+      Node(sub) => {
+        if @cst.GKind::from_raw(sub.kind()) == IdentPat {
+          for pel in sub.children_with_tokens() {
+            if pel is Token(pt) && @cst.GKind::from_raw(pt.kind()) == Ident {
+              return Some((pt.text(), pt))
+            }
+          }
+        }
+        return None
+      }
+    }
+  }
+  None
+}
+
+///|
+fn extract_bare_lambda_param_token(
+  lambda_node : @coppice.SyntaxNode,
+) -> @coppice.SyntaxToken? {
+  for el in lambda_node.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if !tk.is_trivia() {
+          return if tk == Ident { Some(t) } else { None }
+        }
+      }
+      Node(_) => return None
+    }
+  }
+  None
+}
+
+///|
+fn has_local_value_binding_in_scope(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+  name : String,
+) -> Bool {
+  guard find_enclosing_item(root, offset) is Some(item) else { return false }
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    match @cst.GKind::from_raw(node.kind()) {
+      Param if is_fn_type_using_param(node) => ()
+      Param | GivenStmt =>
+        for cel in node.children_with_tokens() {
+          if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+            if t.text() == name {
+              return true
+            }
+            break
+          }
+        }
+      LambdaExpr =>
+        if node.text_range().contains(offset) &&
+          extract_bare_lambda_param_token(node) is Some(pt) &&
+          pt.text() == name {
+          return true
+        }
+      LetStmt =>
+        for cel in node.children_with_tokens() {
+          match cel {
+            Token(t) => {
+              let tk = @cst.GKind::from_raw(t.kind())
+              if tk == Eq || tk == Colon {
+                break
+              }
+              if tk == Ident && t.text() == name {
+                return true
+              }
+            }
+            Node(sub) => {
+              for pel in sub.descendants_with_tokens() {
+                if pel is Token(pt) &&
+                  @cst.GKind::from_raw(pt.kind()) == Ident &&
+                  pt.text() == name {
+                  return true
+                }
+              }
+              break
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn find_let_type_annotation_node(
+  let_node : @coppice.SyntaxNode,
+) -> @coppice.SyntaxNode? {
+  let mut saw_colon = false
+  for el in let_node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Eq {
+          return None
+        }
+        if tk == Colon {
+          saw_colon = true
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == NamedTupleType {
+            return Some(sub)
+          }
+          if find_first_descendant_of_kind(sub, NamedTupleType) is Some(_) {
+            return None
+          }
+          return Some(sub)
+        }
+    }
+  }
+  None
+}
+
+///|
+fn find_let_type_alias_name(let_node : @coppice.SyntaxNode) -> String? {
+  guard find_let_type_annotation_node(let_node) is Some(ty_node) &&
+    @cst.GKind::from_raw(ty_node.kind()) != NamedTupleType else {
+    return None
+  }
+  let mut name : String? = None
+  for el in ty_node.descendants_with_tokens() {
+    if el is Token(tok) && !@cst.GKind::from_raw(tok.kind()).is_trivia() {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == LBracket {
+        return None
+      }
+      if name is None && tk == UpperIdent {
+        name = Some(tok.text())
+      }
+    }
+  }
+  name
+}
+
+///|
+fn find_direct_rhs_named_tuple_expr(
+  let_node : @coppice.SyntaxNode,
+) -> @coppice.SyntaxNode? {
+  let mut saw_eq = false
+  for el in let_node.children_with_tokens() {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == Eq {
+          saw_eq = true
+        }
+      Node(sub) =>
+        if saw_eq {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == NamedTupleExpr {
+            return Some(sub)
+          }
+          if sk == ParenExpr {
+            return match first_child_node(sub) {
+              Some(inner) if @cst.GKind::from_raw(inner.kind()) ==
+                NamedTupleExpr => Some(inner)
+              _ => None
+            }
+          }
+          if sk == AssignExpr {
+            return match first_child_node(sub) {
+              Some(lhs) if @cst.GKind::from_raw(lhs.kind()) == NamedTupleExpr =>
+                Some(lhs)
+              _ => None
+            }
+          }
+          return None
+        }
+    }
+  }
+  None
+}
+
+///|
+fn resolve_param_info_ty(
+  st : DocState,
+  param_tok : @coppice.SyntaxToken,
+) -> @sema.Ty? {
+  let tr = param_tok.text_range()
+  let (s, e) = (tr.start().to_int(), tr.end().to_int())
+  let mut best : @sema.Ty? = None
+  for item in st.info_index.query_at(s, inclusive=true) {
+    if !info_entry_matches_doc(item.entry, st.path) || item.start != s {
+      continue
+    }
+    guard item.entry.kind is TermTy(ty) else { continue }
+    if item.is_ranged && item.end == e {
+      return Some(ty)
+    }
+    if best is None || !extract_named_tuple_fields_from_ty(ty).is_empty() {
+      best = Some(ty)
+    }
+  }
+  best
+}
+
+///|
+fn resolve_let_info_ty(
+  st : DocState,
+  let_node : @coppice.SyntaxNode,
+  bind_tok : @coppice.SyntaxToken,
+) -> @sema.Ty? {
+  let bs = bind_tok.text_range().start().to_int()
+  for item in st.info_index.query_at(bs, inclusive=true) {
+    if info_entry_matches_doc(item.entry, st.path) &&
+      item.start == bs &&
+      item.entry.kind is TermTy(ty) {
+      return Some(ty)
+    }
+  }
+  let mut saw_eq = false
+  let mut rhs_node : @coppice.SyntaxNode? = None
+  for el in let_node.children_with_tokens() {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == Eq {
+          saw_eq = true
+        }
+      Node(sub) =>
+        if saw_eq {
+          rhs_node = Some(sub)
+          break
+        }
+    }
+  }
+  guard rhs_node is Some(rn) else { return None }
+  let rtr = rn.text_range()
+  let (rs, re) = (rtr.start().to_int(), rtr.end().to_int())
+  let mut best : @sema.Ty? = None
+  let mut best_exact_end = false
+  for item in st.info_index.query_at(rs, inclusive=true) {
+    if !info_entry_matches_doc(item.entry, st.path) || item.start != rs {
+      continue
+    }
+    guard item.entry.kind is TermTy(ty) else { continue }
+    let exact_end = item.is_ranged && item.end == re
+    if exact_end && !best_exact_end {
+      best = Some(ty)
+      best_exact_end = true
+    } else if best is None ||
+      (exact_end == best_exact_end &&
+        best is Some(prev) &&
+        extract_named_tuple_fields_from_ty(prev).is_empty() &&
+        !extract_named_tuple_fields_from_ty(ty).is_empty()) {
+      best = Some(ty)
+      best_exact_end = exact_end
+    }
+  }
+  best
+}
+
+///|
+fn walk_visible_value_decls(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+  on_param : (String, @coppice.SyntaxNode, @coppice.SyntaxToken) -> Unit,
+  on_lambda : (String, @coppice.SyntaxToken) -> Unit,
+  on_let : (String, @coppice.SyntaxNode, @coppice.SyntaxToken) -> Unit,
+) -> Unit {
+  guard find_enclosing_item(root, offset) is Some(item) else { return }
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    match @cst.GKind::from_raw(node.kind()) {
+      Param if is_fn_type_using_param(node) => ()
+      Param =>
+        for cel in node.children_with_tokens() {
+          if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+            on_param(t.text(), node, t)
+            break
+          }
+        }
+      LambdaExpr =>
+        if node.text_range().contains(offset) &&
+          extract_bare_lambda_param_token(node) is Some(pt) {
+          on_lambda(pt.text(), pt)
+        }
+      LetStmt =>
+        if extract_simple_let_binding(node) is Some((lname, btok)) {
+          on_let(lname, node, btok)
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn[T] query_best_receiver_info(
+  st : DocState,
+  rs : Int32,
+  re : Int32,
+  extract : (@sema.Ty) -> T?,
+) -> T? {
+  let mut best : T? = None
+  let mut best_len : Int32 = 2147483647
+  for item in st.info_index.query_range(rs, re) {
+    if !info_entry_matches_doc(item.entry, st.path) {
+      continue
+    }
+    guard item.entry.kind is TermTy(ty) && extract(ty) is Some(val) else {
+      continue
+    }
+    if item.start == rs && item.is_ranged && item.end == re {
+      return Some(val)
+    }
+    if item.start == rs ||
+      (item.is_ranged && item.start <= rs && item.end >= re) {
+      let slen = if item.is_ranged { item.end - item.start } else { 1000000 }
+      if slen < best_len {
+        best_len = slen
+        best = Some(val)
+      }
+    }
+  }
+  best
+}
+
+///|
+fn find_dot_receiver_before_dot(
+  dot_tok : @coppice.SyntaxToken,
+) -> @coppice.SyntaxNode? {
+  guard prev_non_trivia_token(dot_tok) is Some(bt) else { return None }
+  let recv_end = bt.text_range().end()
+  let mut best : @coppice.SyntaxNode? = None
+  for anc in bt.ancestors() {
+    let atr = anc.text_range()
+    if atr.end() > recv_end {
+      break
+    }
+    if atr.end() == recv_end {
+      best = Some(anc)
+    }
+  }
+  best
+}
+
+///|
+fn find_field_expr_receiver(
+  tok : @coppice.SyntaxToken,
+  dot_tok : @coppice.SyntaxToken,
+) -> @coppice.SyntaxNode? {
+  let dot_start = dot_tok.text_range().start()
+  for anc in tok.ancestors() {
+    if @cst.GKind::from_raw(anc.kind()) == FieldExpr {
+      for child in anc.children() {
+        if child.text_range().end() <= dot_start {
+          return Some(child)
+        }
+      }
+    }
+  }
+  find_dot_receiver_before_dot(dot_tok)
+}
+
+///|
+fn extract_owner_type_name_from_ty(ty : @sema.Ty) -> String? {
+  match ty {
+    Named(def~, ..) if !def.name.is_empty() => Some(def.name)
+    Option(_) => Some("Option")
+    _ => None
+  }
+}
+
+///|
+fn extract_owner_type_name_from_str(ty_str : String) -> String? {
+  let toks = @cst.lex_cst(ty_str)
+  let mut i : Int32 = 0
+  let n = toks.length()
+  while i < n && toks[i].0.is_trivia() {
+    i += 1
+  }
+  if i < n && toks[i].0 == At {
+    i += 1
+    while i < n {
+      let tk = toks[i].0
+      if tk == Dot {
+        i += 1
+        break
+      }
+      if tk == LBracket || tk == LParen || tk.is_trivia() {
+        return None
+      }
+      i += 1
+    }
+  }
+  if i < n && toks[i].0 == UpperIdent { Some(toks[i].1) } else { None }
+}
+
+///|
+fn resolve_owner_type_for_var(
+  parsed : @cst.CstParseResult,
+  var_name : String,
+  offset : @coppice.TextSize,
+) using (st : DocState) -> String? {
+  let resolved : Map[String, String?] = Map([])
+  walk_visible_value_decls(
+    parsed.root,
+    offset,
+    fn(pname, node, pt) {
+      if extract_type_name_from_node(node) is Some(tname) {
+        resolved[pname] = Some(tname)
+      } else if resolve_param_info_ty(st, pt) is Some(ty) {
+        resolved[pname] = extract_owner_type_name_from_ty(ty)
+      }
+    },
+    fn(pname, pt) {
+      if resolve_param_info_ty(st, pt) is Some(ty) {
+        resolved[pname] = extract_owner_type_name_from_ty(ty)
+      }
+    },
+    fn(lname, node, btok) {
+      let info_ty = resolve_let_info_ty(st, node, btok)
+      let info_ow = match info_ty {
+        Some(ty) => extract_owner_type_name_from_ty(ty)
+        None => None
+      }
+      if info_ow is Some(_) {
+        resolved[lname] = info_ow
+      } else if find_let_type_annotation_node(node) is Some(an) {
+        resolved[lname] = extract_owner_type_name_from_str(an.text())
+      } else if info_ty is Some(_) {
+        resolved[lname] = None
+      }
+    },
+  )
+  match resolved.get(var_name) {
+    Some(Some(ow)) => Some(ow)
+    _ => None
+  }
+}
+
+///|
+fn resolve_owner_type_for_node(
+  parsed : @cst.CstParseResult,
+  recv_node : @coppice.SyntaxNode,
+) using (db : LspDb, st : DocState) -> String? {
+  let tr = recv_node.text_range()
+  if query_best_receiver_info(
+    st,
+    tr.start().to_int(),
+    tr.end().to_int(),
+    extract_owner_type_name_from_ty,
+  ) is Some(ow) {
+    return Some(ow)
+  }
+  if split_field_expr(recv_node) is Some((ir, fname)) {
+    for f in resolve_named_tuple_fields_for_node(parsed, ir) {
+      if f.0 == fname && extract_owner_type_name_from_str(f.1) is Some(ow) {
+        return Some(ow)
+      }
+    }
+  }
+  match extract_single_ident_from_node(recv_node) {
+    Some(vname) => resolve_owner_type_for_var(parsed, vname, tr.start())
+    None => None
+  }
+}
+
+///|
+fn detect_monomorph_method_ref_at(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> (String, String, MacroDefLocation)? {
+  let tok_opt : @coppice.SyntaxToken? = match parsed.root.token_at_offset(
+    offset,
+  ) {
+    None => None
+    Single(t) => Some(t)
+    Between(l, r) =>
+      if @cst.GKind::from_raw(l.kind()) == Ident { Some(l) } else { Some(r) }
+  }
+  guard tok_opt is Some(tok) &&
+    @cst.GKind::from_raw(tok.kind()) == Ident &&
+    prev_non_trivia_token(tok) is Some(dot_tok) &&
+    @cst.GKind::from_raw(dot_tok.kind()) == Dot &&
+    find_dot_receiver_before_dot(dot_tok) is Some(recv_node) &&
+    resolve_owner_type_for_node(parsed, recv_node) is Some(owner) else {
+    return None
+  }
+  let mname = tok.text()
+  match find_monomorph_method_def(st.macro_defs, owner, mname) {
+    Some(md) => Some((owner, mname, md))
+    None => None
+  }
+}
+
+///|
+fn extract_given_stmt_name_and_ty(node : @coppice.SyntaxNode) -> (
+  String,
+  String,
+) {
+  let mut gname = ""
+  let mut saw_colon = false
+  let ty_buf = StringBuilder()
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() || tk == DocComment || tk == BlockSep {
+          continue
+        }
+        if tk == Eq {
+          break
+        } else if tk == Colon {
+          saw_colon = true
+        } else if !saw_colon && gname.is_empty() && tk == Ident {
+          gname = tok.text()
+        } else if saw_colon {
+          ty_buf.write_string(tok.text())
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          ty_buf.write_string(sub.text())
+        }
+    }
+  }
+  let name = if gname.is_empty() { "_given" } else { gname }
+  let ty_txt = shorten_pkg_paths(trim_cst_text(ty_buf.to_string()))
+  (name, if ty_txt.is_empty() { "_" } else { ty_txt })
+}
+
+///|
+fn extract_param_name_and_ty(pnode : @coppice.SyntaxNode) -> (String, String)? {
+  let mut pname = ""
+  let mut saw_colon = false
+  let ty_buf = StringBuilder()
+  for el in pnode.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() || tk == DocComment || tk == BlockSep {
+          continue
+        }
+        if tk == Eq {
+          break
+        } else if tk == Colon {
+          saw_colon = true
+        } else if !saw_colon && pname.is_empty() && tk == Ident {
+          pname = tok.text()
+        } else if saw_colon {
+          ty_buf.write_string(tok.text())
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          ty_buf.write_string(sub.text())
+        }
+    }
+  }
+  if pname.is_empty() {
+    None
+  } else {
+    let ty_txt = shorten_pkg_paths(trim_cst_text(ty_buf.to_string()))
+    Some((pname, if ty_txt.is_empty() { "_" } else { ty_txt }))
+  }
+}
+
+///|
+/// Collects lexically visible `using (...)` and `given` witness `(name, ty_str)`
+/// bindings at `offset`, including top-level package `given` declarations.
+fn collect_visible_given_bindings(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map([])
+  fn push_binding(name : String, ty_str : String) -> Unit {
+    if !name.is_empty() && !seen.contains(name) {
+      seen[name] = true
+      out.push((name, ty_str))
+    }
+  }
+  if find_enclosing_item(root, offset) is Some(item) {
+    // Innermost visible `GivenStmt`s inside enclosing item.
+    let locals : Array[(String, String)] = []
+    for el in item.descendants_with_tokens() {
+      if el is Node(node) &&
+        @cst.GKind::from_raw(node.kind()) == GivenStmt &&
+        is_lexically_visible_at(node, offset, item) {
+        locals.push(extract_given_stmt_name_and_ty(node))
+      }
+    }
+    let mut i = locals.length() - 1
+    while i >= 0 {
+      push_binding(locals[i].0, locals[i].1)
+      i -= 1
+    }
+    // Enclosing function `using (...)` parameters.
+    for child in item.children() {
+      if @cst.GKind::from_raw(child.kind()) == UsingClause {
+        for pnode in child.children() {
+          if @cst.GKind::from_raw(pnode.kind()) == Param &&
+            extract_param_name_and_ty(pnode) is Some((pname, pty)) {
+            push_binding(pname, pty)
+          }
+        }
+      }
+    }
+  }
+  // Top-level `GivenStmt`s in the current file.
+  for child in root.children() {
+    if @cst.GKind::from_raw(child.kind()) == GivenStmt {
+      let (gname, gty) = extract_given_stmt_name_and_ty(child)
+      push_binding(gname, gty)
+    }
+  }
+  out
+}
+
+///|
+fn collect_visible_given_names(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+) -> Map[String, Bool] {
+  let names : Map[String, Bool] = Map([])
+  for pair in collect_visible_given_bindings(root, offset) {
+    names[pair.0] = true
+  }
+  names
+}

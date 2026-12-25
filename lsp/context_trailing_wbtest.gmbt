@@ -1,0 +1,646 @@
+///|
+/// Whitebox tests for Track 2 (First-Class Context Function Types) and
+/// Track 3 (General Trailing Blocks) across hover, definition, scope isolation,
+/// inlay hints, signatureHelp, semantic tokens, folding ranges, selection range,
+/// type_scope, and diagnostics.
+
+///|
+test "context fn: Arrow.using_tys hover, MonoInstantiation, type_scope, G0304 quickfix & signatureHelp" {
+  let comp_ty = @sema.Ty::Named(def={ pkg: "", name: "Composer", }, args=[])
+  let theme_ty = @sema.Ty::Named(def={ pkg: "", name: "Theme", }, args=[])
+  let ctx_arrow = @sema.Ty::Arrow(
+    params=[Prim(Int32)],
+    using_tys=[comp_ty, theme_ty],
+    ret=Prim(Unit),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  assert_eq(
+    canonical_ty_display(ctx_arrow),
+    "(Int) using (Composer, Theme) -> Unit",
+  )
+  assert_false(ty_has_unsolved_meta_or_error(ctx_arrow))
+  assert_true(
+    ty_has_unsolved_meta_or_error(
+      @sema.Ty::Arrow(
+        params=[],
+        using_tys=[Error],
+        ret=Prim(Unit),
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+      ),
+    ),
+  )
+  assert_true(
+    ty_has_unreduced_type_fn(
+      @sema.Ty::Arrow(
+        params=[],
+        using_tys=[MatchTypeApp(def={ pkg: "", name: "Lookup", }, args=[Prim(Int32)])],
+        ret=Prim(Unit),
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+      ),
+    ),
+  )
+
+  // Synthetic `_u0` / `_u0_1` context params are filtered as lowered compiler temps.
+  assert_true(is_synthesized_symbol("_u0"))
+  assert_true(is_synthesized_symbol("_u1"))
+  assert_true(is_synthesized_symbol("_u0_1"))
+  assert_false(is_synthesized_symbol("_user"))
+  assert_false(is_synthesized_symbol("u0"))
+
+  // MonoInstantiation hover renders `using (...)` alongside `async`/`raise`/`nocancel`.
+  let mono_note = format_info_note(
+    {
+      span: @syn.Span::point("/repo/app/main.gmbt", 1, 1),
+      kind: MonoInstantiation(
+        template_name="render",
+        type_args=[Prim(String)],
+        instantiated_ty=Arrow(
+          params=[Prim(String)],
+          using_tys=[comp_ty, theme_ty],
+          ret=Prim(Unit),
+          err=DefaultError,
+          is_async=true,
+          is_nocancel=true,
+        ),
+        lowered_name="render__s",
+      ),
+    },
+  ).unwrap()
+  assert_true(
+    mono_note.contains(
+      "async fn render[String](String) using (Composer, Theme) -> Unit raise nocancel",
+    ),
+  )
+
+  // MatchType pattern binder resolution inside `FnType -> UsingClause`:
+  let mt_src =
+    #|type ExtractCtx[F] = match F {
+    #|  (A) using (C) -> R => C
+    #|}
+    #|
+  let mt_parsed = @cst.parse_cst(mt_src)
+  let c_rhs_off = mt_src.find("=> C").unwrap() + 3
+  let c_tok = pick_ident_or_right_token(
+    mt_parsed,
+    @coppice.TextSize::from_int(c_rhs_off),
+  ).unwrap()
+  let c_bind = resolve_local_type_binding(mt_parsed.root, c_tok)
+  assert_true(c_bind is Some(b) && b.name == "C" && b.is_pattern_binder)
+
+  // Direction-aware G0304 quickfixes:
+  let uri = "file:///repo/app/ctx_qf.gmbt"
+  let plain_arrow = @sema.Ty::Arrow(
+    params=[],
+    using_tys=[],
+    ret=Prim(Unit),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let zero_ctx_arrow = @sema.Ty::Arrow(
+    params=[],
+    using_tys=[comp_ty],
+    ret=Prim(Unit),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let sp = @syn.Span::point("/repo/app/ctx_qf.gmbt", 1, 10)
+  // Passing a context fn where a plain fn is expected suggests wrapping in a plain closure.
+  let d_ctx_to_plain = @elab.ElabError::UsingClosureMismatch(
+    expected=plain_arrow,
+    actual=zero_ctx_arrow,
+    span=sp,
+  ).to_diagnostic()
+  let sugs_wrap = elab_diagnostic_suggestions(d_ctx_to_plain, uri)
+  assert_eq(sugs_wrap.length(), 1)
+  assert_true(sugs_wrap[0].title.contains("Wrap context function"))
+  assert_eq(sugs_wrap[0].new_text, "fn() { ... }")
+
+  // Mismatched context clauses suggests matching the expected `using (...)` clause.
+  let d_ctx_mismatch = @elab.ElabError::UsingClosureMismatch(
+    expected=ctx_arrow,
+    actual=zero_ctx_arrow,
+    span=sp,
+  ).to_diagnostic()
+  let sugs_match = elab_diagnostic_suggestions(d_ctx_mismatch, uri)
+  assert_eq(sugs_match.length(), 1)
+  assert_true(sugs_match[0].title.contains("Match expected context function"))
+
+  // SignatureHelp for a first-class context function value (`body(1)`):
+  // rewrites lowered `body(Int, Composer, Theme) -> Unit` into `body(Int) using (Composer, Theme) -> Unit`
+  // AND builds native signatureHelp when `moon lsp` returns null.
+  let sig_src =
+    #|pub struct Composer { id : Int }
+    #|pub struct Theme { gap : Int }
+    #|
+    #|pub fn run_it(body : (Int) using (Composer, Theme) -> Unit) using (c : Composer, t : Theme) -> Unit {
+    #|  body(1)
+    #|}
+    #|
+  let fx = compile_fixture(sig_src)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let call_line : Int32 = 4
+  let call_col : Int32 = 7 // inside `body(1)` right on `1`
+  let native_sig = merge_signature_help_response(
+    fx.db,
+    st,
+    call_line,
+    call_col,
+    Json::null(),
+  )
+  let native_s = native_sig.stringify()
+  assert_true(native_s.contains("fn body(Int) using (Composer, Theme) -> Unit"))
+
+  let upstream_sig : Json = encode_row(
+    #(
+      signatures = [
+        encode_row(
+          #(
+            label = "body(Int, Composer, Theme) -> Unit",
+            parameters = [
+              encode_row(#(label = [5, 8])),
+              encode_row(#(label = [10, 18])),
+              encode_row(#(label = [20, 25])),
+            ],
+          ),
+        ),
+      ],
+      activeSignature = 0,
+      activeParameter = 0,
+    ),
+  )
+  let rewritten = merge_signature_help_response(
+    fx.db,
+    st,
+    call_line,
+    call_col,
+    upstream_sig,
+  )
+  let rewritten_s = rewritten.stringify()
+  assert_true(
+    rewritten_s.contains("body(Int) using (Composer, Theme) -> Unit"),
+  )
+  // Parameter array trimmed to the 1 normal param `(Int)`
+  guard rewritten is Object(robj) &&
+    robj.get("signatures") is Some(Array(rsigs)) &&
+    rsigs[0] is Object(s0) &&
+    s0.get("parameters") is Some(Array(rparams)) else {
+    fail("expected rewritten signatureHelp object")
+  }
+  assert_eq(rparams.length(), 1)
+}
+
+///|
+test "trailing block: hover, definition, scope isolation, inlay hints, signatureHelp, semantic tokens & folding" {
+  let src =
+    #|pub struct Composer { id : Int }
+    #|
+    #|pub fn with_scope(body : () using (Composer) -> Unit) using (c : Composer) -> Unit {
+    #|  body()
+    #|}
+    #|
+    #|pub fn vstack(gap~ : Int = 0, body : () using (Composer) -> Unit) using (c : Composer) -> Unit {
+    #|  let _ = gap
+    #|  body()
+    #|}
+    #|
+    #|pub fn text(s : String) using (c : Composer) -> Unit {
+    #|  let _ = s
+    #|}
+    #|
+    #|pub fn each_item(xs : Array[String], f : (String) using (Composer) -> Unit) using (c : Composer) -> Unit {
+    #|  for x in xs {
+    #|    f(x)
+    #|  }
+    #|}
+    #|
+    #|pub fn render(items : Array[String]) using (c : Composer) -> Unit {
+    #|  with_scope {
+    #|    vstack(gap=8) {
+    #|      each_item(items) { item =>
+    #|        text(item)
+    #|      }
+    #|    }
+    #|  }
+    #|  let after = 1
+    #|  let _ = after
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let parsed = fx.db.cst_of(fx.active_uri)
+
+  // 1. Scope isolation: `item` inside `{ item => ... }` is visible at `text(item)`,
+  //    NOT visible outside the trailing block at `let after = 1`.
+  let item_use_off = src.find("text(item)").unwrap() + 5
+  let after_off = src.find("let after = 1").unwrap()
+  assert_true(
+    has_local_value_binding_in_scope(
+      parsed.root,
+      @coppice.TextSize::from_int(item_use_off),
+      "item",
+    ),
+  )
+  assert_false(
+    has_local_value_binding_in_scope(
+      parsed.root,
+      @coppice.TextSize::from_int(after_off),
+      "item",
+    ),
+  )
+
+  // 2. Hover on `item` in `{ item =>` header and in `text(item)` body shows `String`.
+  let item_decl_off = src.find("{ item =>").unwrap() + 2
+  let item_decl_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(item_decl_off),
+  )
+  let item_use_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(item_use_off),
+  )
+  let h_decl = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    item_decl_lc.line,
+    item_decl_lc.col,
+  )
+  assert_true(h_decl.stringify().contains("String"))
+  let h_use = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    item_use_lc.line,
+    item_use_lc.col,
+  )
+  assert_true(h_use.stringify().contains("String"))
+
+  // 3. Go-to-definition from `item` in `text(item)` jumps directly to `item` in `{ item =>`.
+  let def_opt = handle_native_definition(
+    fx.db,
+    fx.active_uri,
+    item_use_lc.line,
+    item_use_lc.col,
+  )
+  guard def_opt is Some(Object(dobj)) &&
+    dobj.get("range") is Some(Object(robj)) &&
+    robj.get("start") is Some(Object(sobj)) else {
+    fail("expected definition location for trailing block param `item`")
+  }
+  assert_eq(json_int_field(sobj, "line"), Some(item_decl_lc.line))
+  assert_eq(json_int_field(sobj, "character"), Some(item_decl_lc.col))
+
+  // 4. Inlay hints:
+  //    - Bare `with_scope {` anchors `using c` right before `{` with paddingRight=true
+  //    - Unannotated `{ item =>` emits `: String` inlay hint right after `item`
+  //    - Synthetic `_u0` witness inside `vstack` / `text` is NEVER leaked!
+  let hints_json = merge_inlay_hints_response(
+    fx.db,
+    st,
+    None,
+    Json::array([]),
+  )
+  let hints_str = hints_json.stringify()
+  assert_false(hints_str.contains("_u0"))
+  assert_true(hints_str.contains(": String"))
+  let ws_brace_off = src.find("with_scope {").unwrap() + 11
+  let ws_brace_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(ws_brace_off),
+  )
+  let item_end_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(item_decl_off + 4),
+  )
+  guard hints_json is Array(hitems) else { fail("expected inlay hint array") }
+  let mut saw_ws_using = false
+  let mut saw_item_ty = false
+  for hi in hitems {
+    let hs = hi.stringify()
+    if hi is Object(hobj) && hobj.get("position") is Some(Object(pobj)) {
+      let hl = json_int_field(pobj, "line").unwrap_or(-1)
+      let hc = json_int_field(pobj, "character").unwrap_or(-1)
+      if hl == ws_brace_lc.line &&
+        hc == ws_brace_lc.col &&
+        hs.contains("using ") &&
+        hs.contains("\"c\"") {
+        saw_ws_using = true
+        assert_eq(hobj.get("paddingRight"), Some(Json::boolean(true)))
+      }
+      if hl == item_end_lc.line &&
+        hc == item_end_lc.col &&
+        hs.contains(": String") {
+        saw_item_ty = true
+      }
+    }
+  }
+  assert_true(saw_ws_using)
+  assert_true(saw_item_ty)
+
+  // 5. SignatureHelp boundary:
+  //    - Cursor directly inside `vstack(gap=8) {` suppresses leaked outer signatureHelp!
+  //    - Cursor inside `vstack(gap=8)` keeps outer signatureHelp intact!
+  //    - Cursor inside nested `text(item)` keeps `text` signatureHelp intact!
+  let fake_vstack_sig : Json = encode_row(
+    #(
+      signatures = [
+        encode_row(#(label = "fn vstack(gap~ : Int, body : () -> Unit) -> Unit")),
+      ],
+      activeSignature = 0,
+      activeParameter = 0,
+    ),
+  )
+  let tb_body_off = src.find("vstack(gap=8) {").unwrap() + 15
+  let tb_body_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(tb_body_off),
+  )
+  let suppressed = merge_signature_help_response(
+    fx.db,
+    st,
+    tb_body_lc.line,
+    tb_body_lc.col,
+    fake_vstack_sig,
+  )
+  assert_eq(suppressed, Json::null())
+
+  let gap_off = src.find("gap=8").unwrap() + 4
+  let gap_lc = parsed.line_index.line_col(@coppice.TextSize::from_int(gap_off))
+  let inside_parens = merge_signature_help_response(
+    fx.db,
+    st,
+    gap_lc.line,
+    gap_lc.col,
+    fake_vstack_sig,
+  )
+  assert_true(inside_parens.stringify().contains("vstack"))
+
+  let text_arg_lc = item_use_lc
+  let fake_text_sig : Json = encode_row(
+    #(
+      signatures = [encode_row(#(label = "fn text(s : String) -> Unit"))],
+      activeSignature = 0,
+      activeParameter = 0,
+    ),
+  )
+  let nested_call = merge_signature_help_response(
+    fx.db,
+    st,
+    text_arg_lc.line,
+    text_arg_lc.col,
+    fake_text_sig,
+  )
+  assert_true(nested_call.stringify().contains("fn text"))
+
+  // 6. Semantic tokens: highlights `item` as `parameter` and `=>` as `operator`.
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+  let sem_res = handle_native_semantic_tokens(fx.db, fx.active_uri)
+  let sem_toks = assert_valid_semantic_tokens(
+    fx.active_text,
+    Utf16,
+    legend.length(),
+    sem_res,
+  )
+  let param_idx = find_legend_index(legend, ["parameter"])
+  let op_idx = find_legend_index(legend, ["operator"])
+  let arrow_off = src.find("=>").unwrap()
+  let arrow_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(arrow_off),
+  )
+  assert_true(
+    sem_toks.any(
+      fn(t) {
+        t.line == item_decl_lc.line &&
+        t.col == item_decl_lc.col &&
+        t.len == 4 &&
+        t.ty == param_idx
+      },
+    ),
+  )
+  assert_true(
+    sem_toks.any(
+      fn(t) {
+        t.line == arrow_lc.line &&
+        t.col == arrow_lc.col &&
+        t.len == 2 &&
+        t.ty == op_idx
+      },
+    ),
+  )
+
+  // 7. Folding ranges: multi-line `TrailingBlock`s fold cleanly keeping closing `}` visible.
+  let folds = handle_folding_range(fx.db, fx.active_uri)
+  let ws_line = ws_brace_lc.line
+  let each_line = item_decl_lc.line
+  guard folds is Array(fitems) else { fail("expected folding range array") }
+  assert_true(
+    fitems.any(
+      fn(f) {
+        f is Object(fo) &&
+        json_int_field(fo, "startLine") == Some(ws_line) &&
+        json_int_field(fo, "endLine") == Some(ws_line + 5)
+      },
+    ),
+  )
+  assert_true(
+    fitems.any(
+      fn(f) {
+        f is Object(fo) &&
+        json_int_field(fo, "startLine") == Some(each_line) &&
+        json_int_field(fo, "endLine") == Some(each_line + 1)
+      },
+    ),
+  )
+}
+
+///|
+test "trailing block: LSP diagnostic normalization & explicit-annotated/wildcard param inlay suppression" {
+  let uri = "file:///repo/app/tb_diag.gmbt"
+  let sp = @syn.Span::new("/repo/app/tb_diag.gmbt", 3, 5, end_line=3, end_col=18)
+
+  let d_target = @elab.ElabError::TrailingBlockTarget(callee="foo", span=sp).to_diagnostic()
+  let j_target = elab_diagnostic_to_lsp(d_target, uri)
+  guard j_target is Object(tobj) else { fail("expected diagnostic object") }
+  assert_eq(get_str_field(tobj, "code"), Some("E-TRAILING-BLOCK-TARGET"))
+  let tmsg = get_str_field(tobj, "message").unwrap_or("")
+  assert_true(tmsg.contains("cannot bind trailing block to 'foo'"))
+  assert_false(tmsg.has_prefix("E-TRAILING-BLOCK-TARGET:"))
+  assert_true(tmsg.contains("help:"))
+
+  // E-TRAILING-BLOCK-ARITY (expected 1, actual 0) -> inserts `_ => ` right after `{`
+  let tb1_src = "let _ = apply1 { 42 }\n"
+  let tb1_sp = @syn.Span::new("/repo/app/tb_diag.gmbt", 1, 16, end_line=1, end_col=22)
+  let d_arity1 = @elab.ElabError::TrailingBlockArity(
+    expected=1,
+    actual=0,
+    span=tb1_sp,
+  ).to_diagnostic()
+  let j_arity1 = elab_diagnostic_to_lsp(d_arity1, uri, src_text=tb1_src)
+  guard j_arity1 is Object(aobj) else { fail("expected diagnostic object") }
+  assert_eq(get_str_field(aobj, "code"), Some("E-TRAILING-BLOCK-ARITY"))
+  let amsg = get_str_field(aobj, "message").unwrap_or("")
+  assert_true(amsg.contains("trailing block has 0 parameter(s), but expected 1"))
+  assert_false(amsg.has_prefix("E-TRAILING-BLOCK-ARITY:"))
+  assert_true(amsg.contains("help:"))
+  assert_true(j_arity1.stringify().contains("\"suggestions\""))
+  let arity1_sugs = elab_diagnostic_suggestions(d_arity1, uri, src_text=tb1_src)
+  assert_eq(arity1_sugs.length(), 1)
+  assert_eq(arity1_sugs[0].new_text, "_ => ")
+  assert_eq(arity1_sugs[0].start_line, 0)
+  assert_eq(arity1_sugs[0].start_col, 17)
+  assert_eq(arity1_sugs[0].end_line, 0)
+  assert_eq(arity1_sugs[0].end_col, 17)
+  let tb1_fixed = tb1_src.clamped_view(end=17).to_owned() +
+    arity1_sugs[0].new_text +
+    tb1_src.clamped_view(start=17).to_owned()
+  assert_eq(tb1_fixed, "let _ = apply1 { _ => 42 }\n")
+
+  // E-TRAILING-BLOCK-ARITY (expected 2, actual 0) -> inserts `(x0, x1) => ` right after `{`
+  let tb2_src = "let _ = apply2 { 42 }\n"
+  let d_arity2 = @elab.ElabError::TrailingBlockArity(
+    expected=2,
+    actual=0,
+    span=tb1_sp,
+  ).to_diagnostic()
+  let arity2_sugs = elab_diagnostic_suggestions(d_arity2, uri, src_text=tb2_src)
+  assert_eq(arity2_sugs.length(), 1)
+  assert_eq(arity2_sugs[0].new_text, "(x0, x1) => ")
+  assert_eq(arity2_sugs[0].start_col, 17)
+  let tb2_fixed = tb2_src.clamped_view(end=17).to_owned() +
+    arity2_sugs[0].new_text +
+    tb2_src.clamped_view(start=17).to_owned()
+  assert_eq(tb2_fixed, "let _ = apply2 { (x0, x1) => 42 }\n")
+
+  // E-USING-EMPTY (function type & closure) -> removes empty `using ()` clause
+  let u_type_src = "type F = () using () -> Int\n"
+  let u_type_sp = @syn.Span::new(
+    "/repo/app/tb_diag.gmbt",
+    1,
+    13,
+    end_line=1,
+    end_col=21,
+  )
+  let d_uempty_ty = @elab.ElabError::UsingEmptyClause(
+    in_closure=false,
+    span=u_type_sp,
+  ).to_diagnostic()
+  let j_uempty_ty = elab_diagnostic_to_lsp(d_uempty_ty, uri, src_text=u_type_src)
+  guard j_uempty_ty is Object(ueobj) else { fail("expected diagnostic object") }
+  assert_eq(get_str_field(ueobj, "code"), Some("E-USING-EMPTY"))
+  let uemsg = get_str_field(ueobj, "message").unwrap_or("")
+  assert_true(uemsg.contains("empty `using ()` clause"))
+  assert_true(uemsg.contains("help:"))
+  assert_true(j_uempty_ty.stringify().contains("\"suggestions\""))
+  let uempty_sugs = elab_diagnostic_suggestions(
+    d_uempty_ty,
+    uri,
+    src_text=u_type_src,
+  )
+  assert_eq(uempty_sugs.length(), 1)
+  assert_eq(uempty_sugs[0].new_text, "")
+  assert_true(uempty_sugs[0].title.contains("using ()"))
+  let u_type_fixed = u_type_src.clamped_view(end=uempty_sugs[0].start_col).to_owned() +
+    u_type_src.clamped_view(start=uempty_sugs[0].end_col).to_owned()
+  assert_eq(u_type_fixed, "type F = () -> Int\n")
+
+  let u_clo_src = "let f = fn() using () { 1 }\n"
+  let u_clo_sp = @syn.Span::new(
+    "/repo/app/tb_diag.gmbt",
+    1,
+    14,
+    end_line=1,
+    end_col=22,
+  )
+  let d_uempty_clo = @elab.ElabError::UsingEmptyClause(
+    in_closure=true,
+    span=u_clo_sp,
+  ).to_diagnostic()
+  let uclo_sugs = elab_diagnostic_suggestions(
+    d_uempty_clo,
+    uri,
+    src_text=u_clo_src,
+  )
+  assert_eq(uclo_sugs.length(), 1)
+  assert_eq(uclo_sugs[0].new_text, "")
+  let u_clo_fixed = u_clo_src.clamped_view(end=uclo_sugs[0].start_col).to_owned() +
+    u_clo_src.clamped_view(start=uclo_sugs[0].end_col).to_owned()
+  assert_eq(u_clo_fixed, "let f = fn() { 1 }\n")
+
+  // E-USING-NAMED-IN-TYPE
+  let d_unamed = @elab.ElabError::UsingNamedInType(name="c", span=sp).to_diagnostic()
+  let j_unamed = elab_diagnostic_to_lsp(d_unamed, uri)
+  guard j_unamed is Object(unobj) else { fail("expected diagnostic object") }
+  assert_eq(get_str_field(unobj, "code"), Some("E-USING-NAMED-IN-TYPE"))
+  let unmsg = get_str_field(unobj, "message").unwrap_or("")
+  assert_true(unmsg.contains("named context parameter 'c'"))
+  assert_true(unmsg.contains("help:"))
+
+  // E-USING-DUPLICATE
+  let d_udup = @elab.ElabError::UsingDuplicateType(
+    ty=@sema.Ty::Named(def={ pkg: "", name: "Composer", }, args=[]),
+    span=sp,
+  ).to_diagnostic()
+  let j_udup = elab_diagnostic_to_lsp(d_udup, uri)
+  guard j_udup is Object(udobj) else { fail("expected diagnostic object") }
+  assert_eq(get_str_field(udobj, "code"), Some("E-USING-DUPLICATE"))
+  let udmsg = get_str_field(udobj, "message").unwrap_or("")
+  assert_true(udmsg.contains("duplicate context type 'Composer'"))
+  assert_true(udmsg.contains("help:"))
+
+  // Annotated `{ x : Int => ... }` and wildcard `{ _ => ... }` suppress duplicate param hints,
+  // while `{ (a, b) => ... }` emits hints for both unannotated params.
+  let src =
+    #|pub fn apply1(f : (Int) -> Int) -> Int { f(1) }
+    #|pub fn apply2(f : (Int, String) -> Int) -> Int { f(1, "ok") }
+    #|pub fn demo() -> Int {
+    #|  let _ = apply1 { x : Int => x + 1 }
+    #|  let _ = apply1 { _ => 0 }
+    #|  apply2 { (a, b) => a + b.length() }
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let parsed = fx.db.cst_of(fx.active_uri)
+  let hints_json = merge_inlay_hints_response(fx.db, st, None, Json::array([]))
+  guard hints_json is Array(hitems) else { fail("expected inlay hint array") }
+  let a_end = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(src.find("(a, b)").unwrap() + 2),
+  )
+  let b_end = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(src.find("(a, b)").unwrap() + 5),
+  )
+  let mut saw_a = false
+  let mut saw_b = false
+  for hi in hitems {
+    let hs = hi.stringify()
+    if hi is Object(hobj) && hobj.get("position") is Some(Object(pobj)) {
+      let hl = json_int_field(pobj, "line").unwrap_or(-1)
+      let hc = json_int_field(pobj, "character").unwrap_or(-1)
+      // Must NOT emit hints on line 3 (`x : Int`) or line 4 (`_`)
+      assert_true(hl != 3 && hl != 4)
+      if hl == a_end.line && hc == a_end.col && hs.contains(": Int") {
+        saw_a = true
+      }
+      if hl == b_end.line && hc == b_end.col && hs.contains(": String") {
+        saw_b = true
+      }
+    }
+  }
+  assert_true(saw_a)
+  assert_true(saw_b)
+
+  // Explicit annotated param hover works via CST fallback (`{ x : Int => x }`).
+  let x_use_off = src.find("x + 1").unwrap()
+  let x_use_lc = parsed.line_index.line_col(
+    @coppice.TextSize::from_int(x_use_off),
+  )
+  let x_hover = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    x_use_lc.line,
+    x_use_lc.col,
+  )
+  assert_true(x_hover.stringify().contains("Int"))
+}

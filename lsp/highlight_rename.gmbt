@@ -1,0 +1,1121 @@
+///|
+/// Graft-native `textDocument/documentHighlight`, `textDocument/prepareRename`,
+/// `textDocument/rename`, and `moon lsp` `prepareRename` response remapping.
+
+///|
+priv enum HighlightTarget {
+  TypeBinder(LocalTypeBinding, @coppice.SyntaxNode)
+  MatchTypeSym(String)
+  NamedTupleField(String, @coppice.SyntaxNode?)
+  WitnessBinding(String, @coppice.SyntaxNode, @coppice.TextSize)
+  MonomorphSym(String)
+  LocalValue(String, @coppice.SyntaxNode, @coppice.TextSize)
+}
+
+///|
+type HighlightOcc = #(range : SpanRange[Src, Zero], kind : Int32)
+
+///|
+fn is_valid_ident_name(name : String, expect_upper : Bool) -> Bool {
+  let toks = @cst.lex_cst(name)
+  toks.length() == 1 &&
+  (if expect_upper { toks[0].0 == UpperIdent } else { toks[0].0 == Ident })
+}
+
+///|
+fn is_named_tuple_field_site(
+  parsed : @cst.CstParseResult,
+  tok : @coppice.SyntaxToken,
+) using (db : LspDb, st : DocState) -> Bool {
+  let parent = tok.parent()
+  let pk = @cst.GKind::from_raw(parent.kind())
+  let next_kind = next_non_trivia_token(tok).map(
+    fn(n) { @cst.GKind::from_raw(n.kind()) },
+  )
+  if pk == FieldDecl &&
+    parent.parent() is Some(gp) &&
+    @cst.GKind::from_raw(gp.kind()) == NamedTupleType {
+    return next_kind == Some(Colon)
+  }
+  if pk == RecordField &&
+    parent.parent() is Some(gp) &&
+    @cst.GKind::from_raw(gp.kind()) == NamedTupleExpr {
+    return next_kind == Some(Eq) || next_kind == Some(Tilde)
+  }
+  if pk == FieldPat &&
+    parent.parent() is Some(gp) &&
+    @cst.GKind::from_raw(gp.kind()) == NamedTuplePat {
+    return next_kind == Some(Colon) ||
+      next_kind == Some(Eq) ||
+      next_kind == Some(Tilde)
+  }
+  if prev_non_trivia_token(tok) is Some(dot_tok) &&
+    @cst.GKind::from_raw(dot_tok.kind()) == Dot &&
+    find_field_expr_receiver(tok, dot_tok) is Some(recv_node) {
+    return resolve_named_tuple_fields_for_node(parsed, recv_node).any(
+      fn(f) { f.0 == tok.text() },
+    )
+  }
+  false
+}
+
+///|
+/// Returns the defining offset of the active `given` or `using` witness binding
+/// named `name` visible at `offset` inside `item`, or `None`.
+fn find_active_witness_def_offset(
+  item : @coppice.SyntaxNode,
+  name : String,
+  offset : @coppice.TextSize,
+) -> @coppice.TextSize? {
+  let mut def_off : @coppice.TextSize? = None
+  for child in item.children() {
+    if @cst.GKind::from_raw(child.kind()) == UsingClause {
+      for pnode in child.children() {
+        if @cst.GKind::from_raw(pnode.kind()) == Param {
+          for el in pnode.children_with_tokens() {
+            if el is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+              if t.text() == name {
+                def_off = Some(t.text_range().start())
+              }
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    match @cst.GKind::from_raw(node.kind()) {
+      GivenStmt =>
+        for cel in node.children_with_tokens() {
+          if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+            if t.text() == name {
+              def_off = Some(t.text_range().start())
+            }
+            break
+          }
+        }
+      LetStmt =>
+        if extract_simple_let_binding(node) is Some((lname, _)) &&
+          lname == name {
+          def_off = None
+        }
+      Param =>
+        if !is_fn_type_using_param(node) && node.parent() is Some(p) {
+          let pk = @cst.GKind::from_raw(p.kind())
+          for cel in node.children_with_tokens() {
+            if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+              if t.text() == name {
+                if pk == UsingClause {
+                  def_off = Some(t.text_range().start())
+                } else {
+                  def_off = None
+                }
+              }
+              break
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  def_off
+}
+
+///|
+fn is_witness_ident_reference(
+  item : @coppice.SyntaxNode,
+  tok : @coppice.SyntaxToken,
+  wname : String,
+  def_off : @coppice.TextSize,
+) -> Bool {
+  if @cst.GKind::from_raw(tok.kind()) != Ident || tok.text() != wname {
+    return false
+  }
+  if tok.text_range().start() == def_off {
+    return true
+  }
+  // Skip `.field` accesses, record/struct keys, and pattern keys.
+  if prev_non_trivia_token(tok) is Some(p) &&
+    @cst.GKind::from_raw(p.kind()) == Dot {
+    return false
+  }
+  if is_non_ref_ident_position(tok) {
+    return false
+  }
+  // Reject shadowed occurrences where an inner `let`/`param`/`given` hides `def_off` at `tok`.
+  find_active_witness_def_offset(item, wname, tok.text_range().start()) ==
+    Some(def_off)
+}
+
+///|
+/// Returns the defining offset of the innermost lexically visible local value
+/// binding (`Param`, `GivenStmt`, `LambdaExpr`, or `LetStmt`) named `name` at
+/// `offset` inside `item`, without letting a `LetStmt` shadow itself on its RHS.
+fn find_active_local_value_def_offset(
+  item : @coppice.SyntaxNode,
+  name : String,
+  offset : @coppice.TextSize,
+) -> @coppice.TextSize? {
+  let mut def_off : @coppice.TextSize? = None
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    match @cst.GKind::from_raw(node.kind()) {
+      Param if is_fn_type_using_param(node) => ()
+      Param | GivenStmt =>
+        for cel in node.children_with_tokens() {
+          if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+            if t.text() == name {
+              def_off = Some(t.text_range().start())
+            }
+            break
+          }
+        }
+      LambdaExpr =>
+        if node.text_range().contains(offset) &&
+          extract_bare_lambda_param_token(node) is Some(pt) &&
+          pt.text() == name {
+          def_off = Some(pt.text_range().start())
+        }
+      LetStmt => {
+        let mut pat_hit : @coppice.TextSize? = None
+        let mut pat_end : @coppice.TextSize = node.text_range().start()
+        for cel in node.children_with_tokens() {
+          match cel {
+            Token(t) => {
+              let tk = @cst.GKind::from_raw(t.kind())
+              if tk == Eq || tk == Colon {
+                break
+              }
+              if tk == Ident && t.text() == name {
+                pat_hit = Some(t.text_range().start())
+                pat_end = t.text_range().end()
+              }
+            }
+            Node(sub) => {
+              for pel in sub.descendants_with_tokens() {
+                if pel is Token(pt) &&
+                  @cst.GKind::from_raw(pt.kind()) == Ident &&
+                  pt.text() == name {
+                  let ppk = @cst.GKind::from_raw(pt.parent().kind())
+                  if (ppk == FieldPat || ppk == RecordField) &&
+                    next_non_trivia_token(pt) is Some(nxt) {
+                    let nk = @cst.GKind::from_raw(nxt.kind())
+                    if nk == Colon || nk == Eq {
+                      continue
+                    }
+                  }
+                  pat_hit = Some(pt.text_range().start())
+                  pat_end = pt.text_range().end()
+                }
+              }
+              break
+            }
+          }
+        }
+        if pat_hit is Some(poff) {
+          let on_own_rhs = node.text_range().contains(offset) &&
+            offset > pat_end
+          if !on_own_rhs {
+            def_off = Some(poff)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  def_off
+}
+
+///|
+fn is_local_value_ident_occurrence(
+  item : @coppice.SyntaxNode,
+  tok : @coppice.SyntaxToken,
+  vname : String,
+  def_off : @coppice.TextSize,
+) -> Bool {
+  if @cst.GKind::from_raw(tok.kind()) != Ident || tok.text() != vname {
+    return false
+  }
+  if tok.text_range().start() == def_off {
+    return true
+  }
+  if prev_non_trivia_token(tok) is Some(p) &&
+    @cst.GKind::from_raw(p.kind()) == Dot {
+    return false
+  }
+  let pk = @cst.GKind::from_raw(tok.parent().kind())
+  if pk == FieldDecl {
+    return false
+  }
+  let is_field_pat_shorthand = pk == FieldPat &&
+    next_non_trivia_token(tok) is Some(nxt) &&
+    @cst.GKind::from_raw(nxt.kind()) == Tilde
+  if pk == FieldPat && !is_field_pat_shorthand {
+    return false
+  }
+  if pk == RecordField && next_non_trivia_token(tok) is Some(nxt) {
+    let nk = @cst.GKind::from_raw(nxt.kind())
+    if nk == Eq || nk == Colon {
+      return false
+    }
+  }
+  if is_non_ref_ident_position(tok) &&
+    !is_field_pat_shorthand &&
+    !(pk == RecordField &&
+      next_non_trivia_token(tok) is Some(nxt) &&
+      @cst.GKind::from_raw(nxt.kind()) == Tilde) {
+    return false
+  }
+  find_active_local_value_def_offset(item, vname, tok.text_range().start()) ==
+    Some(def_off)
+}
+
+///|
+fn classify_highlight_target(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> (
+  @coppice.SyntaxToken,
+  HighlightTarget,
+)? {
+  if is_offset_in_opaque_macro_body(parsed, offset) {
+    return None
+  }
+  guard pick_ident_or_right_token(parsed, offset) is Some(tok) else {
+    return None
+  }
+  let tk = @cst.GKind::from_raw(tok.kind())
+  if tk == UpperIdent {
+    if resolve_local_type_binding(parsed.root, tok) is Some(b) {
+      for anc in tok.ancestors() {
+        let ak = @cst.GKind::from_raw(anc.kind())
+        let match_scope = if b.is_pattern_binder {
+          ak == MatchTyArm || ak == InlineMatchArm
+        } else {
+          ak == MatchTypeItem ||
+          ak == TypeAliasItem ||
+          ak == FnItem ||
+          ak == StructItem ||
+          ak == EnumItem ||
+          ak == TraitItem ||
+          ak == ImplItem
+        }
+        if match_scope {
+          return Some((tok, TypeBinder(b, anc)))
+        }
+      }
+    }
+    if !is_qualified_type_token(tok) &&
+      find_match_type_item_in_pkg(parsed, tok.text()) is Some(_) {
+      return Some((tok, MatchTypeSym(tok.text())))
+    }
+    return None
+  }
+  if tk != Ident {
+    return None
+  }
+  let name = tok.text()
+  if is_named_tuple_field_site(parsed, tok) {
+    let scope_item = find_enclosing_item(parsed.root, offset)
+    return Some((tok, NamedTupleField(name, scope_item)))
+  }
+  if find_enclosing_item(parsed.root, offset) is Some(item) &&
+    find_active_witness_def_offset(item, name, offset) is Some(def_off) &&
+    is_witness_ident_reference(item, tok, name, def_off) {
+    return Some((tok, WitnessBinding(name, item, def_off)))
+  }
+  if detect_monomorph_ref_at(parsed, offset) is Some(
+    #(alias_~, name = mname)
+  ) &&
+    find_monomorph_def(st.macro_defs, alias_, mname) is Some(_) {
+    return Some((tok, MonomorphSym(mname)))
+  }
+  if find_enclosing_item(parsed.root, offset) is Some(item) &&
+    find_active_local_value_def_offset(item, name, offset) is Some(def_off) &&
+    is_local_value_ident_occurrence(item, tok, name, def_off) {
+    return Some((tok, LocalValue(name, item, def_off)))
+  }
+  None
+}
+
+///|
+fn collect_named_tuple_field_tokens(
+  parsed : @cst.CstParseResult,
+  fname : String,
+  scope_item : @coppice.SyntaxNode?,
+) using (db : LspDb, st : DocState) -> Array[@coppice.SyntaxToken] {
+  let out : Array[@coppice.SyntaxToken] = []
+  let roots : Array[@coppice.SyntaxNode] = match scope_item {
+    Some(it) if @cst.GKind::from_raw(it.kind()) != TypeAliasItem => [it]
+    _ => [parsed.root]
+  }
+  for root in roots {
+    for el in root.descendants_with_tokens() {
+      if el is Token(t) &&
+        @cst.GKind::from_raw(t.kind()) == Ident &&
+        t.text() == fname &&
+        !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+        is_named_tuple_field_site(parsed, t) {
+        out.push(t)
+      }
+    }
+  }
+  // If cursor was in a `FnItem`/`TestItem` that references a `type Alias = #(...)`
+  // defining `fname`, include that alias field token too (without touching unrelated items).
+  if scope_item is Some(it) &&
+    @cst.GKind::from_raw(it.kind()) != TypeAliasItem {
+    let aliases = collect_local_named_tuple_aliases(parsed.root)
+    let referenced : Map[String, Bool] = Map([])
+    for el in it.descendants_with_tokens() {
+      if el is Token(t) &&
+        @cst.GKind::from_raw(t.kind()) == UpperIdent &&
+        aliases.contains(t.text()) {
+        referenced[t.text()] = true
+      }
+    }
+    for aname, _ in referenced {
+      if find_type_decl_in_cst(parsed.root, TypeAliasItem, aname, true) is Some(
+        (anode, _)
+      ) &&
+        find_first_descendant_of_kind(anode, NamedTupleType) is Some(nt) &&
+        find_named_tuple_field_token_in(nt, fname) is Some(ftok) {
+        out.push(ftok)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn collect_target_occurrences(
+  parsed : @cst.CstParseResult,
+  target : HighlightTarget,
+) using (db : LspDb, st : DocState) -> Array[HighlightOcc] {
+  let out : Array[HighlightOcc] = []
+  let seen : Map[Int32, Bool] = Map([])
+  let push_tok = fn(tok : @coppice.SyntaxToken, kind : Int32) -> Unit {
+    let key = tok.text_range().start().to_int()
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(#(range = token_span_range(parsed.line_index, tok), kind~))
+    }
+  }
+  match target {
+    TypeBinder(b, scope) => {
+      push_tok(b.def_tok, 3)
+      for el in scope.descendants_with_tokens() {
+        if el is Token(t) &&
+          @cst.GKind::from_raw(t.kind()) == UpperIdent &&
+          t.text() == b.name &&
+          !is_qualified_type_token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          resolve_local_type_binding(parsed.root, t) is Some(rb) &&
+          rb.def_tok.text_range() == b.def_tok.text_range() {
+          push_tok(t, 2)
+        }
+      }
+    }
+    MatchTypeSym(name) => {
+      for el in parsed.root.descendants_with_tokens() {
+        if el is Token(t) &&
+          @cst.GKind::from_raw(t.kind()) == UpperIdent &&
+          t.text() == name &&
+          !is_qualified_type_token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          resolve_local_type_binding(parsed.root, t) is None {
+          let pk = @cst.GKind::from_raw(t.parent().kind())
+          if pk == EnumItem ||
+            pk == StructItem ||
+            pk == TraitItem ||
+            pk == VariantDecl ||
+            pk == TypeAliasItem ||
+            pk == CtorPat {
+            continue
+          }
+          push_tok(t, if pk == MatchTypeItem { 3 } else { 2 })
+        }
+      }
+    }
+    NamedTupleField(fname, scope_item) => {
+      for t in collect_named_tuple_field_tokens(parsed, fname, scope_item) {
+        let pk = @cst.GKind::from_raw(t.parent().kind())
+        push_tok(
+          t,
+          if pk == FieldDecl || pk == RecordField || pk == FieldPat {
+            3
+          } else {
+            2
+          },
+        )
+      }
+    }
+    WitnessBinding(wname, item, def_off) => {
+      for el in item.descendants_with_tokens() {
+        if el is Token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          is_witness_ident_reference(item, t, wname, def_off) {
+          push_tok(t, if t.text_range().start() == def_off { 3 } else { 2 })
+        }
+      }
+      let itr = item.text_range()
+      for info in st.info_index.query_range(
+        itr.start().to_int(),
+        itr.end().to_int(),
+      ) {
+        if info_entry_matches_doc(info.entry, st.path) &&
+          info.entry.kind is ImplicitInject(inj, _) &&
+          inj == wname &&
+          !is_offset_in_opaque_macro_body(
+            parsed,
+            @coppice.TextSize::from_int(info.start),
+          ) &&
+          find_active_witness_def_offset(
+            item,
+            wname,
+            @coppice.TextSize::from_int(info.start),
+          ) ==
+            Some(def_off) &&
+          pick_ident_or_right_token(
+            parsed,
+            @coppice.TextSize::from_int(info.start),
+          ) is Some(ctok) {
+          push_tok(ctok, 2)
+        }
+      }
+    }
+    MonomorphSym(mname) => {
+      for el in parsed.root.descendants_with_tokens() {
+        if el is Token(t) &&
+          @cst.GKind::from_raw(t.kind()) == Ident &&
+          t.text() == mname &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) {
+          if @cst.GKind::from_raw(t.parent().kind()) == FnItem {
+            push_tok(t, 3)
+          } else if !is_non_ref_ident_position(t) &&
+            !(prev_non_trivia_token(t) is Some(p) &&
+              @cst.GKind::from_raw(p.kind()) == Dot) &&
+            !has_local_value_binding_in_scope(
+              parsed.root,
+              t.text_range().start(),
+              mname,
+            ) {
+            push_tok(t, 2)
+          }
+        }
+      }
+    }
+    LocalValue(vname, item, def_off) => {
+      for el in item.descendants_with_tokens() {
+        if el is Token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          is_local_value_ident_occurrence(item, t, vname, def_off) {
+          push_tok(t, if t.text_range().start() == def_off { 3 } else { 2 })
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+pub fn handle_document_highlight(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else { return Json::array([]) }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(line, col_u16),
+  )
+  guard classify_highlight_target(parsed, offset) is Some((_, target)) else {
+    return Json::array([])
+  }
+  let out : Array[Json] = []
+  for occ in collect_target_occurrences(parsed, target) {
+    let #(range~, kind~) = occ
+    out.push(
+      lsp_document_highlight_json(
+        src_range_to_client_json(
+          st.text,
+          st.src_coppice_index,
+          range,
+          db.client_encoding,
+        ),
+        kind~,
+      ),
+    )
+  }
+  Json::array(out)
+}
+
+///|
+/// Identifies the top-level `(item_name, member_name)` declaration under `offset`
+/// for read-only reverse `MacroSymbolRef` lookups during `textDocument/references`.
+fn first_impl_target_type_token(
+  ip : @coppice.SyntaxNode,
+) -> @coppice.SyntaxToken? {
+  let mut saw_for = false
+  let mut in_pkg = false
+  for el in ip.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk.is_trivia() || tk == DocComment {
+        continue
+      }
+      if !saw_for {
+        if tk == KwFor {
+          saw_for = true
+        }
+        continue
+      }
+      if tk == KwWith || tk == LBrace || tk == LBracket || tk == LParen {
+        break
+      }
+      if tk == At {
+        in_pkg = true
+        continue
+      }
+      if in_pkg {
+        if tk == Dot {
+          in_pkg = false
+        }
+        continue
+      }
+      if tk == UpperIdent || tk == Ident {
+        return Some(tok)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn detect_decl_symbol_target_at(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) -> (String, String)? {
+  guard pick_ident_or_right_token(parsed, offset) is Some(tok) else {
+    return None
+  }
+  let tk = @cst.GKind::from_raw(tok.kind())
+  if tk != Ident && tk != UpperIdent {
+    return None
+  }
+  let parent = tok.parent()
+  let pk = @cst.GKind::from_raw(parent.kind())
+  if pk == FieldDecl &&
+    parent.parent() is Some(sp) &&
+    @cst.GKind::from_raw(sp.kind()) == StructItem {
+    if first_decl_ident_token(sp, after_kw=KwStruct) is Some(st_tok) {
+      return Some((st_tok.text(), tok.text()))
+    }
+  }
+  if pk == VariantDecl &&
+    parent.parent() is Some(ep) &&
+    (@cst.GKind::from_raw(ep.kind()) == EnumItem ||
+      @cst.GKind::from_raw(ep.kind()) == SuberrorItem) {
+    for el in ep.children_with_tokens() {
+      if el is Token(et) && @cst.GKind::from_raw(et.kind()) == UpperIdent {
+        return Some((et.text(), tok.text()))
+      }
+    }
+  }
+  if (pk == TraitMethodDecl || pk == AssocTypeDecl) &&
+    parent.parent() is Some(tp) &&
+    @cst.GKind::from_raw(tp.kind()) == TraitItem {
+    if first_decl_ident_token(tp, after_kw=KwTrait) is Some(tr_tok) {
+      return Some((tr_tok.text(), tok.text()))
+    }
+  }
+  if (pk == FnItem || pk == AssocTypeDef) &&
+    parent.parent() is Some(ip) &&
+    @cst.GKind::from_raw(ip.kind()) == ImplItem {
+    if first_impl_target_type_token(ip) is Some(ty_tok) {
+      return Some((ty_tok.text(), tok.text()))
+    }
+  }
+  for sym in @cst.outline_symbols(parsed.root) {
+    if sym.selection_range.contains_inclusive(offset) {
+      if sym.name.find("::") is Some(sep) &&
+        sep > 0 &&
+        sep + 2 < sym.name.length() {
+        let owner = sym.name.clamped_view(start=0, end=sep).to_owned()
+        let member = sym.name.clamped_view(start=sep + 2).to_owned()
+        return Some((owner, member))
+      }
+      return Some((sym.name, ""))
+    }
+  }
+  None
+}
+
+///|
+fn is_same_pkg_target(
+  db : LspDb,
+  pkg_dir : String,
+  target_pkg : String,
+) -> Bool {
+  if target_pkg.is_empty() || target_pkg == pkg_dir {
+    return true
+  }
+  let resolved = db.resolve_pkg_alias(pkg_dir, target_pkg)
+  if resolved == pkg_dir {
+    return true
+  }
+  match db.pkg_name_for_dir(pkg_dir) {
+    Some(own_pkg) => target_pkg == own_pkg || resolved == own_pkg
+    None => false
+  }
+}
+
+///|
+/// Collects read-only reverse `MacroSymbolRef` locations across open documents in
+/// the same package targeting `(target_item, target_member)`.
+fn collect_reverse_macro_symbol_ref_locs(
+  db : LspDb,
+  st : DocState,
+  line_u16 : Int32,
+  col_u16 : Int32,
+) -> Array[Json] {
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(line_u16, col_u16),
+  )
+  guard detect_decl_symbol_target_at(parsed, offset) is Some(
+    (target_item, target_member)
+  ) else {
+    return []
+  }
+  let dir = uri_dir_prefix(st.uri)
+  let pkg_dir = path_parent_dir(st.path)
+  let out : Array[Json] = []
+  for doc_uri, doc_st in db.docs_by_uri {
+    if !dir.is_empty() && uri_dir_prefix(doc_uri) != dir {
+      continue
+    }
+    for sref in doc_st.macro_symbol_refs {
+      if is_same_pkg_target(db, pkg_dir, sref.target_pkg) &&
+        sref.target_item == target_item &&
+        sref.target_member == target_member &&
+        sref.end > sref.start {
+        let sr = SpanRange::new(
+          coppice_offset_to_pos(doc_st.src_coppice_index, src_off(sref.start)),
+          coppice_offset_to_pos(doc_st.src_coppice_index, src_off(sref.end)),
+        )
+        out.push(
+          lsp_location_json(
+            doc_uri,
+            src_range_to_client_json(
+              doc_st.text,
+              doc_st.src_coppice_index,
+              sr,
+              db.client_encoding,
+            ),
+          ),
+        )
+      }
+    }
+  }
+  out
+}
+
+///|
+fn handle_native_references(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else { return Json::array([]) }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(line, col_u16),
+  )
+  let out : Array[Json] = []
+  let seen : Map[String, Bool] = Map([])
+  if classify_highlight_target(parsed, offset) is Some((_, target)) {
+    for occ in collect_target_occurrences(parsed, target) {
+      let #(range~, kind = _) = occ
+      let loc = lsp_location_json(
+        st.uri,
+        src_range_to_client_json(
+          st.text,
+          st.src_coppice_index,
+          range,
+          db.client_encoding,
+        ),
+      )
+      let key = loc.stringify()
+      if !seen.contains(key) {
+        seen[key] = true
+        out.push(loc)
+      }
+    }
+  }
+  for mloc in collect_reverse_macro_symbol_ref_locs(db, st, line, col_u16) {
+    let key = mloc.stringify()
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(mloc)
+    }
+  }
+  Json::array(out)
+}
+
+///|
+fn is_named_tuple_field_rename_safe(
+  parsed : @cst.CstParseResult,
+  fname : String,
+  scope_item : @coppice.SyntaxNode?,
+) using (db : LspDb, st : DocState) -> Bool {
+  // Reject if any sibling file in the same directory mentions `fname` (cross-file scope unproven).
+  let dir = uri_dir_prefix(st.uri)
+  if !dir.is_empty() {
+    for sib_uri, sib_st in db.docs_by_uri {
+      if sib_uri != st.uri &&
+        uri_dir_prefix(sib_uri) == dir &&
+        sib_st.text.contains(fname) {
+        return false
+      }
+    }
+    for sib_uri, entry in db.bg_doc_texts {
+      if sib_uri != st.uri &&
+        !db.docs_by_uri.contains(sib_uri) &&
+        uri_dir_prefix(sib_uri) == dir &&
+        entry.0.contains(fname) {
+        return false
+      }
+    }
+  }
+  let aliases = collect_local_named_tuple_aliases(parsed.root)
+  let mut alias_defs : Int32 = 0
+  let mut alias_name = ""
+  for aname, fds in aliases {
+    if fds.any(fn(f) { f.0 == fname }) {
+      alias_defs += 1
+      alias_name = aname
+    }
+  }
+  if alias_defs > 1 {
+    return false
+  }
+  // Ensure no unrelated top-level item in this file also contains a NamedTuple field site named `fname`.
+  for child in parsed.root.children() {
+    let is_allowed_item = match scope_item {
+      Some(it) =>
+        child == it ||
+          (!alias_name.is_empty() &&
+            @cst.GKind::from_raw(child.kind()) == TypeAliasItem &&
+            find_type_decl_in_cst(
+              parsed.root,
+              TypeAliasItem,
+              alias_name,
+              true,
+            ) is Some((anode, _)) &&
+            child == anode)
+      None => true
+    }
+    if is_allowed_item {
+      continue
+    }
+    for el in child.descendants_with_tokens() {
+      if el is Token(t) &&
+        @cst.GKind::from_raw(t.kind()) == Ident &&
+        t.text() == fname &&
+        is_named_tuple_field_site(parsed, t) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+fn is_native_renameable_target_at(
+  parsed : @cst.CstParseResult,
+  target : HighlightTarget,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> Bool {
+  match target {
+    TypeBinder(_, _) => true
+    NamedTupleField(fname, scope_item) =>
+      is_named_tuple_field_rename_safe(parsed, fname, scope_item)
+    WitnessBinding(_, _, _) => true
+    LocalValue(_, _, _) =>
+      !st.segment_map.is_exact_at_source(offset.to_int(), src_file=st.path)
+    MatchTypeSym(_) | MonomorphSym(_) => false
+  }
+}
+
+///|
+fn prepare_rename_at_u16(pos : Pos[Src, Zero]) using (
+  db : LspDb,
+  st : DocState,
+) -> Json? {
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  guard classify_highlight_target(parsed, offset) is Some((tok, target)) &&
+    is_native_renameable_target_at(parsed, target, offset) else {
+    return None
+  }
+  let r_json = src_range_to_client_json(
+    st.text,
+    st.src_coppice_index,
+    token_span_range(parsed.line_index, tok),
+    db.client_encoding,
+  )
+  Some(encode_row(#(range = r_json, placeholder = tok.text())))
+}
+
+///|
+pub fn handle_native_prepare_rename(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+) -> Json? {
+  guard db.get_by_uri(uri) is Some(st) else { return None }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  prepare_rename_at_u16(src_pos_zero(line, col_u16))
+}
+
+///|
+pub fn handle_native_rename(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+  new_name : String,
+) -> Json? {
+  guard db.get_by_uri(uri) is Some(st) else { return None }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(line, col_u16),
+  )
+  guard classify_highlight_target(parsed, offset) is Some((_, target)) &&
+    is_native_renameable_target_at(parsed, target, offset) else {
+    return None
+  }
+  let expect_upper = match target {
+    TypeBinder(_, _) => true
+    MatchTypeSym(_) => true
+    _ => false
+  }
+  if !is_valid_ident_name(new_name, expect_upper) {
+    return None
+  }
+  let edits : Array[Json] = []
+  let seen_off : Map[Int32, Bool] = Map([])
+  let push_edit = fn(r : SpanRange[Src, Zero], key : Int32, txt : String) {
+    if !seen_off.contains(key) {
+      seen_off[key] = true
+      edits.push(
+        lsp_text_edit_json(
+          src_range_to_client_json(
+            st.text,
+            st.src_coppice_index,
+            r,
+            db.client_encoding,
+          ),
+          txt,
+        ),
+      )
+    }
+  }
+  match target {
+    WitnessBinding(wname, item, def_off) => {
+      for el in item.descendants_with_tokens() {
+        if el is Token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          is_witness_ident_reference(item, t, wname, def_off) {
+          push_edit(
+            token_span_range(parsed.line_index, t),
+            t.text_range().start().to_int(),
+            new_name,
+          )
+        }
+      }
+    }
+    NamedTupleField(fname, scope_item) => {
+      for t in collect_named_tuple_field_tokens(parsed, fname, scope_item) {
+        let pk = @cst.GKind::from_raw(t.parent().kind())
+        if (pk == RecordField || pk == FieldPat) &&
+          next_non_trivia_token(t) is Some(tilde) &&
+          @cst.GKind::from_raw(tilde.kind()) == Tilde {
+          push_edit(
+            coppice_range_to_span_range(
+              parsed.line_index,
+              t.text_range().cover(tilde.text_range()),
+            ),
+            t.text_range().start().to_int(),
+            "\{new_name} = \{fname}",
+          )
+        } else {
+          push_edit(
+            token_span_range(parsed.line_index, t),
+            t.text_range().start().to_int(),
+            new_name,
+          )
+        }
+      }
+    }
+    LocalValue(vname, item, def_off) => {
+      for el in item.descendants_with_tokens() {
+        if el is Token(t) &&
+          !is_offset_in_opaque_macro_body(parsed, t.text_range().start()) &&
+          is_local_value_ident_occurrence(item, t, vname, def_off) {
+          let pk = @cst.GKind::from_raw(t.parent().kind())
+          if (pk == RecordField || pk == FieldPat) &&
+            next_non_trivia_token(t) is Some(tilde) &&
+            @cst.GKind::from_raw(tilde.kind()) == Tilde {
+            push_edit(
+              coppice_range_to_span_range(
+                parsed.line_index,
+                t.text_range().cover(tilde.text_range()),
+              ),
+              t.text_range().start().to_int(),
+              "\{vname} = \{new_name}",
+            )
+          } else {
+            push_edit(
+              token_span_range(parsed.line_index, t),
+              t.text_range().start().to_int(),
+              new_name,
+            )
+          }
+        }
+      }
+    }
+    _ => {
+      for occ in collect_target_occurrences(parsed, target) {
+        let #(range~, kind = _) = occ
+        let k = coppice_pos_to_offset(st.src_coppice_index, range.start).val
+        push_edit(range, k, new_name)
+      }
+    }
+  }
+  if edits.is_empty() {
+    return None
+  }
+  let changes : Map[String, Json] = Map([])
+  changes[st.uri] = Json::array(edits)
+  let changes_j : Json = Json::object(changes)
+  Some(encode_row(#(changes = changes_j)))
+}
+
+///|
+fn remap_prepare_rename_response(
+  db : LspDb,
+  st : DocState,
+  orig_line : Int32,
+  orig_col : Int32,
+  res : Json,
+) -> Json {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let fallback = fn() {
+    prepare_rename_at_u16(src_pos_zero(orig_line, orig_col)).unwrap_or(
+      Json::null(),
+    )
+  }
+  match res {
+    Null => fallback()
+    Object(obj) => {
+      if obj.get("defaultBehavior") is Some(True) {
+        let off = coppice_pos_to_offset(
+          st.src_coppice_index,
+          src_pos_zero(orig_line, orig_col),
+        ).val
+        let exact_nav = match st.segment_map.to_output(off, src_file=st.path) {
+          Some(hit) => hit.is_exact() && hit.caps.allows_navigate()
+          None => false
+        }
+        if exact_nav {
+          return res
+        }
+        return fallback()
+      }
+      if obj.get("range") is Some(r) {
+        match map_out_range_exact(
+          st.out_uri,
+          upstream_query_range_to_utf16_json(st, r),
+        ) {
+          Some((_, sr)) => {
+            let next = copy_json_map(obj)
+            next.set(
+              "range",
+              src_range_to_client_json(
+                st.text,
+                st.src_coppice_index,
+                sr,
+                db.client_encoding,
+              ),
+            )
+            Json::object(next)
+          }
+          None => fallback()
+        }
+      } else {
+        match map_out_range_exact(
+          st.out_uri,
+          upstream_query_range_to_utf16_json(st, res),
+        ) {
+          Some((_, sr)) =>
+            src_range_to_client_json(
+              st.text,
+              st.src_coppice_index,
+              sr,
+              db.client_encoding,
+            )
+          None => fallback()
+        }
+      }
+    }
+    _ => fallback()
+  }
+}

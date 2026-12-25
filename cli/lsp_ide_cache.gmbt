@@ -1,0 +1,858 @@
+///|
+/// Stale-while-revalidate per-`(abs_pkg_dir, scope_key)` IDE snapshot cache,
+/// $O(1)$ `IdeAliasTable` builder, and same-file full-`DeclView` CST overlay
+/// (eliminating deleted-field ghosting and ensuring cold-start `IdeCtx::query()`
+/// yields canonical `TypeRef { pkg, name }` matching `PkgSealedEnv`).
+
+///|
+/// Package declaration entry tagged with its canonical origin file so live CST
+/// overlays replace only the active file's entries without ghosting.
+priv struct SourcedPkgDecl {
+  origin_file : String
+  decl : @elab.PkgDeclEntry
+}
+
+///|
+/// Stale-while-revalidate IDE snapshot for one `(abs_pkg_dir, scope_key)`.
+priv struct PkgIdeSnapshot {
+  pkg_name : String
+  pkg_dir : String
+  sema_env : @sema.Env
+  alias_table : @elab.IdeAliasTable
+  pkg_decls : Array[SourcedPkgDecl]
+  macro_snaps : Map[String, @vm.ModuleSnapshot]
+  macro_plugin_dirs : Array[String]
+  macro_meta : Array[(String, String, String)]
+  macros_loaded : Bool
+  macro_load_failed : Bool
+}
+
+///|
+/// Filters out `ModuleSnapshot::deferred` placeholder stubs so they NEVER
+/// pollute `PkgIdeCache` and break subsequent `< 1ms` `#graft.ide_elab` queries.
+fn filter_real_macro_snaps(
+  snaps : Map[String, @vm.ModuleSnapshot],
+) -> Map[String, @vm.ModuleSnapshot] {
+  let clean : Map[String, @vm.ModuleSnapshot] = Map([])
+  for al, msnap in snaps {
+    if !msnap.is_deferred() {
+      clean[al] = msnap
+    }
+  }
+  clean
+}
+
+///|
+/// Stale-while-revalidate package IDE cache keyed by `"\(abs_pkg_dir)::\(scope_key)"`.
+/// Separate from `LspUnifiedCache.pkg_main_cache` so transient `.gmbt` `didChange`
+/// syntax errors never wipe macro completion/hover/definition snapshots.
+priv struct PkgIdeCache {
+  snapshots : Map[String, PkgIdeSnapshot]
+}
+
+///|
+fn PkgIdeCache::new() -> PkgIdeCache {
+  { snapshots: Map([]), }
+}
+
+///|
+/// Scope key isolating main files, whitebox tests, and blackbox tests.
+fn lsp_scope_key(target_path : String, canon_path : String) -> String {
+  if target_path.has_suffix("_wbtest.gmbt") {
+    "wbtest"
+  } else if target_path.has_suffix("_test.gmbt") {
+    @graft_macros.fmt_str!("bbtest:{:s}", canon_path)
+  } else {
+    "main"
+  }
+}
+
+///|
+fn pkg_ide_cache_key(abs_dir : String, scope_key : String) -> String {
+  @graft_macros.fmt_str!("{:s}::{:s}", abs_dir, scope_key)
+}
+
+///|
+fn PkgIdeCache::get(
+  self : PkgIdeCache,
+  abs_dir : String,
+  scope_key : String,
+) -> PkgIdeSnapshot? {
+  self.snapshots.get(pkg_ide_cache_key(abs_dir, scope_key))
+}
+
+///|
+/// Commits a fresh (or partial/broken-tolerant) elaboration snapshot.
+/// Preserves previous `pkg_decls` only when `preserve_empty_items=true` (parse error)
+/// so deleting the last declaration never ghosts stale items.
+/// Always strips `ModuleSnapshot::deferred` stubs before caching.
+fn PkgIdeCache::commit(
+  self : PkgIdeCache,
+  abs_dir : String,
+  scope_key : String,
+  pkg_name : String,
+  sema_env : @sema.Env,
+  alias_table : @elab.IdeAliasTable,
+  sourced_decls : Array[SourcedPkgDecl],
+  macro_snaps : Map[String, @vm.ModuleSnapshot],
+  macro_plugin_dirs~ : Array[String] = [],
+  macro_meta~ : Array[(String, String, String)] = [],
+  macros_loaded~ : Bool = true,
+  macro_load_failed~ : Bool = false,
+  preserve_empty_items~ : Bool = false,
+) -> Unit {
+  let key = pkg_ide_cache_key(abs_dir, scope_key)
+  let clean_snaps = filter_real_macro_snaps(macro_snaps)
+  let eff : #(
+    decls : Array[SourcedPkgDecl],
+    snaps : Map[String, @vm.ModuleSnapshot],
+    plugin_dirs : Array[String],
+    meta : Array[(String, String, String)],
+    loaded : Bool,
+    failed : Bool,
+  ) = match self.snapshots.get(key) {
+    Some(prev) => {
+      let decls = if preserve_empty_items &&
+        sourced_decls.is_empty() &&
+        !prev.pkg_decls.is_empty() {
+        prev.pkg_decls
+      } else {
+        sourced_decls
+      }
+      let next_meta = if macro_meta.is_empty() && !prev.macro_meta.is_empty() {
+        prev.macro_meta
+      } else {
+        macro_meta
+      }
+      if macros_loaded {
+        #(
+          decls~,
+          snaps = clean_snaps,
+          plugin_dirs = macro_plugin_dirs,
+          meta = next_meta,
+          loaded = true,
+          failed = macro_load_failed,
+        )
+      } else {
+        // Merge any newly loaded real snapshots without clobbering existing ones.
+        let merged = filter_real_macro_snaps(prev.macro_snaps)
+        for al, ms in clean_snaps {
+          merged[al] = ms
+        }
+        #(
+          decls~,
+          snaps = merged,
+          plugin_dirs = if macro_plugin_dirs.is_empty() {
+            prev.macro_plugin_dirs
+          } else {
+            macro_plugin_dirs
+          },
+          meta = next_meta,
+          loaded = prev.macros_loaded,
+          failed = prev.macro_load_failed,
+        )
+      }
+    }
+    None =>
+      #(
+        decls = sourced_decls,
+        snaps = clean_snaps,
+        plugin_dirs = macro_plugin_dirs,
+        meta = macro_meta,
+        loaded = macros_loaded,
+        failed = macro_load_failed,
+      )
+  }
+  self.snapshots[key] = {
+    pkg_name,
+    pkg_dir: abs_dir,
+    sema_env,
+    alias_table,
+    pkg_decls: eff.decls,
+    macro_snaps: eff.snaps,
+    macro_plugin_dirs: eff.plugin_dirs,
+    macro_meta: eff.meta,
+    macros_loaded: eff.loaded,
+    macro_load_failed: eff.failed,
+  }
+}
+
+///|
+/// Invalidates cached `macro_snaps` only for snapshots referencing one of
+/// `plugin_dirs` (or snapshots whose previous macro load failed when
+/// `clear_failed=true`), leaving unrelated packages warm.
+fn PkgIdeCache::invalidate_macros_for_dirs(
+  self : PkgIdeCache,
+  plugin_dirs : Array[String],
+  clear_failed~ : Bool = false,
+) -> Unit {
+  if plugin_dirs.is_empty() && !clear_failed {
+    return
+  }
+  for k, snap in self.snapshots {
+    let matches_dir = !plugin_dirs.is_empty() &&
+      (plugin_dirs.contains(snap.pkg_dir) ||
+        snap.macro_plugin_dirs.any(fn(d) { plugin_dirs.contains(d) }))
+    let matches_failed = clear_failed && snap.macro_load_failed
+    if matches_dir || matches_failed {
+      self.snapshots[k] = {
+        ..snap,
+        macro_snaps: Map([]),
+        macro_plugin_dirs: [],
+        macros_loaded: false,
+        macro_load_failed: false,
+      }
+    }
+  }
+}
+
+///|
+/// Updates only the cached `macro_snaps` (including empty negative results) on
+/// an existing SWR snapshot after a lazy reload following invalidation.
+fn PkgIdeCache::refresh_macro_snaps(
+  self : PkgIdeCache,
+  abs_dir : String,
+  scope_key : String,
+  macro_snaps : Map[String, @vm.ModuleSnapshot],
+  macro_plugin_dirs~ : Array[String] = [],
+  macro_load_failed~ : Bool = false,
+) -> Unit {
+  let key = pkg_ide_cache_key(abs_dir, scope_key)
+  let clean_snaps = filter_real_macro_snaps(macro_snaps)
+  if self.snapshots.get(key) is Some(snap) {
+    self.snapshots[key] = {
+      ..snap,
+      macro_snaps: clean_snaps,
+      macro_plugin_dirs,
+      macros_loaded: true,
+      macro_load_failed,
+    }
+  }
+}
+
+///|
+/// Drops cached snapshots for `abs_dir` across all scopes (`main`, `wbtest`,
+/// `bbtest:*`) when external package files (e.g. `.mbt` / `.mbti`) change.
+fn PkgIdeCache::invalidate_dir(self : PkgIdeCache, abs_dir : String) -> Unit {
+  let prefix = abs_dir + "::"
+  let to_remove : Array[String] = []
+  for k, snap in self.snapshots {
+    if snap.pkg_dir == abs_dir || k.has_prefix(prefix) {
+      to_remove.push(k)
+    }
+  }
+  for k in to_remove {
+    self.snapshots.remove(k)
+  }
+}
+
+///|
+fn PkgIdeCache::clear(self : PkgIdeCache) -> Unit {
+  self.snapshots.clear()
+}
+
+///|
+fn cst_extract_first_ident(
+  node : @coppice.SyntaxNode,
+  after_kw : @cst.GKind,
+) -> #(name : String, range : @coppice.TextRange)? {
+  let mut saw_kw = false
+  for el in node.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk.is_trivia() ||
+        gkind_is(tk, .DocComment) ||
+        gkind_is(tk, .BlockSep) {
+        continue
+      }
+      if !saw_kw {
+        if tk == after_kw {
+          saw_kw = true
+        }
+        continue
+      }
+      if gkind_is(tk, .Ident) || gkind_is(tk, .UpperIdent) {
+        return Some(#(name = tok.text(), range = tok.text_range()))
+      }
+      if gkind_is(tk, .LParen) ||
+        gkind_is(tk, .LBrace) ||
+        gkind_is(tk, .Eq) ||
+        gkind_is(tk, .Colon) {
+        break
+      }
+    }
+  }
+  None
+}
+
+///|
+fn cst_extract_field_name_range(field : @coppice.SyntaxNode) -> #(
+  name : String,
+  range : @coppice.TextRange,
+)? {
+  for el in field.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if gkind_is(tk, .KwPub) ||
+        gkind_is(tk, .KwMut) ||
+        tk.is_trivia() ||
+        gkind_is(tk, .DocComment) ||
+        gkind_is(tk, .LineComment) {
+        continue
+      }
+      if gkind_is(tk, .Ident) || gkind_is(tk, .UpperIdent) {
+        return Some(#(name = tok.text(), range = tok.text_range()))
+      }
+      if gkind_is(tk, .Colon) {
+        break
+      }
+    }
+  }
+  None
+}
+
+///|
+fn cst_extract_variant_name_range(vnode : @coppice.SyntaxNode) -> #(
+  name : String,
+  range : @coppice.TextRange,
+)? {
+  for el in vnode.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if gkind_is(tk, .UpperIdent) || gkind_is(tk, .Ident) {
+        return Some(#(name = tok.text(), range = tok.text_range()))
+      }
+    }
+  }
+  None
+}
+
+///|
+fn cst_extract_fn_item_names(fn_node : @coppice.SyntaxNode) -> (
+  String,
+  String,
+  @coppice.TextRange,
+)? {
+  let mut saw_fn = false
+  let mut first_id : (String, @coppice.TextRange)? = None
+  let mut saw_colon_colon = false
+  for el in fn_node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() ||
+          gkind_is(tk, .DocComment) ||
+          gkind_is(tk, .BlockSep) {
+          continue
+        }
+        if !saw_fn {
+          if gkind_is(tk, .KwFn) {
+            saw_fn = true
+          }
+          continue
+        }
+        if gkind_is(tk, .Ident) || gkind_is(tk, .UpperIdent) {
+          if first_id is None {
+            first_id = Some((tok.text(), tok.text_range()))
+          } else if saw_colon_colon {
+            if first_id is Some((recv, _)) {
+              return Some((recv, tok.text(), tok.text_range()))
+            }
+          }
+        } else if gkind_is(tk, .ColonColon) && first_id is Some(_) {
+          saw_colon_colon = true
+        } else if gkind_is(tk, .LParen) ||
+          gkind_is(tk, .LBrace) ||
+          gkind_is(tk, .Eq) {
+          break
+        }
+      }
+      Node(sub) => {
+        if !saw_fn {
+          continue
+        }
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if gkind_is(sk, .ParamList) {
+          break
+        }
+      }
+    }
+  }
+  match first_id {
+    Some((name, range)) => Some((name, "", range))
+    None => None
+  }
+}
+
+///|
+/// Fast single-pass scan collecting local type declaration names (`struct`,
+/// `enum`, `suberror`, `type`, `match type`) from a parsed CST for $O(1)$
+/// `IdeAliasTable.local_types` resolution without `@sema.Env::build`.
+fn collect_cst_local_type_names(
+  parsed : @cst.CstParseResult,
+  out : Map[String, Bool],
+) -> Unit {
+  for item in parsed.root.children() {
+    match @cst.GKind::from_raw(item.kind()) {
+      StructItem =>
+        if cst_extract_first_ident(item, .KwStruct) is Some(id) {
+          out[id.name] = true
+        }
+      EnumItem =>
+        if cst_extract_first_ident(item, .KwEnum) is Some(id) {
+          out[id.name] = true
+        }
+      SuberrorItem =>
+        if cst_extract_first_ident(item, .KwSuberror) is Some(id) {
+          out[id.name] = true
+        }
+      TypeAliasItem | MatchTypeItem =>
+        if cst_extract_first_ident(item, .KwType) is Some(id) {
+          out[id.name] = true
+        }
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Builds an $O(1)$ `@elab.IdeAliasTable` from `moon.pkg` imports and local type
+/// names (microseconds, zero `@sema.Env::build`, zero `compile_mu`).
+fn build_ide_alias_table(
+  own_pkg : String,
+  imports : Array[@sema.PkgImport],
+  local_types : Map[String, Bool],
+) -> @elab.IdeAliasTable {
+  let alias_to_pkg : Map[String, String] = Map([])
+  for imp in imports {
+    let palias = if imp.alias_.is_empty() {
+      last_segment(imp.package_name)
+    } else {
+      imp.alias_
+    }
+    if !palias.is_empty() && !alias_to_pkg.contains(palias) {
+      alias_to_pkg[palias] = imp.package_name
+    }
+  }
+  { own_pkg, alias_to_pkg, local_types, }
+}
+
+///|
+/// Extracts `@lsp.PkgItemLocation`s directly from a single parsed CST, covering
+/// structs (with fields), enums (with variants), functions/methods, traits,
+/// type/match-type aliases, `const`s, and module-level `let`s.
+fn extract_cst_file_locs(
+  pkg_name : String,
+  uri : String,
+  parsed : @cst.CstParseResult,
+) -> Array[@lsp.PkgItemLocation] {
+  let locs : Array[@lsp.PkgItemLocation] = []
+  for item in parsed.root.children() {
+    match @cst.GKind::from_raw(item.kind()) {
+      StructItem =>
+        if cst_extract_first_ident(item, .KwStruct) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+          for desc in item.descendants() {
+            if gkind_is(@cst.GKind::from_raw(desc.kind()), .FieldDecl) {
+              if cst_extract_field_name_range(desc) is Some(f) {
+                let flc = parsed.line_index.line_col(f.range.start())
+                let felc = parsed.line_index.line_col(f.range.end())
+                locs.push(
+                  {
+                    pkg: pkg_name,
+                    item: id.name,
+                    member_name: f.name,
+                    uri,
+                    start_line: flc.line,
+                    start_col: flc.col,
+                    end_line: felc.line,
+                    end_col: felc.col,
+                  },
+                )
+              }
+            }
+          }
+        }
+      EnumItem =>
+        if cst_extract_first_ident(item, .KwEnum) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+          for desc in item.descendants() {
+            if gkind_is(@cst.GKind::from_raw(desc.kind()), .VariantDecl) {
+              if cst_extract_variant_name_range(desc) is Some(v) {
+                let vlc = parsed.line_index.line_col(v.range.start())
+                let velc = parsed.line_index.line_col(v.range.end())
+                locs.push(
+                  {
+                    pkg: pkg_name,
+                    item: id.name,
+                    member_name: v.name,
+                    uri,
+                    start_line: vlc.line,
+                    start_col: vlc.col,
+                    end_line: velc.line,
+                    end_col: velc.col,
+                  },
+                )
+              }
+            }
+          }
+        }
+      SuberrorItem =>
+        if cst_extract_first_ident(item, .KwSuberror) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+        }
+      FnItem =>
+        if cst_extract_fn_item_names(item) is Some((head_name, member, range)) {
+          let slc = parsed.line_index.line_col(range.start())
+          let elc = parsed.line_index.line_col(range.end())
+          if member.is_empty() {
+            locs.push(
+              {
+                pkg: pkg_name,
+                item: head_name,
+                member_name: "",
+                uri,
+                start_line: slc.line,
+                start_col: slc.col,
+                end_line: elc.line,
+                end_col: elc.col,
+              },
+            )
+          } else {
+            locs.push(
+              {
+                pkg: pkg_name,
+                item: head_name,
+                member_name: member,
+                uri,
+                start_line: slc.line,
+                start_col: slc.col,
+                end_line: elc.line,
+                end_col: elc.col,
+              },
+            )
+            locs.push(
+              {
+                pkg: pkg_name,
+                item: @graft_macros.fmt_str!("{:s}::{:s}", head_name, member),
+                member_name: "",
+                uri,
+                start_line: slc.line,
+                start_col: slc.col,
+                end_line: elc.line,
+                end_col: elc.col,
+              },
+            )
+          }
+        }
+      TraitItem =>
+        if cst_extract_first_ident(item, .KwTrait) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+        }
+      TypeAliasItem | MatchTypeItem =>
+        if cst_extract_first_ident(item, .KwType) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+        }
+      ConstItem =>
+        if cst_extract_first_ident(item, .KwConst) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+        }
+      LetItem =>
+        if cst_extract_first_ident(item, .KwLet) is Some(id) {
+          let slc = parsed.line_index.line_col(id.range.start())
+          let elc = parsed.line_index.line_col(id.range.end())
+          locs.push(
+            {
+              pkg: pkg_name,
+              item: id.name,
+              member_name: "",
+              uri,
+              start_line: slc.line,
+              start_col: slc.col,
+              end_line: elc.line,
+              end_col: elc.col,
+            },
+          )
+        }
+      _ => ()
+    }
+  }
+  locs
+}
+
+///|
+/// Builds package alias pairs `(alias, full_pkg_path)` and enum variant pairs
+/// `(enum_name, variant_names)` from resolved imports and sourced declarations.
+fn build_pkg_aliases_and_enum_variants(
+  imports : Array[@sema.PkgImport],
+  sourced_decls : Array[SourcedPkgDecl],
+) -> (Array[(String, String)], Array[(String, Array[String])]) {
+  let aliases : Array[(String, String)] = []
+  let seen_alias : Map[String, Bool] = Map([])
+  for imp in imports {
+    let palias = if imp.alias_.is_empty() {
+      last_segment(imp.package_name)
+    } else {
+      imp.alias_
+    }
+    if !palias.is_empty() && !seen_alias.contains(palias) {
+      seen_alias[palias] = true
+      aliases.push((palias, imp.package_name))
+    }
+  }
+  let enums : Array[(String, Array[String])] = []
+  let seen_enum : Map[String, Bool] = Map([])
+  for sd in sourced_decls {
+    let dname = sd.decl.name()
+    if !seen_enum.contains(dname) &&
+      sd.decl.enum_variant_names() is Some(vnames) &&
+      !vnames.is_empty() {
+      seen_enum[dname] = true
+      enums.push((dname, vnames))
+    }
+  }
+  (aliases, enums)
+}
+
+///|
+/// Indexes source declaration locations and unopened source texts across direct
+/// workspace/mooncakes dependency packages so cross-package `SymbolRef` jumps work.
+async fn collect_dep_pkg_item_locs_and_texts(
+  pkg_deps : PkgDeps,
+  imports : Array[@sema.PkgImport],
+  active_target~ : String = "native",
+) -> (Array[@lsp.PkgItemLocation], Array[(String, String)]) noraise {
+  let locs : Array[@lsp.PkgItemLocation] = []
+  let texts : Array[(String, String)] = []
+  let seen_pkgs : Map[String, Bool] = Map([])
+  for imp in imports {
+    if seen_pkgs.contains(imp.package_name) {
+      continue
+    }
+    seen_pkgs[imp.package_name] = true
+    if resolve_pkg_dir(
+      imp.package_name,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+    ) is Some(dep_dir) {
+      let (dep_sources, _) = scan_sources(
+        dep_dir,
+        include_tests=false,
+        active_target~,
+      ) catch {
+        _ => ([], false)
+      }
+      for pair in dep_sources {
+        let (fpath, fsrc) = pair
+        let uri = @lsp.path_to_uri(fpath)
+        texts.push((uri, fsrc))
+        let parsed = @cst.parse_cst(fsrc)
+        for loc in extract_cst_file_locs(imp.package_name, uri, parsed) {
+          locs.push(loc)
+        }
+      }
+    }
+  }
+  (locs, texts)
+}
+
+///|
+/// Builds $O(1)$ `IdeAliasTable`, sourced `PkgDeclEntry`s (full `DeclView`
+/// including `FnSigView` and `LetDeclView`), and declaration locations from the
+/// current scope's sources plus imported `deps_gmbti` items for SWR `PkgIdeCache`.
+fn collect_scope_ide_decls_and_locs(
+  pkg_name : String,
+  sources : Array[(String, String)],
+  deps_gmbti : Array[@iface.GmbtiFile],
+  imports : Array[@sema.PkgImport],
+  elab : @elab.ElabPackageResult,
+) -> (@elab.IdeAliasTable, Array[SourcedPkgDecl], Array[@lsp.PkgItemLocation]) {
+  let parsed_sources : Array[(String, String, @cst.CstParseResult)] = []
+  let local_types : Map[String, Bool] = Map([])
+  for pair in sources {
+    let (fpath, fsrc) = pair
+    let uri = @lsp.path_to_uri(fpath)
+    let parsed = @cst.parse_cst(fsrc)
+    collect_cst_local_type_names(parsed, local_types)
+    parsed_sources.push((fpath, uri, parsed))
+  }
+  let alias_table = build_ide_alias_table(pkg_name, imports, local_types)
+  let elab_const_by_name : Map[String, @iface.IfaceItemMeta] = Map([])
+  for it in elab.pkg_items {
+    if it.kind == "const_tagged" {
+      elab_const_by_name[it.name] = it
+    }
+  }
+  let decls : Array[SourcedPkgDecl] = []
+  let locs : Array[@lsp.PkgItemLocation] = []
+  for entry in parsed_sources {
+    let (fpath, uri, parsed) = entry
+    let file_decls = @elab.extract_cst_file_decls(
+      pkg_name~,
+      file_path=fpath,
+      parsed~,
+      alias_table~,
+    )
+    for d in file_decls {
+      if d.is_const() && elab_const_by_name.get(d.name()) is Some(elab_it) {
+        decls.push(
+          {
+            origin_file: fpath,
+            decl: @elab.decl_from_iface_item(pkg_name~, elab_it),
+          },
+        )
+      } else {
+        decls.push({ origin_file: fpath, decl: d, })
+      }
+    }
+    for loc in extract_cst_file_locs(pkg_name, uri, parsed) {
+      locs.push(loc)
+    }
+  }
+  for g in deps_gmbti {
+    for it in g.items {
+      decls.push(
+        {
+          origin_file: "",
+          decl: @elab.decl_from_iface_item(pkg_name=g.pkg, it),
+        },
+      )
+    }
+  }
+  (alias_table, decls, locs)
+}
+
+///|
+/// Produces live `(Array[@elab.PkgDeclEntry], @elab.IdeAliasTable)` for
+/// `current_file` by updating `local_types` and replacing cached entries whose
+/// `origin_file` matches `current_file` with freshly extracted full `DeclView`s
+/// from `parsed` (zero deleted-field ghosting).
+/// If `parsed` has syntax errors and yields zero decls while cached decls
+/// exist for `current_file`, retains the stale decls for fault tolerance.
+fn PkgIdeSnapshot::pkg_decls_and_alias_with_cst_overlay(
+  self : PkgIdeSnapshot,
+  current_file : String,
+  parsed : @cst.CstParseResult,
+) -> (Array[@elab.PkgDeclEntry], @elab.IdeAliasTable) {
+  let live_types : Map[String, Bool] = Map([])
+  for entry in self.pkg_decls {
+    if entry.decl.is_type_decl() && entry.decl.pkg() == self.pkg_name {
+      let is_same = lsp_path_matches(entry.origin_file, current_file) ||
+        entry.origin_file == current_file
+      if !is_same {
+        live_types[entry.decl.name()] = true
+      }
+    }
+  }
+  collect_cst_local_type_names(parsed, live_types)
+  let live_alias_table : @elab.IdeAliasTable = {
+    own_pkg: self.alias_table.own_pkg,
+    alias_to_pkg: self.alias_table.alias_to_pkg,
+    local_types: live_types,
+  }
+  let fresh_decls = @elab.extract_cst_file_decls(
+    pkg_name=self.pkg_name,
+    file_path=current_file,
+    parsed~,
+    alias_table=live_alias_table,
+  )
+  let preserve_stale_for_file = !parsed.errors.is_empty() &&
+    fresh_decls.is_empty()
+  let out : Array[@elab.PkgDeclEntry] = []
+  for entry in self.pkg_decls {
+    let is_same = lsp_path_matches(entry.origin_file, current_file) ||
+      entry.origin_file == current_file
+    if is_same && !preserve_stale_for_file {
+      continue
+    }
+    if is_same && preserve_stale_for_file && entry.decl.is_type_decl() {
+      live_alias_table.local_types[entry.decl.name()] = true
+    }
+    out.push(entry.decl)
+  }
+  if !preserve_stale_for_file {
+    for d in fresh_decls {
+      out.push(d)
+    }
+  }
+  (out, live_alias_table)
+}

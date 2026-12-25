@@ -1,0 +1,2653 @@
+///|
+/// Unified transactional body elaborator (`BodyElabCtx`) combining lossless CST lowering,
+/// level-based metavariables, watcher-indexed postponement (`ConstraintStore`),
+/// stack-based zero-`abort` `ElabCheckpoint`, body-scoped CST handles, ABA-safe affine
+/// `ExprHandle` arena (`G0707`/`G0708`/`G0709`), and hygienic sets-of-scopes resolution.
+
+///|
+const MAX_ELAB_DEPTH : Int32 = 256
+
+///|
+const MAX_MACRO_DEPTH : Int32 = 32
+
+///|
+const DEFAULT_BODY_MACRO_FUEL : Int32 = 20_000_000
+
+///|
+priv struct CstFnSig {
+  name : String
+  type_params : Array[@syn.TypeParam]
+  param_names : Array[String]
+  param_tys : Array[@sema.Ty]
+  param_kinds : Array[CoreParamKind]
+  using_params : Array[(String, @sema.Ty)]
+  where_bounds : Array[CoreWhereBound]
+  ret_ty : @sema.Ty
+  err : @sema.ErrTy
+  is_async : Bool
+  is_nocancel : Bool
+  is_mono : Bool
+  has_mono_attr : Bool
+  from_gmbti : Bool
+  intrinsic : String?
+}
+
+///|
+/// Registered associated-type impl rule used to reduce `T::Assoc` projections
+/// inside expressions, signatures, and Match Types.
+priv struct CstAssocImplRule {
+  trait_id : @sema.TraitId
+  type_params : Array[String]
+  self_ty : @sema.Ty
+  assoc_defs : Array[(String, @sema.Ty)]
+  assoc_params : Map[String, Array[String]]
+}
+
+///|
+priv struct CstPendingField {
+  hole_id : HoleId
+  record : CoreExpr
+  field_name : String
+  is_index : Bool
+  pending_ty : @sema.Ty
+  span : @syn.Span
+}
+
+///|
+/// Unified per-item elaboration context operating over an immutable `PkgSealedEnv`.
+struct BodyElabCtx {
+  owner : Int32
+  body_gen : Int32
+  mut open_depth : Int32
+  checkpoint_stack : Array[ElabCheckpoint]
+  mut speculation_depth : Int32
+  pkg_name : String
+  file_path : String
+  line_index : @coppice.LineIndex
+  pkg_aliases : Map[String, String]
+  rev_pkg_aliases : Map[String, String]
+  sema_env : @sema.Env
+  match_env : @sema.MatchTypeEnv
+  impl_index : @sema.PkgImplIndex
+  match_type_names : Map[String, @sema.TypeId]
+  plain_aliases : Map[@sema.TypeId, (Array[String], @sema.Ty)]
+  fn_sigs : Map[String, CstFnSig]
+  field_transform_mappers : Map[@sema.TypeId, @sema.Ty]
+  hkt_traits : Map[@sema.TraitId, Int32]
+  assoc_traits : Map[@sema.TraitId, Array[String]]
+  assoc_impl_rules : Array[CstAssocImplRule]
+  subset_defs : Array[(@sema.TypeId, @sema.SubsetOp)]
+  monomorph_trait_methods : Map[@sema.TraitId, Array[String]]
+  pkg_bindings : Array[(String, @sema.Ty)]
+  pkg_decls : Array[PkgDeclEntry]
+  abi_deps : Array[String]
+  phantom_type_params : Map[String, Array[String]]
+  mbt_compat_strict : Bool
+  mut local_env : LocalEnv
+  mut cur_scope_id : ScopeId
+  mut cur_block : BlockId
+  mut cur_scope_kind : ScopeKind
+  mut cur_level : Int32
+  mut untouchable_level : Int32
+  scope_stack : Array[ScopeSnapshot]
+  fn_stack : Array[FunctionCtx]
+  mut try_depth : Int32
+  mut active_effect_barriers : Int32
+  type_param_scopes : Array[Array[String]]
+  hkt_param_scopes : Array[Array[String]]
+  type_param_bounds : Map[String, Array[@sema.TraitId]]
+  local_where_bounds : Array[CoreWhereBound]
+  skolem_tys : Map[SkolemId, @sema.Ty]
+  local_eq : Array[(SkolemId, @sema.Ty)]
+  local_ty_eq : Array[(@sema.Ty, @sema.Ty)]
+  local_apart : Array[(@sema.Ty, @sema.MatchTyPat)]
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)]
+  local_all : Array[@sema.AllConstraint]
+  deferred_distinct : Array[(@sema.Ty, @sema.Ty, @syn.Span)]
+  macro_scopes : @sema.MacroScopeTable
+  mut cur_macro_scope : MacroScopeSetId
+  mut cur_err_ty : @sema.Ty?
+  mut cur_ret_ty : @sema.Ty?
+  mut span_override : @syn.Span?
+  next_expansion_mark : Ref[Int32]
+  next_session_id : Ref[Int64]
+  next_site_id : Ref[Int32]
+  macro_expander : MacroExpander?
+  macro_meta : Map[String, String]
+  body_fuel : @vm.FuelBudget
+  diagnostics : Array[Diagnostic]
+  first_eval_err : Ref[ElabError?]
+  info_tree : InfoTree
+  info_start : Int32
+  info_stack : Array[(String, @syn.Span, Array[InfoNode])]
+  macro_highlights : Array[MacroHighlight]
+  macro_hovers : Array[MacroHoverTip]
+  macro_warnings : Array[MacroWarning]
+  macro_spans : Array[MacroSpanMapping]
+  macro_symbol_refs : Array[MacroSymbolRef]
+  embedded_languages : Array[EmbeddedLangRegion]
+  record_info_enabled : Bool
+  next_local : Ref[Int32]
+  next_scope : Ref[Int32]
+  next_block : Ref[Int32]
+  next_synth_mt : Ref[Int32]
+  next_hole : Ref[Int32]
+  meta_ctx : MetaCtx
+  constraints : ConstraintStore
+  pending_fields : Array[CstPendingField]
+  lambda_param_bindings : Array[Map[String, @sema.Ty]]
+  holes : Map[HoleId, CoreExpr]
+  hole_trail : Array[(HoleId, CoreExpr?)]
+  cst_nodes : Array[@coppice.SyntaxNode]
+  cst_node_scopes : Array[MacroScopeSetId]
+  cst_node_spans : Array[@syn.Span]
+  cst_node_detached : Array[Bool]
+  expr_arena : Array[ArenaExpr]
+  expr_slot_gen : Array[Int32]
+  expr_consumed_trail : Array[(Int32, Bool, Bool)]
+  expr_inspect_trail : Array[Int32]
+  local_registry : Map[Int32, LocalBinding]
+  pat_arena : Array[ArenaPat]
+  pat_slot_gen : Array[Int32]
+  mut quote_expr_slots : Array[ExprHandle]
+  mut quote_ty_slots : Array[@sema.Ty]
+  mut quote_local_slots : Array[LocalId]
+  mut quote_pat_slots : Array[PatHandle]
+  mut quote_token_metas : Array[@cst.QuoteTokenMeta]
+  mut quote_scope_by_offset : Map[Int32, Int32]
+  site_vmaps : Map[Int32, @cst.VirtualTextMap]
+  pending_body_helpers : Array[(@coppice.SyntaxNode, @coppice.LineIndex, MacroScopeSetId, @syn.Span, Map[Int32, Int32])]
+  mut elab_depth : Int32
+  mut macro_depth : Int32
+}
+
+///|
+priv struct SynExtractLoc {
+  file : String
+  line_index : @coppice.LineIndex
+}
+
+///|
+fn syn_node_span(node : @coppice.SyntaxNode) using (
+  loc : SynExtractLoc,
+) -> @syn.Span {
+  cst_node_span(loc.file, loc.line_index, node)
+}
+
+///|
+fn build_rev_pkg_aliases(
+  pkg_aliases : Map[String, String],
+) -> Map[String, String] {
+  let rev : Map[String, String] = Map([])
+  for al, full_pkg in pkg_aliases {
+    if !full_pkg.is_empty() && !al.is_empty() {
+      rev[full_pkg] = al
+    }
+  }
+  rev
+}
+
+///|
+/// Constructs a standalone `BodyElabCtx` for unit testing or lightweight type lowering.
+pub fn BodyElabCtx::new(
+  env : @sema.Env,
+  pkg_name~ : String = env.root_pkg(),
+  file_path~ : String = "",
+  line_index? : @coppice.LineIndex,
+  pkg_aliases~ : Map[String, String] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  impl_index? : @sema.PkgImplIndex,
+  mbt_compat_strict~ : Bool = false,
+  span_override? : @syn.Span,
+  fuel_limit~ : Int32 = DEFAULT_BODY_MACRO_FUEL,
+) -> BodyElabCtx {
+  let li = match line_index {
+    Some(l) => l
+    None => @cst.parse_cst("").line_index
+  }
+  let me = match match_env {
+    Some(m) => m
+    None => @sema.MatchTypeEnv::new()
+  }
+  let ii = match impl_index {
+    Some(ix) => ix
+    None => @sema.PkgImplIndex::new(pkg=pkg_name)
+  }
+  {
+    owner: 1,
+    body_gen: 1,
+    open_depth: 0,
+    checkpoint_stack: [],
+    speculation_depth: 0,
+    pkg_name,
+    file_path,
+    line_index: li,
+    pkg_aliases,
+    rev_pkg_aliases: build_rev_pkg_aliases(pkg_aliases),
+    sema_env: env,
+    match_env: me,
+    impl_index: ii,
+    match_type_names: Map([]),
+    plain_aliases: Map([]),
+    fn_sigs: Map([]),
+    field_transform_mappers: Map([]),
+    hkt_traits: Map([]),
+    assoc_traits: Map([]),
+    assoc_impl_rules: [],
+    subset_defs: [],
+    monomorph_trait_methods: Map([]),
+    pkg_bindings: [],
+    pkg_decls: [],
+    abi_deps: [],
+    phantom_type_params: Map([]),
+    mbt_compat_strict,
+    local_env:.Empty,
+    cur_scope_id: ScopeId::module_scope(),
+    cur_block: @sema.BlockId::module_block(),
+    cur_scope_kind:.Module,
+    cur_level: 0,
+    untouchable_level: 0,
+    scope_stack: [],
+    fn_stack: [],
+    try_depth: 0,
+    active_effect_barriers: EFFECT_NONE,
+    type_param_scopes: [],
+    hkt_param_scopes: [],
+    type_param_bounds: Map([]),
+    local_where_bounds: [],
+    skolem_tys: Map([]),
+    local_eq: [],
+    local_ty_eq: [],
+    local_apart: [],
+    local_bounds: [],
+    local_all: [],
+    deferred_distinct: [],
+    macro_scopes: @sema.MacroScopeTable::new(),
+    cur_macro_scope: @sema.MacroScopeSetId::empty(),
+    cur_err_ty: None,
+    cur_ret_ty: None,
+    span_override,
+    next_expansion_mark: { val: 1, },
+    next_session_id: { val: 1L, },
+    next_site_id: { val: 1, },
+    macro_expander: None,
+    macro_meta: Map([]),
+    body_fuel: @vm.FuelBudget::shared(limit=fuel_limit),
+    diagnostics: [],
+    first_eval_err: { val: None, },
+    info_tree: InfoTree::new(),
+    info_start: 0,
+    info_stack: [],
+    macro_highlights: [],
+    macro_hovers: [],
+    macro_warnings: [],
+    macro_spans: [],
+    macro_symbol_refs: [],
+    embedded_languages: [],
+    record_info_enabled: false,
+    next_local: { val: 1, },
+    next_scope: { val: 1, },
+    next_block: { val: 1, },
+    next_synth_mt: { val: 1, },
+    next_hole: { val: 1, },
+    meta_ctx: MetaCtx::new(owner=1),
+    constraints: ConstraintStore::new(),
+    pending_fields: [],
+    lambda_param_bindings: [],
+    holes: Map([]),
+    hole_trail: [],
+    cst_nodes: [],
+    cst_node_scopes: [],
+    cst_node_spans: [],
+    cst_node_detached: [],
+    expr_arena: [],
+    expr_slot_gen: [],
+    expr_consumed_trail: [],
+    expr_inspect_trail: [],
+    local_registry: Map([]),
+    pat_arena: [],
+    pat_slot_gen: [],
+    quote_expr_slots: [],
+    quote_ty_slots: [],
+    quote_local_slots: [],
+    quote_pat_slots: [],
+    quote_token_metas: [],
+    quote_scope_by_offset: Map([]),
+    site_vmaps: Map([]),
+    pending_body_helpers: [],
+    elab_depth: 0,
+    macro_depth: 0,
+  }
+}
+
+///|
+fn BodyElabCtx::minimal(
+  pkg_name~ : String,
+  file_path~ : String,
+  line_index~ : @coppice.LineIndex,
+  pkg_aliases~ : Map[String, String],
+  sema_env~ : @sema.Env,
+  match_env~ : @sema.MatchTypeEnv,
+  mbt_compat_strict~ : Bool = false,
+  span_override? : @syn.Span,
+) -> BodyElabCtx {
+  BodyElabCtx::new(
+    sema_env,
+    pkg_name~,
+    file_path~,
+    line_index~,
+    pkg_aliases~,
+    match_env~,
+    mbt_compat_strict~,
+    span_override?,
+  )
+}
+
+///|
+fn parse_slot_index(raw : String) -> Int32 {
+  if raw.is_empty() {
+    return -1
+  }
+  let mut acc : Int32 = 0
+  for i in 0..<raw.length() {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return -1
+    }
+    acc = acc * 10 + (cu - 0x30)
+  }
+  acc
+}
+
+///|
+/// Computes the effective Flatt macro scope for a UTF-16 token start offset inside
+/// a lowered `Quote`, adding any explicit `Ident::hygienic` scope mark recorded in
+/// `quote_scope_by_offset`.
+fn BodyElabCtx::scope_for_offset(
+  self : BodyElabCtx,
+  off : Int32,
+) -> MacroScopeSetId {
+  if self.quote_scope_by_offset.is_empty() {
+    return self.cur_macro_scope
+  }
+  match self.quote_scope_by_offset.get(off) {
+    Some(sid) if sid > 0 =>
+      self.macro_scopes.add_mark(self.cur_macro_scope, sid)
+    _ => self.cur_macro_scope
+  }
+}
+
+///|
+/// Computes the effective Flatt macro scope for `node` inside a lowered `Quote`,
+/// adding any explicit `Ident::hygienic` scope mark recorded in `quote_scope_by_offset`.
+fn BodyElabCtx::scope_for_node(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> MacroScopeSetId {
+  if self.quote_scope_by_offset.is_empty() {
+    return self.cur_macro_scope
+  }
+  self.scope_for_offset(cst_trimmed_non_trivia_range(node).start().to_int())
+}
+
+///|
+/// Computes the effective Flatt macro scope for an individual identifier token.
+fn BodyElabCtx::scope_for_token(
+  self : BodyElabCtx,
+  tok : @coppice.SyntaxToken,
+) -> MacroScopeSetId {
+  if self.quote_scope_by_offset.is_empty() {
+    return self.cur_macro_scope
+  }
+  self.scope_for_offset(tok.text_range().start().to_int())
+}
+
+///|
+/// Computes the effective Flatt macro scope for the binder identifier inside a
+/// CST `Param` node (skipping a leading `mut` keyword if present).
+fn BodyElabCtx::scope_for_param(
+  self : BodyElabCtx,
+  pnode : @coppice.SyntaxNode,
+) -> MacroScopeSetId {
+  if self.quote_scope_by_offset.is_empty() {
+    return self.cur_macro_scope
+  }
+  for el in cst_sig_elements(pnode) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwMut {
+        continue
+      }
+      if tk == Colon || tk == Eq {
+        break
+      }
+      return self.scope_for_token(tok)
+    }
+  }
+  self.scope_for_node(pnode)
+}
+
+///|
+/// Hygienically looks up local `name` using an explicit effective macro scope.
+fn BodyElabCtx::lookup_local_at_scope(
+  self : BodyElabCtx,
+  name : String,
+  scope : MacroScopeSetId,
+) -> (LocalId, @sema.Ty)? {
+  if scope == self.cur_macro_scope {
+    return self.lookup_local(name)
+  }
+  let prev = self.cur_macro_scope
+  self.cur_macro_scope = scope
+  let res = self.lookup_local(name)
+  self.cur_macro_scope = prev
+  res
+}
+
+///|
+/// Hygienically looks up local `name` using `scope_for_node(node)`.
+fn BodyElabCtx::lookup_local_for_node(
+  self : BodyElabCtx,
+  name : String,
+  node : @coppice.SyntaxNode,
+) -> (LocalId, @sema.Ty)? {
+  self.lookup_local_at_scope(name, self.scope_for_node(node))
+}
+
+///|
+pub fn BodyElabCtx::env(self : BodyElabCtx) -> @sema.Env {
+  self.sema_env
+}
+
+///|
+pub fn BodyElabCtx::pkg_name(self : BodyElabCtx) -> String {
+  self.pkg_name
+}
+
+///|
+pub fn BodyElabCtx::match_env(self : BodyElabCtx) -> @sema.MatchTypeEnv {
+  self.match_env
+}
+
+///|
+pub fn BodyElabCtx::register_match_type(
+  self : BodyElabCtx,
+  decl : @sema.MatchTypeDecl,
+) -> Unit raise ElabError {
+  self.match_env.register(decl) catch {
+    e => raise SemaFailed(e)
+  }
+}
+
+///|
+fn BodyElabCtx::current_fn_ctx(self : BodyElabCtx) -> FunctionCtx? {
+  if self.fn_stack.is_empty() {
+    None
+  } else {
+    Some(self.fn_stack[self.fn_stack.length() - 1])
+  }
+}
+
+///|
+pub fn[T] BodyElabCtx::with_function_ctx(
+  self : BodyElabCtx,
+  ret_ty~ : @sema.Ty,
+  err_ty~ : @sema.ErrTy = None,
+  is_async~ : Bool = false,
+  is_nocancel~ : Bool = false,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  ignore(ret_ty)
+  let prev_try_depth = self.try_depth
+  self.try_depth = 0
+  self.fn_stack.push({ err_ty, is_async, is_nocancel, })
+  defer {
+    ignore(self.fn_stack.pop())
+    self.try_depth = prev_try_depth
+  }
+  f()
+}
+
+///|
+pub fn[T] BodyElabCtx::with_try_ctx(
+  self : BodyElabCtx,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  self.try_depth += 1
+  defer {
+    self.try_depth -= 1
+  }
+  f()
+}
+
+///|
+fn[T] BodyElabCtx::with_effect_barrier(
+  self : BodyElabCtx,
+  barrier : Int32,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  let prev = self.active_effect_barriers
+  self.active_effect_barriers = prev | barrier
+  defer {
+    self.active_effect_barriers = prev
+  }
+  f()
+}
+
+///|
+pub fn BodyElabCtx::fresh_skolem(
+  self : BodyElabCtx,
+  name : String,
+) -> @sema.Ty {
+  let sk = self.meta_ctx.fresh_skolem(name, level=self.cur_level)
+  if sk is Skolem(id~, ..) {
+    self.skolem_tys[id] = sk
+  }
+  sk
+}
+
+///|
+pub fn BodyElabCtx::fresh_meta_id(
+  self : BodyElabCtx,
+  span~ : @syn.Span = @syn.Span::empty(),
+  hint~ : String = "",
+  kind~ : MetaKind = Type,
+) -> (MetaId, @sema.Ty) {
+  self.meta_ctx.fresh_id(span~, hint~, level=self.cur_level, kind~)
+}
+
+///|
+pub fn BodyElabCtx::fresh_meta(
+  self : BodyElabCtx,
+  span~ : @syn.Span = @syn.Span::empty(),
+  hint~ : String = "",
+  kind~ : MetaKind = Type,
+) -> @sema.Ty {
+  self.meta_ctx.fresh(span~, hint~, level=self.cur_level, kind~)
+}
+
+///|
+fn BodyElabCtx::fresh_local_meta(
+  self : BodyElabCtx,
+  span~ : @syn.Span = @syn.Span::empty(),
+  hint~ : String = "",
+  kind~ : MetaKind = Type,
+) -> @sema.Ty {
+  self.meta_ctx.fresh_local(span~, hint~, level=self.cur_level, kind~)
+}
+
+///|
+fn BodyElabCtx::ty_has_local_meta(self : BodyElabCtx, ty : @sema.Ty) -> Bool {
+  self.meta_ctx.ty_has_local_meta(ty)
+}
+
+///|
+fn is_implicit_view_coercion_target(ty : @sema.Ty) -> Bool {
+  match ty {
+    Named(def~, args=[]) if def.name == "StringView" ||
+      def.name == "BytesView" => true
+    Named(def~, args=[_]) if def.name == "ArrayView" => true
+    _ => false
+  }
+}
+
+///|
+fn BodyElabCtx::try_unify_local(
+  self : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Bool {
+  self.try_unify(a, b, span~) catch {
+    _ => false
+  }
+}
+
+///|
+/// Unifies an expression's actual type against an expected type without eagerly
+/// pinning a bare local-inference meta to a MoonBit implicit view coercion
+/// target (`StringView`, `BytesView`, `ArrayView[T]`), since `String`/`Bytes`/
+/// `Array[T]` implicitly widen to those views at call sites.
+fn BodyElabCtx::try_unify_expected_local(
+  self : BodyElabCtx,
+  actual : @sema.Ty,
+  expected : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Bool {
+  match self.meta_ctx.zonk(actual) {
+    Meta(mid) if self.meta_ctx.is_local_infer(mid) &&
+      is_implicit_view_coercion_target(self.meta_ctx.zonk(expected)) => false
+    _ => self.try_unify_local(actual, expected, span~)
+  }
+}
+
+///|
+pub fn BodyElabCtx::zonk(self : BodyElabCtx, ty : @sema.Ty) -> @sema.Ty {
+  self.meta_ctx.zonk(ty)
+}
+
+///|
+pub fn BodyElabCtx::zonk_expr(
+  self : BodyElabCtx,
+  expr : CoreExpr,
+  strict_holes~ : Bool = true,
+) -> CoreExpr raise ElabError {
+  zonk_expr(expr, self.meta_ctx, self.holes, strict_holes~)
+}
+
+///|
+fn BodyElabCtx::zonk_decl(
+  self : BodyElabCtx,
+  decl : CoreDecl,
+  strict_holes~ : Bool = true,
+) -> CoreDecl raise ElabError {
+  zonk_decl(decl, self.meta_ctx, self.holes, strict_holes~)
+}
+
+///|
+/// Zonks `decl` with strict hole validation and runs the meta-free exit gate.
+pub fn BodyElabCtx::verify_decl(
+  self : BodyElabCtx,
+  decl : CoreDecl,
+) -> CoreDecl raise ElabError {
+  let z = self.zonk_decl(decl, strict_holes=true)
+  verify_decl_no_unsolved_metas(z, self.meta_ctx)
+  z
+}
+
+///|
+pub fn BodyElabCtx::is_outermost_meta(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+) -> MetaId? {
+  self.meta_ctx.is_outermost_meta(ty)
+}
+
+///|
+pub fn BodyElabCtx::is_meta_solved(self : BodyElabCtx, id : MetaId) -> Bool {
+  self.meta_ctx.is_solved(id)
+}
+
+///|
+pub fn BodyElabCtx::local_eqs(self : BodyElabCtx) -> Array[(
+  SkolemId,
+  @sema.Ty,
+)] {
+  self.local_eq.copy()
+}
+
+///|
+pub fn BodyElabCtx::local_aparts(self : BodyElabCtx) -> Array[(
+  @sema.Ty,
+  @sema.MatchTyPat,
+)] {
+  self.local_apart.copy()
+}
+
+///|
+pub fn BodyElabCtx::local_bounds(self : BodyElabCtx) -> Array[(
+  @sema.Ty,
+  @sema.TraitId,
+)] {
+  self.local_bounds.copy()
+}
+
+///|
+pub fn BodyElabCtx::local_all_constraints(
+  self : BodyElabCtx,
+) -> Array[@sema.AllConstraint] {
+  self.local_all.copy()
+}
+
+///|
+pub fn BodyElabCtx::push_local_bound(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  trait_id : @sema.TraitId,
+) -> Unit {
+  let pair = (ty, trait_id)
+  if !self.local_bounds.contains(pair) {
+    self.local_bounds.push(pair)
+  }
+}
+
+///|
+pub fn BodyElabCtx::push_local_all(
+  self : BodyElabCtx,
+  constraint : @sema.AllConstraint,
+) -> Unit {
+  if !self.local_all.contains(constraint) {
+    self.local_all.push(constraint)
+  }
+}
+
+///|
+pub fn BodyElabCtx::deferred_distinct_checks(self : BodyElabCtx) -> Array[(
+  @sema.Ty,
+  @sema.Ty,
+  @syn.Span,
+)] {
+  self.deferred_distinct.copy()
+}
+
+///|
+fn BodyElabCtx::local_apart_as_tys(self : BodyElabCtx) -> Array[(
+  @sema.Ty,
+  @sema.MatchTyPat,
+)] {
+  self.local_apart.copy()
+}
+
+///|
+pub fn BodyElabCtx::unify_status(
+  self : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+) -> UnifyStatus raise UnifyError {
+  self.meta_ctx.unify_status(
+    a,
+    b,
+    sema_env=self.sema_env,
+    match_env=self.match_env,
+    local_apart=self.local_apart_as_tys(),
+    local_bounds=self.local_bounds,
+    untouchable_level=self.untouchable_level,
+  )
+}
+
+///|
+pub fn BodyElabCtx::unify(
+  self : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit raise ElabError {
+  self.meta_ctx.unify(
+    a,
+    b,
+    span~,
+    sema_env=self.sema_env,
+    match_env=self.match_env,
+    local_apart=self.local_apart_as_tys(),
+    local_bounds=self.local_bounds,
+    untouchable_level=self.untouchable_level,
+  )
+}
+
+///|
+pub fn BodyElabCtx::try_unify(
+  self : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Bool raise ElabError {
+  self.meta_ctx.try_unify(
+    a,
+    b,
+    span~,
+    sema_env=self.sema_env,
+    match_env=self.match_env,
+    local_apart=self.local_apart_as_tys(),
+    local_bounds=self.local_bounds,
+    untouchable_level=self.untouchable_level,
+  )
+}
+
+///|
+fn[T] truncate_array(arr : Array[T], mark : Int32) -> Unit {
+  while arr.length() > mark {
+    ignore(arr.pop())
+  }
+}
+
+///|
+/// Returns the current number of open checkpoints on this context.
+pub fn BodyElabCtx::open_depth(self : BodyElabCtx) -> Int32 {
+  self.open_depth
+}
+
+///|
+/// Captures a stack-based zero-`abort` LIFO transactional checkpoint covering
+/// metavariables, constraints, holes, arena expressions, affine consumption flags,
+/// scopes, replay context, diagnostics, InfoTree, and macro annotations.
+pub fn BodyElabCtx::checkpoint(self : BodyElabCtx) -> ElabCheckpoint {
+  self.open_depth += 1
+  let info_stack_top_len : Int32 = if self.info_stack.is_empty() {
+    0
+  } else {
+    self.info_stack[self.info_stack.length() - 1].2.length()
+  }
+  let cp : ElabCheckpoint = {
+    owner: self.owner,
+    depth: self.open_depth,
+    meta: self.meta_ctx.checkpoint(),
+    constraint_cp: self.constraints.checkpoint(),
+    hole_trail_mark: self.hole_trail.length(),
+    pending_fields_mark: self.pending_fields.length(),
+    expr_arena_mark: self.expr_arena.length(),
+    expr_consumed_trail_mark: self.expr_consumed_trail.length(),
+    expr_inspect_trail_mark: self.expr_inspect_trail.length(),
+    pat_arena_mark: self.pat_arena.length(),
+    info_mark: self.info_tree.nodes.length(),
+    info_stack_depth: self.info_stack.length(),
+    info_stack_top_len,
+    scope_stack_mark: self.scope_stack.length(),
+    diag_mark: self.diagnostics.length(),
+    macro_highlights_mark: self.macro_highlights.length(),
+    macro_hovers_mark: self.macro_hovers.length(),
+    macro_warnings_mark: self.macro_warnings.length(),
+    macro_spans_mark: self.macro_spans.length(),
+    macro_symbol_refs_mark: self.macro_symbol_refs.length(),
+    embedded_languages_mark: self.embedded_languages.length(),
+    local_eq_mark: self.local_eq.length(),
+    local_ty_eq_mark: self.local_ty_eq.length(),
+    local_apart_mark: self.local_apart.length(),
+    local_bounds_mark: self.local_bounds.length(),
+    local_all_mark: self.local_all.length(),
+    deferred_distinct_mark: self.deferred_distinct.length(),
+    replay_ctx: self.snapshot_replay_ctx(),
+  }
+  self.checkpoint_stack.push(cp)
+  cp
+}
+
+///|
+fn BodyElabCtx::validate_checkpoint(
+  self : BodyElabCtx,
+  cp : ElabCheckpoint,
+) -> Unit raise ElabError {
+  if cp.owner != self.owner {
+    raise InvalidCheckpoint(
+      reason="ElabCheckpoint belongs to a different BodyElabCtx owner",
+      span=@syn.Span::empty(),
+    )
+  }
+  if cp.depth != self.open_depth {
+    raise InvalidCheckpoint(
+      reason="ElabCheckpoint must be consumed in strict LIFO order",
+      span=@syn.Span::empty(),
+    )
+  }
+}
+
+///|
+fn BodyElabCtx::apply_rollback(
+  self : BodyElabCtx,
+  cp : ElabCheckpoint,
+) -> Unit {
+  self.meta_ctx.rollback_top()
+  self.constraints.rollback(cp.constraint_cp)
+  while self.hole_trail.length() > cp.hole_trail_mark {
+    if self.hole_trail.pop() is Some((hid, prev)) {
+      match prev {
+        Some(expr) => self.holes[hid] = expr
+        None => self.holes.remove(hid)
+      }
+    }
+  }
+  truncate_array(self.pending_fields, cp.pending_fields_mark)
+  // Restore affine consumption flags BEFORE truncating newly allocated arena entries.
+  while self.expr_consumed_trail.length() > cp.expr_consumed_trail_mark {
+    if self.expr_consumed_trail.pop() is Some(
+      (idx, prev_consumed, prev_discarded)
+    ) {
+      if idx >= 0 && idx < self.expr_arena.length() {
+        self.expr_arena[idx].consumed = prev_consumed
+        self.expr_arena[idx].discarded = prev_discarded
+      }
+    }
+  }
+  // Invalidate cached `inspected_children` populated inside the rolled-back transaction.
+  while self.expr_inspect_trail.length() > cp.expr_inspect_trail_mark {
+    if self.expr_inspect_trail.pop() is Some(idx) {
+      if idx >= 0 && idx < self.expr_arena.length() {
+        self.expr_arena[idx].inspected_children = None
+      }
+    }
+  }
+  // Remove child links pointing into rolled-back arena slots from surviving parents.
+  for i in cp.expr_arena_mark..<self.expr_arena.length() {
+    let p = self.expr_arena[i].parent
+    if p >= 0 && p < cp.expr_arena_mark && p < self.expr_arena.length() {
+      let cids = self.expr_arena[p].child_indices
+      while !cids.is_empty() && cids[cids.length() - 1] >= cp.expr_arena_mark {
+        ignore(cids.pop())
+      }
+    }
+    if i < self.expr_slot_gen.length() {
+      self.expr_slot_gen[i] += 1
+    }
+  }
+  truncate_array(self.expr_arena, cp.expr_arena_mark)
+  // ABA-safe per-slot generation bump for rolled-back pattern arena slots.
+  for i in cp.pat_arena_mark..<self.pat_arena.length() {
+    if i < self.pat_slot_gen.length() {
+      self.pat_slot_gen[i] += 1
+    }
+  }
+  truncate_array(self.pat_arena, cp.pat_arena_mark)
+  truncate_array(self.info_stack, cp.info_stack_depth)
+  if !self.info_stack.is_empty() {
+    truncate_array(
+      self.info_stack[self.info_stack.length() - 1].2,
+      cp.info_stack_top_len,
+    )
+  }
+  truncate_array(self.scope_stack, cp.scope_stack_mark)
+  truncate_array(self.info_tree.nodes, cp.info_mark)
+  truncate_array(self.diagnostics, cp.diag_mark)
+  truncate_array(self.macro_highlights, cp.macro_highlights_mark)
+  truncate_array(self.macro_hovers, cp.macro_hovers_mark)
+  truncate_array(self.macro_warnings, cp.macro_warnings_mark)
+  truncate_array(self.macro_spans, cp.macro_spans_mark)
+  truncate_array(self.macro_symbol_refs, cp.macro_symbol_refs_mark)
+  truncate_array(self.embedded_languages, cp.embedded_languages_mark)
+  truncate_array(self.local_eq, cp.local_eq_mark)
+  truncate_array(self.local_ty_eq, cp.local_ty_eq_mark)
+  truncate_array(self.local_apart, cp.local_apart_mark)
+  truncate_array(self.local_bounds, cp.local_bounds_mark)
+  truncate_array(self.local_all, cp.local_all_mark)
+  truncate_array(self.deferred_distinct, cp.deferred_distinct_mark)
+  self.restore_replay_ctx(cp.replay_ctx)
+  if self.open_depth > 0 {
+    self.open_depth -= 1
+  }
+}
+
+///|
+/// Commits a LIFO `ElabCheckpoint` (zero `abort`; raises `InvalidCheckpoint` on misuse).
+pub fn BodyElabCtx::commit(
+  self : BodyElabCtx,
+  cp : ElabCheckpoint,
+) -> Unit raise ElabError {
+  self.validate_checkpoint(cp)
+  self.meta_ctx.commit(cp.meta)
+  ignore(self.checkpoint_stack.pop())
+  self.open_depth -= 1
+}
+
+///|
+/// Rolls back all state to `cp` atomically (zero `abort`; raises `InvalidCheckpoint` on misuse).
+pub fn BodyElabCtx::rollback(
+  self : BodyElabCtx,
+  cp : ElabCheckpoint,
+) -> Unit raise ElabError {
+  self.validate_checkpoint(cp)
+  ignore(self.checkpoint_stack.pop())
+  self.apply_rollback(cp)
+}
+
+///|
+/// Pops and rolls back the topmost open checkpoint without raising or aborting.
+fn BodyElabCtx::rollback_top(self : BodyElabCtx) -> Unit {
+  if self.checkpoint_stack.pop() is Some(cp) {
+    self.apply_rollback(cp)
+  }
+}
+
+///|
+/// Unwinds all open checkpoints strictly above `target_depth` in LIFO order.
+/// Safe to invoke inside host `defer` blocks even under uncatchable VM unwinds.
+pub fn BodyElabCtx::rollback_to_depth(
+  self : BodyElabCtx,
+  target_depth : Int32,
+) -> Unit {
+  while self.open_depth > target_depth {
+    self.rollback_top()
+  }
+}
+
+///|
+/// Commits the checkpoint matching numeric `cp_depth` (used by `HOST_OP_COMMIT`).
+fn BodyElabCtx::commit_by_depth(
+  self : BodyElabCtx,
+  cp_depth : Int32,
+) -> Unit raise ElabError {
+  if cp_depth != self.open_depth || self.checkpoint_stack.is_empty() {
+    raise InvalidCheckpoint(
+      reason=@graft_macros.fmt_str!(
+        "checkpoint commit out of LIFO order (expected depth {}, got {})",
+        self.open_depth,
+        cp_depth,
+      ),
+      span=@syn.Span::empty(),
+    )
+  }
+  let cp = self.checkpoint_stack[self.checkpoint_stack.length() - 1]
+  self.commit(cp)
+}
+
+///|
+/// Rolls back the checkpoint matching numeric `cp_depth` (used by `HOST_OP_ROLLBACK`).
+fn BodyElabCtx::rollback_by_depth(
+  self : BodyElabCtx,
+  cp_depth : Int32,
+) -> Unit raise ElabError {
+  if cp_depth != self.open_depth || self.checkpoint_stack.is_empty() {
+    raise InvalidCheckpoint(
+      reason=@graft_macros.fmt_str!(
+        "checkpoint rollback out of LIFO order (expected depth {}, got {})",
+        self.open_depth,
+        cp_depth,
+      ),
+      span=@syn.Span::empty(),
+    )
+  }
+  let cp = self.checkpoint_stack[self.checkpoint_stack.length() - 1]
+  self.rollback(cp)
+}
+
+///|
+/// Executes `f` inside a full atomic `BodyElabCtx` transaction, committing on success
+/// and unwinding all inner checkpoints on error.
+pub fn[T] BodyElabCtx::transaction(
+  self : BodyElabCtx,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  let entry_depth = self.open_depth
+  let cp = self.checkpoint()
+  errdefer self.rollback_to_depth(entry_depth)
+  let res = f()
+  self.commit(cp)
+  res
+}
+
+///|
+/// Allocates a body-scoped immutable CST handle (`Syntax.host_node`) that remains valid
+/// across speculative rollbacks within this `BodyElabCtx`.
+fn BodyElabCtx::alloc_cst_node(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  scope : MacroScopeSetId,
+  span : @syn.Span,
+  detached~ : Bool = false,
+) -> Int32 {
+  let idx = self.cst_nodes.length()
+  self.cst_nodes.push(node)
+  self.cst_node_scopes.push(scope)
+  self.cst_node_spans.push(span)
+  self.cst_node_detached.push(detached)
+  idx
+}
+
+///|
+fn BodyElabCtx::get_cst_node(self : BodyElabCtx, id : Int32) -> (
+  @coppice.SyntaxNode,
+  MacroScopeSetId,
+  @syn.Span,
+  Bool,
+)? {
+  if id >= 0 && id < self.cst_nodes.length() {
+    Some(
+      (
+        self.cst_nodes[id],
+        self.cst_node_scopes[id],
+        self.cst_node_spans[id],
+        self.cst_node_detached[id],
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+/// Stores a pre-elaborated expression in `expr_arena` with ABA-safe per-slot generation,
+/// optional parent-child decomposition link, affine consumption flags, and computed unclosed `ExprEffects`.
+fn BodyElabCtx::alloc_arena_expr(
+  self : BodyElabCtx,
+  expr : CoreExpr,
+  span : @syn.Span,
+  parent~ : Int32 = -1,
+  is_postponed~ : Bool = false,
+  orig_src~ : String = "",
+  orig_start~ : Int32 = -1,
+  orig_end~ : Int32 = -1,
+) -> ExprHandle {
+  let index = self.expr_arena.length()
+  let slot_gen : Int32 = if index < self.expr_slot_gen.length() {
+    self.expr_slot_gen[index]
+  } else {
+    self.expr_slot_gen.push(1)
+    1
+  }
+  let ty = self.meta_ctx.zonk(expr.ty())
+  let effects = compute_core_expr_effects(
+    expr,
+    sema_env=self.sema_env,
+    meta_ctx=self.meta_ctx,
+  )
+  let owns_holes = is_postponed || core_expr_contains_hole(expr)
+  self.expr_arena.push(
+    {
+      expr,
+      ty,
+      span,
+      slot_gen,
+      effects,
+      consumed: false,
+      discarded: false,
+      owns_holes,
+      orig_src,
+      orig_start,
+      orig_end,
+      parent,
+      child_indices: [],
+      inspected_children: None,
+    },
+  )
+  if parent >= 0 && parent < index {
+    self.expr_arena[parent].child_indices.push(index)
+  }
+  { index, slot_gen, body_gen: self.body_gen, }
+}
+
+///|
+/// Stores a pre-elaborated pattern in `pat_arena` with ABA-safe per-slot generation.
+pub fn BodyElabCtx::alloc_arena_pat(
+  self : BodyElabCtx,
+  pat : CorePat,
+  text : String,
+  span : @syn.Span,
+) -> PatHandle {
+  let index = self.pat_arena.length()
+  let slot_gen : Int32 = if index < self.pat_slot_gen.length() {
+    self.pat_slot_gen[index]
+  } else {
+    self.pat_slot_gen.push(1)
+    1
+  }
+  self.pat_arena.push({ pat, text, span, slot_gen, })
+  { index, slot_gen, body_gen: self.body_gen, }
+}
+
+///|
+/// Resolves a live ABA-safe `PatHandle` in `pat_arena`.
+fn BodyElabCtx::resolve_arena_pat(
+  self : BodyElabCtx,
+  h : PatHandle,
+) -> ArenaPat? {
+  if h.body_gen != self.body_gen ||
+    h.index < 0 ||
+    h.index >= self.pat_arena.length() ||
+    h.index >= self.pat_slot_gen.length() ||
+    self.pat_slot_gen[h.index] != h.slot_gen {
+    return None
+  }
+  let entry = self.pat_arena[h.index]
+  if entry.slot_gen != h.slot_gen {
+    None
+  } else {
+    Some(entry)
+  }
+}
+
+///|
+/// Resolves a live ABA-safe `ExprHandle` in `expr_arena`, returning `(index, entry)`.
+fn BodyElabCtx::resolve_arena_expr_live(
+  self : BodyElabCtx,
+  h : ExprHandle,
+) -> (Int32, ArenaExpr)? {
+  if h.body_gen != self.body_gen ||
+    h.index < 0 ||
+    h.index >= self.expr_arena.length() ||
+    h.index >= self.expr_slot_gen.length() ||
+    self.expr_slot_gen[h.index] != h.slot_gen {
+    return None
+  }
+  let entry = self.expr_arena[h.index]
+  if entry.slot_gen != h.slot_gen {
+    None
+  } else {
+    Some((h.index, entry))
+  }
+}
+
+///|
+/// Caches idempotent `inspect_expr` child handles on `expr_arena[idx]` and trails
+/// `idx` so checkpoint rollback clears the cache before bumping child `slot_gen`s.
+pub fn BodyElabCtx::record_inspected_children(
+  self : BodyElabCtx,
+  idx : Int32,
+  children : Array[ExprHandle],
+) -> Unit {
+  if idx >= 0 && idx < self.expr_arena.length() {
+    if self.expr_arena[idx].inspected_children is None {
+      self.expr_inspect_trail.push(idx)
+    }
+    self.expr_arena[idx].inspected_children = Some(children)
+  }
+}
+
+///|
+/// Converts a 1-based `@syn.Span` in the current file into a UTF-16 `HostSpan`.
+pub fn BodyElabCtx::syn_span_to_host(
+  self : BodyElabCtx,
+  sp : @syn.Span,
+) -> HostSpan {
+  if sp.line <= 0 || (!sp.file.is_empty() && sp.file != self.file_path) {
+    return HostSpan::empty()
+  }
+  given cur_li : @coppice.LineIndex = self.line_index
+  let start = info_line_col_1based_to_offset(sp.line, sp.col).to_int()
+  let end = if sp.end_line > 0 {
+    let ec = if sp.end_col > 0 { sp.end_col } else { 1 }
+    info_line_col_1based_to_offset(sp.end_line, ec).to_int()
+  } else {
+    start
+  }
+  HostSpan::file(0, start, if end >= start { end } else { start })
+}
+
+///|
+fn BodyElabCtx::has_consumed_or_discarded_ancestor(
+  self : BodyElabCtx,
+  idx : Int32,
+) -> Bool {
+  let mut cur = if idx >= 0 && idx < self.expr_arena.length() {
+    self.expr_arena[idx].parent
+  } else {
+    -1
+  }
+  while cur >= 0 && cur < self.expr_arena.length() {
+    let anc = self.expr_arena[cur]
+    if anc.consumed || anc.discarded {
+      return true
+    }
+    cur = anc.parent
+  }
+  false
+}
+
+///|
+fn BodyElabCtx::has_consumed_or_discarded_descendant(
+  self : BodyElabCtx,
+  idx : Int32,
+  check_discarded~ : Bool = true,
+) -> Bool {
+  if idx < 0 || idx >= self.expr_arena.length() {
+    return false
+  }
+  let stack : Array[Int32] = self.expr_arena[idx].child_indices.copy()
+  while stack.pop() is Some(cidx) {
+    if cidx >= 0 && cidx < self.expr_arena.length() {
+      let ch = self.expr_arena[cidx]
+      if ch.consumed || (check_discarded && ch.discarded) {
+        return true
+      }
+      for gc in ch.child_indices {
+        stack.push(gc)
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Consumes an affine `ExprHandle` during Quote lowering, enforcing:
+/// - ABA-safe `body_gen` and per-slot `slot_gen` validity
+/// - `G0707`: duplicate affine `ExprId` splice (including ancestor/descendant exclusivity)
+/// - `G0708`: control-flow relocation across `Lambda`/`Loop`/`Try` boundaries
+fn BodyElabCtx::consume_arena_expr(
+  self : BodyElabCtx,
+  handle : ExprHandle,
+  span : @syn.Span,
+) -> CoreExpr raise ElabError {
+  guard self.resolve_arena_expr_live(handle) is Some((idx, entry)) else {
+    let diag = Diagnostic::error(
+      span~,
+      code="G0707",
+      message="stale or cross-body ExprId handle used in macro Quote splice",
+      primary_label="invalid or stale `ExprId` splice",
+      help="only splice `ExprId` handles elaborated during the current macro invocation",
+    )
+    self.diagnostics.push(diag)
+    raise Custom(message=diag.message, span~)
+  }
+  if entry.consumed ||
+    entry.discarded ||
+    self.has_consumed_or_discarded_ancestor(idx) ||
+    self.has_consumed_or_discarded_descendant(idx) {
+    let diag = Diagnostic::error(
+      span~,
+      code="G0707",
+      message="duplicate affine ExprId splice: each elaborated expression (or its ancestor/descendant subtree) may be spliced at most once",
+      primary_label="duplicate `ExprId` splice",
+      help="bind the spliced expression to a temporary `let` binding inside the generated quote if its value is needed more than once, and never splice both a parent and its inspected child",
+    )
+    self.diagnostics.push(diag)
+    return CoreExpr::Lit(Unit, ty=entry.ty, span~)
+  }
+  let effects = entry.effects |
+    compute_core_expr_effects(
+      entry.expr,
+      sema_env=self.sema_env,
+      meta_ctx=self.meta_ctx,
+    )
+  if (effects & self.active_effect_barriers) != 0 {
+    let diag = Diagnostic::error(
+      span~,
+      code="G0708",
+      message="control-flow relocation error: spliced expression contains `return`, `break`, `continue`, or `raise` crossing a macro-introduced closure, loop, or try boundary",
+      primary_label="control-flow crosses macro-introduced boundary",
+      help="evaluate the caller expression outside the macro-introduced closure, loop, or `try` block and bind its result to a temporary `let`",
+    )
+    self.diagnostics.push(diag)
+  }
+  self.expr_consumed_trail.push((idx, entry.consumed, entry.discarded))
+  entry.consumed = true
+  entry.expr
+}
+
+///|
+/// Explicitly discards an elaborated `ExprHandle` (`HOST_OP_DISCARD_EXPR`), rejecting
+/// handles owning pending holes (`G0709`), ancestor/descendant conflicts (`G0707`),
+/// or stale/cross-body handles.
+fn BodyElabCtx::discard_arena_expr(
+  self : BodyElabCtx,
+  handle : ExprHandle,
+  span : @syn.Span,
+) -> Result[Unit, (String, String)] {
+  guard self.resolve_arena_expr_live(handle) is Some((idx, entry)) else {
+    return Err(("stale", "stale or cross-body ExprId passed to discard_expr"))
+  }
+  if self.has_consumed_or_discarded_ancestor(idx) ||
+    self.has_consumed_or_discarded_descendant(idx, check_discarded=false) {
+    let diag = Diagnostic::error(
+      span~,
+      code="G0707",
+      message="cannot discard ExprId whose ancestor or descendant has already been consumed",
+      primary_label="affine subtree conflict on `discard_expr`",
+      help="either splice/discard the parent expression intact or handle its inspected children exclusively",
+    )
+    self.diagnostics.push(diag)
+    return Err(("G0707", diag.message))
+  }
+  if entry.owns_holes {
+    let diag = Diagnostic::error(
+      span~,
+      code="G0709",
+      message="cannot discard ExprId owning pending postponed holes",
+      primary_label="`ExprId` owns unresolved holes",
+      help="splice the elaborated `ExprId` into the returned `Quote` instead of discarding it",
+    )
+    self.diagnostics.push(diag)
+    return Err(("G0709", diag.message))
+  }
+  if !entry.consumed && !entry.discarded {
+    self.expr_consumed_trail.push((idx, entry.consumed, entry.discarded))
+    entry.discarded = true
+  }
+  Ok(())
+}
+
+///|
+fn BodyElabCtx::arena_entry_depth(self : BodyElabCtx, idx : Int32) -> Int32 {
+  let mut d : Int32 = 0
+  let mut cur = if idx >= 0 && idx < self.expr_arena.length() {
+    self.expr_arena[idx].parent
+  } else {
+    -1
+  }
+  while cur >= 0 && cur < self.expr_arena.length() && d < MAX_ELAB_DEPTH {
+    d += 1
+    cur = self.expr_arena[cur].parent
+  }
+  d
+}
+
+///|
+/// Verifies at body close that no elaborated `ExprId` owning pending holes was dropped (`G0709`),
+/// deduplicating by `HoleId` and reporting at the deepest unconsumed inspected span.
+fn BodyElabCtx::check_unconsumed_hole_exprs(self : BodyElabCtx) -> Unit {
+  let consumed_holes : Map[HoleId, Bool] = Map([])
+  for entry in self.expr_arena {
+    if entry.consumed {
+      let hs : Array[HoleId] = []
+      collect_core_expr_holes(entry.expr, hs)
+      for h in hs {
+        consumed_holes[h] = true
+      }
+    }
+  }
+  let unconsumed_by_hole : Map[HoleId, (Int32, @syn.Span)] = Map([])
+  let hole_order : Array[HoleId] = []
+  for i, entry in self.expr_arena {
+    if entry.consumed || entry.discarded || !entry.owns_holes {
+      continue
+    }
+    let hs : Array[HoleId] = []
+    collect_core_expr_holes(entry.expr, hs)
+    if hs.is_empty() {
+      if !self.has_consumed_or_discarded_descendant(i, check_discarded=false) {
+        self.diagnostics.push(
+          Diagnostic::error(
+            span=entry.span,
+            code="G0709",
+            message="dropped elaborated ExprId owning pending holes without splicing it into macro output",
+            primary_label="unconsumed `ExprId` with pending holes",
+            help="splice every elaborated `ExprId` that may contain holes into the returned `Quote`",
+          ),
+        )
+      }
+      continue
+    }
+    let d = self.arena_entry_depth(i)
+    for h in hs {
+      if consumed_holes.contains(h) {
+        continue
+      }
+      match unconsumed_by_hole.get(h) {
+        Some((prev_d, _)) =>
+          if d > prev_d {
+            unconsumed_by_hole[h] = (d, entry.span)
+          }
+        None => {
+          hole_order.push(h)
+          unconsumed_by_hole[h] = (d, entry.span)
+        }
+      }
+    }
+  }
+  for h in hole_order {
+    if unconsumed_by_hole.get(h) is Some((_, sp)) {
+      self.diagnostics.push(
+        Diagnostic::error(
+          span=sp,
+          code="G0709",
+          message="dropped elaborated ExprId owning pending holes without splicing it into macro output",
+          primary_label="unconsumed `ExprId` with pending holes",
+          help="splice every elaborated `ExprId` that may contain holes into the returned `Quote`",
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn BodyElabCtx::check_elab_depth(
+  self : BodyElabCtx,
+  span : @syn.Span,
+) -> Unit raise ElabError {
+  if self.elab_depth >= MAX_ELAB_DEPTH {
+    raise Custom(
+      message=@graft_macros.fmt_str!(
+        "elaboration nesting depth exceeded maximum limit ({})",
+        MAX_ELAB_DEPTH,
+      ),
+      span~,
+    )
+  }
+}
+
+///|
+fn BodyElabCtx::fresh_synthetic_local(
+  self : BodyElabCtx,
+  hint : String,
+) -> LocalId {
+  let id = LocalId::synthetic(id=self.next_local.val, hint~)
+  self.next_local.val += 1
+  id
+}
+
+///|
+fn BodyElabCtx::fresh_hole_id(self : BodyElabCtx) -> HoleId {
+  let id = HoleId::from_raw(self.next_hole.val)
+  self.next_hole.val += 1
+  id
+}
+
+///|
+/// Captures visible local variable bindings `(name, ty)` innermost-first for
+/// typed-hole `HoleContext` hover & valid hole fit completion ranking.
+fn BodyElabCtx::snapshot_local_bindings(self : BodyElabCtx) -> Array[(
+  String,
+  @sema.Ty,
+)] {
+  let out : Array[(String, @sema.Ty)] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) {
+      let is_anon_given = b.is_given &&
+        (b.name.is_empty() ||
+          b.name == "_" ||
+          b.name == "_given" ||
+          b.name.has_prefix("__"))
+      if is_anon_given {
+        out.push(("_given", self.meta_ctx.zonk(b.ty)))
+      } else if !b.name.is_empty() &&
+        !b.name.has_prefix("__") &&
+        b.name != "_" &&
+        !seen.contains(b.name) {
+        seen[b.name] = true
+        out.push((b.name, self.meta_ctx.zonk(b.ty)))
+      }
+    }
+    cur = parent
+  }
+  for pb in self.pkg_bindings {
+    if !pb.0.is_empty() && !seen.contains(pb.0) {
+      seen[pb.0] = true
+      out.push((pb.0, self.meta_ctx.zonk(pb.1)))
+    }
+  }
+  out
+}
+
+///|
+/// Captures visible local variable bindings `(name, ty, mutable, span)` for `HOST_OP_LOCALS`.
+fn BodyElabCtx::snapshot_local_binding_views(self : BodyElabCtx) -> Array[(
+  String,
+  @sema.Ty,
+  Bool,
+  @syn.Span,
+)] {
+  let out : Array[(String, @sema.Ty, Bool, @syn.Span)] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if self.macro_scopes.is_subset(b.scope_set, self.cur_macro_scope) &&
+      !b.name.is_empty() &&
+      !b.name.has_prefix("__") &&
+      b.name != "_" &&
+      !seen.contains(b.name) {
+      seen[b.name] = true
+      out.push((b.name, self.meta_ctx.zonk(b.ty), b.mutable, b.span))
+    }
+    cur = parent
+  }
+  out
+}
+
+///|
+/// Records a `HoleContext` at an explicit file-absolute UTF-16 range `[start_off, end_off)`.
+fn BodyElabCtx::record_hole_context_at_utf16_range(
+  self : BodyElabCtx,
+  start_off : Int32,
+  end_off : Int32,
+  hole_id : HoleId,
+  expected_ty : @sema.Ty,
+  origin : HoleOrigin,
+) -> Unit {
+  if !self.record_info_enabled || self.file_path.is_empty() {
+    return
+  }
+  let s_lc = self.line_index.line_col(@coppice.TextSize::from_int(start_off))
+  let e_lc = self.line_index.line_col(
+    @coppice.TextSize::from_int(
+      if end_off >= start_off { end_off } else { start_off },
+    ),
+  )
+  let sp : @syn.Span = @syn.Span::new(
+    self.file_path,
+    s_lc.line + 1,
+    s_lc.col + 1,
+    end_line=e_lc.line + 1,
+    end_col=e_lc.col + 1,
+  )
+  self.info_tree.record_range(
+    span=sp,
+    end_line=e_lc.line + 1,
+    end_col=e_lc.col + 1,
+    kind=HoleContext(
+      hole_id~,
+      expected_ty=self.meta_ctx.zonk(expected_ty),
+      local_bindings=self.snapshot_local_bindings(),
+      origin~,
+    ),
+  )
+}
+
+///|
+fn cst_trimmed_non_trivia_range(
+  node : @coppice.SyntaxNode,
+) -> @coppice.TextRange {
+  let mut first : @coppice.TextSize? = None
+  let mut last : @coppice.TextSize? = None
+  fn walk(cur : @coppice.SyntaxNode) -> Unit {
+    for el in cur.children_with_tokens() {
+      match el {
+        Token(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if !cst_is_trivia_kind(tk) {
+            let tr = tok.text_range()
+            if first is None {
+              first = Some(tr.start())
+            }
+            last = Some(tr.end())
+          }
+        }
+        Node(sub) => walk(sub)
+      }
+    }
+  }
+  walk(node)
+  match (first, last) {
+    (Some(s), Some(e)) => @coppice.TextRange::new(s, e)
+    _ => node.text_range()
+  }
+}
+
+///|
+fn cst_node_span(
+  file : String,
+  line_index : @coppice.LineIndex,
+  node : @coppice.SyntaxNode,
+) -> @syn.Span {
+  let range = cst_trimmed_non_trivia_range(node)
+  let slc = line_index.line_col(range.start())
+  let elc = line_index.line_col(range.end())
+  @syn.Span::new(
+    file,
+    slc.line + 1,
+    slc.col + 1,
+    end_line=elc.line + 1,
+    end_col=elc.col + 1,
+  )
+}
+
+///|
+fn cst_node_end_line_col(
+  line_index : @coppice.LineIndex,
+  node : @coppice.SyntaxNode,
+) -> (Int32, Int32) {
+  let lc = line_index.line_col(node.text_range().end())
+  (lc.line + 1, lc.col + 1)
+}
+
+///|
+fn ty_has_reducible_type_level(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(..)
+    | AssocProj(..)
+    | FromStructApp(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | TupleSpine(_)
+    | RowSpine(_) => true
+    Option(inner) => ty_has_reducible_type_level(inner)
+    Named(args~, ..) => args.any(ty_has_reducible_type_level)
+    Tuple(items) => items.any(ty_has_reducible_type_level)
+    NamedTuple(fields) => fields.any(fn(f) { ty_has_reducible_type_level(f.1) })
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.any(ty_has_reducible_type_level) ||
+        using_tys.any(ty_has_reducible_type_level) ||
+        ty_has_reducible_type_level(ret)
+    FnFromTuple(args~, ret~, ..) =>
+      ty_has_reducible_type_level(args) || ty_has_reducible_type_level(ret)
+    _ => false
+  }
+}
+
+///|
+fn is_recordable_term_ty(ty : @sema.Ty) -> Bool {
+  match ty {
+    Error | Meta(_) | CompileError(_) => false
+    Named(def~, ..) if def.pkg == "__graft" && def.name == "MonoArgs" => false
+    _ => true
+  }
+}
+
+///|
+fn has_unclosed_delim(s : String) -> Bool {
+  let n = s.length()
+  let mut i : Int32 = 0
+  let mut in_str = false
+  let mut in_char = false
+  let mut paren : Int32 = 0
+  let mut bracket : Int32 = 0
+  let mut brace : Int32 = 0
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if in_str {
+      if cu == 0x5c && i + 1 < n {
+        i += 2
+        continue
+      }
+      if cu == 0x22 {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if in_char {
+      if cu == 0x5c && i + 1 < n {
+        i += 2
+        continue
+      }
+      if cu == 0x27 {
+        in_char = false
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x2f && i + 1 < n && s.code_unit_at(i + 1).to_int() == 0x2f {
+      break
+    }
+    if cu == 0x22 {
+      in_str = true
+    } else if cu == 0x27 {
+      in_char = true
+    } else if cu == 0x28 {
+      paren += 1
+    } else if cu == 0x29 {
+      if paren > 0 {
+        paren -= 1
+      } else {
+        return true
+      }
+    } else if cu == 0x5b {
+      bracket += 1
+    } else if cu == 0x5d {
+      if bracket > 0 {
+        bracket -= 1
+      } else {
+        return true
+      }
+    } else if cu == 0x7b {
+      brace += 1
+    } else if cu == 0x7d {
+      if brace > 0 {
+        brace -= 1
+      } else {
+        return true
+      }
+    }
+    i += 1
+  }
+  in_str || in_char || paren != 0 || bracket != 0 || brace != 0
+}
+
+///|
+fn summarize_macro_output(code : String) -> String {
+  let trimmed = code.trim().to_owned()
+  if trimmed.is_empty() || trimmed.length() > 80 {
+    return ""
+  }
+  let n = trimmed.length()
+  for i in 0..<n {
+    let cu = trimmed.code_unit_at(i).to_int()
+    if cu == 0x0a || cu == 0x0d {
+      return ""
+    }
+  }
+  if has_unclosed_delim(trimmed) {
+    return ""
+  }
+  trimmed
+}
+
+///|
+pub fn BodyElabCtx::record_info(
+  self : BodyElabCtx,
+  span : @syn.Span,
+  kind : InfoKind,
+) -> Unit {
+  if !self.record_info_enabled && self.info_stack.is_empty() {
+    if span.file.is_empty() || span.line <= 0 {
+      return
+    }
+  }
+  let node : InfoNode =.Leaf({ span, kind, })
+  if self.info_stack.is_empty() {
+    if !self.record_info_enabled && (span.file.is_empty() || span.line <= 0) {
+      return
+    }
+    self.info_tree.push_node(node)
+  } else {
+    let top = self.info_stack[self.info_stack.length() - 1]
+    top.2.push(node)
+  }
+}
+
+///|
+fn BodyElabCtx::pop_info_context(self : BodyElabCtx) -> Unit {
+  if self.info_stack.pop() is Some((e, o, cs)) {
+    let node : InfoNode =.Context(ext=e, origin=o, children=cs)
+    if self.info_stack.is_empty() {
+      self.info_tree.push_node(node)
+    } else {
+      self.info_stack[self.info_stack.length() - 1].2.push(node)
+    }
+  }
+}
+
+///|
+pub fn[T] BodyElabCtx::with_info_context(
+  self : BodyElabCtx,
+  ext~ : String,
+  origin~ : @syn.Span,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  let children : Array[InfoNode] = []
+  self.info_stack.push((ext, origin, children))
+  defer self.pop_info_context()
+  f()
+}
+
+///|
+pub fn BodyElabCtx::record_diag(self : BodyElabCtx, diag : Diagnostic) -> Unit {
+  self.diagnostics.push(diag)
+}
+
+///|
+pub fn BodyElabCtx::record_error(
+  self : BodyElabCtx,
+  span~ : @syn.Span,
+  code~ : String,
+  message~ : String,
+  help? : String,
+) -> Unit {
+  self.diagnostics.push(Diagnostic::error(span~, code~, message~, help?))
+}
+
+///|
+pub fn BodyElabCtx::has_errors(self : BodyElabCtx) -> Bool {
+  self.diagnostics.any(fn(d) { d.severity is Error })
+}
+
+///|
+fn BodyElabCtx::record_node_info(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  kind : InfoKind,
+) -> Unit {
+  if !self.record_info_enabled {
+    return
+  }
+  match self.span_override {
+    Some(sp) =>
+      if !sp.file.is_empty() && sp.line > 0 {
+        self.info_tree.record(sp, kind)
+      }
+    None => {
+      let sp = cst_node_span(self.file_path, self.line_index, node)
+      if sp.file.is_empty() || sp.line <= 0 {
+        return
+      }
+      let (end_line, end_col) = cst_node_end_line_col(self.line_index, node)
+      self.info_tree.record_range(span=sp, end_line~, end_col~, kind~)
+    }
+  }
+}
+
+///|
+fn BodyElabCtx::record_token_info(
+  self : BodyElabCtx,
+  tok : @coppice.SyntaxToken,
+  kind : InfoKind,
+) -> Unit {
+  if !self.record_info_enabled {
+    return
+  }
+  match self.span_override {
+    Some(sp) =>
+      if !sp.file.is_empty() && sp.line > 0 {
+        self.info_tree.record(sp, kind)
+      }
+    None => {
+      let tr = tok.text_range()
+      let slc = self.line_index.line_col(tr.start())
+      let elc = self.line_index.line_col(tr.end())
+      let sp : @syn.Span = @syn.Span::new(
+        self.file_path,
+        slc.line + 1,
+        slc.col + 1,
+        end_line=elc.line + 1,
+        end_col=elc.col + 1,
+      )
+      if !sp.file.is_empty() && sp.line > 0 {
+        self.info_tree.record_range(
+          span=sp,
+          end_line=elc.line + 1,
+          end_col=elc.col + 1,
+          kind~,
+        )
+      }
+    }
+  }
+}
+
+///|
+fn BodyElabCtx::pkg_alias_for_pkg(
+  self : BodyElabCtx,
+  target_pkg : String,
+) -> String? {
+  if target_pkg.is_empty() || target_pkg == self.pkg_name {
+    return None
+  }
+  if self.rev_pkg_aliases.get(target_pkg) is Some(al) {
+    return Some(al)
+  }
+  for al, pkg_path in self.pkg_aliases {
+    if pkg_path == target_pkg {
+      return Some(al)
+    }
+  }
+  if self.pkg_name.has_suffix("_blackbox_test") {
+    let base_pkg = self.pkg_name.clamped_view(
+      start=0,
+      end=self.pkg_name.length() - 14,
+    ).to_owned()
+    if target_pkg == base_pkg {
+      let mut last_slash = -1
+      for i in 0..<base_pkg.length() {
+        if base_pkg.code_unit_at(i) == 0x2f {
+          last_slash = i
+        }
+      }
+      let seg = if last_slash >= 0 && last_slash + 1 < base_pkg.length() {
+        base_pkg.clamped_view(
+          start=last_slash + 1,
+          end=base_pkg.length(),
+        ).to_owned()
+      } else {
+        base_pkg
+      }
+      if !seg.is_empty() {
+        return Some(seg)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn BodyElabCtx::span_of(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> @syn.Span {
+  match self.span_override {
+    Some(sp) => sp
+    None => cst_node_span(self.file_path, self.line_index, node)
+  }
+}
+
+///|
+fn BodyElabCtx::push_type_params(
+  self : BodyElabCtx,
+  tps : Array[String],
+  hkts : Array[String],
+) -> Unit {
+  self.type_param_scopes.push(tps)
+  self.hkt_param_scopes.push(hkts)
+}
+
+///|
+fn BodyElabCtx::pop_type_params(self : BodyElabCtx) -> Unit {
+  if !self.type_param_scopes.is_empty() {
+    ignore(self.type_param_scopes.pop())
+  }
+  if !self.hkt_param_scopes.is_empty() {
+    ignore(self.hkt_param_scopes.pop())
+  }
+}
+
+///|
+fn BodyElabCtx::is_type_param_in_scope(
+  self : BodyElabCtx,
+  name : String,
+) -> Bool {
+  for frame in self.type_param_scopes {
+    if frame.contains(name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn BodyElabCtx::is_hkt_param_in_scope(
+  self : BodyElabCtx,
+  name : String,
+) -> Bool {
+  for frame in self.hkt_param_scopes {
+    if frame.contains(name) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Allocates a fresh hygienic `MacroScopeSetId` extending `self.cur_macro_scope`.
+fn BodyElabCtx::fresh_macro_scope(self : BodyElabCtx) -> MacroScopeSetId {
+  let mark = self.next_expansion_mark.val
+  self.next_expansion_mark.val += 1
+  self.macro_scopes.add_mark(self.cur_macro_scope, mark)
+}
+
+///|
+/// Collects all in-scope type parameters across active generic frames.
+fn BodyElabCtx::active_type_params(self : BodyElabCtx) -> Array[String] {
+  let out : Array[String] = []
+  for frame in self.type_param_scopes {
+    for tp in frame {
+      if !out.contains(tp) {
+        out.push(tp)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn cst_is_trivia_kind(k : @cst.GKind) -> Bool {
+  match k {
+    Whitespace | Newline | LineComment | DocComment | BlockSep => true
+    _ => false
+  }
+}
+
+///|
+fn cst_sig_elements(
+  node : @coppice.SyntaxNode,
+) -> Array[@coppice.SyntaxElement] {
+  let out : Array[@coppice.SyntaxElement] = []
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) =>
+        if !cst_is_trivia_kind(@cst.GKind::from_raw(tok.kind())) {
+          out.push(el)
+        }
+      Node(_) => out.push(el)
+    }
+  }
+  out
+}
+
+///|
+fn cst_child_nodes(node : @coppice.SyntaxNode) -> Array[@coppice.SyntaxNode] {
+  node.children().collect()
+}
+
+///|
+fn cst_find_child(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+) -> @coppice.SyntaxNode? {
+  for ch in node.children() {
+    if @cst.GKind::from_raw(ch.kind()) == kind {
+      return Some(ch)
+    }
+  }
+  None
+}
+
+///|
+fn cst_extract_docs(node : @coppice.SyntaxNode) -> Array[String] {
+  let docs : Array[String] = []
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DocComment {
+          let raw = tok.text()
+          let stripped = if raw.has_prefix("///") {
+            raw.clamped_view(start=3, end=raw.length()).to_owned()
+          } else {
+            raw
+          }
+          docs.push(stripped)
+        }
+      }
+      _ => ()
+    }
+  }
+  docs
+}
+
+///|
+fn cst_extract_doc_texts(node : @coppice.SyntaxNode) -> Array[String] {
+  let docs : Array[String] = []
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DocComment {
+          let raw = tok.text()
+          let stripped = if raw.has_prefix("/// ") {
+            raw.clamped_view(start=4, end=raw.length()).to_owned()
+          } else if raw.has_prefix("///") {
+            raw.clamped_view(start=3, end=raw.length()).to_owned()
+          } else {
+            raw
+          }
+          docs.push(stripped)
+        }
+      }
+      _ => ()
+    }
+  }
+  docs
+}
+
+///|
+fn cst_parse_where_self_hkt_arity(where_node : @coppice.SyntaxNode) -> Int32 {
+  for ch in cst_child_nodes(where_node) {
+    if @cst.GKind::from_raw(ch.kind()) != WhereBound {
+      continue
+    }
+    let mut is_constraint_or_eq = false
+    let mut head_named : @coppice.SyntaxNode? = None
+    for el in cst_sig_elements(ch) {
+      match el {
+        Token(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == Colon ||
+            tk == Eq ||
+            tk == EqEq ||
+            tk == BangEq ||
+            tk == Lt ||
+            tk == LtEq ||
+            tk == Gt ||
+            tk == GtEq {
+            is_constraint_or_eq = true
+            break
+          }
+        }
+        Node(sub) =>
+          if head_named is None && @cst.GKind::from_raw(sub.kind()) == NamedType {
+            head_named = Some(sub)
+          }
+      }
+    }
+    if is_constraint_or_eq {
+      continue
+    }
+    if head_named is Some(nt) {
+      let (pkg_opt, name, targs) = cst_parse_named_type_parts(nt)
+      if pkg_opt is None && name == "Self" && !targs.is_empty() {
+        let mut holes = 0
+        for targ in targs {
+          if @cst.GKind::from_raw(targ.kind()) == NamedType {
+            let (tp, tn, ta) = cst_parse_named_type_parts(targ)
+            if tp is None && tn == "_" && ta.is_empty() {
+              holes += 1
+            }
+          }
+        }
+        if holes > 0 {
+          return holes
+        }
+      }
+    }
+  }
+  0
+}
+
+///|
+fn is_builtin_graft_macro_directive(attr_raw : String) -> Bool {
+  let trimmed = attr_raw.trim().to_owned()
+  let normalized = if trimmed.has_prefix("#@graft.") {
+    let rest = trimmed.clamped_view(start=8, end=trimmed.length()).to_owned()
+    "#graft.\{rest}"
+  } else {
+    trimmed
+  }
+  match @attr.parse_graft_directive(normalized) {
+    Some("decl_elab")
+    | Some("body_elab")
+    | Some("term_elab")
+    | Some("ide_elab") => true
+    _ => false
+  }
+}
+
+///|
+fn cst_extract_attrs(node : @coppice.SyntaxNode) -> Array[String] {
+  let attrs : Array[String] = []
+  for ch in node.children() {
+    if @cst.GKind::from_raw(ch.kind()) == Attr {
+      let raw = ch.text().trim().to_owned()
+      if !is_builtin_graft_macro_directive(raw) {
+        attrs.push(raw)
+      }
+    }
+  }
+  attrs
+}
+
+///|
+fn cst_strip_quotes(raw : String) -> String {
+  let s = raw.trim().to_owned()
+  if s.length() >= 2 &&
+    s.code_unit_at(0) == 0x22 &&
+    s.code_unit_at(s.length() - 1) == 0x22 {
+    cst_unescape_string(s.clamped_view(start=1, end=s.length() - 1).to_owned())
+  } else {
+    s
+  }
+}
+
+///|
+fn cst_extract_label_type(node : @coppice.SyntaxNode) -> Result[String, String] {
+  let lines : Array[String] = []
+  let mut saw_multiline = false
+  for el in node.children_with_tokens() {
+    if el is Token(tok) &&
+      @cst.GKind::from_raw(tok.kind()) == MultilineStrLine {
+      saw_multiline = true
+      let raw = tok.text()
+      if !raw.has_prefix("#|") {
+        return Err(
+          "interpolated multiline string (`$|...`) is not allowed in type-level Label; use raw `#|...`",
+        )
+      }
+      let end = if raw.length() > 2 &&
+        raw.code_unit_at(raw.length() - 1) == 0x0d {
+        raw.length() - 1
+      } else {
+        raw.length()
+      }
+      lines.push(raw.clamped_view(start=2, end~).to_owned())
+    }
+  }
+  if saw_multiline {
+    let buf = StringBuilder()
+    for i, line in lines {
+      if i > 0 {
+        buf.write_char('\n')
+      }
+      buf.write_string(line)
+    }
+    Ok(buf.to_string())
+  } else {
+    Ok(cst_strip_quotes(node.text()))
+  }
+}
+
+///|
+fn cst_extract_graft_string_arg(
+  attrs : Array[String],
+  dir : StringView,
+) -> String? {
+  for a in attrs {
+    if @attr.extract_graft_directive_inner(a, dir) is Some(inner) {
+      return Some(cst_strip_quotes(inner))
+    }
+  }
+  None
+}
+
+///|
+fn cst_extract_attr_string_arg(
+  attrs : Array[String],
+  prefix : String,
+) -> String? {
+  if prefix.has_prefix("#graft.") && prefix.has_suffix("(") {
+    let dir = prefix.clamped_view(start=7, end=prefix.length() - 1)
+    return cst_extract_graft_string_arg(attrs, dir)
+  }
+  for a in attrs {
+    if a.has_prefix(prefix) && a.has_suffix(")") {
+      let inner = a.clamped_view(
+        start=prefix.length(),
+        end=a.length() - 1,
+      ).to_owned()
+      return Some(cst_strip_quotes(inner))
+    }
+  }
+  None
+}
+
+///|
+fn cst_parse_visibility(node : @coppice.SyntaxNode) -> @syn.Visibility {
+  match cst_find_child(node, Visibility) {
+    None => .Default
+    Some(vn) => {
+      let txt = vn.text().trim().to_owned()
+      if txt == "priv" {
+        .Private
+      } else if txt.contains("(all)") {
+        .PubAll
+      } else if txt.contains("(open)") {
+        .PubOpen
+      } else if txt.contains("(readonly)") {
+        .PubReadonly
+      } else if txt.has_prefix("pub") { .PubReadonly } else { .Default }
+    }
+  }
+}
+
+///|
+fn cst_parse_int64_text(raw : String) -> Int64? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let mut neg = false
+  let mut start = 0
+  if s.code_unit_at(0) == 0x2d {
+    neg = true
+    start = 1
+  }
+  let mut end = s.length()
+  while end > start {
+    let cu = s.code_unit_at(end - 1)
+    if cu == 0x4c || cu == 0x55 || cu == 0x6c || cu == 0x75 {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  let mut acc : Int64 = 0L
+  let mut saw_digit = false
+  for i in start..<end {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5f {
+      continue
+    }
+    if cu >= 0x30 && cu <= 0x39 {
+      saw_digit = true
+      acc = acc * 10L + (cu - 0x30).to_int64()
+    } else {
+      return None
+    }
+  }
+  if !saw_digit {
+    return None
+  }
+  Some(if neg { -acc } else { acc })
+}
+
+///|
+fn cst_is_upper_ident_str(s : String) -> Bool {
+  if s.is_empty() {
+    return false
+  }
+  let cu = s.code_unit_at(0).to_int()
+  cu >= 0x41 && cu <= 0x5a
+}
+
+///|
+fn cst_prim_by_name(name : String) -> @sema.PrimTy? {
+  match name {
+    "Unit" => Some(Unit)
+    "Bool" => Some(Bool)
+    "Byte" => Some(Byte)
+    "Char" => Some(Char)
+    "Int16" => Some(Int16)
+    "UInt16" => Some(UInt16)
+    "Int" | "Int32" => Some(Int32)
+    "UInt" | "UInt32" => Some(UInt32)
+    "Int64" => Some(Int64)
+    "UInt64" => Some(UInt64)
+    "Float" => Some(Float)
+    "Double" => Some(Double)
+    "String" => Some(String)
+    "Bytes" => Some(Bytes)
+    _ => None
+  }
+}
+
+///|
+fn cst_is_builtin_generic_name(name : String) -> Bool {
+  match name {
+    "Option"
+    | "Result"
+    | "Array"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "Map"
+    | "Set"
+    | "Iter"
+    | "Iter2"
+    | "Ref"
+    | "StringView"
+    | "BytesView"
+    | "StringBuilder"
+    | "Hasher"
+    | "Error"
+    | "Json"
+    | "BigInt"
+    | "Failure"
+    | "InspectError"
+    | "SnapshotError"
+    | "SourceLoc"
+    | "ArgsLoc"
+    | "FuncRef"
+    | "UninitializedArray"
+    | "V128"
+    | "Repr"
+    | "Logger" => true
+    _ => false
+  }
+}
+
+///|
+fn BodyElabCtx::resolve_pkg_alias(
+  self : BodyElabCtx,
+  alias_ : String,
+) -> String {
+  match self.pkg_aliases.get(alias_) {
+    Some(full) => full
+    None => self.sema_env.resolve_pkg_alias(self.pkg_name, alias_)
+  }
+}
+
+///|
+fn BodyElabCtx::resolve_trait_ref(
+  self : BodyElabCtx,
+  raw : String,
+) -> @sema.TraitId {
+  let trimmed = raw.trim().to_owned()
+  let base = match trimmed.find("[") {
+    Some(idx) => trimmed.clamped_view(start=0, end=idx).to_owned()
+    None => trimmed
+  }
+  if base.has_prefix("@") && base.contains(".") {
+    let dot = base.find(".").unwrap()
+    let al = base.clamped_view(start=1, end=dot).to_owned()
+    let nm = base.clamped_view(start=dot + 1, end=base.length()).to_owned()
+    { pkg: self.resolve_pkg_alias(al), name: nm, }
+  } else {
+    self.sema_env.resolve_trait(base, pkg=self.pkg_name)
+  }
+}
+
+///|
+fn cst_parse_named_type_parts(node : @coppice.SyntaxNode) -> (
+  String?,
+  String,
+  Array[@coppice.SyntaxNode],
+) {
+  let mut saw_at = false
+  let pkg_buf = StringBuilder()
+  let mut pkg_opt : String? = None
+  let mut name = ""
+  let args : Array[@coppice.SyntaxNode] = []
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == At {
+          saw_at = true
+        } else if saw_at && tk == Dot {
+          pkg_opt = Some(pkg_buf.to_string())
+          saw_at = false
+        } else if saw_at {
+          @graft_macros.sb_fmt!(pkg_buf, "{:s}", tok.text())
+        } else if name.is_empty() &&
+          (tk == UpperIdent ||
+            tk == Ident ||
+            tk == KwSelf ||
+            tk == KwUnderscore) {
+          name = tok.text()
+        }
+      }
+      Node(sub) =>
+        if @cst.GKind::from_raw(sub.kind()) == BracketGroup {
+          for arg in cst_child_nodes(sub) {
+            args.push(arg)
+          }
+        }
+    }
+  }
+  (pkg_opt, name, args)
+}
+
+///|
+fn parse_type_param_entry(ch : @coppice.SyntaxNode) -> #(
+  name : String,
+  is_const : Bool,
+  has_hkt_holes : Bool,
+  constraints : Array[String],
+  const_ty_node : @coppice.SyntaxNode?,
+) {
+  let mut is_const = false
+  let mut name = ""
+  let mut has_hkt_holes = false
+  let constraints : Array[String] = []
+  let mut const_ty_node : @coppice.SyntaxNode? = None
+  let mut after_colon = false
+  for el in cst_sig_elements(ch) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwConst {
+          is_const = true
+        } else if tk == Colon {
+          after_colon = true
+        } else if !after_colon &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident || tk == KwUnderscore) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == BracketGroup && !after_colon {
+          has_hkt_holes = true
+        } else if after_colon {
+          if is_const {
+            if const_ty_node is None {
+              const_ty_node = Some(sub)
+            }
+          } else {
+            constraints.push(sub.text().trim().to_owned())
+          }
+        }
+      }
+    }
+  }
+  #(name~, is_const~, has_hkt_holes~, constraints~, const_ty_node~)
+}
+
+///|
+fn cst_parse_type_param_list(node : @coppice.SyntaxNode) -> (
+  Array[@syn.TypeParam],
+  Array[String],
+  Array[String],
+) {
+  let tps : Array[@syn.TypeParam] = []
+  let hkts : Array[String] = []
+  let consts : Array[String] = []
+  for ch in cst_child_nodes(node) {
+    if @cst.GKind::from_raw(ch.kind()) != TypeParam {
+      continue
+    }
+    let #(
+      name~,
+      is_const~,
+      has_hkt_holes~,
+      constraints~,
+      ..
+    ) = parse_type_param_entry(ch)
+    if !name.is_empty() {
+      tps.push({ name, constraints, })
+      if has_hkt_holes {
+        hkts.push(name)
+      }
+      if is_const {
+        consts.push(name)
+      }
+    }
+  }
+  (tps, hkts, consts)
+}
+
+///|
+fn BodyElabCtx::parse_const_params_from_list(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> (Array[@syn.TypeParam], Array[String]) {
+  let _ = self
+  let non_const : Array[@syn.TypeParam] = []
+  let consts : Array[String] = []
+  for ch in cst_child_nodes(node) {
+    if @cst.GKind::from_raw(ch.kind()) != TypeParam {
+      continue
+    }
+    let #(name~, is_const~, constraints~, ..) = parse_type_param_entry(ch)
+    if !name.is_empty() {
+      if is_const {
+        consts.push(name)
+      } else {
+        non_const.push({ name, constraints, })
+      }
+    }
+  }
+  (non_const, consts)
+}
+
+///|
+fn subst_self_ty_inner(ty : @sema.Ty) using (owner_ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Param("Self") => owner_ty
+    Named(def~, args~) =>
+      if def.name == "Self" {
+        if args.is_empty() {
+          owner_ty
+        } else {
+          match owner_ty {
+            Named(def=odef, ..) =>
+              .Named(def=odef, args=args.map(fn(a) { subst_self_ty_inner(a) }))
+            _ => owner_ty
+          }
+        }
+      } else {
+        .Named(def~, args=args.map(fn(a) { subst_self_ty_inner(a) }))
+      }
+    Option(inner) => .Option(subst_self_ty_inner(inner))
+    Tuple(es) => .Tuple(es.map(fn(e) { subst_self_ty_inner(e) }))
+    NamedTuple(fs) =>
+      .NamedTuple(fs.map(fn(f) { (f.0, subst_self_ty_inner(f.1)) }))
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) =>
+      .Arrow(
+        params=params.map(fn(p) { subst_self_ty_inner(p) }),
+        using_tys=using_tys.map(fn(u) { subst_self_ty_inner(u) }),
+        ret=subst_self_ty_inner(ret),
+        err~,
+        is_async~,
+        is_nocancel~,
+      )
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) =>
+      .FnFromTuple(
+        args=subst_self_ty_inner(args),
+        ret=subst_self_ty_inner(ret),
+        err~,
+        is_async~,
+        is_nocancel~,
+      )
+    AssocProj(base~, trait_id~, assoc~, args~) =>
+      .AssocProj(
+        base=subst_self_ty_inner(base),
+        trait_id~,
+        assoc~,
+        args=args.map(fn(a) { subst_self_ty_inner(a) }),
+      )
+    _ => ty
+  }
+}
+
+///|
+fn cst_subst_self_ty(ty : @sema.Ty, owner_ty : @sema.Ty) -> @sema.Ty {
+  given _owner : @sema.Ty = owner_ty
+  subst_self_ty_inner(ty)
+}

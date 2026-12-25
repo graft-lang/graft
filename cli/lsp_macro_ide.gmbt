@@ -1,0 +1,1041 @@
+///|
+/// On-demand `< 1ms` `#@graft.ide_elab` LSP fast-path dispatcher for
+/// `textDocument/completion`, `textDocument/hover`, and `textDocument/definition`.
+///
+/// Uses live Cambium CST (`db.cst_of(uri)`) + shared `@cst.VirtualTextMap` +
+/// stale-while-revalidate `PkgIdeCache` ($O(1)$ `IdeAliasTable` + full `DeclView`
+/// same-file CST replacement overlay) and runs isolated fuel-capped `graft/vm`
+/// `IdeCtx` queries (`2_000_000` fuel) strictly OUTSIDE `state_mu` and `compile_mu`.
+
+///|
+priv struct MacroIdeContext {
+  uri : String
+  path : String
+  canon_path : String
+  pkg_dir : String
+  abs_dir : String
+  scope_key : String
+  text : String
+  parsed : @cst.CstParseResult
+  encoding : @lsp.PositionEncoding
+  file_off : Int32
+  vmap : @cst.VirtualTextMap
+  part : @cst.CursorPartition
+  ide_snap : PkgIdeSnapshot?
+  local_bindings : Array[(String, String)]
+  expected_ty : @sema.Ty?
+  snippet_support : Bool
+  doc_version : Int32
+  doc_dirty : Bool
+  site_compiled_ok : Bool
+  is_cache_authoritative : Bool
+  cached_macro_hover : Json
+  cached_macro_def : Json?
+}
+
+///|
+/// Snapshots live CST, cursor partition, and SWR `PkgIdeSnapshot` under `state_mu`.
+/// Returns `None` if the cursor is outside any macro node.
+async fn snapshot_macro_ide_context(
+  uri : String,
+  ln : Int32,
+  ch : Int32,
+) using (session : LspSession) -> MacroIdeContext? noraise {
+  session.state_mu.acquire()
+  guard session.db.get_by_uri(uri) is Some(st) else {
+    session.state_mu.release()
+    return None
+  }
+  let text = st.text
+  let path = st.path
+  let parsed = session.db.cst_of(uri)
+  let encoding = session.db.client_encoding()
+  let snippet_support = session.client_snippet_support
+  let snap_version = st.version
+  session.state_mu.release()
+  let file_off = @lsp.client_pos_to_utf16_offset(
+    text,
+    parsed.line_index,
+    ln,
+    ch,
+    encoding,
+  )
+  guard @cst.VirtualTextMap::enclosing_at(parsed.root, file_off) is Some(
+    vmap
+  ) else {
+    return None
+  }
+  let part = vmap.partition_at(file_off)
+  if part is Outside {
+    return None
+  }
+  let pkg_dir = parent_dir(path)
+  let abs_dir = session.cached_realpath(pkg_dir)
+  let canon_path = session.cached_realpath(path)
+  let scope_key = lsp_scope_key(path, canon_path)
+  session.state_mu.acquire()
+  let ide_snap = session.ide_cache.get(abs_dir, scope_key)
+  let (local_bindings, expected_ty) = @lsp.extract_macro_site_context(
+    session.db,
+    uri,
+    vmap.node_range.start().to_int(),
+  )
+  let mut doc_dirty = true
+  let mut site_compiled_ok = false
+  let mut is_cache_authoritative = false
+  let mut cached_macro_hover = Json::null()
+  let mut cached_macro_def : Json? = None
+  if session.db.get_by_uri(uri) is Some(st2) && st2.version == snap_version {
+    doc_dirty = st2.dirty
+    site_compiled_ok = st2.site_compiled_ok(vmap.node_range)
+    is_cache_authoritative = !st2.dirty &&
+      st2.version == st2.synced_version() &&
+      site_compiled_ok
+    if is_cache_authoritative {
+      cached_macro_hover = @lsp.handle_native_macro_hover(
+        session.db,
+        uri,
+        ln,
+        ch,
+      )
+      cached_macro_def = @lsp.resolve_cached_macro_def_at(
+        session.db,
+        uri,
+        file_off,
+      )
+    }
+  }
+  session.state_mu.release()
+  Some(
+    {
+      uri,
+      path,
+      canon_path,
+      pkg_dir,
+      abs_dir,
+      scope_key,
+      text,
+      parsed,
+      encoding,
+      file_off,
+      vmap,
+      part,
+      ide_snap,
+      local_bindings,
+      expected_ty,
+      snippet_support,
+      doc_version: snap_version,
+      doc_dirty,
+      site_compiled_ok,
+      is_cache_authoritative,
+      cached_macro_hover,
+      cached_macro_def,
+    },
+  )
+}
+
+///|
+/// Resolves macro IDE inputs from the SWR snapshot (applying $O(1)$ `IdeAliasTable`
+/// + full-`DeclView` same-file CST overlay so deleted/renamed fields never ghost)
+/// or performs a lazy cold-start manifest + companion load strictly OUTSIDE
+/// `state_mu` and `compile_mu`.
+async fn resolve_macro_ide_inputs() using (
+  session : LspSession,
+  ctx : MacroIdeContext,
+) -> #(
+  macro_snaps : Map[String, @vm.ModuleSnapshot],
+  oracle : @sema.Env,
+  pkg_name : String,
+  alias_table : @elab.IdeAliasTable,
+  pkg_decls : Array[@elab.PkgDeclEntry],
+  macro_meta : Array[(String, String, String)],
+) noraise {
+  match ctx.ide_snap {
+    Some(snap) if snap.macros_loaded &&
+      (snap.macro_snaps.contains(ctx.vmap.alias_) || snap.macro_load_failed) => {
+      let (
+        live_decls,
+        live_alias_table,
+      ) = snap.pkg_decls_and_alias_with_cst_overlay(ctx.canon_path, ctx.parsed)
+      #(
+        macro_snaps = filter_real_macro_snaps(snap.macro_snaps),
+        oracle = snap.sema_env,
+        pkg_name = snap.pkg_name,
+        alias_table = live_alias_table,
+        pkg_decls = live_decls,
+        macro_meta = snap.macro_meta,
+      )
+    }
+    snap_opt => {
+      let pkg_deps = discover_pkg_deps(ctx.pkg_dir, "")
+      let mut macro_load_failed = false
+      let macro_snaps = load_manifest_macro_snapshots(
+        ctx.pkg_dir,
+        pkg_deps,
+        include_locations=true,
+      ) catch {
+        _ => {
+          macro_load_failed = true
+          Map([])
+        }
+      }
+      // Also lazily load the targeted companion `export_macros` alias if not yet loaded.
+      if !ctx.vmap.alias_.is_empty() && !macro_snaps.contains(ctx.vmap.alias_) {
+        let pkg_mf = load_pkg_manifest(ctx.pkg_dir) catch {
+          _ => None
+        }
+        let mpkg_src = @fs.read_text(join_path(ctx.pkg_dir, "moon.pkg")) catch {
+          _ => ""
+        }
+        let eff_mf = @manifest.resolve_effective_manifest(
+          pkg_mf,
+          moon_pkg_src=mpkg_src,
+        )
+        let all_av = discover_available_macros(eff_mf, ctx.pkg_dir, pkg_deps) catch {
+          _ => []
+        }
+        let to_load = all_av.filter(
+          fn(a) { a.from_export && a.alias_ == ctx.vmap.alias_ },
+        )
+        if !to_load.is_empty() {
+          let loaded = compile_available_macros_subset(
+            to_load,
+            pkg_deps,
+            include_locations=true,
+          ) catch {
+            _ => {
+              macro_load_failed = true
+              []
+            }
+          }
+          for item in loaded {
+            let (al, _, msnap, _, _) = item
+            macro_snaps[al] = msnap
+          }
+        }
+      }
+      let clean_snaps = filter_real_macro_snaps(macro_snaps)
+      let macro_aliases : Array[String] = []
+      for alias_, _ in clean_snaps {
+        macro_aliases.push(alias_)
+      }
+      let macro_plugin_dirs = cached_macro_plugin_dirs(macro_aliases)
+      let (oracle, pkg_name, alias_table, decls, macro_meta) = match snap_opt {
+        Some(snap) => {
+          session.state_mu.acquire()
+          session.ide_cache.refresh_macro_snaps(
+            ctx.abs_dir,
+            ctx.scope_key,
+            clean_snaps,
+            macro_plugin_dirs~,
+            macro_load_failed~,
+          )
+          session.state_mu.release()
+          let (
+            live_decls,
+            live_alias_table,
+          ) = snap.pkg_decls_and_alias_with_cst_overlay(
+            ctx.canon_path,
+            ctx.parsed,
+          )
+          (
+            snap.sema_env,
+            snap.pkg_name,
+            live_alias_table,
+            live_decls,
+            snap.macro_meta,
+          )
+        }
+        None => {
+          let active_target = detect_pkg_target(ctx.pkg_dir)
+          let is_wbtest = ctx.path.has_suffix("_wbtest.gmbt")
+          let (disk_sources, _) = scan_sources(
+            ctx.pkg_dir,
+            include_tests=is_wbtest,
+            active_target~,
+          ) catch {
+            _ => ([], false)
+          }
+          let sib_entries : Array[(String, String, String, String)] = []
+          for pair in disk_sources {
+            let (spath, ssrc) = pair
+            if spath.has_suffix("_test.gmbt") &&
+              !spath.has_suffix("_wbtest.gmbt") {
+              continue
+            }
+            let scanon = session.cached_realpath(spath)
+            if scanon == ctx.canon_path {
+              continue
+            }
+            sib_entries.push((spath, scanon, @lsp.path_to_uri(spath), ssrc))
+          }
+          let open_sib_csts : Array[(@cst.CstParseResult, Bool)] = []
+          session.state_mu.acquire()
+          for entry in sib_entries {
+            let sib_uri = entry.2
+            if session.db.get_by_uri(sib_uri) is Some(_) {
+              open_sib_csts.push((session.db.cst_of(sib_uri), true))
+            } else {
+              open_sib_csts.push((@cst.parse_cst(entry.3), false))
+            }
+          }
+          session.state_mu.release()
+          let local_types : Map[String, Bool] = Map([])
+          for pair in open_sib_csts {
+            collect_cst_local_type_names(pair.0, local_types)
+          }
+          collect_cst_local_type_names(ctx.parsed, local_types)
+          let cold_alias_table = build_ide_alias_table(
+            pkg_deps.pkg_name,
+            pkg_deps.imports,
+            local_types,
+          )
+          let sourced : Array[SourcedPkgDecl] = []
+          let locs : Array[@lsp.PkgItemLocation] = []
+          let sib_unopened : Array[(String, String)] = []
+          for i in 0..<sib_entries.length() {
+            let (_, scanon, sib_uri, ssrc) = sib_entries[i]
+            let (sib_cst, is_open) = open_sib_csts[i]
+            let sib_decls = @elab.extract_cst_file_decls(
+              pkg_name=pkg_deps.pkg_name,
+              file_path=scanon,
+              parsed=sib_cst,
+              alias_table=cold_alias_table,
+            )
+            for sd in sib_decls {
+              sourced.push({ origin_file: scanon, decl: sd, })
+            }
+            for sloc in extract_cst_file_locs(
+              pkg_deps.pkg_name,
+              sib_uri,
+              sib_cst,
+            ) {
+              locs.push(sloc)
+            }
+            if !is_open {
+              sib_unopened.push((sib_uri, ssrc))
+            }
+          }
+          let cur_decls = @elab.extract_cst_file_decls(
+            pkg_name=pkg_deps.pkg_name,
+            file_path=ctx.canon_path,
+            parsed=ctx.parsed,
+            alias_table=cold_alias_table,
+          )
+          for cd in cur_decls {
+            sourced.push({ origin_file: ctx.canon_path, decl: cd, })
+          }
+          for cloc in extract_cst_file_locs(
+            pkg_deps.pkg_name,
+            ctx.uri,
+            ctx.parsed,
+          ) {
+            locs.push(cloc)
+          }
+          let (dep_locs, dep_texts) = collect_dep_pkg_item_locs_and_texts(
+            pkg_deps,
+            pkg_deps.imports,
+            active_target~,
+          )
+          for dloc in dep_locs {
+            locs.push(dloc)
+          }
+          let (
+            pkg_aliases,
+            pkg_enum_variants,
+          ) = build_pkg_aliases_and_enum_variants(pkg_deps.imports, sourced)
+          let empty_env = @sema.Env::build(
+            pkg_name=pkg_deps.pkg_name,
+            sources=[],
+          ) catch {
+            _ =>
+              @sema.Env::build(sources=[]) catch {
+                _ => abort("unreachable")
+              }
+          }
+          session.state_mu.acquire()
+          session.ide_cache.commit(
+            ctx.abs_dir,
+            ctx.scope_key,
+            pkg_deps.pkg_name,
+            empty_env,
+            cold_alias_table,
+            sourced,
+            clean_snaps,
+            macro_plugin_dirs~,
+            macros_loaded=true,
+            macro_load_failed~,
+            preserve_empty_items=false,
+          )
+          if !pkg_deps.pkg_name.is_empty() {
+            session.db.set_pkg_name(ctx.pkg_dir, pkg_deps.pkg_name)
+          }
+          if !locs.is_empty() {
+            session.db.set_pkg_item_locs(ctx.pkg_dir, locs)
+          }
+          if !pkg_aliases.is_empty() {
+            session.db.set_pkg_aliases(ctx.pkg_dir, pkg_aliases)
+          }
+          if !pkg_enum_variants.is_empty() {
+            session.db.set_pkg_enum_variants(ctx.pkg_dir, pkg_enum_variants)
+          }
+          for ut in sib_unopened {
+            session.db.register_unopened_doc_text(ut.0, ut.1)
+          }
+          for dt in dep_texts {
+            session.db.register_unopened_doc_text(dt.0, dt.1)
+          }
+          session.state_mu.release()
+          (
+            empty_env,
+            pkg_deps.pkg_name,
+            cold_alias_table,
+            sourced.map(fn(s) { s.decl }),
+            [],
+          )
+        }
+      }
+      #(
+        macro_snaps = clean_snaps,
+        oracle~,
+        pkg_name~,
+        alias_table~,
+        pkg_decls = decls,
+        macro_meta~,
+      )
+    }
+  }
+}
+
+///|
+/// Runs `@elab.run_ide_elab_query` (`2_000_000` fuel) strictly outside `state_mu`
+/// and `compile_mu` against the live `VirtualTextMap` and SWR package snapshot,
+/// passing real UTF-16 site/body spans and compile-time `macro_meta`.
+async fn execute_macro_ide_query(
+  query : @elab.MacroIdeQueryKind,
+  part_idx : Int32,
+  offset : Int32,
+) using (
+  session : LspSession,
+  ctx : MacroIdeContext,
+) -> @elab.MacroIdeResult? noraise {
+  let inputs = resolve_macro_ide_inputs()
+  if inputs.macro_snaps.is_empty() {
+    return None
+  }
+  let vmap = ctx.vmap
+  let parts = vmap.parts.map(fn(p) { p.text })
+  let (splices, args) : (Array[String], Array[String]) = match vmap.kind {
+    MacroTag | ConstTag => (vmap.splices.map(fn(s) { s.expr_src }), [])
+    MacroExpr | ConstExpr | MacroAttr =>
+      ([], @lsp.split_top_level_comma_args(vmap.body))
+  }
+  let target_decl = @lsp.find_target_decl_for_site(
+    inputs.pkg_decls,
+    inputs.pkg_name,
+    vmap.item_name,
+  )
+  let lc = ctx.parsed.line_index.line_col(vmap.node_range.start())
+  let span : @syn.Span = @syn.Span::point(ctx.path, lc.line + 1, lc.col + 1)
+  @elab.run_ide_elab_query(
+    inputs.macro_snaps,
+    query~,
+    alias_=vmap.alias_,
+    site_kind=vmap.kind.as_site_kind_str(),
+    name=vmap.name,
+    delim=vmap.delim,
+    parts~,
+    splices~,
+    args~,
+    raw_body=vmap.body,
+    target_decl?,
+    cursor_part_idx=part_idx,
+    cursor_offset=offset,
+    local_bindings=ctx.local_bindings,
+    oracle=inputs.oracle,
+    alias_table=inputs.alias_table,
+    expected_ty?=ctx.expected_ty,
+    pkg_decls=inputs.pkg_decls,
+    span~,
+    file_id=0,
+    site_start=vmap.node_range.start().to_int(),
+    site_end=vmap.node_range.end().to_int(),
+    body_start=vmap.body_range.start().to_int(),
+    macro_meta=inputs.macro_meta,
+  )
+}
+
+///|
+/// On-demand `< 1ms` `textDocument/completion` interceptor for macro bodies
+/// (`InStaticPart`, `InPrefixTrivia`, and `ConstTag`/`ConstExpr` `InHostSplice`).
+/// Returns `true` when handled locally (never leaking MoonBit prelude into DSLs);
+/// returns `false` for host code, `InMacroHead`, and expression-position `\{expr}` splices.
+async fn try_handle_macro_ide_completion(
+  uri : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  guard params is Object(pobj) &&
+    extract_pos_field(pobj) is Some((ln, ch)) else {
+    return false
+  }
+  guard snapshot_macro_ide_context(uri, ln, ch) is Some(ide_ctx) else {
+    return false
+  }
+  given ctx : MacroIdeContext = ide_ctx
+  let trigger_char = @lsp.extract_completion_trigger_char(params)
+  match ctx.part {
+    Outside | InMacroHead => false
+    InPrefixTrivia(..) => {
+      ignore(
+        send_client_req_ok(
+          id_key_opt,
+          id_j,
+          Json::object(
+            { "isIncomplete": Json::boolean(false), "items": Json::array([]) },
+          ),
+        ),
+      )
+      true
+    }
+    InHostSplice(splice_idx~, ..) =>
+      match ctx.vmap.kind {
+        ConstTag | ConstExpr => {
+          let splice_range : @coppice.TextRange? = if splice_idx >= 0 &&
+            splice_idx < ctx.vmap.splices.length() {
+            Some(ctx.vmap.splices[splice_idx].inner_range)
+          } else {
+            None
+          }
+          let res = execute_macro_ide_query(
+            SpliceComplete(splice_idx~, trigger_char~),
+            -1,
+            0,
+          ).unwrap_or(@elab.MacroIdeResult::empty())
+          let payload = @lsp.macro_completions_to_lsp_json(
+            res,
+            ctx.text,
+            ctx.parsed.line_index,
+            ctx.vmap,
+            ctx.part,
+            ctx.encoding,
+            ctx.snippet_support,
+            splice_replace_range?=splice_range,
+          )
+          ignore(send_client_req_ok(id_key_opt, id_j, payload))
+          true
+        }
+        MacroTag | MacroExpr | MacroAttr => false
+      }
+    InStaticPart(part_idx~, part_offset~, ..) => {
+      let res = execute_macro_ide_query(
+        Complete(trigger_char~),
+        part_idx,
+        part_offset,
+      ).unwrap_or(@elab.MacroIdeResult::empty())
+      let payload = @lsp.macro_completions_to_lsp_json(
+        res,
+        ctx.text,
+        ctx.parsed.line_index,
+        ctx.vmap,
+        ctx.part,
+        ctx.encoding,
+        ctx.snippet_support,
+      )
+      ignore(send_client_req_ok(id_key_opt, id_j, payload))
+      true
+    }
+  }
+}
+
+///|
+/// On-demand `< 1ms` `textDocument/hover` interceptor for macro bodies
+/// (`InStaticPart`, `InPrefixTrivia`, and `ConstTag`/`ConstExpr` `InHostSplice`).
+/// Emits exact word-level `[start, end)` `Hover.range` in `db.client_encoding()`
+/// and falls back to cached compile-time `MacroHoverTip`s when a plugin has no
+/// `#@graft.ide_elab` handler or emits a poorer fallback when clean.
+async fn try_handle_macro_ide_hover(
+  uri : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  guard params is Object(pobj) &&
+    extract_pos_field(pobj) is Some((ln, ch)) else {
+    return false
+  }
+  guard snapshot_macro_ide_context(uri, ln, ch) is Some(ide_ctx) else {
+    return false
+  }
+  given ctx : MacroIdeContext = ide_ctx
+  match ctx.part {
+    Outside | InMacroHead => false
+    InPrefixTrivia(..) => {
+      ignore(send_client_req_ok(id_key_opt, id_j, Json::null()))
+      true
+    }
+    InHostSplice(splice_idx~, ..) =>
+      match ctx.vmap.kind {
+        ConstTag | ConstExpr => {
+          let payload : Json = match execute_macro_ide_query(
+            SpliceHover(splice_idx~),
+            -1,
+            0,
+          ) {
+            Some(res) =>
+              @lsp.format_macro_splice_hover_json(
+                res,
+                ctx.vmap,
+                splice_idx,
+                ctx.text,
+                ctx.parsed.line_index,
+                ctx.encoding,
+              )
+            None => Json::null()
+          }
+          ignore(send_client_req_ok(id_key_opt, id_j, payload))
+          true
+        }
+        MacroTag | MacroExpr | MacroAttr => false
+      }
+    InStaticPart(part_idx~, part_offset~, body_offset~) => {
+      if ctx.is_cache_authoritative && !(ctx.cached_macro_hover is Null) {
+        ignore(send_client_req_ok(id_key_opt, id_j, ctx.cached_macro_hover))
+        return true
+      }
+      let payload : Json = match execute_macro_ide_query(
+        .Hover,
+        part_idx,
+        part_offset,
+      ) {
+        Some(res) =>
+          match @lsp.format_macro_static_hover_json(
+            res,
+            ctx.vmap,
+            ctx.file_off,
+            part_idx,
+            part_offset,
+            body_offset,
+            ctx.text,
+            ctx.parsed.line_index,
+            ctx.encoding,
+          ) {
+            Some(hv_json) => hv_json
+            None =>
+              if !ctx.doc_dirty && ctx.site_compiled_ok {
+                ctx.cached_macro_hover
+              } else {
+                Json::null()
+              }
+          }
+        None =>
+          if !ctx.doc_dirty && ctx.site_compiled_ok {
+            session.state_mu.acquire()
+            let cached_hover = match session.db.get_by_uri(uri) {
+              Some(st) if !st.dirty &&
+                st.version == ctx.doc_version &&
+                st.version == st.synced_version() &&
+                st.site_compiled_ok(ctx.vmap.node_range) =>
+                @lsp.handle_native_hover(session.db, uri, ln, ch)
+              _ => Json::null()
+            }
+            session.state_mu.release()
+            cached_hover
+          } else {
+            Json::null()
+          }
+      }
+      ignore(send_client_req_ok(id_key_opt, id_j, payload))
+      true
+    }
+  }
+}
+
+///|
+/// On-demand `< 1ms` `textDocument/definition` interceptor for macro bodies
+/// (`InStaticPart` and `ConstTag`/`ConstExpr` `InHostSplice`), resolving
+/// declarative `MacroSymbolRef`s directly against `LspDb` across same-file, same-package, and external scopes.
+async fn try_handle_macro_ide_definition(
+  uri : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  guard params is Object(pobj) &&
+    extract_pos_field(pobj) is Some((ln, ch)) else {
+    return false
+  }
+  guard snapshot_macro_ide_context(uri, ln, ch) is Some(ide_ctx) else {
+    return false
+  }
+  given ctx : MacroIdeContext = ide_ctx
+  match ctx.part {
+    Outside | InMacroHead => false
+    InPrefixTrivia(..) => {
+      ignore(send_client_req_ok(id_key_opt, id_j, Json::array([])))
+      true
+    }
+    InHostSplice(splice_idx~, ..) =>
+      match ctx.vmap.kind {
+        ConstTag | ConstExpr => {
+          let qname = if splice_idx >= 0 &&
+            splice_idx < ctx.vmap.splices.length() {
+            ctx.vmap.splices[splice_idx].expr_src.trim().to_owned()
+          } else {
+            ""
+          }
+          if qname.is_empty() {
+            ignore(send_client_req_ok(id_key_opt, id_j, Json::array([])))
+            return true
+          }
+          let (qalias, qitem) = @lsp.split_qualified_splice_name(qname)
+          let mut loc_opt : Json? = None
+          if execute_macro_ide_query(.Definition, -1, 0) is Some(res) {
+            for r in res.symbol_refs {
+              let pkg_matches = @lsp.splice_ref_pkg_matches(
+                qalias,
+                r.target_pkg,
+              )
+              if r.target_item == qitem && pkg_matches {
+                session.state_mu.acquire()
+                loc_opt = @lsp.resolve_macro_symbol_ref_loc(
+                  session.db,
+                  uri,
+                  r.target_pkg,
+                  r.target_item,
+                  r.target_member,
+                )
+                session.state_mu.release()
+                if loc_opt is Some(_) {
+                  break
+                }
+              }
+            }
+          }
+          if loc_opt is None {
+            session.state_mu.acquire()
+            loc_opt = @lsp.resolve_macro_symbol_ref_loc(
+              session.db,
+              uri,
+              qalias,
+              qitem,
+              "",
+            )
+            session.state_mu.release()
+          }
+          ignore(
+            send_client_req_ok(
+              id_key_opt,
+              id_j,
+              loc_opt.unwrap_or(Json::array([])),
+            ),
+          )
+          true
+        }
+        MacroTag | MacroExpr | MacroAttr => false
+      }
+    InStaticPart(part_idx~, part_offset~, body_offset~) => {
+      if ctx.is_cache_authoritative && ctx.cached_macro_def is Some(loc) {
+        ignore(send_client_req_ok(id_key_opt, id_j, loc))
+        return true
+      }
+      if execute_macro_ide_query(.Definition, part_idx, part_offset) is Some(
+        res
+      ) {
+        let mut loc_opt : Json? = None
+        if @lsp.pick_macro_static_symbol_ref(
+          res,
+          ctx.vmap,
+          ctx.file_off,
+          part_idx,
+          part_offset,
+          body_offset,
+        ) is Some(r) {
+          session.state_mu.acquire()
+          loc_opt = @lsp.resolve_macro_symbol_ref_loc(
+            session.db,
+            uri,
+            r.target_pkg,
+            r.target_item,
+            r.target_member,
+          )
+          session.state_mu.release()
+        }
+        ignore(
+          send_client_req_ok(
+            id_key_opt,
+            id_j,
+            loc_opt.unwrap_or(Json::array([])),
+          ),
+        )
+        return true
+      }
+      if ctx.doc_dirty || !ctx.site_compiled_ok {
+        ignore(send_client_req_ok(id_key_opt, id_j, Json::array([])))
+        return true
+      }
+      false
+    }
+  }
+}
+
+///|
+fn project_raw_macro_range(
+  vmap : @cst.VirtualTextMap,
+  part_idx : Int32,
+  start : Int32,
+  end : Int32,
+) -> (Int32, Int32) {
+  if part_idx >= 0 {
+    let tr = vmap.to_file_range(part_idx, start, end)
+    (tr.start().to_int(), tr.end().to_int())
+  } else {
+    (start, if end < start { start } else { end })
+  }
+}
+
+///|
+/// Dispatches `MacroIdeQueryKind::SemanticTokens` across macro sites in `uri`
+/// (optionally filtered to `line_range`) so `#graft.ide_elab` highlights appear
+/// live before full recompilation and when a macro only supplies IDE tokens.
+async fn refresh_macro_ide_semantic_tokens(
+  uri : String,
+  line_range~ : (Int32, Int32)? = None,
+) using (session : LspSession) -> Unit noraise {
+  session.state_mu.acquire()
+  guard session.db.get_by_uri(uri) is Some(st) else {
+    session.state_mu.release()
+    return
+  }
+  let text = st.text
+  let path = st.path
+  let parsed = session.db.cst_of(uri)
+  let snap_version = st.version
+  let existing_hl = st.macro_highlights
+  let doc_dirty = st.dirty
+  session.state_mu.release()
+  // Collect all macro sites in the document (skipping sites that already have
+  // clean compile-time highlights when the document is clean).
+  let vmaps : Array[@cst.VirtualTextMap] = []
+  for node in parsed.root.descendants() {
+    if @cst.VirtualTextMap::from_node(node) is Some(vm) {
+      if line_range is Some((sline, eline)) {
+        let slc = parsed.line_index.line_col(vm.node_range.start())
+        let elc = parsed.line_index.line_col(vm.node_range.end())
+        if elc.line < sline || slc.line > eline {
+          continue
+        }
+      }
+      if !doc_dirty {
+        let ns = vm.node_range.start().to_int()
+        let ne = vm.node_range.end().to_int()
+        let has_cached = existing_hl.any(
+          fn(h) { h.start >= ns && h.end <= ne },
+        )
+        if has_cached {
+          continue
+        }
+      }
+      vmaps.push(vm)
+    }
+  }
+  if vmaps.is_empty() {
+    return
+  }
+  let pkg_dir = parent_dir(path)
+  let abs_dir = session.cached_realpath(pkg_dir)
+  let canon_path = session.cached_realpath(path)
+  let scope_key = lsp_scope_key(path, canon_path)
+  session.state_mu.acquire()
+  let ide_snap = session.ide_cache.get(abs_dir, scope_key)
+  let enc = session.db.client_encoding()
+  let snippet_support = session.client_snippet_support
+  session.state_mu.release()
+  let queried_ranges : Array[(Int32, Int32)] = []
+  let fresh_hl : Array[@lsp.MacroHighlight] = []
+  for vm in vmaps {
+    let part = vm.partition_at(vm.body_range.start().to_int())
+    given ctx : MacroIdeContext = {
+      uri,
+      path,
+      canon_path,
+      pkg_dir,
+      abs_dir,
+      scope_key,
+      text,
+      parsed,
+      encoding: enc,
+      file_off: vm.body_range.start().to_int(),
+      vmap: vm,
+      part,
+      ide_snap,
+      local_bindings: [],
+      expected_ty: None,
+      snippet_support,
+      doc_version: snap_version,
+      doc_dirty,
+      site_compiled_ok: false,
+      is_cache_authoritative: false,
+      cached_macro_hover: Json::null(),
+      cached_macro_def: None,
+    }
+    if execute_macro_ide_query(.SemanticTokens, -1, 0) is Some(res) &&
+      !res.semantic_tokens.is_empty() {
+      queried_ranges.push(
+        (vm.node_range.start().to_int(), vm.node_range.end().to_int()),
+      )
+      for tok in res.semantic_tokens {
+        let (s, e) = project_raw_macro_range(
+          vm,
+          tok.part_idx,
+          tok.start,
+          tok.end,
+        )
+        if e > s && !tok.token_type.is_empty() {
+          fresh_hl.push(
+            {
+              start: s,
+              end: e,
+              token_type: tok.token_type,
+              modifiers: tok.modifiers,
+            },
+          )
+        }
+      }
+    }
+  }
+  if fresh_hl.is_empty() {
+    return
+  }
+  session.state_mu.acquire()
+  if session.db.get_by_uri(uri) is Some(st2) && st2.version == snap_version {
+    let meta = session.doc_meta_for(uri)
+    let merged : Array[@lsp.MacroHighlight] = []
+    for h in st2.macro_highlights {
+      let replaced = queried_ranges.any(
+        fn(r) { h.start >= r.0 && h.end <= r.1 },
+      )
+      if !replaced {
+        merged.push(h)
+      }
+    }
+    for nh in fresh_hl {
+      merged.push(nh)
+    }
+    session.db.update_analysis(
+      uri,
+      st2.segment_map,
+      st2.info_tree,
+      meta.last_graft_diags,
+      ranged_info_tree=st2.ranged_info_tree,
+      macro_highlights=merged,
+      clear_moon_diags=false,
+    )
+  }
+  session.state_mu.release()
+}
+
+///|
+fn raw_macro_suggestion_to_code_action(
+  uri : String,
+  text : String,
+  line_idx : @coppice.LineIndex,
+  encoding : @lsp.PositionEncoding,
+  vmap : @cst.VirtualTextMap,
+  sug : @elab.RawMacroSuggestion,
+) -> Json? {
+  if sug.message.is_empty() {
+    return None
+  }
+  let (s, e) = project_raw_macro_range(vmap, sug.part_idx, sug.start, sug.end)
+  let lsp_range = @lsp.utf16_range_to_lsp_range(text, line_idx, s, e, encoding)
+  let edit_json = Json::object(
+    { "range": lsp_range, "newText": Json::string(sug.replacement) },
+  )
+  let changes : Map[String, Json] = Map([(uri, Json::array([edit_json]))])
+  let action : Map[String, Json] = Map(
+    [
+      ("title", Json::string(sug.message)),
+      ("kind", Json::string("quickfix")),
+      ("edit", Json::object({ "changes": Json::object(changes) })),
+    ],
+  )
+  if sug.applicability == "MachineApplicable" {
+    action["isPreferred"] = Json::boolean(true)
+  }
+  Some(Json::object(action))
+}
+
+///|
+/// On-demand `textDocument/codeAction` interceptor for macro bodies:
+/// queries `#graft.ide_elab` for structured `RawMacroDiag.suggestions` and
+/// converts each `RawMacroSuggestion` into an LSP 3.17 `CodeAction` quickfix.
+async fn try_handle_macro_ide_code_action(
+  uri : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  guard params is Object(pobj) && extract_range_field(pobj) is Some(rng) else {
+    return false
+  }
+  guard snapshot_macro_ide_context(uri, rng.sl, rng.sc) is Some(ide_ctx) else {
+    return false
+  }
+  given ctx : MacroIdeContext = ide_ctx
+  let req_end_off = @lsp.client_pos_to_utf16_offset(
+    ctx.text,
+    ctx.parsed.line_index,
+    rng.el,
+    rng.ec,
+    ctx.encoding,
+  )
+  let res_opt : @elab.MacroIdeResult? = match ctx.part {
+    Outside | InMacroHead | InPrefixTrivia(..) => None
+    InHostSplice(splice_idx~, ..) =>
+      match ctx.vmap.kind {
+        ConstTag | ConstExpr =>
+          execute_macro_ide_query(SpliceHover(splice_idx~), -1, 0)
+        MacroTag | MacroExpr | MacroAttr => None
+      }
+    InStaticPart(part_idx~, part_offset~, ..) =>
+      match execute_macro_ide_query(.Hover, part_idx, part_offset) {
+        Some(r) if !r.diagnostics.is_empty() => Some(r)
+        _ => execute_macro_ide_query(.SemanticTokens, part_idx, part_offset)
+      }
+  }
+  guard res_opt is Some(res) else { return false }
+  let actions : Array[Json] = []
+  for d in res.diagnostics {
+    for sug in d.suggestions {
+      let (s, e) = project_raw_macro_range(
+        ctx.vmap,
+        sug.part_idx,
+        sug.start,
+        sug.end,
+      )
+      // Include suggestions overlapping the requested range (or anywhere inside the macro site).
+      let overlaps = e >= ctx.file_off && s <= req_end_off
+      let in_site = s >= ctx.vmap.node_range.start().to_int() &&
+        e <= ctx.vmap.node_range.end().to_int()
+      if overlaps || in_site {
+        if raw_macro_suggestion_to_code_action(
+          uri,
+          ctx.text,
+          ctx.parsed.line_index,
+          ctx.encoding,
+          ctx.vmap,
+          sug,
+        ) is Some(act) {
+          actions.push(act)
+        }
+      }
+    }
+  }
+  if actions.is_empty() {
+    return false
+  }
+  ignore(send_client_req_ok(id_key_opt, id_j, Json::array(actions)))
+  true
+}

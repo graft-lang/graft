@@ -1,0 +1,548 @@
+///|
+/// End-to-end tests for Host ABI Primitives 1-4:
+/// - Primitive 1: `DeclSite::ItemMacro` CST parsing, visibility/attrs/header+body tokens, and `G0713`
+/// - Primitive 2: `put_meta` / `get_meta` / `postpone_on_meta` multi-wave ordering, rollback, and `.gmbti` cross-pkg seeding
+/// - Primitive 3: Two-phase Pass 3 & `BodyOut::ReplaceWithHelpers` pre-registration, `body_elab` `HostPostponed`, `term_elab` type-unification enforcement, and `G0713` on unknown expression/tagged macros
+/// - Primitive 4: Full `#graft.ide_elab` wiring with real `File` spans, `IdeCtx::get_meta`, `SemanticTokens`, and `RawMacroSuggestion` preservation
+
+///|
+fn habi_test_prelude() -> String {
+  let s =
+    #|pub enum SpanOrigin {
+    #|  Empty
+    #|  File(Int)
+    #|  VirtualPart(site_id~ : Int, part_idx~ : Int)
+    #|}
+    #|pub struct Span {
+    #|  origin : SpanOrigin
+    #|  start : Int
+    #|  end : Int
+    #|}
+    #|pub enum QuoteNode {
+    #|  Tokens(String)
+    #|  ItemSep
+    #|}
+    #|pub struct Quote {
+    #|  nodes : Array[QuoteNode]
+    #|}
+    #|pub enum DeclOut {
+    #|  Items(
+    #|    items~ : Quote,
+    #|    const_meta~ : Array[(String, String)],
+    #|    detail~ : String,
+    #|    embedded_language~ : String?,
+    #|  )
+    #|  Replace(Quote)
+    #|}
+    #|pub enum BodyOut {
+    #|  Unchanged
+    #|  Replace(Quote)
+    #|  ReplaceWithHelpers(body~ : Quote, helpers~ : Array[Quote])
+    #|}
+    #|pub enum TermOut {
+    #|  Expr(ExprId)
+    #|  Quoted(
+    #|    quote~ : Quote,
+    #|    ty~ : Ty?,
+    #|    detail~ : String,
+    #|    embedded_language~ : String?,
+    #|  )
+    #|}
+    #|pub struct ExprId {
+    #|  index : Int
+    #|  slot_gen : Int
+    #|  body_gen : Int
+    #|}
+    #|pub enum PrimTy {
+    #|  Unit
+    #|  Bool
+    #|  Int
+    #|  String
+    #|}
+    #|pub enum Ty {
+    #|  Prim(PrimTy)
+    #|  Meta(id~ : Int)
+    #|  Error
+    #|}
+    #|pub enum DiagSeverity {
+    #|  Error
+    #|  Warning
+    #|  Info
+    #|  Hint
+    #|}
+    #|pub enum SuggestionApplicability {
+    #|  MachineApplicable
+    #|  MaybeIncorrect
+    #|  HasPlaceholders
+    #|}
+    #|pub struct Suggestion {
+    #|  message : String
+    #|  replacement : String
+    #|  span : Span
+    #|  applicability : SuggestionApplicability
+    #|}
+    #|pub struct Diag {
+    #|  severity : DiagSeverity
+    #|  message : String
+    #|  span : Span
+    #|  notes : Array[String]
+    #|  suggestions : Array[Suggestion]
+    #|}
+    #|pub struct SemanticToken {
+    #|  span : Span
+    #|  token_type : String
+    #|  modifiers : Array[String]
+    #|}
+    #|pub struct IdeOut {
+    #|  completions : Array[Int]
+    #|  is_incomplete : Bool
+    #|  hovers : Array[Int]
+    #|  symbol_refs : Array[Int]
+    #|  semantic_tokens : Array[SemanticToken]
+    #|  diagnostics : Array[Diag]
+    #|  splice_expected_tys : Array[Int]
+    #|  embedded_language : String?
+    #|}
+    #|pub enum WakeCond {
+    #|  WaitAll(Array[Int])
+    #|  WaitAny(Array[Int])
+    #|}
+    #|pub fn habi_empty_span() -> Span {
+    #|  { origin: Empty, start: 0, end: 0 }
+    #|}
+    #|pub fn habi_decl_items(src : String, detail : String) -> DeclOut {
+    #|  Items(
+    #|    items={ nodes: [Tokens(src)] },
+    #|    const_meta=[],
+    #|    detail=detail,
+    #|    embedded_language=None,
+    #|  )
+    #|}
+  s + "\n"
+}
+
+///|
+fn habi_build_plugin(body : String) -> @vm.ModuleSnapshot raise @vm.VmError {
+  @vm.ModuleSnapshot::build(@vm.compile_single(habi_test_prelude() + "\n" + body))
+}
+
+///|
+test "Primitive 1: CST parses ItemMacroItem forms (direct & header+brace, attrs, vis, multiline)" {
+  let src =
+    #|#derive(Eq, Debug)
+    #|pub(all) @np.language! L1 extends L0 {
+    #|  enum Expr { - Neg; + Loop(Expr, Expr) }
+    #|}
+    #|
+    #|///|
+    #|pub @np.pass! resolve(L0 -> L1)
+    #|  using (env : ScopeEnv)
+    #|  raise ResolveError
+    #|{
+    #|  Expr(e) { e }
+    #|}
+    #|
+    #|///|
+    #|@plug.direct! { let x = 1 }
+    #|
+    #|///|
+    #|@plug.parens!(a, b)
+    #|
+    #|///|
+    #|@plug.brackets![1, 2]
+    #|
+  let parsed = @cst.parse_cst(src)
+  assert_eq(parsed.errors.length(), 0)
+  let mut count : Int32 = 0
+  for ch in parsed.root.children() {
+    if @cst.GKind::from_raw(ch.kind()) == ItemMacroItem {
+      count += 1
+    }
+  }
+  assert_eq(count, 5)
+}
+
+///|
+test "Primitive 1 & 2: DeclSite::ItemMacro + put_meta/get_meta/postpone_on_meta multi-wave + rollback + ElabPackageResult.macro_meta" {
+  let plugin_src =
+    #|#graft.decl_elab("language")
+    #|pub fn elab_language(ctx, site) -> DeclOut {
+    #|  match site {
+    #|    ItemMacro(vis~, attrs~, delim~, body~, raw_body~, span~, ..) => {
+    #|      let _ = (vis, attrs, delim, span)
+    #|      if raw_body.has_prefix("L1 extends L0") {
+    #|        match (ctx.query_view.get_meta_fn)("", "np.lang", "L0") {
+    #|          None => {
+    #|            // Speculative write that MUST be rolled back on postpone_on_meta!
+    #|            (ctx.put_meta_fn)("np.lang", "L1_STALE", "should-rollback")
+    #|            (ctx.postpone_on_meta_fn)("", "np.lang", "L0", habi_empty_span(), "waiting for L0")
+    #|            habi_decl_items("", "")
+    #|          }
+    #|          Some(base_schema) => {
+    #|            let has_header_tok = body.tokens.length() >= 4
+    #|            (ctx.put_meta_fn)("np.lang", "L1", base_schema + "+L1")
+    #|            let code = if has_header_tok {
+    #|              "pub struct L1Node { tag : Int }\npub fn l1_code() -> Int { 11 }"
+    #|            } else {
+    #|              "pub fn l1_bad() -> Int { 0 }"
+    #|            }
+    #|            habi_decl_items(code, "lang L1")
+    #|          }
+    #|        }
+    #|      } else {
+    #|        (ctx.put_meta_fn)("np.lang", "L0", "base-L0")
+    #|        habi_decl_items("pub struct L0Node { x : Int }", "lang L0")
+    #|      }
+    #|    }
+    #|    _ => habi_decl_items("", "")
+    #|  }
+    #|}
+  let plugin = habi_build_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("np", plugin)]))
+  // L1 appears BEFORE L0 in source order to exercise multi-wave postpone_on_meta + rollback!
+  let src =
+    #|#derive(Eq)
+    #|pub(all) @np.language! L1 extends L0 {
+    #|  enum Expr { + Add(Int, Int) }
+    #|}
+    #|
+    #|///|
+    #|pub(all) @np.language! L0 {
+    #|  enum Expr { Int(Int) }
+    #|}
+    #|
+    #|///|
+    #|pub fn use_both(a : L0Node, b : L1Node) -> Int {
+    #|  a.x + b.tag + l1_code()
+    #|}
+    #|
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/np_app",
+    files=[("app.gmbt", src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_eq(res.diagnostics, [])
+  assert_eq(
+    res.macro_meta,
+    [("np.lang", "L0", "base-L0"), ("np.lang", "L1", "base-L0+L1")],
+  )
+}
+
+///|
+test "Primitive 2: cross-package deps_gmbti meta_entries readable via get_meta in decl_elab, term_elab, and ide_elab" {
+  let plugin_src =
+    #|#graft.decl_elab("check_dep")
+    #|pub fn elab_check_dep(ctx, _site) -> DeclOut {
+    #|  match (ctx.query_view.get_meta_fn)("base", "np.lang", "Core") {
+    #|    Some(v) =>
+    #|      if v == "core-schema-v1" {
+    #|        (ctx.put_meta_fn)("np.lang", "Derived", v + "+ext")
+    #|        habi_decl_items("pub fn dep_ok() -> Int { 42 }", "dep ok")
+    #|      } else {
+    #|        habi_decl_items("", "")
+    #|      }
+    #|    None => habi_decl_items("", "")
+    #|  }
+    #|}
+    #|#graft.term_elab("read_dep_meta")
+    #|pub fn elab_read_dep_meta(ctx, _site) -> TermOut {
+    #|  let code = match (ctx.query_view.get_meta_fn)("base", "np.lang", "Core") {
+    #|    Some(v) => "\"" + v + "\""
+    #|    None => "\"missing\""
+    #|  }
+    #|  Quoted(
+    #|    quote={ nodes: [Tokens(code)] },
+    #|    ty=Some(Prim(String)),
+    #|    detail="meta",
+    #|    embedded_language=None,
+    #|  )
+    #|}
+    #|#graft.ide_elab("check_dep")
+    #|pub fn ide_check_dep(ctx, site) -> IdeOut {
+    #|  let found = match (ctx.query_view.get_meta_fn)("", "np.lang", "Derived") {
+    #|    Some(v) => v
+    #|    None => "none"
+    #|  }
+    #|  let tok : SemanticToken = {
+    #|    span: site.span,
+    #|    token_type: "type",
+    #|    modifiers: [found],
+    #|  }
+    #|  let sug : Suggestion = {
+    #|    message: "replace with Derived",
+    #|    replacement: found,
+    #|    span: site.span,
+    #|    applicability: MachineApplicable,
+    #|  }
+    #|  let diag : Diag = {
+    #|    severity: Warning,
+    #|    message: "meta=" + found,
+    #|    span: site.span,
+    #|    notes: [],
+    #|    suggestions: [sug],
+    #|  }
+    #|  {
+    #|    completions: [],
+    #|    is_incomplete: false,
+    #|    hovers: [],
+    #|    symbol_refs: [],
+    #|    semantic_tokens: [tok],
+    #|    diagnostics: [diag],
+    #|    splice_expected_tys: [],
+    #|    embedded_language: None,
+    #|  }
+    #|}
+  let plugin = habi_build_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("np", plugin)]))
+  let dep_gmbti : @iface.GmbtiFile = {
+    ..@iface.GmbtiFile::empty(pkg="acme/base"),
+    meta_entries: [("np.lang", "Core", "core-schema-v1")],
+  }
+  let src =
+    #|@np.check_dep! { ok }
+    #|
+    #|///|
+    #|pub fn test_it() -> String {
+    #|  let _ = dep_ok()
+    #|  @np.read_dep_meta!()
+    #|}
+    #|
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/consumer",
+    files=[("consumer.gmbt", src)],
+    imports=[{ alias_: "base", package_name: "acme/base" }],
+    deps_gmbti=[dep_gmbti],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_eq(res.diagnostics, [])
+  assert_eq(
+    res.macro_meta,
+    [("np.lang", "Derived", "core-schema-v1+ext")],
+  )
+  // Verify Primitive 4: run_ide_elab_query passes real File spans, serves IdeCtx::get_meta,
+  // and preserves semantic_tokens + structured RawMacroSuggestion (span + applicability)!
+  let ide_opt = @elab.run_ide_elab_query(
+    Map([("np", plugin)]),
+    query=SemanticTokens,
+    alias_="np",
+    site_kind="item_macro",
+    name="check_dep",
+    delim="{",
+    args=["ok"],
+    raw_body="{ ok }",
+    oracle=res.sema_env,
+    alias_table=@elab.IdeAliasTable::empty(own_pkg="acme/consumer"),
+    file_id=2,
+    site_start=10,
+    site_end=26,
+    body_start=15,
+    macro_meta=res.macro_meta,
+  )
+  guard ide_opt is Some(ide_res) else { fail("expected Some(MacroIdeResult)") }
+  assert_eq(ide_res.semantic_tokens.length(), 1)
+  assert_eq(ide_res.semantic_tokens[0].start, 10)
+  assert_eq(ide_res.semantic_tokens[0].end, 26)
+  assert_eq(ide_res.semantic_tokens[0].modifiers, ["core-schema-v1+ext"])
+  assert_eq(ide_res.diagnostics.length(), 1)
+  assert_eq(ide_res.diagnostics[0].suggestions.length(), 1)
+  let sug = ide_res.diagnostics[0].suggestions[0]
+  assert_eq(sug.message, "replace with Derived")
+  assert_eq(sug.replacement, "core-schema-v1+ext")
+  assert_eq(sug.start, 10)
+  assert_eq(sug.end, 26)
+  assert_eq(sug.applicability, "MachineApplicable")
+}
+
+///|
+test "Primitive 2: unresolved postpone_on_meta stalls cleanly with G0703" {
+  let plugin_src =
+    #|#graft.decl_elab("need_missing")
+    #|pub fn elab_need_missing(ctx, _site) -> DeclOut {
+    #|  (ctx.postpone_on_meta_fn)("", "np.lang", "NeverDefined", habi_empty_span(), "missing base")
+    #|  habi_decl_items("", "")
+    #|}
+  let plugin = habi_build_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("np", plugin)]))
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/stall",
+    files=[("stall.gmbt", "@np.need_missing! { x }\n")],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_true(
+    res.diagnostics.any(fn(d) {
+      d.code == "G0703" && d.message.contains("np.lang::NeverDefined")
+    }),
+  )
+}
+
+///|
+test "Primitive 3: two-phase ReplaceWithHelpers, term_elab type-mismatch enforcement, and G0713 on unknown macros" {
+  let plugin_src =
+    #|#graft.body_elab("gen_helpers")
+    #|pub fn elab_gen_helpers(_ctx, _site) -> BodyOut {
+    #|  ReplaceWithHelpers(
+    #|    body={ nodes: [Tokens("let b : HelperBox = { v: even_h(4) }\nb.v")] },
+    #|    helpers=[
+    #|      { nodes: [Tokens("fn even_h(n : Int) -> Int { if n == 0 { 1 } else { odd_h(n - 1) } }")] },
+    #|      { nodes: [Tokens("fn odd_h(n : Int) -> Int { if n == 0 { 0 } else { even_h(n - 1) } }")] },
+    #|      { nodes: [Tokens("struct HelperBox { v : Int }")] },
+    #|    ],
+    #|  )
+    #|}
+    #|#graft.term_elab("always_str")
+    #|pub fn elab_always_str(_ctx, _site) -> TermOut {
+    #|  Quoted(
+    #|    quote={ nodes: [Tokens("\"hello\"")] },
+    #|    ty=Some(Prim(String)),
+    #|    detail="str",
+    #|    embedded_language=None,
+    #|  )
+    #|}
+  let plugin = habi_build_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("plug", plugin)]))
+
+  // 1. Two-phase ReplaceWithHelpers: helper struct declared AFTER helper fns & mutually recursive helpers!
+  let ok_src =
+    #|#@plug.gen_helpers
+    #|pub fn entry() -> Int { 0 }
+    #|
+  let ok_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/helpers",
+    files=[("helpers.gmbt", ok_src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_eq(ok_res.diagnostics, [])
+
+  // 2. term_elab expected-type unification gate: Int vs String MUST report a type mismatch diagnostic!
+  let bad_ty_src =
+    #|pub fn mismatch() -> Int {
+    #|  let x : Int = @plug.always_str!()
+    #|  x
+    #|}
+    #|
+  let bad_ty_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/mismatch",
+    files=[("mismatch.gmbt", bad_ty_src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_true(
+    bad_ty_res.diagnostics.any(fn(d) {
+      d.code.has_prefix("G02") || d.message.contains("String")
+    }),
+  )
+
+  // 3. Unknown expression macro `@plug.alway_str!()` emits G0713 with spelling suggestion!
+  let typo_src =
+    #|pub fn typo_call() -> String {
+    #|  @plug.alway_str!()
+    #|}
+    #|
+  let typo_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/typo",
+    files=[("typo.gmbt", typo_src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_true(
+    typo_res.diagnostics.any(fn(d) {
+      d.code == "G0713" && d.suggestions.contains("@plug.always_str!")
+    }),
+  )
+
+  // 4. Unloaded plugin on ItemMacro, expr macro, and qualified tagged-string emits G0713!
+  let unloaded_src =
+    #|@missing.lang! L0 { x }
+    #|
+    #|///|
+    #|pub fn bad_calls() -> Unit {
+    #|  let _ = @missing.expr!(1)
+    #|  let _ = @missing.sql$|SELECT 1
+    #|}
+    #|
+  let unloaded_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/unloaded",
+    files=[("unloaded.gmbt", unloaded_src)],
+    tolerant=true,
+  )
+  let g0713_count = unloaded_res.diagnostics
+    .filter(fn(d) { d.code == "G0713" })
+    .length()
+  assert_eq(g0713_count, 3)
+}
+
+///|
+test "Primitive 3 & 4: body_elab HostPostponed, MacroWarning structured suggestions, and two-phase Pass 3" {
+  let plugin_src =
+    #|#graft.body_elab("need_meta")
+    #|pub fn elab_need_meta(ctx, _site) -> BodyOut {
+    #|  (ctx.postpone_on_meta_fn)("", "np.lang", "MissingInPass4", habi_empty_span(), "not registered")
+    #|  Unchanged
+    #|}
+    #|#graft.decl_elab("warn_with_fix")
+    #|pub fn elab_warn_with_fix(ctx, site) -> DeclOut {
+    #|  let sp = match site {
+    #|    ItemMacro(span~, ..) => span
+    #|    _ => habi_empty_span()
+    #|  }
+    #|  let sug : Suggestion = {
+    #|    message: "use new_name",
+    #|    replacement: "new_name",
+    #|    span: sp,
+    #|    applicability: MachineApplicable,
+    #|  }
+    #|  let d : Diag = {
+    #|    severity: Warning,
+    #|    message: "deprecated syntax",
+    #|    span: sp,
+    #|    notes: [],
+    #|    suggestions: [sug],
+    #|  }
+    #|  (ctx.emit_diag_fn)(d)
+    #|  habi_decl_items("pub fn forward_user(s : LaterStruct) -> Int { s.v }\npub struct LaterStruct { v : Int }", "warned")
+    #|}
+  let plugin = habi_build_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("p", plugin)]))
+
+  // 1. body_elab postpone_on_meta reports structured G0703 instead of VM error.
+  let post_src =
+    #|#@p.need_meta
+    #|pub fn f() -> Int { 1 }
+    #|
+  let post_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/body_post",
+    files=[("bp.gmbt", post_src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_true(
+    post_res.diagnostics.any(fn(d) {
+      d.code == "G0703" &&
+      d.message.contains("MissingInPass4") &&
+      !d.message.contains("VM error")
+    }),
+  )
+
+  // 2. MacroWarning preserves structured RawMacroSuggestion with resolved file offsets,
+  //    AND Pass 3 two-phase pre-registration resolves `forward_user` referencing `LaterStruct`!
+  let warn_src = "@p.warn_with_fix! { old }\n"
+  let warn_res = @elab.elaborate_gmbt_package(
+    pkg_name="demo/warn_fix",
+    files=[("wf.gmbt", warn_src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  assert_eq(warn_res.macro_warnings.length(), 1)
+  assert_eq(warn_res.macro_warnings[0].suggestions.length(), 1)
+  let wsug = warn_res.macro_warnings[0].suggestions[0]
+  assert_eq(wsug.message, "use new_name")
+  assert_eq(wsug.replacement, "new_name")
+  assert_eq(wsug.part_idx, -1)
+  assert_eq(wsug.applicability, "MachineApplicable")
+  assert_true(wsug.end > wsug.start)
+}
+

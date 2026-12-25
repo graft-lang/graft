@@ -1,0 +1,1235 @@
+///|
+fn TupleLowerCtx::is_immutable_field(
+  self : TupleLowerCtx,
+  record_ty : @sema.Ty,
+  field_name : String,
+) -> Bool {
+  guard self.sema_env is Some(senv) else { return false }
+  let norm = normalize_spine_for_lower(record_ty)
+  let view = senv.inspect_adt(norm, from_pkg=senv.root_pkg()) catch {
+    _ => return false
+  }
+  match view {
+    Record(fields~, ..) => {
+      for f in fields {
+        if f.name == field_name {
+          return !f.mutable
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::is_pure_atom(
+  self : TupleLowerCtx,
+  expr : @elab.CoreExpr,
+) -> Bool {
+  match expr {
+    Lit(_, ty~, ..) =>
+      ty_contains_error(ty) || !let_val_needs_type_anchor(expr, ty)
+    MethodRef(..) => true
+    Global(name~, ..) =>
+      is_known_immutable_global(name, using sema_env = self.sema_env) ||
+        (match self.assoc_hkt_env {
+          Some(ahe) =>
+            ahe.local_fn_sigs.contains(name) ||
+              ahe.existing_value_names.contains(name)
+          None => false
+        })
+    Local(id, ..) => !self.mut_locals.contains(id.id())
+    Unary(op="-", expr=Lit(Int(_) | Int64(_) | Float(_) | Double(_), ..), ty~, ..) =>
+      ty_contains_error(ty) || !let_val_needs_type_anchor(expr, ty)
+    Unary(op="!", expr=Lit(Bool(_), ..), ..) => true
+    Ctor(args=[], ty~, ..) =>
+      if expr_needs_let_type_anchor(expr) {
+        false
+      } else {
+        match normalize_spine_for_lower(ty) {
+          Option(_) => false
+          Named(args~, ..) if !args.is_empty() => false
+          _ => true
+        }
+      }
+    Field(record=inner, name~, ..) =>
+      self.is_pure_atom(inner) && self.is_immutable_field(inner.ty(), name)
+    TupleIndex(tuple=inner, ..) | NamedTupleField(record=inner, ..) =>
+      self.is_pure_atom(inner)
+    Tuple(elems=[], ..) | NamedTuple(fields=[], ..) => true
+    Ascribe(expr=inner, ..) => self.is_pure_atom(inner)
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::val_is_pure_atom(
+  self : TupleLowerCtx,
+  val : ReducedVal,
+) -> Bool {
+  match val {
+    Expr(e) => self.is_pure_atom(e)
+    TupleElems(elems~, ..) => elems.all(fn(el) { self.val_is_pure_atom(el) })
+    NamedElems(fields~, ..) => fields.all(fn(f) { self.val_is_pure_atom(f.1) })
+  }
+}
+
+///|
+fn ReducedVal::ty(self : ReducedVal) -> @sema.Ty {
+  match self {
+    Expr(e) => e.ty()
+    TupleElems(ty~, ..) | NamedElems(ty~, ..) => ty
+  }
+}
+
+///|
+fn ReducedVal::span(self : ReducedVal) -> @syn.Span {
+  match self {
+    Expr(e) => e.span()
+    TupleElems(span~, ..) | NamedElems(span~, ..) => span
+  }
+}
+
+///|
+fn materialize(val : ReducedVal) -> @elab.CoreExpr {
+  match val {
+    Expr(e) => e
+    TupleElems(elems~, ty~, span~) =>
+      .Tuple(elems=elems.map(materialize), ty~, span~)
+    NamedElems(fields~, ty~, span~) =>
+      .NamedTuple(
+        fields=fields.map(fn(f) { (f.0, materialize(f.1)) }),
+        ty~,
+        span~,
+      )
+  }
+}
+
+///|
+fn expr_is_pure_no_effects(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Lit(_, ..) | Local(_, ..) | Global(..) | MethodRef(..) | ConstValue(..) =>
+      true
+    Unary(op~, expr=e, ..) =>
+      is_pure_unary_prim_ty(op, e.ty()) && expr_is_pure_no_effects(e)
+    Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..)
+    | Ascribe(expr=e, ..)
+    | AsTrait(expr=e, ..) => expr_is_pure_no_effects(e)
+    Binary(op~, lhs~, rhs~, ..) =>
+      match op {
+        "&&" | "||" =>
+          normalize_spine_for_lower(lhs.ty()) is Prim(Bool) &&
+            normalize_spine_for_lower(rhs.ty()) is Prim(Bool) &&
+            expr_is_pure_no_effects(lhs) &&
+            expr_is_pure_no_effects(rhs)
+        "+"
+        | "-"
+        | "*"
+        | "&"
+        | "|"
+        | "^"
+        | "<<"
+        | ">>"
+        | "=="
+        | "!="
+        | "<"
+        | "<="
+        | ">"
+        | ">=" =>
+        // Overloaded operators in MoonBit dispatch to user traits (`Add`, `Eq`,
+        // `Compare`, etc.) which may have side effects or panic; pure ONLY on
+        // known concrete primitive operands (excluding `/` and `%` div-by-zero).
+        is_pure_prim_operand_ty(lhs.ty()) &&
+          is_pure_prim_operand_ty(rhs.ty()) &&
+          expr_is_pure_no_effects(lhs) &&
+          expr_is_pure_no_effects(rhs)
+        _ => false
+      }
+    Tuple(elems~, ..) | Array(elems~, ..) => elems.all(expr_is_pure_no_effects)
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      fields.all(fn(f) { expr_is_pure_no_effects(f.1) })
+    Ctor(args~, ..) | DotVariant(args~, ..) =>
+      args.any(fn(a) { !expr_is_pure_no_effects(a.1) }) == false
+    _ => false
+  }
+}
+
+///|
+fn wrap_anf_bindings(
+  bindings : Array[AnfBinding],
+  body : @elab.CoreExpr,
+  inlined_locals~ : Map[Int32, Bool] = Map([]),
+) -> @elab.CoreExpr {
+  let mut cur = body
+  let result_ty = body.ty()
+  let mut i = bindings.length() - 1
+  while i >= 0 {
+    let b = bindings[i]
+    let is_synth_or_inlined = b.id.hint().has_prefix("__t") ||
+      inlined_locals.contains(b.id.id())
+    if is_synth_or_inlined && !expr_uses_local(cur, b.id.id()) {
+      // Elide dead pure synthetic/inliner ANF temps so no unused locals are emitted.
+      if expr_is_pure_no_effects(b.val) {
+        i -= 1
+        continue
+      }
+      // Effectful unused inliner/synthetic temps become bare statements (when Unit)
+      // or wildcard `let _ = ...` so `--deny-warn` never reports `W0002`.
+      if stmt_is_known_unit_expr(b.val) {
+        cur = match cur {
+          Seq(stmts=rest_stmts, last=rest_last, ..) => {
+            let merged : Array[@elab.CoreExpr] = [b.val]
+            for rs in rest_stmts {
+              merged.push(rs)
+            }
+            @elab.CoreExpr::Seq(
+              stmts=merged,
+              last=rest_last,
+              ty=result_ty,
+              span=b.span,
+            )
+          }
+          _ => .Seq(stmts=[b.val], last=cur, ty=result_ty, span=b.span)
+        }
+        i -= 1
+        continue
+      }
+      if !b.id.hint().has_prefix("_") {
+        let wild_ty : @sema.Ty = if ty_needs_discard_annot(b.ty) {
+          b.ty
+        } else {
+          .Error
+        }
+        cur =.Let(
+          binder=@elab.LocalId::synthetic(id=b.id.id(), hint="_"),
+          mutable=false,
+          ty=wild_ty,
+          val=b.val,
+          body=cur,
+          result_ty~,
+          span=b.span,
+        )
+        i -= 1
+        continue
+      }
+    }
+    cur =.Let(
+      binder=b.id,
+      mutable=false,
+      ty=b.ty,
+      val=b.val,
+      body=cur,
+      result_ty~,
+      span=b.span,
+    )
+    i -= 1
+  }
+  cur
+}
+
+///|
+fn fold_seq_with_bindings(
+  stmt_chunks : Array[(Array[AnfBinding], @elab.CoreExpr?)],
+  last_bindings : Array[AnfBinding],
+  last_expr : @elab.CoreExpr,
+  rty : @sema.Ty,
+  sp : @syn.Span,
+  inlined_locals~ : Map[Int32, Bool] = Map([]),
+) -> @elab.CoreExpr {
+  let mut acc = wrap_anf_bindings(last_bindings, last_expr, inlined_locals~)
+  let mut i = stmt_chunks.length() - 1
+  while i >= 0 {
+    let (sb, ms_opt) = stmt_chunks[i]
+    if ms_opt is Some(ms) {
+      acc = match acc {
+        Seq(stmts=rest_stmts, last=rest_last, ..) => {
+          let merged : Array[@elab.CoreExpr] = [ms]
+          for rs in rest_stmts {
+            merged.push(rs)
+          }
+          @elab.CoreExpr::Seq(stmts=merged, last=rest_last, ty=rty, span=sp)
+        }
+        _ => .Seq(stmts=[ms], last=acc, ty=rty, span=sp)
+      }
+    }
+    acc = wrap_anf_bindings(sb, acc, inlined_locals~)
+    i -= 1
+  }
+  acc
+}
+
+///|
+/// Hoists any non-atom `ReducedVal` into sequential ANF `let __tN = expr` bindings
+/// in exact left-to-right order, returning a guaranteed pure-atom `ReducedVal`.
+fn TupleLowerCtx::atomize(
+  self : TupleLowerCtx,
+  val : ReducedVal,
+  bindings : Array[AnfBinding],
+) -> ReducedVal raise TupleLowerError {
+  given ctx : TupleLowerCtx = self
+  given buf : Array[AnfBinding] = bindings
+  atomize_val_inner(val)
+}
+
+///|
+const MAX_VIRTUAL_TUPLE_LEAVES : Int32 = 16
+
+///|
+fn reduced_val_leaf_count(val : ReducedVal, limit : Int32) -> Int32 {
+  match val {
+    TupleElems(elems~, ..) => {
+      let mut total = 0
+      for el in elems {
+        total += reduced_val_leaf_count(el, limit - total)
+        if total >= limit {
+          return limit
+        }
+      }
+      total
+    }
+    NamedElems(fields~, ..) => {
+      let mut total = 0
+      for f in fields {
+        total += reduced_val_leaf_count(f.1, limit - total)
+        if total >= limit {
+          return limit
+        }
+      }
+      total
+    }
+    Expr(_) => 1
+  }
+}
+
+///|
+fn has_nested_virtual_tuple(val : ReducedVal) -> Bool {
+  match val {
+    TupleElems(elems~, ..) =>
+      elems.any(fn(el) { el is TupleElems(..) || el is NamedElems(..) })
+    NamedElems(fields~, ..) =>
+      fields.any(fn(f) { f.1 is TupleElems(..) || f.1 is NamedElems(..) })
+    Expr(_) => false
+  }
+}
+
+///|
+fn collapse_large_virtual_tuple(val : ReducedVal) using (
+  ctx : TupleLowerCtx,
+  bindings : Array[AnfBinding],
+) -> ReducedVal raise TupleLowerError {
+  if has_nested_virtual_tuple(val) &&
+    reduced_val_leaf_count(val, MAX_VIRTUAL_TUPLE_LEAVES + 1) >
+      MAX_VIRTUAL_TUPLE_LEAVES {
+    let mat = materialize(val)
+    let tmp = ctx.fresh_tmp()
+    let ety = ctx.eval_ty(val.ty(), val.span())
+    bindings.push({ id: tmp, ty: ety, val: mat, span: val.span(), })
+    reduced_expr(.Local(tmp, ty=ety, span=val.span()))
+  } else {
+    val
+  }
+}
+
+///|
+fn atomize_val_inner(val : ReducedVal) using (
+  ctx : TupleLowerCtx,
+  bindings : Array[AnfBinding],
+) -> ReducedVal raise TupleLowerError {
+  match val {
+    TupleElems(elems~, ty~, span~) => {
+      let out : Array[ReducedVal] = []
+      for el in elems {
+        out.push(atomize_val_inner(el))
+      }
+      return collapse_large_virtual_tuple(
+        ReducedVal::TupleElems(elems=out, ty~, span~),
+      )
+    }
+    NamedElems(fields~, ty~, span~) => {
+      let out : Array[(String, ReducedVal)] = []
+      for f in fields {
+        out.push((f.0, atomize_val_inner(f.1)))
+      }
+      return collapse_large_virtual_tuple(
+        ReducedVal::NamedElems(fields=out, ty~, span~),
+      )
+    }
+    Expr(e) =>
+      match e {
+        Tuple(elems~, ty~, span~) => {
+          let out : Array[ReducedVal] = []
+          for el in elems {
+            out.push(atomize_val_inner(.Expr(el)))
+          }
+          return collapse_large_virtual_tuple(
+            ReducedVal::TupleElems(elems=out, ty~, span~),
+          )
+        }
+        NamedTuple(fields~, ty~, span~) => {
+          let out : Array[(String, ReducedVal)] = []
+          for f in fields {
+            out.push((f.0, atomize_val_inner(.Expr(f.1))))
+          }
+          return collapse_large_virtual_tuple(
+            ReducedVal::NamedElems(fields=out, ty~, span~),
+          )
+        }
+        _ =>
+          if ctx.is_pure_atom(e) {
+            .Expr(e)
+          } else {
+            let tmp = ctx.fresh_tmp()
+            let ety = ctx.eval_ty(e.ty(), e.span())
+            bindings.push({ id: tmp, ty: ety, val: e, span: e.span(), })
+            reduced_expr(.Local(tmp, ty=ety, span=e.span()))
+          }
+      }
+  }
+}
+
+///|
+/// Atomizes a scalar `CoreExpr` (hoisting non-atoms into `bindings`).
+fn TupleLowerCtx::atomize_expr(
+  self : TupleLowerCtx,
+  expr : @elab.CoreExpr,
+  bindings : Array[AnfBinding],
+) -> @elab.CoreExpr raise TupleLowerError {
+  if self.is_pure_atom(expr) {
+    expr
+  } else {
+    let tmp = self.fresh_tmp()
+    let ety = self.eval_ty(expr.ty(), expr.span())
+    bindings.push({ id: tmp, ty: ety, val: expr, span: expr.span(), })
+    return @elab.CoreExpr::Local(tmp, ty=ety, span=expr.span())
+  }
+}
+
+///|
+/// Merges a sequence of left-to-right evaluated `(ReducedVal, sub_bindings)` results
+/// into the outer `bindings` buffer without ever reordering side effects:
+/// whenever any later item `j > i` emitted ANF bindings, any earlier non-atom item `i`
+/// is hoisted into `bindings` BEFORE `sub_bindings[j]`.
+fn TupleLowerCtx::merge_ordered_vals(
+  self : TupleLowerCtx,
+  items : Array[(ReducedVal, Array[AnfBinding])],
+  bindings : Array[AnfBinding],
+) -> Array[ReducedVal] raise TupleLowerError {
+  let n = items.length()
+  let mut last_with_bindings = -1
+  for i in 0..<n {
+    if !items[i].1.is_empty() {
+      last_with_bindings = i
+    }
+  }
+  let out : Array[ReducedVal] = []
+  for i in 0..<n {
+    let (v, sub) = items[i]
+    for b in sub {
+      bindings.push(b)
+    }
+    if i < last_with_bindings && !self.val_is_pure_atom(v) {
+      out.push(self.atomize(v, bindings))
+    } else {
+      out.push(v)
+    }
+  }
+  out
+}
+
+///|
+/// Replaces a `CoreExpr`'s outer semantic type when a 1-ary tuple/named-tuple erases
+/// directly to its single element expression or `to_tuple`/`from_tuple` retags a value.
+fn with_expr_ty(expr : @elab.CoreExpr, ty : @sema.Ty) -> @elab.CoreExpr {
+  match expr {
+    Local(id, span~, ..) => .Local(id, ty~, span~)
+    Lit(l, span~, ..) => .Lit(l, ty~, span~)
+    Global(name~, span~, ..) => .Global(name~, ty~, span~)
+    MethodRef(owner~, name~, span~, ..) => .MethodRef(owner~, name~, ty~, span~)
+    TupleIndex(tuple~, index~, span~, ..) =>
+      .TupleIndex(tuple~, index~, ty~, span~)
+    NamedTupleField(record~, name~, index~, arity~, span~, ..) =>
+      .NamedTupleField(record~, name~, index~, arity~, ty~, span~)
+    Field(record~, name~, span~, ..) => .Field(record~, name~, ty~, span~)
+    Call(callee~, args~, span~, ..) => .Call(callee~, args~, ty~, span~)
+    MethodCall(receiver~, name~, args~, cascade~, span~, ..) =>
+      .MethodCall(receiver~, name~, args~, cascade~, ty~, span~)
+    Index(target~, index~, span~, ..) => .Index(target~, index~, ty~, span~)
+    Slice(target~, start~, end~, span~, ..) =>
+      .Slice(target~, start~, end~, ty~, span~)
+    Unary(op~, expr=inner, span~, ..) => .Unary(op~, expr=inner, ty~, span~)
+    Binary(op~, lhs~, rhs~, span~, ..) => .Binary(op~, lhs~, rhs~, ty~, span~)
+    If(cond~, then_~, else_~, span~, ..) =>
+      .If(cond~, then_~, else_~, ty~, span~)
+    Match(scrut~, arms~, span~, ..) => .Match(scrut~, arms~, ty~, span~)
+    Block(stmts~, last~, span~, ..) => .Block(stmts~, last~, ty~, span~)
+    Seq(stmts~, last~, span~, ..) => .Seq(stmts~, last~, ty~, span~)
+    Let(binder~, mutable~, ty=bty, val~, body~, span~, ..) =>
+      .Let(binder~, mutable~, ty=bty, val~, body~, result_ty=ty, span~)
+    LetPat(pat~, val~, body~, span~, ..) =>
+      .LetPat(pat~, val~, body~, ty~, span~)
+    Record(def~, fields~, span~, ..) => .Record(def~, fields~, ty~, span~)
+    RecordUpdate(base~, def~, fields~, span~, ..) =>
+      .RecordUpdate(base~, def~, fields~, ty~, span~)
+    Ctor(def~, name~, args~, span~, ..) => .Ctor(def~, name~, args~, ty~, span~)
+    Try(body~, catch_~, noraise_~, span~, ..) =>
+      .Try(body~, catch_~, noraise_~, ty~, span~)
+    TryBang(body~, span~, ..) => .TryBang(body~, ty~, span~)
+    Ascribe(expr=inner, span~, ..) => .Ascribe(expr=inner, target_ty=ty, span~)
+    Tuple(elems~, span~, ..) => .Tuple(elems~, ty~, span~)
+    NamedTuple(fields~, span~, ..) => .NamedTuple(fields~, ty~, span~)
+    Array(elems~, span~, ..) => .Array(elems~, ty~, span~)
+    MapLit(entries~, span~, ..) => .MapLit(entries~, ty~, span~)
+    DotVariant(name~, args~, expected_enum~, span~, ..) =>
+      .DotVariant(name~, args~, expected_enum~, ty~, span~)
+    LetFn(
+      binder~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      fn_body~,
+      body~,
+      span~,
+      ..
+    ) =>
+      .LetFn(
+        binder~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        fn_body~,
+        body~,
+        ty~,
+        span~,
+      )
+    Guard(cond~, otherwise~, body~, span~, ..) =>
+      .Guard(cond~, otherwise~, body~, ty~, span~)
+    Defer(is_err~, expr=d, body~, span~, ..) =>
+      .Defer(is_err~, expr=d, body~, ty~, span~)
+    While(cond~, body~, span~, ..) => .While(cond~, body~, ty~, span~)
+    For(inits~, cond~, steps~, body~, else_~, span~, ..) =>
+      .For(inits~, cond~, steps~, body~, else_~, ty~, span~)
+    ForEach(pats~, iter~, body~, else_~, span~, ..) =>
+      .ForEach(pats~, iter~, body~, else_~, ty~, span~)
+    _ => expr
+  }
+}
+
+///|
+fn project_named_fields_from_atom(
+  atom : @elab.CoreExpr,
+  fields : Array[(String, @sema.Ty)],
+) -> Array[(String, ReducedVal)] {
+  let sp = atom.span()
+  let n = fields.length()
+  if n == 0 {
+    []
+  } else if n == 1 {
+    [(fields[0].0, .Expr(with_expr_ty(atom, fields[0].1)))]
+  } else {
+    let out : Array[(String, ReducedVal)] = []
+    for i, f in fields {
+      out.push(
+        (
+          f.0,
+          reduced_expr(
+            .NamedTupleField(
+              record=atom,
+              name=f.0,
+              index=i,
+              arity=n,
+              ty=f.1,
+              span=sp,
+            ),
+          ),
+        ),
+      )
+    }
+    out
+  }
+}
+
+///|
+fn atomize_val_array(vals : Array[ReducedVal], atomize_elems : Bool) using (
+  ctx : TupleLowerCtx,
+  bindings : Array[AnfBinding],
+) -> Array[ReducedVal] raise TupleLowerError {
+  if !atomize_elems {
+    return vals
+  }
+  let out : Array[ReducedVal] = []
+  for el in vals {
+    out.push(ctx.atomize(el, bindings))
+  }
+  out
+}
+
+///|
+fn atomize_field_array(
+  fields : Array[(String, ReducedVal)],
+  atomize_elems : Bool,
+) using (ctx : TupleLowerCtx, bindings : Array[AnfBinding]) -> Array[(
+  String,
+  ReducedVal,
+)] raise TupleLowerError {
+  if !atomize_elems {
+    return fields
+  }
+  let out : Array[(String, ReducedVal)] = []
+  for f in fields {
+    out.push((f.0, ctx.atomize(f.1, bindings)))
+  }
+  out
+}
+
+///|
+/// Unpacks a positional `Tuple`-shaped `ReducedVal` into its flat array of elements
+/// (hoisting any non-atom base expression via ANF; when `atomize_elems` is true, also
+/// atomizes individual elements for destructuring/reordering safety).
+fn TupleLowerCtx::unpack_tuple(
+  self : TupleLowerCtx,
+  val : ReducedVal,
+  bindings : Array[AnfBinding],
+  atomize_elems~ : Bool = true,
+) -> Array[ReducedVal]? raise TupleLowerError {
+  given ctx : TupleLowerCtx = self
+  given buf : Array[AnfBinding] = bindings
+  match val {
+    TupleElems(elems~, ..) => .Some(atomize_val_array(elems, atomize_elems))
+    NamedElems(fields~, ..) =>
+      .Some(atomize_val_array(fields.map(fn(f) { f.1 }), atomize_elems))
+    Expr(e) =>
+      match e {
+        Tuple(elems~, ..) =>
+          .Some(
+            atomize_val_array(
+              elems.map(fn(el) -> ReducedVal { .Expr(el) }),
+              atomize_elems,
+            ),
+          )
+        NamedTuple(fields~, ..) =>
+          .Some(
+            atomize_val_array(
+              fields.map(fn(f) -> ReducedVal { .Expr(f.1) }),
+              atomize_elems,
+            ),
+          )
+        _ => {
+          let ty = expand_scrut_alias_for_pat(
+            self.eval_ty(e.ty(), e.span()),
+            self.sema_env,
+          )
+          match ty {
+            Tuple(elem_tys) => {
+              let atom = self.atomize_expr(e, bindings)
+              let sp = atom.span()
+              if elem_tys.is_empty() {
+                .Some([])
+              } else if elem_tys.length() == 1 {
+                // 1-tuple erases to its single element in `.mbt` (no `.0` projection).
+                return Some([reduced_expr(with_expr_ty(atom, elem_tys[0]))])
+              } else {
+                let out : Array[ReducedVal] = []
+                for i, ety in elem_tys {
+                  out.push(
+                    reduced_expr(
+                      .TupleIndex(tuple=atom, index=i, ty=ety, span=sp),
+                    ),
+                  )
+                }
+                return Some(out)
+              }
+            }
+            NamedTuple(fields) => {
+              let atom = self.atomize_expr(e, bindings)
+              return Some(
+                project_named_fields_from_atom(atom, fields).map(fn(f) { f.1 }),
+              )
+            }
+            _ => .None
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Unpacks a `NamedTuple`-shaped `ReducedVal` into its flat array of `(label, elem)`
+/// pairs (hoisting any non-atom base expression via ANF; when `atomize_elems` is true,
+/// also atomizes individual field values for destructuring/reordering safety).
+fn TupleLowerCtx::unpack_named_tuple(
+  self : TupleLowerCtx,
+  val : ReducedVal,
+  bindings : Array[AnfBinding],
+  atomize_elems~ : Bool = true,
+) -> Array[(String, ReducedVal)]? raise TupleLowerError {
+  given ctx : TupleLowerCtx = self
+  given buf : Array[AnfBinding] = bindings
+  match val {
+    NamedElems(fields~, ..) => .Some(atomize_field_array(fields, atomize_elems))
+    Expr(NamedTuple(fields~, ..)) =>
+      .Some(
+        atomize_field_array(
+          fields.map(fn(f) -> (String, ReducedVal) { (f.0, .Expr(f.1)) }),
+          atomize_elems,
+        ),
+      )
+    Expr(e) => {
+      let ty = expand_scrut_alias_for_pat(
+        self.eval_ty(e.ty(), e.span()),
+        self.sema_env,
+      )
+      match ty {
+        NamedTuple(fields) => {
+          let atom = self.atomize_expr(e, bindings)
+          return Some(project_named_fields_from_atom(atom, fields))
+        }
+        _ => .None
+      }
+    }
+    TupleElems(elems~, ty~, ..) => {
+      let ev_ty = expand_scrut_alias_for_pat(
+        self.eval_ty(ty, val.span()),
+        self.sema_env,
+      )
+      match ev_ty {
+        NamedTuple(fields) if fields.length() == elems.length() => {
+          let out : Array[(String, ReducedVal)] = []
+          for i, f in fields {
+            out.push((f.0, self.atomize(elems[i], bindings)))
+          }
+          return Some(out)
+        }
+        _ => .None
+      }
+    }
+  }
+}
+
+///|
+fn TupleLowerCtx::resolve_cons_label(
+  self : TupleLowerCtx,
+  label : @sema.Ty?,
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  res_ty : @sema.Ty,
+  span : @syn.Span,
+) -> String? raise TupleLowerError {
+  match label {
+    None => .None
+    Some(lbl_ty) => {
+      let eval_lbl = self.subst_and_eval_ty(
+        lbl_ty,
+        param_subst,
+        skolem_subst,
+        span,
+      )
+      match eval_lbl {
+        Label(actual) => .Some(actual)
+        _ =>
+        // Fallback: if `res_ty` already carries the concrete head label.
+        match res_ty {
+          NamedTuple(fields) if !fields.is_empty() => .Some(fields[0].0)
+          RowSpine(segs) if !segs.is_empty() && segs[0] is Field(Label(k), _) =>
+            .Some(k)
+          _ => .None
+        }
+      }
+    }
+  }
+}
+
+///|
+fn pat_is_irrefutable_destructure(pat : @elab.CorePat) -> Bool {
+  match pat {
+    Wildcard | Bind(_, ..) => true
+    Tuple(ps) => ps.all(pat_is_irrefutable_destructure)
+    NamedTuple(fields~, ..) =>
+      fields.all(fn(f) { pat_is_irrefutable_destructure(f.1) })
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::discard_val(
+  self : TupleLowerCtx,
+  val : ReducedVal,
+  bindings : Array[AnfBinding],
+  expected_ty~ : @sema.Ty =.Error,
+) -> Unit {
+  match val {
+    TupleElems(elems~, ..) =>
+      for el in elems {
+        self.discard_val(el, bindings)
+      }
+    NamedElems(fields~, ..) =>
+      for f in fields {
+        self.discard_val(f.1, bindings)
+      }
+    Expr(e) => {
+      let has_explicit_ty = !ty_contains_error(expected_ty)
+      let is_pure_unit_or_lit = e is Lit(_, ..) ||
+        e is Tuple(elems=[], ..) ||
+        e is NamedTuple(fields=[], ..)
+      let is_discardable_inlined_ref = match e {
+        Local(lid, ..) =>
+          lid.hint().has_prefix("__t") || self.inlined_locals.contains(lid.id())
+        _ => false
+      }
+      if (is_pure_unit_or_lit || is_discardable_inlined_ref) &&
+        !has_explicit_ty {
+        ()
+      } else {
+        let wild_id = @elab.LocalId::synthetic(id=self.next_local_id, hint="_")
+        self.next_local_id += 1
+        let ety = e.ty()
+        let wild_ty : @sema.Ty = if has_explicit_ty {
+          expected_ty
+        } else if ty_needs_discard_annot(ety) { ety } else { .Error }
+        bindings.push({ id: wild_id, ty: wild_ty, val: e, span: e.span(), })
+      }
+    }
+  }
+}
+
+///|
+fn restore_val_env(
+  val_env : Map[Int32, ReducedVal],
+  snapshot : Map[Int32, ReducedVal],
+) -> Unit {
+  val_env.clear()
+  for k, v in snapshot {
+    val_env[k] = v
+  }
+}
+
+///|
+fn TupleLowerCtx::try_destructure_pat(
+  self : TupleLowerCtx,
+  pat : @elab.CorePat,
+  val : ReducedVal,
+  val_env : Map[Int32, ReducedVal],
+  bindings : Array[AnfBinding],
+) -> Bool raise TupleLowerError {
+  match pat {
+    Wildcard => {
+      // Preserve side effects and consume any deforested element locals (`let _ = v`).
+      self.discard_val(val, bindings)
+      true
+    }
+    Bind(id, ty=bty) => {
+      let atom_val = match val {
+        Expr(e) if !ty_contains_error(bty) &&
+          (normalize_spine_for_lower(bty) != normalize_spine_for_lower(e.ty()) ||
+            let_val_needs_type_anchor(e, bty) ||
+            expr_needs_let_type_anchor(e)) => {
+          let tmp = self.fresh_clone_local(id)
+          let ety = self.eval_ty(bty, e.span())
+          bindings.push({ id: tmp, ty: ety, val: e, span: e.span(), })
+          reduced_expr(.Local(tmp, ty=ety, span=e.span()))
+        }
+        _ => self.atomize(val, bindings)
+      }
+      val_env[id.id()] = atom_val
+      true
+    }
+    Tuple(sub_pats) =>
+      match self.unpack_tuple(val, bindings) {
+        Some(elems) if elems.length() == sub_pats.length() => {
+          let snapshot = val_env.copy()
+          for i, sp in sub_pats {
+            if !self.try_destructure_pat(sp, elems[i], val_env, bindings) {
+              restore_val_env(val_env, snapshot)
+              return false
+            }
+          }
+          true
+        }
+        _ => false
+      }
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      match self.unpack_named_tuple(val, bindings) {
+        Some(val_fields) => {
+          let by_name : Map[String, ReducedVal] = Map([])
+          for vf in val_fields {
+            by_name[vf.0] = vf.1
+          }
+          let matched_labels : Map[String, Bool] = Map([])
+          let snapshot = val_env.copy()
+          for pf in fields {
+            matched_labels[pf.0] = true
+            match by_name.get(pf.0) {
+              Some(fv) =>
+                if !self.try_destructure_pat(pf.1, fv, val_env, bindings) {
+                  restore_val_env(val_env, snapshot)
+                  return false
+                }
+              None => {
+                restore_val_env(val_env, snapshot)
+                return false
+              }
+            }
+          }
+          if has_rest {
+            for vf in val_fields {
+              if !matched_labels.contains(vf.0) {
+                self.discard_val(vf.1, bindings)
+              }
+            }
+          }
+          ignore(expected_labels)
+          true
+        }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn expand_scrut_alias_for_pat(
+  ty : @sema.Ty,
+  sema_env : @sema.Env?,
+) -> @sema.Ty {
+  let mut cur = normalize_spine_for_lower(ty)
+  guard sema_env is Some(env) else { return cur }
+  let seen : Array[@sema.TypeId] = []
+  for _ in 0..<16 {
+    match cur {
+      Named(def~, args~) => {
+        if seen.contains(def) {
+          break
+        }
+        if env.expand_alias_app(def, args) is Some(expanded) &&
+          expanded != cur {
+          seen.push(def)
+          cur = normalize_spine_for_lower(expanded)
+          continue
+        }
+        break
+      }
+      _ => break
+    }
+  }
+  cur
+}
+
+///|
+fn refine_pat_types_inner(pat : @elab.CorePat, scrut_ty : @sema.Ty) using (
+  sema_env : @sema.Env?,
+) -> @elab.CorePat {
+  let norm_scrut = expand_scrut_alias_for_pat(scrut_ty, sema_env)
+  if ty_contains_error(norm_scrut) {
+    return pat
+  }
+  match pat {
+    Wildcard | Lit(_) | Range(..) => pat
+    Bind(id, ty~) =>
+      if ty_contains_error(ty) || !ty_is_concrete(ty) {
+        .Bind(id, ty=norm_scrut)
+      } else {
+        pat
+      }
+    Tuple(ps) =>
+      match norm_scrut {
+        Tuple(ts) if ts.length() == ps.length() => {
+          let out : Array[@elab.CorePat] = []
+          for i, p in ps {
+            out.push(refine_pat_types_inner(p, ts[i]))
+          }
+          return @elab.CorePat::Tuple(out)
+        }
+        _ => pat
+      }
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      match norm_scrut {
+        NamedTuple(tfields) => {
+          let ty_by_name : Map[String, @sema.Ty] = Map([])
+          let labels : Array[String] = []
+          for tf in tfields {
+            ty_by_name[tf.0] = tf.1
+            labels.push(tf.0)
+          }
+          let out : Array[(String, @elab.CorePat)] = []
+          for f in fields {
+            match ty_by_name.get(f.0) {
+              Some(fty) => out.push((f.0, refine_pat_types_inner(f.1, fty)))
+              None => out.push(f)
+            }
+          }
+          let eff_labels = if expected_labels.is_empty() {
+            labels
+          } else {
+            expected_labels
+          }
+          return @elab.CorePat::NamedTuple(
+            fields=out,
+            has_rest~,
+            expected_labels=eff_labels,
+          )
+        }
+        _ => pat
+      }
+    Ctor(def~, name~, args~) =>
+      if name == "Some" && args.length() == 1 && args[0].0 is None {
+        let inner_ty : @sema.Ty? = match norm_scrut {
+          Option(inner) => .Some(inner)
+          Named(def=nd, args=[inner]) if nd.is_builtin("Option") => .Some(inner)
+          _ => .None
+        }
+        match inner_ty {
+          Some(it) =>
+            .Ctor(
+              def~,
+              name~,
+              args=[(.None, refine_pat_types_inner(args[0].1, it))],
+            )
+          None => pat
+        }
+      } else if name == "Ok" && args.length() == 1 && args[0].0 is None {
+        match norm_scrut {
+          Named(def=nd, args=[ok_ty, _]) if nd.is_builtin("Result") =>
+            .Ctor(
+              def~,
+              name~,
+              args=[(.None, refine_pat_types_inner(args[0].1, ok_ty))],
+            )
+          _ => pat
+        }
+      } else if name == "Err" && args.length() == 1 && args[0].0 is None {
+        match norm_scrut {
+          Named(def=nd, args=[_, err_ty]) if nd.is_builtin("Result") =>
+            .Ctor(
+              def~,
+              name~,
+              args=[(.None, refine_pat_types_inner(args[0].1, err_ty))],
+            )
+          _ => pat
+        }
+      } else {
+        pat
+      }
+    Alias(pat=inner, binder~, ty~) => {
+      let next_ty = if ty_contains_error(ty) || !ty_is_concrete(ty) {
+        norm_scrut
+      } else {
+        ty
+      }
+      return @elab.CorePat::Alias(
+        pat=refine_pat_types_inner(inner, norm_scrut),
+        binder~,
+        ty=next_ty,
+      )
+    }
+    Or(a, b) =>
+      .Or(
+        refine_pat_types_inner(a, norm_scrut),
+        refine_pat_types_inner(b, norm_scrut),
+      )
+    Array(..) | Record(..) => pat
+  }
+}
+
+///|
+/// Refines uninstantiated or error-recovery binder types in `pat` using the concrete
+/// evaluated scrutinee type `scrut_ty` (e.g. `match match_route[After](...) { Some(tail) => ... }`),
+/// preserving deforested `unpack_named_tuple`/`unpack_tuple` inside `Match`, `LetPat`, `If`, and `Guard`.
+fn refine_pat_types_from_scrut(
+  pat : @elab.CorePat,
+  scrut_ty : @sema.Ty,
+  sema_env? : @sema.Env,
+) -> @elab.CorePat {
+  given env : @sema.Env? = sema_env
+  refine_pat_types_inner(pat, scrut_ty)
+}
+
+///|
+/// Returns true if `expr` contains a `Return` statement belonging to the current
+/// function/lambda body (does not descend into nested `Lambda` or `LetFn` bodies).
+fn expr_contains_return(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Return(..) => true
+    Lambda(..) => false
+    LetFn(body~, ..) => expr_contains_return(body)
+    _ => any_core_expr_children(expr, expr_contains_return)
+  }
+}
+
+///|
+fn lower_pat_types_inner(
+  pat : @elab.CorePat,
+  qualify_bare_ctor~ : Bool = false,
+) using (
+  ctx : TupleLowerCtx,
+  sub : TySubstCtx,
+  span : @syn.Span,
+) -> @elab.CorePat raise TupleLowerError {
+  let #(param_subst~, skolem_subst~) = sub
+  match pat {
+    Wildcard | Lit(_) => pat
+    Bind(id, ty~) =>
+      .Bind(id, ty=ctx.subst_and_eval_ty(ty, param_subst, skolem_subst, span))
+    Tuple(ps) => {
+      let out : Array[@elab.CorePat] = []
+      for p in ps {
+        out.push(lower_pat_types_inner(p, qualify_bare_ctor~))
+      }
+      return @elab.CorePat::Tuple(out)
+    }
+    NamedTuple(fields~, has_rest~, expected_labels~) => {
+      let out : Array[(String, @elab.CorePat)] = []
+      for f in fields {
+        out.push((f.0, lower_pat_types_inner(f.1, qualify_bare_ctor~)))
+      }
+      return @elab.CorePat::NamedTuple(fields=out, has_rest~, expected_labels~)
+    }
+    Array(prefix~, rest~, suffix~) => {
+      let np : Array[@elab.CorePat] = []
+      for p in prefix {
+        np.push(lower_pat_types_inner(p, qualify_bare_ctor~))
+      }
+      let ns : Array[@elab.CorePat] = []
+      for p in suffix {
+        ns.push(lower_pat_types_inner(p, qualify_bare_ctor~))
+      }
+      return @elab.CorePat::Array(prefix=np, rest~, suffix=ns)
+    }
+    Range(lhs~, rhs~, inclusive~) =>
+      .Range(
+        lhs=lower_pat_types_inner(lhs, qualify_bare_ctor~),
+        rhs=lower_pat_types_inner(rhs, qualify_bare_ctor~),
+        inclusive~,
+      )
+    Ctor(def~, name~, args~) => {
+      let (qdef, qname) = if qualify_bare_ctor ||
+        !def.name.is_empty() ||
+        !def.pkg.is_empty() {
+        ctx.qualify_inlined_ctor(def, name)
+      } else {
+        (def, name)
+      }
+      let out : Array[(String?, @elab.CorePat)] = []
+      for a in args {
+        out.push((a.0, lower_pat_types_inner(a.1, qualify_bare_ctor=false)))
+      }
+      return @elab.CorePat::Ctor(def=qdef, name=qname, args=out)
+    }
+    Record(def~, fields~, is_closed~) => {
+      let qdef = ctx.qualify_inlined_type_id(def)
+      let out : Array[(String, @elab.CorePat)] = []
+      for f in fields {
+        out.push((f.0, lower_pat_types_inner(f.1, qualify_bare_ctor=false)))
+      }
+      return @elab.CorePat::Record(def=qdef, fields=out, is_closed~)
+    }
+    Or(a, b) =>
+      .Or(
+        lower_pat_types_inner(a, qualify_bare_ctor~),
+        lower_pat_types_inner(b, qualify_bare_ctor~),
+      )
+    Alias(pat=inner, binder~, ty~) =>
+      .Alias(
+        pat=lower_pat_types_inner(inner, qualify_bare_ctor~),
+        binder~,
+        ty=ctx.subst_and_eval_ty(ty, param_subst, skolem_subst, span),
+      )
+  }
+}
+
+///|
+fn TupleLowerCtx::lower_pat_types(
+  self : TupleLowerCtx,
+  pat : @elab.CorePat,
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  span : @syn.Span,
+  qualify_bare_ctor~ : Bool = false,
+) -> @elab.CorePat raise TupleLowerError {
+  given ctx : TupleLowerCtx = self
+  given sub : TySubstCtx = #(param_subst~, skolem_subst~)
+  given sp : @syn.Span = span
+  lower_pat_types_inner(pat, qualify_bare_ctor~)
+}
+
+///|
+fn collect_pat_binders_inner(pat : @elab.CorePat) using (
+  out : Array[(@elab.LocalId, @sema.Ty)],
+) -> Unit {
+  match pat {
+    Wildcard | Lit(_) => ()
+    Bind(id, ty~) => out.push((id, ty))
+    Tuple(ps) =>
+      for p in ps {
+        collect_pat_binders_inner(p)
+      }
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      for f in fields {
+        collect_pat_binders_inner(f.1)
+      }
+    Array(prefix~, rest~, suffix~) => {
+      for p in prefix {
+        collect_pat_binders_inner(p)
+      }
+      if rest is Some(rid) {
+        out.push((rid, @sema.Ty::Error))
+      }
+      for p in suffix {
+        collect_pat_binders_inner(p)
+      }
+    }
+    Range(lhs~, rhs~, ..) => {
+      collect_pat_binders_inner(lhs)
+      collect_pat_binders_inner(rhs)
+    }
+    Ctor(args~, ..) =>
+      for a in args {
+        collect_pat_binders_inner(a.1)
+      }
+    Or(a, b) => {
+      collect_pat_binders_inner(a)
+      collect_pat_binders_inner(b)
+    }
+    Alias(pat=inner, binder~, ty~) => {
+      collect_pat_binders_inner(inner)
+      out.push((binder, ty))
+    }
+  }
+}
+
+///|
+fn collect_pat_binders(
+  pat : @elab.CorePat,
+  out : Array[(@elab.LocalId, @sema.Ty)],
+) -> Unit {
+  given acc : Array[(@elab.LocalId, @sema.Ty)] = out
+  collect_pat_binders_inner(pat)
+}
+
+///|
+fn TupleLowerCtx::reduce_in_branch(
+  self : TupleLowerCtx,
+  expr : @elab.CoreExpr,
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+) -> @elab.CoreExpr raise TupleLowerError {
+  let local_bindings : Array[AnfBinding] = []
+  let v = self.reduce_expr(
+    expr,
+    val_env.copy(),
+    param_subst,
+    skolem_subst,
+    local_bindings,
+  )
+  wrap_anf_bindings(
+    local_bindings,
+    materialize(v),
+    inlined_locals=self.inlined_locals,
+  )
+}

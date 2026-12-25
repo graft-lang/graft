@@ -1,0 +1,1258 @@
+///|
+type UnitPatScope = #(guard_ : @elab.CoreExpr?, body : @elab.CoreExpr)
+
+///|
+fn erase_unused_unit_pat_inner(pat : @elab.CorePat) using (
+  scope : UnitPatScope,
+) -> @elab.CorePat {
+  let #(guard_~, body~) = scope
+  match pat {
+    Bind(id, ty~) =>
+      if is_unit_erased_ty(ty) &&
+        !expr_uses_local(body, id.id()) &&
+        (match guard_ {
+          Some(g) => !expr_uses_local(g, id.id())
+          None => true
+        }) {
+        .Wildcard
+      } else {
+        pat
+      }
+    Tuple(ps) => .Tuple(ps.map(fn(p) { erase_unused_unit_pat_inner(p) }))
+    Ctor(def~, name~, args~) =>
+      .Ctor(
+        def~,
+        name~,
+        args=args.map(fn(a) { (a.0, erase_unused_unit_pat_inner(a.1)) }),
+      )
+    Record(def~, fields~, is_closed~) =>
+      .Record(
+        def~,
+        fields=fields.map(fn(f) { (f.0, erase_unused_unit_pat_inner(f.1)) }),
+        is_closed~,
+      )
+    _ => pat
+  }
+}
+
+///|
+fn erase_unused_unit_pat_binders(
+  pat : @elab.CorePat,
+  guard_ : @elab.CoreExpr?,
+  body : @elab.CoreExpr,
+) -> @elab.CorePat {
+  given scope : UnitPatScope = #(guard_~, body~)
+  erase_unused_unit_pat_inner(pat)
+}
+
+///|
+fn reconcile_let_arrow_err_ty(
+  vty_raw : @sema.Ty,
+  rhs_ty : @sema.Ty,
+) -> @sema.Ty {
+  if ty_contains_error(vty_raw) && !ty_contains_error(rhs_ty) {
+    return rhs_ty
+  }
+  match (
+    normalize_spine_for_lower(vty_raw),
+    normalize_spine_for_lower(rhs_ty),
+  ) {
+    (
+      Arrow(
+        params=lp,
+        using_tys=lu,
+        ret=lr,
+        err=le,
+        is_async=la,
+        is_nocancel=lnc
+      ),
+      Arrow(err=re, ..),
+    ) =>
+      if (le is None || le is MaybeError(_)) &&
+        !(re is None) &&
+        !(re is MaybeError(_)) {
+        .Arrow(
+          params=lp,
+          using_tys=lu,
+          ret=lr,
+          err=re,
+          is_async=la,
+          is_nocancel=lnc,
+        )
+      } else {
+        vty_raw
+      }
+    (
+      FnFromTuple(args=la_ty, ret=lr, err=le, is_async=la, is_nocancel=lnc),
+      Arrow(err=re, ..),
+    ) =>
+      if (le is None || le is MaybeError(_)) &&
+        !(re is None) &&
+        !(re is MaybeError(_)) {
+        .FnFromTuple(args=la_ty, ret=lr, err=re, is_async=la, is_nocancel=lnc)
+      } else {
+        vty_raw
+      }
+    _ => vty_raw
+  }
+}
+
+///|
+type ReduceEnv = #(
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+)
+
+///|
+fn expr_introduces_binder_shadowing_global(
+  expr : @elab.CoreExpr,
+  after : @elab.CoreExpr,
+) -> Bool {
+  match expr {
+    Let(binder~, val~, body~, ..) =>
+      (!binder.hint().is_empty() &&
+        binder.hint() != "_" &&
+        expr_uses_global_name(after, binder.hint())) ||
+      expr_introduces_binder_shadowing_global(val, after) ||
+      expr_introduces_binder_shadowing_global(body, after)
+    LetPat(pat~, val~, body~, ..) => {
+      let hints : Array[String] = []
+      pat_collect_hints(pat, hints)
+      hints.any(fn(h) { expr_uses_global_name(after, h) }) ||
+      expr_introduces_binder_shadowing_global(val, after) ||
+      expr_introduces_binder_shadowing_global(body, after)
+    }
+    LetFn(binder~, body~, ..) =>
+      (!binder.hint().is_empty() &&
+        binder.hint() != "_" &&
+        expr_uses_global_name(after, binder.hint())) ||
+      expr_introduces_binder_shadowing_global(body, after)
+    Block(stmts~, last~, ..) | Seq(stmts~, last~, ..) =>
+      stmts.any(fn(s) { expr_introduces_binder_shadowing_global(s, after) }) ||
+      expr_introduces_binder_shadowing_global(last, after)
+    _ => false
+  }
+}
+
+///|
+/// Reduces a boolean condition expression while cloning any `IsPat` binders
+/// introduced by `expr is pat` (including across `&&` chains) and threading
+/// those cloned bindings into `true_env`.
+fn TupleLowerCtx::reduce_cond_expr(
+  self : TupleLowerCtx,
+  cond : @elab.CoreExpr,
+  true_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+) -> @elab.CoreExpr raise TupleLowerError {
+  match cond {
+    IsPat(expr=ie, pat=ip, span=isp) => {
+      let iv = self.reduce_expr(ie, true_env, param_subst, skolem_subst, bindings)
+      let lpat = refine_pat_types_from_scrut(
+        self.lower_pat_types(ip, param_subst, skolem_subst, isp),
+        iv.ty(),
+        sema_env?=self.sema_env,
+      )
+      let rpat = self.clone_pat_binders(lpat, true_env, isp)
+      @elab.CoreExpr::IsPat(expr=materialize(iv), pat=rpat, span=isp)
+    }
+    Binary(op="&&", lhs~, rhs~, ty~, span=sp) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let le = self.reduce_cond_expr(
+        lhs,
+        true_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let rhs_bindings : Array[AnfBinding] = []
+      let re_raw = self.reduce_cond_expr(
+        rhs,
+        true_env,
+        param_subst,
+        skolem_subst,
+        rhs_bindings,
+      )
+      let re = wrap_anf_bindings(
+        rhs_bindings,
+        re_raw,
+        inlined_locals=self.inlined_locals,
+      )
+      @elab.CoreExpr::Binary(op="&&", lhs=le, rhs=re, ty=rty, span=sp)
+    }
+    _ =>
+      materialize(
+        self.reduce_expr(cond, true_env, param_subst, skolem_subst, bindings),
+      )
+  }
+}
+
+///|
+fn reduce_ordered_exprs(exprs : Array[@elab.CoreExpr]) using (
+  ctx : TupleLowerCtx,
+  renv : ReduceEnv,
+) -> Array[ReducedVal] raise TupleLowerError {
+  let #(val_env~, param_subst~, skolem_subst~, bindings~) = renv
+  let evals : Array[(ReducedVal, Array[AnfBinding])] = []
+  for idx, el in exprs {
+    let eb : Array[AnfBinding] = []
+    let ev = ctx.reduce_expr(el, val_env, param_subst, skolem_subst, eb)
+    let mut shadows_later_global = false
+    if !eb.is_empty() && idx + 1 < exprs.length() {
+      for b in eb {
+        let h = b.id.hint()
+        if !h.is_empty() && h != "_" && !h.has_prefix("__t") {
+          for j in (idx + 1)..<exprs.length() {
+            if expr_uses_global_name(exprs[j], h) {
+              shadows_later_global = true
+              break
+            }
+          }
+        }
+        if shadows_later_global {
+          break
+        }
+      }
+    }
+    if shadows_later_global {
+      let wrapped = wrap_anf_bindings(
+        eb,
+        materialize(ev),
+        inlined_locals=ctx.inlined_locals,
+      )
+      evals.push((reduced_expr(wrapped), []))
+    } else {
+      evals.push((ev, eb))
+    }
+  }
+  ctx.merge_ordered_vals(evals, bindings)
+}
+
+///|
+fn reduce_opt_branch(
+  expr : @elab.CoreExpr?,
+  env : Map[Int32, ReducedVal],
+) using (
+  ctx : TupleLowerCtx,
+  renv : ReduceEnv,
+) -> @elab.CoreExpr? raise TupleLowerError {
+  let #(param_subst~, skolem_subst~, ..) = renv
+  match expr {
+    Some(e) => .Some(ctx.reduce_in_branch(e, env, param_subst, skolem_subst))
+    None => .None
+  }
+}
+
+///|
+fn reduce_stmt_seq(
+  stmts : Array[@elab.CoreExpr],
+  last : @elab.CoreExpr,
+  rty : @sema.Ty,
+  sp : @syn.Span,
+) using (
+  ctx : TupleLowerCtx,
+  renv : ReduceEnv,
+) -> ReducedVal raise TupleLowerError {
+  let #(val_env~, param_subst~, skolem_subst~, bindings~) = renv
+  let stmt_chunks : Array[(Array[AnfBinding], @elab.CoreExpr?)] = []
+  let mut any_stmt = false
+  for s in stmts {
+    let sb : Array[AnfBinding] = []
+    let sv = ctx.reduce_expr(s, val_env, param_subst, skolem_subst, sb)
+    match sv {
+      TupleElems(elems=[], ..) | NamedElems(fields=[], ..) =>
+        stmt_chunks.push((sb, None))
+      TupleElems(..) | NamedElems(..) => {
+        ctx.discard_val(sv, sb)
+        stmt_chunks.push((sb, None))
+      }
+      Expr(ms) =>
+        match ms {
+          Lit(Unit, ..) | Tuple(elems=[], ..) | NamedTuple(fields=[], ..) =>
+            stmt_chunks.push((sb, None))
+          Local(lid, ..) if lid.hint().has_prefix("__t") ||
+            ctx.inlined_locals.contains(lid.id()) =>
+            stmt_chunks.push((sb, None))
+          Let(
+            binder=ib,
+            mutable=false,
+            ty=ity,
+            val=ival,
+            body=Local(ret_id, ..),
+            ..
+          ) if ret_id.id() == ib.id() &&
+            (ib.hint().has_prefix("__t") ||
+              ctx.inlined_locals.contains(ib.id())) =>
+            if stmt_is_known_unit_expr(ival) {
+              any_stmt = true
+              stmt_chunks.push((sb, Some(ival)))
+            } else {
+              ctx.discard_val(.Expr(ival), sb, expected_ty=ity)
+              stmt_chunks.push((sb, None))
+            }
+          _ => {
+            any_stmt = true
+            stmt_chunks.push((sb, Some(ms)))
+          }
+        }
+    }
+  }
+  if !any_stmt {
+    for chunk in stmt_chunks {
+      for b in chunk.0 {
+        bindings.push(b)
+      }
+    }
+    ctx.reduce_expr(last, val_env, param_subst, skolem_subst, bindings)
+  } else {
+    let last_b : Array[AnfBinding] = []
+    let lv = ctx.reduce_expr(last, val_env, param_subst, skolem_subst, last_b)
+    return reduced_expr(
+      fold_seq_with_bindings(
+        stmt_chunks,
+        last_b,
+        materialize(lv),
+        rty,
+        sp,
+        inlined_locals=ctx.inlined_locals,
+      ),
+    )
+  }
+}
+
+///|
+fn reduce_fn_params_scoped(
+  params : Array[@elab.CoreParam],
+  fn_env : Map[Int32, ReducedVal],
+  sp : @syn.Span,
+) using (
+  ctx : TupleLowerCtx,
+  renv : ReduceEnv,
+) -> Array[@elab.CoreParam] raise TupleLowerError {
+  let #(param_subst~, skolem_subst~, ..) = renv
+  let lparams : Array[@elab.CoreParam] = []
+  for p in params {
+    let pty = ctx.subst_and_eval_ty(p.ty, param_subst, skolem_subst, sp)
+    let lkind : @elab.CoreParamKind = match p.kind {
+      Defaulted(de) =>
+        .Defaulted(ctx.reduce_in_branch(de, fn_env, param_subst, skolem_subst))
+      other => other
+    }
+    let fresh_p = if ctx.active_calls.is_empty() {
+      fn_env.remove(p.id.id())
+      p.id
+    } else {
+      let fid = ctx.fresh_clone_local(p.id)
+      fn_env[p.id.id()] = reduced_local(fid, ty=pty, span=sp)
+      fid
+    }
+    lparams.push({ id: fresh_p, ty: pty, kind: lkind, })
+  }
+  lparams
+}
+
+///|
+fn reduce_try_arms(
+  arms : Array[@elab.CoreArm],
+  qualify_bare_ctor~ : Bool = false,
+) using (
+  ctx : TupleLowerCtx,
+  renv : ReduceEnv,
+) -> Array[@elab.CoreArm] raise TupleLowerError {
+  let #(val_env~, param_subst~, skolem_subst~, ..) = renv
+  let out : Array[@elab.CoreArm] = []
+  for arm in arms {
+    let lpat = ctx.lower_pat_types(
+      arm.pat,
+      param_subst,
+      skolem_subst,
+      arm.span,
+      qualify_bare_ctor~,
+    )
+    let arm_env = val_env.copy()
+    let rpat = ctx.clone_pat_binders(lpat, arm_env, arm.span)
+    let lg = reduce_opt_branch(arm.guard_, arm_env)
+    out.push(
+      {
+        pat: rpat,
+        guard_: lg,
+        body: ctx.reduce_in_branch(
+          arm.body,
+          arm_env,
+          param_subst,
+          skolem_subst,
+        ),
+        span: arm.span,
+      },
+    )
+  }
+  out
+}
+
+///|
+fn TupleLowerCtx::reduce_expr(
+  self : TupleLowerCtx,
+  expr : @elab.CoreExpr,
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+) -> ReducedVal raise TupleLowerError {
+  given ctx : TupleLowerCtx = self
+  given renv : ReduceEnv = #(val_env~, param_subst~, skolem_subst~, bindings~)
+  let sp = expr.span()
+  match expr {
+    Lit(l, ty~, ..) =>
+      reduced_expr(
+        .Lit(
+          l,
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+    Local(id, ty~, ..) =>
+      match val_env.get(id.id()) {
+        Some(mapped) => mapped
+        None =>
+          reduced_expr(
+            .Local(
+              id,
+              ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+              span=sp,
+            ),
+          )
+      }
+    Global(name~, ty~, ..) =>
+      reduced_expr(
+        .Global(
+          name=self.qualify_inlined_global(name),
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+    MethodRef(owner~, name~, ty~, ..) => {
+      let resolved_owner = resolve_hkt_owner(owner, param_subst)
+      let qual_owner = self.qualify_inlined_type_id(resolved_owner)
+      reduced_expr(
+        .MethodRef(
+          owner=qual_owner,
+          name~,
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+    }
+    Unary(op~, expr=inner, ty~, ..) => {
+      let iv = self.reduce_expr(
+        inner,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let mat = materialize(iv)
+      if op == "!" && mat is Lit(Bool(b), ..) {
+        return reduced_expr(.Lit(.Bool(!b), ty=rty, span=sp))
+      }
+      reduced_expr(.Unary(op~, expr=mat, ty=rty, span=sp))
+    }
+    Binary(op~, lhs~, rhs~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      // Short-circuit operators `&&` / `||` must keep `rhs` bindings inside `rhs`.
+      if op == "&&" {
+        let and_env = val_env.copy()
+        let le = self.reduce_cond_expr(
+          lhs,
+          and_env,
+          param_subst,
+          skolem_subst,
+          bindings,
+        )
+        let re = self.reduce_in_branch(rhs, and_env, param_subst, skolem_subst)
+        reduced_expr(.Binary(op~, lhs=le, rhs=re, ty=rty, span=sp))
+      } else if op == "||" {
+        let lv = self.reduce_expr(
+          lhs,
+          val_env,
+          param_subst,
+          skolem_subst,
+          bindings,
+        )
+        let re = self.reduce_in_branch(rhs, val_env, param_subst, skolem_subst)
+        reduced_expr(.Binary(op~, lhs=materialize(lv), rhs=re, ty=rty, span=sp))
+      } else {
+        let merged = reduce_ordered_exprs([lhs, rhs])
+        reduced_expr(
+          .Binary(
+            op~,
+            lhs=materialize(merged[0]),
+            rhs=materialize(merged[1]),
+            ty=rty,
+            span=sp,
+          ),
+        )
+      }
+    }
+    Field(record~, name~, ty~, ..) => {
+      let rv = self.reduce_expr(
+        record,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      match rv {
+        NamedElems(fields~, ..) => {
+          given _buf : Array[AnfBinding] = bindings
+          let safe_rv = atomize_if_needed(rv)
+          let safe_fields = match safe_rv {
+            NamedElems(fields=sf, ..) => sf
+            _ => fields
+          }
+          for f in safe_fields {
+            if f.0 == name {
+              return f.1
+            }
+          }
+          reduced_expr(
+            .Field(
+              record=materialize(safe_rv),
+              name~,
+              ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+              span=sp,
+            ),
+          )
+        }
+        _ => {
+          let rec_expr = materialize(rv)
+          let rec_ty = self.eval_ty(rec_expr.ty(), sp)
+          if rec_ty is NamedTuple(fields) {
+            for i, f in fields {
+              if f.0 == name {
+                let field_ty = self.eval_ty(f.1, sp)
+                if fields.length() == 1 {
+                  return reduced_expr(with_expr_ty(rec_expr, field_ty))
+                }
+                return reduced_expr(
+                  .TupleIndex(tuple=rec_expr, index=i, ty=field_ty, span=sp),
+                )
+              }
+            }
+          }
+          reduced_expr(
+            .Field(
+              record=rec_expr,
+              name~,
+              ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+              span=sp,
+            ),
+          )
+        }
+      }
+    }
+    TupleIndex(tuple~, index~, ty~, ..) =>
+      self.reduce_tuple_index_expr(
+        tuple,
+        index,
+        ty,
+        sp,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+    NamedTupleField(record~, name~, index~, arity~, ty~, ..) =>
+      self.reduce_named_tuple_field_expr(
+        record,
+        name,
+        index,
+        arity,
+        ty,
+        sp,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+    NamedTupleUpdate(base~, updates~, ty~, ..) =>
+      self.reduce_named_tuple_update_expr(
+        base,
+        updates,
+        ty,
+        sp,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+    Tuple(elems~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(elems)
+      let final_ty : @sema.Ty = if ty_contains_error(rty) ||
+        !(rty is Tuple(items) && items.length() == merged.length()) {
+        .Tuple(merged.map(fn(m) { m.ty() }))
+      } else {
+        rty
+      }
+      return ReducedVal::TupleElems(elems=merged, ty=final_ty, span=sp)
+    }
+    NamedTuple(fields~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(fields.map(fn(f) { f.1 }))
+      let out : Array[(String, ReducedVal)] = []
+      for i, f in fields {
+        out.push((f.0, merged[i]))
+      }
+      let final_ty : @sema.Ty = if ty_contains_error(rty) ||
+        !(rty is NamedTuple(fs) && fs.length() == out.length()) {
+        .NamedTuple(out.map(fn(f) { (f.0, f.1.ty()) }))
+      } else {
+        rty
+      }
+      return ReducedVal::NamedElems(fields=out, ty=final_ty, span=sp)
+    }
+    InlineMatch(scrutinee~, arms~, ty~, ..) =>
+      self.reduce_inline_match_expr(
+        scrutinee,
+        arms,
+        ty,
+        sp,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+    TuplePrim(op~, ty~, ..) =>
+      self.reduce_tuple_prim_expr(
+        op,
+        ty,
+        sp,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+    Call(callee~, args~, ty~, ..) => reduce_call_expr(callee, args, ty, sp)
+    MethodCall(receiver~, name~, args~, cascade~, ty~, ..) =>
+      reduce_method_call_expr(receiver, name, args, cascade, ty, sp)
+    Let(binder~, mutable~, ty~, val~, body~, result_ty~, ..) => {
+      let vty_raw = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let rty = self.subst_and_eval_ty(result_ty, param_subst, skolem_subst, sp)
+      if mutable {
+        let fresh_id = if self.active_calls.is_empty() {
+          binder
+        } else {
+          self.fresh_clone_local(binder)
+        }
+        self.mut_locals[fresh_id.id()] = true
+        let vv = self.reduce_expr(
+          val,
+          val_env,
+          param_subst,
+          skolem_subst,
+          bindings,
+        )
+        let vty = reconcile_let_arrow_err_ty(vty_raw, vv.ty())
+        let next_env = val_env.copy()
+        next_env[binder.id()] = reduced_local(fresh_id, ty=vty, span=sp)
+        let be = self.reduce_in_branch(
+          body,
+          next_env,
+          param_subst,
+          skolem_subst,
+        )
+        reduced_expr(
+          .Let(
+            binder=fresh_id,
+            mutable=true,
+            ty=vty,
+            val=materialize(vv),
+            body=be,
+            result_ty=rty,
+            span=sp,
+          ),
+        )
+      } else {
+        let val_shadows_global = expr_introduces_binder_shadowing_global(
+          val,
+          body,
+        )
+        let vv = if val_shadows_global {
+          reduced_expr(
+            self.reduce_in_branch(val, val_env, param_subst, skolem_subst),
+          )
+        } else {
+          self.reduce_expr(
+            val,
+            val_env,
+            param_subst,
+            skolem_subst,
+            bindings,
+          )
+        }
+        let vty = reconcile_let_arrow_err_ty(vty_raw, vv.ty())
+        let next_env = val_env.copy()
+        let can_discard_wild = binder.hint() == "_" &&
+          !expr_uses_local(body, binder.id()) &&
+          (ty_contains_error(vty_raw) ||
+            ((vv is TupleElems(..) || vv is NamedElems(..)) &&
+              normalize_spine_for_lower(vty_raw) ==
+                normalize_spine_for_lower(vv.ty())))
+        if can_discard_wild {
+          self.discard_val(vv, bindings, expected_ty=vty)
+          return self.reduce_expr(
+            body,
+            next_env,
+            param_subst,
+            skolem_subst,
+            bindings,
+          )
+        }
+        match vv {
+          TupleElems(..) | NamedElems(..) => {
+            if binder.hint().has_prefix("_") &&
+              !expr_uses_local(body, binder.id()) {
+              if ty_contains_error(vty_raw) ||
+                normalize_spine_for_lower(vty_raw) ==
+                  normalize_spine_for_lower(vv.ty()) {
+                self.discard_val(vv, bindings, expected_ty=vty)
+              } else {
+                let fresh_id = if self.active_calls.is_empty() {
+                  binder
+                } else {
+                  self.fresh_clone_local(binder)
+                }
+                bindings.push(
+                  { id: fresh_id, ty: vty, val: materialize(vv), span: sp, },
+                )
+              }
+              return self.reduce_expr(
+                body,
+                next_env,
+                param_subst,
+                skolem_subst,
+                bindings,
+              )
+            }
+            // Virtual flat tuple/row binding — atomize leaves and keep zero intermediate tuple.
+            let av = self.atomize(vv, bindings)
+            next_env[binder.id()] = av
+            self.reduce_expr(
+              body,
+              next_env,
+              param_subst,
+              skolem_subst,
+              bindings,
+            )
+          }
+          Expr(ve) =>
+            if self.is_pure_atom(ve) &&
+              !self.active_calls.is_empty() &&
+              !binder.hint().has_prefix("__pipe_lhs_") &&
+              (ty_contains_error(vty_raw) ||
+                (normalize_spine_for_lower(vty_raw) ==
+                  normalize_spine_for_lower(ve.ty()) &&
+                  !let_val_needs_type_anchor(ve, vty_raw))) {
+              next_env[binder.id()] = ReducedVal::Expr(ve)
+              self.reduce_expr(
+                body,
+                next_env,
+                param_subst,
+                skolem_subst,
+                bindings,
+              )
+            } else {
+              let fresh_id = if self.active_calls.is_empty() {
+                binder
+              } else {
+                self.fresh_clone_local(binder)
+              }
+              if !binder.hint().has_prefix("_") &&
+                !binder.hint().has_prefix("__pipe_lhs_") &&
+                count_local_uses(body, using target = binder.id()) > 0 {
+                self.originally_used_locals[fresh_id.id()] = true
+              }
+              next_env[binder.id()] = reduced_local(fresh_id, ty=vty, span=sp)
+              let body_bindings : Array[AnfBinding] = []
+              let bv = self.reduce_expr(
+                body,
+                next_env,
+                param_subst,
+                skolem_subst,
+                body_bindings,
+              )
+              match bv {
+                TupleElems(..) | NamedElems(..) => {
+                  bindings.push({ id: fresh_id, ty: vty, val: ve, span: sp, })
+                  for b in body_bindings {
+                    bindings.push(b)
+                  }
+                  bv
+                }
+                Expr(be) => {
+                  let wrapped_body = wrap_anf_bindings(
+                    body_bindings,
+                    be,
+                    inlined_locals=self.inlined_locals,
+                  )
+                  reduced_expr(
+                    .Let(
+                      binder=fresh_id,
+                      mutable=false,
+                      ty=vty,
+                      val=ve,
+                      body=wrapped_body,
+                      result_ty=rty,
+                      span=sp,
+                    ),
+                  )
+                }
+              }
+            }
+        }
+      }
+    }
+    LetPat(pat~, val~, body~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let vv = self.reduce_expr(
+        val,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let lpat = refine_pat_types_from_scrut(
+        self.lower_pat_types(pat, param_subst, skolem_subst, sp),
+        vv.ty(),
+        sema_env?=self.sema_env,
+      )
+      let next_env = val_env.copy()
+      // Zero-allocation β-reduction of `let (h, tail) = split_head(x)` / tuple destructuring.
+      let can_beta = pat_is_irrefutable_destructure(lpat) &&
+        (match vv {
+          TupleElems(..) | NamedElems(..) => true
+          Expr(_) =>
+            !self.active_calls.is_empty() &&
+              (lpat is Tuple(_) || lpat is NamedTuple(..))
+        })
+      if can_beta {
+        let destr_bindings : Array[AnfBinding] = []
+        if self.try_destructure_pat(lpat, vv, next_env, destr_bindings) {
+          for b in destr_bindings {
+            bindings.push(b)
+          }
+          return self.reduce_expr(
+            body,
+            next_env,
+            param_subst,
+            skolem_subst,
+            bindings,
+          )
+        }
+      }
+      let rpat = self.clone_pat_binders(lpat, next_env, sp)
+      let be = self.reduce_in_branch(body, next_env, param_subst, skolem_subst)
+      reduced_expr(
+        .LetPat(pat=rpat, val=materialize(vv), body=be, ty=rty, span=sp),
+      )
+    }
+    Seq(stmts~, last~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      reduce_stmt_seq(stmts, last, rty, sp)
+    }
+    Block(stmts~, last~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      if stmts.is_empty() {
+        self.reduce_expr(last, val_env, param_subst, skolem_subst, bindings)
+      } else {
+        reduce_stmt_seq(stmts, last, rty, sp)
+      }
+    }
+    If(cond~, then_~, else_~, ty~, ..) =>
+      reduce_if_expr(cond, then_, else_, ty, sp)
+    Match(scrut~, arms~, ty~, ..) => reduce_match_expr(scrut, arms, ty, sp)
+    Record(def~, fields~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let qdef = self.qualify_inlined_type_id(def)
+      let merged = reduce_ordered_exprs(fields.map(fn(f) { f.1 }))
+      let out : Array[(String, @elab.CoreExpr)] = []
+      for i, f in fields {
+        out.push((f.0, materialize(merged[i])))
+      }
+      reduced_expr(.Record(def=qdef, fields=out, ty=rty, span=sp))
+    }
+    RecordUpdate(base~, def~, fields~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let qdef = self.qualify_inlined_type_id(def)
+      let all_exprs : Array[@elab.CoreExpr] = [base]
+      for f in fields {
+        all_exprs.push(f.1)
+      }
+      let merged = reduce_ordered_exprs(all_exprs)
+      let out : Array[(String, @elab.CoreExpr)] = []
+      for i, f in fields {
+        out.push((f.0, materialize(merged[i + 1])))
+      }
+      reduced_expr(
+        .RecordUpdate(
+          base=materialize(merged[0]),
+          def=qdef,
+          fields=out,
+          ty=rty,
+          span=sp,
+        ),
+      )
+    }
+    Ctor(def~, name~, args~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let (qdef, qname) = self.qualify_inlined_ctor(def, name)
+      let merged = reduce_ordered_exprs(args.map(fn(a) { a.1 }))
+      let out : Array[(String?, @elab.CoreExpr)] = []
+      for i, a in args {
+        out.push((a.0, materialize(merged[i])))
+      }
+      reduced_expr(.Ctor(def=qdef, name=qname, args=out, ty=rty, span=sp))
+    }
+    DotVariant(name~, args~, expected_enum~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(args.map(fn(a) { a.1 }))
+      let out : Array[(String?, @elab.CoreExpr)] = []
+      for i, a in args {
+        out.push((a.0, materialize(merged[i])))
+      }
+      let resolved_enum : @sema.TypeId? = match expected_enum {
+        Some(ed) => .Some(self.qualify_inlined_type_id(ed))
+        None =>
+          match normalize_spine_for_lower(rty) {
+            Named(def~, ..) => .Some(self.qualify_inlined_type_id(def))
+            Option(_) => .Some({ pkg: "", name: "Option", })
+            _ => .None
+          }
+      }
+      match resolved_enum {
+        Some(ed) =>
+          reduced_expr(.Ctor(def=ed, name~, args=out, ty=rty, span=sp))
+        None =>
+          reduced_expr(
+            .DotVariant(name~, args=out, expected_enum=.None, ty=rty, span=sp),
+          )
+      }
+    }
+    ConstValue(ty=cty, kind~, result_ty~, ..) => {
+      let eval_cty = self.subst_and_eval_ty(cty, param_subst, skolem_subst, sp)
+      let eval_rty = self.subst_and_eval_ty(
+        result_ty,
+        param_subst,
+        skolem_subst,
+        sp,
+      )
+      match (kind, normalize_spine_for_lower(eval_cty)) {
+        (Int64Val, ConstInt(n)) =>
+          if n == -9223372036854775807L - 1L {
+            reduced_expr(
+              .Binary(
+                op="-",
+                lhs=.Lit(.Int64("-9223372036854775807L"), ty=eval_rty, span=sp),
+                rhs=.Lit(.Int64("1L"), ty=eval_rty, span=sp),
+                ty=eval_rty,
+                span=sp,
+              ),
+            )
+          } else {
+            reduced_expr(
+              .Lit(
+                .Int64(@graft_macros.fmt_str!("{}L", n)),
+                ty=eval_rty,
+                span=sp,
+              ),
+            )
+          }
+        (IntVal, ConstInt(n)) =>
+          if normalize_spine_for_lower(eval_rty) is Prim(Int64) {
+            if n == -9223372036854775807L - 1L {
+              reduced_expr(
+                .Binary(
+                  op="-",
+                  lhs=.Lit(
+                    .Int64("-9223372036854775807L"),
+                    ty=eval_rty,
+                    span=sp,
+                  ),
+                  rhs=.Lit(.Int64("1L"), ty=eval_rty, span=sp),
+                  ty=eval_rty,
+                  span=sp,
+                ),
+              )
+            } else {
+              reduced_expr(
+                .Lit(
+                  .Int64(@graft_macros.fmt_str!("{}L", n)),
+                  ty=eval_rty,
+                  span=sp,
+                ),
+              )
+            }
+          } else if n < -2147483648L || n > 2147483647L {
+            raise CompileError(
+              message=@graft_macros.fmt_str!(
+                "const_int value {} exceeds signed 32-bit Int range (-2147483648..=2147483647); use const_int64 instead",
+                n,
+              ),
+              span=sp,
+            )
+          } else {
+            reduced_expr(.Lit(.Int(n.to_string()), ty=eval_rty, span=sp))
+          }
+        (BoolVal, ConstBool(bv)) =>
+          reduced_expr(.Lit(.Bool(bv), ty=eval_rty, span=sp))
+        _ =>
+          reduced_expr(
+            .ConstValue(ty=eval_cty, kind~, result_ty=eval_rty, span=sp),
+          )
+      }
+    }
+    Array(elems~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(elems)
+      reduced_expr(.Array(elems=merged.map(materialize), ty=rty, span=sp))
+    }
+    MapLit(entries~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(entries.map(fn(p) { p.1 }))
+      let out : Array[(@elab.Literal, @elab.CoreExpr)] = []
+      for i, pair in entries {
+        out.push((pair.0, materialize(merged[i])))
+      }
+      reduced_expr(.MapLit(entries=out, ty=rty, span=sp))
+    }
+    Interp(parts~, ..) => reduce_interp_expr(parts, sp)
+    Index(target~, index~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs([target, index])
+      reduced_expr(
+        .Index(
+          target=materialize(merged[0]),
+          index=materialize(merged[1]),
+          ty=rty,
+          span=sp,
+        ),
+      )
+    }
+    Slice(target~, start~, end~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let exprs : Array[@elab.CoreExpr] = [target]
+      if start is Some(s) {
+        exprs.push(s)
+      }
+      if end is Some(e) {
+        exprs.push(e)
+      }
+      let merged = reduce_ordered_exprs(exprs)
+      let mut cursor = 1
+      let se : @elab.CoreExpr? = if start is Some(_) {
+        let v : @elab.CoreExpr? =.Some(materialize(merged[cursor]))
+        cursor += 1
+        v
+      } else {
+        .None
+      }
+      let ee : @elab.CoreExpr? = if end is Some(_) {
+        .Some(materialize(merged[cursor]))
+      } else {
+        .None
+      }
+      reduced_expr(
+        .Slice(
+          target=materialize(merged[0]),
+          start=se,
+          end=ee,
+          ty=rty,
+          span=sp,
+        ),
+      )
+    }
+    Lambda(params~, body~, is_nocancel~, ty~, ..) =>
+      reduce_lambda_expr(params, body, is_nocancel, ty, sp)
+    LetFn(
+      binder~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      fn_body~,
+      body~,
+      ty~,
+      ..
+    ) =>
+      reduce_let_fn_expr(
+        binder,
+        params,
+        ret,
+        err,
+        is_async,
+        is_nocancel,
+        fn_body,
+        body,
+        ty,
+        sp,
+      )
+    Assign(target~, op~, value~, ty~, ..) =>
+      reduce_assign_expr(target, op, value, ty, sp)
+    Ascribe(expr=inner, target_ty~, ..) => {
+      let iv = self.reduce_expr(
+        inner,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let tty = self.subst_and_eval_ty(target_ty, param_subst, skolem_subst, sp)
+      reduced_expr(.Ascribe(expr=materialize(iv), target_ty=tty, span=sp))
+    }
+    AsTrait(expr=inner, trait_id~, ..) => {
+      let iv = self.reduce_expr(
+        inner,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let qt = self.qualify_inlined_type_id(
+        { pkg: trait_id.pkg, name: trait_id.name, },
+      )
+      let qtrait : @sema.TraitId = { pkg: qt.pkg, name: qt.name, }
+      reduced_expr(.AsTrait(expr=materialize(iv), trait_id=qtrait, span=sp))
+    }
+    IsPat(expr=inner, pat~, ..) => {
+      let iv = self.reduce_expr(
+        inner,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      let lpat = refine_pat_types_from_scrut(
+        self.lower_pat_types(pat, param_subst, skolem_subst, sp),
+        iv.ty(),
+        sema_env?=self.sema_env,
+      )
+      let pat_env = val_env.copy()
+      let rpat = self.clone_pat_binders(lpat, pat_env, sp)
+      reduced_expr(.IsPat(expr=materialize(iv), pat=rpat, span=sp))
+    }
+    Guard(cond~, otherwise~, body~, ty~, ..) =>
+      reduce_guard_expr(cond, otherwise, body, ty, sp)
+    Defer(is_err~, expr=d, body~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let de = self.reduce_in_branch(d, val_env, param_subst, skolem_subst)
+      let be = self.reduce_in_branch(body, val_env, param_subst, skolem_subst)
+      reduced_expr(.Defer(is_err~, expr=de, body=be, ty=rty, span=sp))
+    }
+    While(cond~, body~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let cond_bindings : Array[AnfBinding] = []
+      let body_env = val_env.copy()
+      let ce_raw = self.reduce_cond_expr(
+        cond,
+        body_env,
+        param_subst,
+        skolem_subst,
+        cond_bindings,
+      )
+      let ce = wrap_anf_bindings(
+        cond_bindings,
+        ce_raw,
+        inlined_locals=self.inlined_locals,
+      )
+      let be = self.reduce_in_branch(body, body_env, param_subst, skolem_subst)
+      reduced_expr(.While(cond=ce, body=be, ty=rty, span=sp))
+    }
+    For(inits~, cond~, steps~, body~, else_~, ty~, ..) =>
+      reduce_for_expr(inits, cond, steps, body, else_, ty, sp)
+    ForEach(pats~, iter~, body~, else_~, ty~, ..) =>
+      reduce_foreach_expr(pats, iter, body, else_, ty, sp)
+    Try(body~, catch_~, noraise_~, ty~, ..) =>
+      reduce_try_expr(body, catch_, noraise_, ty, sp)
+    TryBang(body~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let lbody = self.reduce_in_branch(
+        body,
+        val_env,
+        param_subst,
+        skolem_subst,
+      )
+      reduced_expr(.TryBang(body=lbody, ty=rty, span=sp))
+    }
+    Return(value~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let rv : @elab.CoreExpr? = match value {
+        Some(v) =>
+          .Some(
+            materialize(
+              self.reduce_expr(v, val_env, param_subst, skolem_subst, bindings),
+            ),
+          )
+        None => .None
+      }
+      reduced_expr(.Return(value=rv, ty=rty, span=sp))
+    }
+    Raise(value~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let rv = self.reduce_expr(
+        value,
+        val_env,
+        param_subst,
+        skolem_subst,
+        bindings,
+      )
+      reduced_expr(.Raise(value=materialize(rv), ty=rty, span=sp))
+    }
+    Break(value~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let rv : @elab.CoreExpr? = match value {
+        Some(v) =>
+          .Some(
+            materialize(
+              self.reduce_expr(v, val_env, param_subst, skolem_subst, bindings),
+            ),
+          )
+        None => .None
+      }
+      reduced_expr(.Break(value=rv, ty=rty, span=sp))
+    }
+    Continue(args~, ty~, ..) => {
+      let rty = self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp)
+      let merged = reduce_ordered_exprs(args)
+      reduced_expr(.Continue(args=merged.map(materialize), ty=rty, span=sp))
+    }
+    Hole(id~, ty~, ..) =>
+      reduced_expr(
+        .Hole(
+          id~,
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+    Passthrough(code~, ty~, ..) =>
+      reduced_expr(
+        .Passthrough(
+          code~,
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+    Raw(code~, ty~, ..) =>
+      reduced_expr(
+        .Raw(
+          code~,
+          ty=self.subst_and_eval_ty(ty, param_subst, skolem_subst, sp),
+          span=sp,
+        ),
+      )
+  }
+}

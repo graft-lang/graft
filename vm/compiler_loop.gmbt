@@ -1,0 +1,650 @@
+///|
+/// Loop control-flow bytecode compilation (`while`, `for..in`, three-clause/state-machine `for`, `break`, `continue`).
+fn extract_range_loop(iter_expr : @syntax.Expr) -> #(
+  inclusive : Bool,
+  descending : Bool,
+  lo : @syntax.Expr,
+  hi : @syntax.Expr,
+)? {
+  if iter_expr is Infix(op~, lhs~, rhs~, ..) {
+    let #(name = opn, ..) = longident_to_parts(op.name)
+    if opn == "..<" ||
+      opn == "..<=" ||
+      opn == "..=" ||
+      opn == ">.." ||
+      opn == ">=.." {
+      return Some(
+        #(
+          inclusive = opn == "..=" || opn == "..<=" || opn == ">=..",
+          descending = opn == ">.." || opn == ">=..",
+          lo = lhs,
+          hi = rhs,
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+fn find_loop_binder_reg(
+  binders : Array[(@syntax.Binder, @syntax.Expr)],
+  b_regs : Array[Int32],
+  name : String,
+) -> Int32? {
+  let mut i = binders.length() - 1
+  while i >= 0 {
+    if binders[i].0.name == name {
+      return Some(b_regs[i])
+    }
+    i -= 1
+  }
+  None
+}
+
+///|
+fn compile_while(
+  loop_cond : @syntax.Expr,
+  loop_body : @syntax.Expr,
+  while_else : @syntax.Expr?,
+  label : @syntax.Label?,
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let lbl_s = label.map(fn(l) { l.name })
+  let start_pc = ctx.code.length()
+  ctx.loops.push(
+    {
+      label: lbl_s,
+      result_reg: dst,
+      expected_type,
+      binder_regs: [],
+      cond_pc: start_pc,
+      continue_arg_pc_is_step: false,
+      continue_pcs: [],
+      continue_step_pcs: [],
+      break_pcs: [],
+      is_block: false,
+    },
+  )
+  let loop_mark = ctx.next_reg
+  let cr = ctx.alloc_reg()
+  let cond_locals = ctx.locals.length()
+  compile_expr(loop_cond, cr, keep_is_bindings=true)
+  let exit_jmp = ctx.emit(JumpIfFalse(cond=cr, target=0))
+  let tmp = ctx.alloc_reg()
+  compile_expr(loop_body, tmp)
+  while ctx.locals.length() > cond_locals {
+    ignore(ctx.locals.pop())
+  }
+  ctx.restore_reg(loop_mark)
+  ignore(ctx.emit(Jump(target=start_pc)))
+  let else_pc = ctx.code.length()
+  ctx.patch_jump(exit_jmp, else_pc)
+  match while_else {
+    Some(we) => compile_expr(we, dst, expected_type~)
+    None => ignore(ctx.emit(LoadUnit(dst~)))
+  }
+  let after_pc = ctx.code.length()
+  let finished = ctx.loops.pop().unwrap()
+  for cpc in finished.continue_pcs {
+    ctx.patch_jump(cpc, start_pc)
+  }
+  for bpc in finished.break_pcs {
+    ctx.patch_jump(bpc, after_pc)
+  }
+}
+
+///|
+fn compile_for_each(
+  patterns : @list.List[@syntax.Pattern],
+  iter_expr : @syntax.Expr,
+  init : @list.List[(@syntax.Binder, @syntax.Expr)],
+  continue_block : @list.List[(@syntax.Binder, @syntax.Expr)],
+  body : @syntax.Expr,
+  else_block : @syntax.Expr?,
+  label : @syntax.Label?,
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let lbl_s = label.map(fn(l) { l.name })
+  let pat_arr = patterns.to_array()
+  let init_arr = init.to_array()
+  let cont_arr = continue_block.to_array()
+  // Fast zero-allocation integer range loop (`..<`, `..=`, `..<=`, `>..`, `>=..`).
+  if extract_range_loop(iter_expr) is Some(range_info) {
+    let #(
+      inclusive = range_inclusive,
+      descending = range_descending,
+      lo = lo_e,
+      hi = hi_e,
+    ) = range_info
+    let saved_locals = ctx.locals.length()
+    let b_regs : Array[Int32] = []
+    for p in init_arr {
+      let r = ctx.alloc_reg()
+      compile_expr(p.1, r)
+      ctx.push_local(p.0.name, r)
+      b_regs.push(r)
+    }
+    let cur_r = ctx.alloc_reg()
+    let end_r = ctx.alloc_reg()
+    compile_expr(lo_e, cur_r)
+    compile_expr(hi_e, end_r)
+    let iter_idx_r = if pat_arr.length() >= 2 {
+      let ir = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=ir, val=0)))
+      ir
+    } else {
+      -1
+    }
+    // Initial bounds check (handles empty ranges and inclusive boundary safely without overflow).
+    let cond_pc = ctx.code.length()
+    let ok_r = ctx.alloc_reg()
+    let init_cmp_op : BinOp = if range_descending {
+      if range_inclusive {
+        .Ge
+      } else {
+        .Gt
+      }
+    } else if range_inclusive { .Le } else { .Lt }
+    ignore(ctx.emit(Binary(dst=ok_r, op=init_cmp_op, lhs=cur_r, rhs=end_r)))
+    let exit_jmp = ctx.emit(JumpIfFalse(cond=ok_r, target=0))
+    let body_pc = ctx.code.length()
+    ctx.loops.push(
+      {
+        label: lbl_s,
+        result_reg: dst,
+        expected_type,
+        binder_regs: b_regs,
+        cond_pc: body_pc,
+        continue_arg_pc_is_step: true,
+        continue_pcs: [],
+        continue_step_pcs: [],
+        break_pcs: [],
+        is_block: false,
+      },
+    )
+    let iter_saved = ctx.locals.length()
+    let body_mark = ctx.next_reg
+    if pat_arr.length() == 1 {
+      compile_simple_let_pat(pat_arr[0], cur_r)
+    } else if pat_arr.length() >= 2 {
+      compile_simple_let_pat(pat_arr[0], iter_idx_r)
+      compile_simple_let_pat(pat_arr[1], cur_r)
+    }
+    let tmp = ctx.alloc_reg()
+    compile_expr(body, tmp)
+    let cont_block_pc = ctx.code.length()
+    if !cont_arr.is_empty() {
+      let next_regs : Array[Int32] = []
+      for cp in cont_arr {
+        let nr = ctx.alloc_reg()
+        compile_expr(cp.1, nr)
+        next_regs.push(nr)
+      }
+      for i, cp in cont_arr {
+        if find_loop_binder_reg(init_arr, b_regs, cp.0.name) is Some(lreg) {
+          ignore(ctx.emit(Move(dst=lreg, src=next_regs[i])))
+        }
+      }
+    }
+    while ctx.locals.length() > iter_saved {
+      ignore(ctx.locals.pop())
+    }
+    ctx.restore_reg(body_mark)
+    let step_pc = ctx.code.length()
+    let mut inclusive_done_jmp : Int32? = None
+    if range_inclusive {
+      // Check strictly before stepping so `Int32::max_value` / `Int32::min_value` never overflows.
+      let more_r = ctx.alloc_reg()
+      let step_cmp : BinOp = if range_descending { .Gt } else { .Lt }
+      ignore(ctx.emit(Binary(dst=more_r, op=step_cmp, lhs=cur_r, rhs=end_r)))
+      inclusive_done_jmp = Some(ctx.emit(JumpIfFalse(cond=more_r, target=0)))
+    }
+    if iter_idx_r >= 0 {
+      let one_i = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=one_i, val=1)))
+      ignore(
+        ctx.emit(Binary(dst=iter_idx_r, op=Add, lhs=iter_idx_r, rhs=one_i)),
+      )
+    }
+    if lo_e is Constant(c=Int(_), ..) {
+      let one_r = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=one_r, val=1)))
+      let step_op : BinOp = if range_descending { .Sub } else { .Add }
+      ignore(ctx.emit(Binary(dst=cur_r, op=step_op, lhs=cur_r, rhs=one_r)))
+    } else {
+      let step_fn = if range_descending { "__range_dec" } else { "__range_inc" }
+      ignore(
+        ctx.emit(
+          CallMethod(
+            dst=cur_r,
+            recv=cur_r,
+            name=step_fn,
+            arg_start=0,
+            arg_count=0,
+          ),
+        ),
+      )
+    }
+    ignore(
+      ctx.emit(Jump(target=if range_inclusive { body_pc } else { cond_pc })),
+    )
+    let else_pc = ctx.code.length()
+    ctx.patch_jump(exit_jmp, else_pc)
+    if inclusive_done_jmp is Some(ij) {
+      ctx.patch_jump(ij, else_pc)
+    }
+    match else_block {
+      Some(eb) => compile_expr(eb, dst, expected_type~)
+      None => ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    let after_pc = ctx.code.length()
+    let finished = ctx.loops.pop().unwrap()
+    for cpc in finished.continue_pcs {
+      ctx.patch_jump(cpc, cont_block_pc)
+    }
+    for spc in finished.continue_step_pcs {
+      ctx.patch_jump(spc, step_pc)
+    }
+    for bpc in finished.break_pcs {
+      ctx.patch_jump(bpc, after_pc)
+    }
+    while ctx.locals.length() > saved_locals {
+      ignore(ctx.locals.pop())
+    }
+    return
+  }
+  // General collection iteration (`Array`, `Map`, `String`, `Tuple` pairs).
+  let saved_locals = ctx.locals.length()
+  let b_regs : Array[Int32] = []
+  for p in init_arr {
+    let r = ctx.alloc_reg()
+    compile_expr(p.1, r)
+    ctx.push_local(p.0.name, r)
+    b_regs.push(r)
+  }
+  let raw_coll = ctx.alloc_reg()
+  compile_expr(iter_expr, raw_coll)
+  let items_r = ctx.alloc_reg()
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=items_r,
+        recv=raw_coll,
+        name="__iter_items",
+        arg_start=0,
+        arg_count=0,
+      ),
+    ),
+  )
+  let idx_r = ctx.alloc_reg()
+  let len_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=idx_r, val=0)))
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=len_r,
+        recv=items_r,
+        name="length",
+        arg_start=0,
+        arg_count=0,
+      ),
+    ),
+  )
+  let cond_pc = ctx.code.length()
+  ctx.loops.push(
+    {
+      label: lbl_s,
+      result_reg: dst,
+      expected_type,
+      binder_regs: b_regs,
+      cond_pc,
+      continue_arg_pc_is_step: true,
+      continue_pcs: [],
+      continue_step_pcs: [],
+      break_pcs: [],
+      is_block: false,
+    },
+  )
+  let body_mark = ctx.next_reg
+  let ok_r = ctx.alloc_reg()
+  ignore(ctx.emit(Binary(dst=ok_r, op=Lt, lhs=idx_r, rhs=len_r)))
+  let exit_jmp = ctx.emit(JumpIfFalse(cond=ok_r, target=0))
+  let item_r = ctx.alloc_reg()
+  ignore(ctx.emit(GetIndex(dst=item_r, target=items_r, index=idx_r)))
+  let iter_saved = ctx.locals.length()
+  if pat_arr.length() == 1 {
+    compile_simple_let_pat(pat_arr[0], item_r)
+  } else if pat_arr.length() >= 2 {
+    let k_r = ctx.alloc_reg()
+    let v_r = ctx.alloc_reg()
+    let args2 = ctx.alloc_block(2)
+    ignore(ctx.emit(Move(dst=args2, src=idx_r)))
+    ignore(ctx.emit(Move(dst=args2 + 1, src=item_r)))
+    let pair_r = ctx.alloc_reg()
+    ignore(
+      ctx.emit(
+        CallMethod(
+          dst=pair_r,
+          recv=raw_coll,
+          name="__iter_pair",
+          arg_start=args2,
+          arg_count=2,
+        ),
+      ),
+    )
+    ignore(ctx.emit(GetTupleIdx(dst=k_r, target=pair_r, index=0)))
+    ignore(ctx.emit(GetTupleIdx(dst=v_r, target=pair_r, index=1)))
+    compile_simple_let_pat(pat_arr[0], k_r)
+    compile_simple_let_pat(pat_arr[1], v_r)
+  }
+  let tmp = ctx.alloc_reg()
+  compile_expr(body, tmp)
+  let cont_block_pc = ctx.code.length()
+  if !cont_arr.is_empty() {
+    let next_regs : Array[Int32] = []
+    for cp in cont_arr {
+      let nr = ctx.alloc_reg()
+      compile_expr(cp.1, nr)
+      next_regs.push(nr)
+    }
+    for i, cp in cont_arr {
+      if find_loop_binder_reg(init_arr, b_regs, cp.0.name) is Some(lreg) {
+        ignore(ctx.emit(Move(dst=lreg, src=next_regs[i])))
+      }
+    }
+  }
+  while ctx.locals.length() > iter_saved {
+    ignore(ctx.locals.pop())
+  }
+  ctx.restore_reg(body_mark)
+  let step_pc = ctx.code.length()
+  let one_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadInt32(dst=one_r, val=1)))
+  ignore(ctx.emit(Binary(dst=idx_r, op=Add, lhs=idx_r, rhs=one_r)))
+  ignore(ctx.emit(Jump(target=cond_pc)))
+  let else_pc = ctx.code.length()
+  ctx.patch_jump(exit_jmp, else_pc)
+  match else_block {
+    Some(eb) => compile_expr(eb, dst, expected_type~)
+    None => ignore(ctx.emit(LoadUnit(dst~)))
+  }
+  let after_pc = ctx.code.length()
+  let finished = ctx.loops.pop().unwrap()
+  for cpc in finished.continue_pcs {
+    ctx.patch_jump(cpc, cont_block_pc)
+  }
+  for spc in finished.continue_step_pcs {
+    ctx.patch_jump(spc, step_pc)
+  }
+  for bpc in finished.break_pcs {
+    ctx.patch_jump(bpc, after_pc)
+  }
+  while ctx.locals.length() > saved_locals {
+    ignore(ctx.locals.pop())
+  }
+}
+
+///|
+fn compile_for_state(
+  binders : @list.List[(@syntax.Binder, @syntax.Expr)],
+  condition : @syntax.Expr?,
+  continue_block : @list.List[(@syntax.Binder, @syntax.Expr)],
+  body : @syntax.Expr,
+  for_else : @syntax.Expr?,
+  label : @syntax.Label?,
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let saved_locals = ctx.locals.length()
+  let binder_arr = binders.to_array()
+  let b_regs : Array[Int32] = []
+  for p in binder_arr {
+    let r = ctx.alloc_reg()
+    compile_expr(p.1, r)
+    ctx.push_local(p.0.name, r)
+    b_regs.push(r)
+  }
+  let cond_pc = ctx.code.length()
+  ctx.loops.push(
+    {
+      label: label.map(fn(l) { l.name }),
+      result_reg: dst,
+      expected_type,
+      binder_regs: b_regs,
+      cond_pc,
+      continue_arg_pc_is_step: false,
+      continue_pcs: [],
+      continue_step_pcs: [],
+      break_pcs: [],
+      is_block: false,
+    },
+  )
+  let cond_locals = ctx.locals.length()
+  let body_mark = ctx.next_reg
+  let exit_jmp : Int32? = match condition {
+    Some(ce) => {
+      let cr = ctx.alloc_reg()
+      compile_expr(ce, cr, keep_is_bindings=true)
+      Some(ctx.emit(JumpIfFalse(cond=cr, target=0)))
+    }
+    None => None
+  }
+  let tmp = ctx.alloc_reg()
+  compile_expr(body, tmp)
+  let step_pc = ctx.code.length()
+  let cont_arr = continue_block.to_array()
+  let next_regs : Array[Int32] = []
+  for cp in cont_arr {
+    let nr = ctx.alloc_reg()
+    compile_expr(cp.1, nr)
+    next_regs.push(nr)
+  }
+  for i, cp in cont_arr {
+    if find_loop_binder_reg(binder_arr, b_regs, cp.0.name) is Some(lreg) {
+      ignore(ctx.emit(Move(dst=lreg, src=next_regs[i])))
+    }
+  }
+  while ctx.locals.length() > cond_locals {
+    ignore(ctx.locals.pop())
+  }
+  ctx.restore_reg(body_mark)
+  ignore(ctx.emit(Jump(target=cond_pc)))
+  let else_pc = ctx.code.length()
+  if exit_jmp is Some(ej) {
+    ctx.patch_jump(ej, else_pc)
+  }
+  match for_else {
+    Some(fe) => compile_expr(fe, dst, expected_type~)
+    None => ignore(ctx.emit(LoadUnit(dst~)))
+  }
+  let after_pc = ctx.code.length()
+  let finished = ctx.loops.pop().unwrap()
+  for cpc in finished.continue_pcs {
+    ctx.patch_jump(cpc, step_pc)
+  }
+  for bpc in finished.break_pcs {
+    ctx.patch_jump(bpc, after_pc)
+  }
+  while ctx.locals.length() > saved_locals {
+    ignore(ctx.locals.pop())
+  }
+}
+
+///|
+fn find_target_loop(
+  label : @syntax.Label?,
+  span : @syn.Span,
+  for_continue~ : Bool,
+) using (ctx : FnCtx) -> Int32 raise VmError {
+  match label {
+    Some(lbl) => {
+      let mut i = ctx.loops.length() - 1
+      while i >= 0 {
+        if ctx.loops[i].label == Some(lbl.name) {
+          if for_continue && ctx.loops[i].is_block {
+            raise CompileError(
+              message=@graft_macros.fmt_str!(
+                "cannot `continue` labelled block '{:s}'",
+                lbl.name,
+              ),
+              span~,
+            )
+          }
+          return i
+        }
+        i -= 1
+      }
+      raise CompileError(
+        message=@graft_macros.fmt_str!("unknown loop label '{:s}'", lbl.name),
+        span~,
+      )
+    }
+    None => {
+      let mut i = ctx.loops.length() - 1
+      while i >= 0 {
+        if !ctx.loops[i].is_block {
+          return i
+        }
+        i -= 1
+      }
+      raise CompileError(
+        message=if for_continue {
+          "`continue` outside loop"
+        } else {
+          "`break` outside loop"
+        },
+        span~,
+      )
+    }
+  }
+}
+
+///|
+fn scope_loop_depth(scope : UnwindScope) -> Int32 {
+  match scope {
+    TryScope(loop_depth~, ..) | DeferScope(loop_depth~, ..) => loop_depth
+  }
+}
+
+///|
+/// Emits `TryPop` and LIFO `defer` cleanup blocks for all active scopes from the top
+/// down to `min_scope_len`, restoring `ctx.unwind_scopes` and `ctx.locals` afterwards.
+fn emit_unwind_to(min_scope_len : Int32) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> Unit raise VmError {
+  if ctx.unwind_scopes.length() <= min_scope_len {
+    return
+  }
+  let saved_scopes = ctx.unwind_scopes.copy()
+  let mut i = saved_scopes.length() - 1
+  while i >= min_scope_len {
+    while ctx.unwind_scopes.length() > i {
+      ignore(ctx.unwind_scopes.pop())
+    }
+    let sc = saved_scopes[i]
+    if sc.is_try_scope() {
+      ignore(ctx.emit(TryPop))
+    } else if sc is DeferScope(cleanup~, locals_snapshot~, ..) {
+      ignore(ctx.emit(TryPop))
+      let saved_locals = ctx.locals.copy()
+      ctx.locals.clear()
+      for slot in locals_snapshot {
+        ctx.locals.push(slot)
+      }
+      let tmp = ctx.alloc_reg()
+      compile_expr(cleanup, tmp)
+      ctx.locals.clear()
+      for slot in saved_locals {
+        ctx.locals.push(slot)
+      }
+    }
+    i -= 1
+  }
+  ctx.unwind_scopes.clear()
+  for sc in saved_scopes {
+    ctx.unwind_scopes.push(sc)
+  }
+}
+
+///|
+fn compile_break(
+  arg : @syntax.Expr?,
+  label : @syntax.Label?,
+  dst : Int32,
+  span : @syn.Span,
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  if ctx.loops.is_empty() {
+    raise CompileError(message="`break` outside loop", span~)
+  }
+  let target_idx = find_target_loop(label, span, for_continue=false)
+  let res_reg = ctx.loops[target_idx].result_reg
+  let res_expected_type = ctx.loops[target_idx].expected_type
+  match arg {
+    Some(ae) => compile_expr(ae, res_reg, expected_type=res_expected_type)
+    None => ignore(ctx.emit(LoadUnit(dst=res_reg)))
+  }
+  let mut min_scope = ctx.unwind_scopes.length()
+  while min_scope > 0 &&
+    scope_loop_depth(ctx.unwind_scopes[min_scope - 1]) > target_idx {
+    min_scope -= 1
+  }
+  emit_unwind_to(min_scope)
+  ctx.loops[target_idx].break_pcs.push(ctx.emit(Jump(target=0)))
+  ignore(ctx.emit(LoadUnit(dst~)))
+}
+
+///|
+fn compile_continue(
+  args : @list.List[@syntax.Expr],
+  label : @syntax.Label?,
+  dst : Int32,
+  span : @syn.Span,
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  if ctx.loops.is_empty() {
+    raise CompileError(message="`continue` outside loop", span~)
+  }
+  let target_idx = find_target_loop(label, span, for_continue=true)
+  let mut min_scope = ctx.unwind_scopes.length()
+  while min_scope > 0 &&
+    scope_loop_depth(ctx.unwind_scopes[min_scope - 1]) > target_idx {
+    min_scope -= 1
+  }
+  let arg_arr = args.to_array()
+  if !arg_arr.is_empty() {
+    let loop_ctx = ctx.loops[target_idx]
+    if arg_arr.length() != loop_ctx.binder_regs.length() {
+      raise CompileError(
+        message=@graft_macros.fmt_str!(
+          "`continue` expects {} argument(s), got {}",
+          loop_ctx.binder_regs.length(),
+          arg_arr.length(),
+        ),
+        span~,
+      )
+    }
+    // Evaluate all next-state values into temporaries before writing back to loop bindings.
+    let next_regs : Array[Int32] = []
+    for ae in arg_arr {
+      let nr = ctx.alloc_reg()
+      compile_expr(ae, nr)
+      next_regs.push(nr)
+    }
+    emit_unwind_to(min_scope)
+    for i, breg in loop_ctx.binder_regs {
+      ignore(ctx.emit(Move(dst=breg, src=next_regs[i])))
+    }
+    if loop_ctx.continue_arg_pc_is_step {
+      ctx.loops[target_idx].continue_step_pcs.push(ctx.emit(Jump(target=0)))
+    } else {
+      ignore(ctx.emit(Jump(target=loop_ctx.cond_pc)))
+    }
+  } else {
+    emit_unwind_to(min_scope)
+    ctx.loops[target_idx].continue_pcs.push(ctx.emit(Jump(target=0)))
+  }
+  ignore(ctx.emit(LoadUnit(dst~)))
+}

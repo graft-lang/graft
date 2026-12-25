@@ -1,0 +1,415 @@
+///|
+/// Whitebox tests for Cambium incremental DAG early cutoff, `ItemTree` &
+/// `PkgSkeleton` invariants, safe `remove_document` eviction, `CancelToken`
+/// propagation, `SpanIndex`/`InfoIndex` O(log N) queries, and
+/// Incremental-vs-Fresh DB equivalence.
+
+///|
+fn LspDb::clear_cancellation(self : LspDb) -> Unit {
+  let next = @cambium.CancelToken::new()
+  self.cancel_token = next
+  self.runtime.set_cancel_token(next)
+}
+
+///|
+fn LspDb::try_cst_of(
+  self : LspDb,
+  uri : String,
+) -> @cst.CstParseResult raise @cambium.CambiumError {
+  given _rt : @cambium.Runtime = self.runtime
+  gmbt_cst(uri_to_path(normalize_uri(uri)))
+}
+
+///|
+fn LspDb::item_tree_of(self : LspDb, uri : String) -> ItemTree {
+  given _rt : @cambium.Runtime = self.runtime
+  let key = normalize_uri(uri)
+  let path = uri_to_path(key)
+  gmbt_item_tree(path) catch {
+    _ =>
+      match peek_gmbt_item_tree(path) {
+        Some(c) => c
+        None => extract_item_tree(self.cst_of(key))
+      }
+  }
+}
+
+///|
+fn LspDb::pkg_skeleton_of(self : LspDb, pkg_dir : String) -> PkgSkeleton {
+  given _rt : @cambium.Runtime = self.runtime
+  gmbt_pkg_skeleton(pkg_dir) catch {
+    _ =>
+      match peek_gmbt_pkg_skeleton(pkg_dir) {
+        Some(c) => c
+        None => build_pkg_skeleton(pkg_dir, "", "", "", [])
+      }
+  }
+}
+
+///|
+test "db/cambium: early cutoff across trivia, fn-body, block-impl method body, doc comment, test/priv/monomorph, config, mbti & macro fp" {
+  let db = LspDb::new()
+  let pkg = "/repo/core"
+  let uri = "file:///repo/core/lib.gmbt"
+  let v1 =
+    #|/// Computes a score.
+    #|pub fn score(x : Int) -> Int {
+    #|  x + 1
+    #|}
+    #|
+    #|pub impl Show for MyBox {
+    #|  fn output(self, logger) {
+    #|    logger.write_string("v1")
+    #|  }
+    #|}
+    #|
+  ignore(db.set_document(uri, v1, version=1))
+  let (need0, skel0) = db.check_compile_needed(uri, pkg)
+  assert_true(need0)
+  assert_true(skel0)
+  db.mark_compiled(uri, pkg)
+  let tree1 = db.item_tree_of(uri)
+  let pkg1 = db.pkg_skeleton_of(pkg)
+
+  // Whitespace / regular line-comment edit -> early cutoff: needs_recompile == false.
+  let v2 =
+    #|/// Computes a score.
+    #|// just a regular comment
+    #|pub fn score(x : Int) -> Int {
+    #|  x  +  1
+    #|}
+    #|
+    #|pub impl Show for MyBox {
+    #|  fn output(self, logger) {
+    #|    logger.write_string("v1")
+    #|  }
+    #|}
+    #|
+  ignore(db.set_document(uri, v2, version=2))
+  let (need_trivia, skel_trivia) = db.check_compile_needed(uri, pkg)
+  assert_false(need_trivia)
+  assert_false(skel_trivia)
+  assert_true(db.item_tree_of(uri) == tree1)
+
+  // Function body AND block-impl method body edits -> recompile file, preserve PkgSkeleton.
+  let v3 =
+    #|/// Computes a score.
+    #|pub fn score(x : Int) -> Int {
+    #|  x * 42
+    #|}
+    #|
+    #|pub impl Show for MyBox {
+    #|  fn output(self, logger) {
+    #|    logger.write_string("v3-updated")
+    #|  }
+    #|}
+    #|
+  ignore(db.set_document(uri, v3, version=3))
+  let (need_body, skel_body) = db.check_compile_needed(uri, pkg)
+  assert_true(need_body)
+  assert_false(skel_body)
+  assert_true(db.pkg_skeleton_of(pkg) == pkg1)
+  db.mark_compiled(uri, pkg)
+
+  // DocComment edit bumps `doc_hash` (needs_recompile == true) without invalidating PkgSkeleton.
+  let v4 =
+    #|/// Computes an updated weighted score.
+    #|pub fn score(x : Int) -> Int {
+    #|  x * 42
+    #|}
+    #|
+    #|pub impl Show for MyBox {
+    #|  fn output(self, logger) {
+    #|    logger.write_string("v3-updated")
+    #|  }
+    #|}
+    #|
+  ignore(db.set_document(uri, v4, version=4))
+  let (need_doc, skel_doc) = db.check_compile_needed(uri, pkg)
+  assert_true(need_doc)
+  assert_false(skel_doc)
+  assert_true(db.item_tree_of(uri).doc_hash != tree1.doc_hash)
+  db.mark_compiled(uri, pkg)
+
+  // Inserting a `test` block preserves `PkgSkeleton` (zero sibling invalidation).
+  let v5_test = v4 + "\ntest \"local\" {\n  assert_eq(1, 1)\n}\n"
+  ignore(db.set_document(uri, v5_test, version=5))
+  let (need_test, skel_test) = db.check_compile_needed(uri, pkg)
+  assert_true(need_test)
+  assert_false(skel_test)
+  assert_true(db.pkg_skeleton_of(pkg) == pkg1)
+  db.mark_compiled(uri, pkg)
+
+  // Inserting a package-visible `priv fn` invalidates `PkgSkeleton` for sibling callers.
+  let v5 = v5_test + "\npriv fn internal_helper() -> Int { 0 }\n"
+  ignore(db.set_document(uri, v5, version=6))
+  let (need_priv, skel_priv) = db.check_compile_needed(uri, pkg)
+  assert_true(need_priv)
+  assert_true(skel_priv)
+  assert_true(db.pkg_skeleton_of(pkg) != pkg1)
+  db.mark_compiled(uri, pkg)
+
+  // Editing the body of a `#graft.monomorph` fn invalidates `PkgSkeleton` (inlined in siblings).
+  let v5_mono1 = v5 + "\n#graft.monomorph\npub fn[T] id_m(x : T) -> T { x }\n"
+  ignore(db.set_document(uri, v5_mono1, version=7))
+  let (_, skel_mono1) = db.check_compile_needed(uri, pkg)
+  assert_true(skel_mono1)
+  db.mark_compiled(uri, pkg)
+  let pkg_mono1 = db.pkg_skeleton_of(pkg)
+  let v5_mono2 = v5 + "\n#graft.monomorph\npub fn[T] id_m(x : T) -> T { let y = x; y }\n"
+  ignore(db.set_document(uri, v5_mono2, version=8))
+  let (need_mono2, skel_mono2) = db.check_compile_needed(uri, pkg)
+  assert_true(need_mono2)
+  assert_true(skel_mono2)
+  assert_true(db.pkg_skeleton_of(pkg) != pkg_mono1)
+  db.mark_compiled(uri, pkg)
+
+  // Public signature edit invalidates `PkgSkeleton`.
+  let v6 =
+    #|/// Computes an updated weighted score.
+    #|pub fn score(x : Int, bonus : Int) -> Int {
+    #|  x * 42 + bonus
+    #|}
+    #|
+  ignore(db.set_document(uri, v6, version=6))
+  let (need_sig, skel_sig) = db.check_compile_needed(uri, pkg)
+  assert_true(need_sig)
+  assert_true(skel_sig)
+  db.mark_compiled(uri, pkg)
+
+  // Config, dep .mbti, and macro fingerprint changes all invalidate `PkgSkeleton`.
+  db.set_pkg_config(pkg, "mbt_compat = \"strict\"")
+  let (_, skel_cfg) = db.check_compile_needed(uri, pkg)
+  assert_true(skel_cfg)
+  db.mark_compiled(uri, pkg)
+
+  db.set_dep_mbti(pkg, "pub fn dep_v2() -> Int")
+  let (_, skel_dep) = db.check_compile_needed(uri, pkg)
+  assert_true(skel_dep)
+  db.mark_compiled(uri, pkg)
+
+  db.set_macro_fingerprint(pkg, "macro-hash-v2")
+  let (_, skel_mac) = db.check_compile_needed(uri, pkg)
+  assert_true(skel_mac)
+}
+
+///|
+test "db/cambium: remove_document evicts ONLY closed doc, preserves other open docs & cleans bg_doc_texts" {
+  let db = LspDb::new()
+  let uri_a = "file:///repo/pkg/a.gmbt"
+  let uri_b = "file:///repo/pkg/b.gmbt"
+  let out_a = gmbt_uri_to_mbt_uri(uri_a)
+  let src_a = "pub fn a() -> Int { 1 }\n"
+  let src_b = "pub fn b() -> Int { 2 }\n"
+  ignore(db.set_document(uri_a, src_a, version=1))
+  ignore(db.set_document(uri_b, src_b, version=1))
+  db.register_segment_map(
+    uri_a,
+    out_a,
+    @lower.SegmentMap::empty(),
+    src_text=src_a,
+    out_text=src_a,
+  )
+  assert_true(db.has_segment_map_for_out_uri(out_a))
+  // Populate memos for both A and B
+  let cst_b_before = db.cst_of(uri_b)
+  let tree_b_before = db.item_tree_of(uri_b)
+  ignore(db.cst_of(uri_a))
+  let stats_before = db.cambium_stats()
+
+  // Close A: must evict A and clean A's bg state, while keeping B's cached memos warm.
+  db.remove_document(uri_a)
+  assert_true(db.get_by_uri(uri_a) is None)
+  assert_false(db.has_segment_map_for_out_uri(out_a))
+  assert_true(db.get_doc_text(uri_a) is None)
+  assert_true(db.get_by_uri(uri_b) is Some(_))
+
+  let cst_b_after = db.cst_of(uri_b)
+  let tree_b_after = db.item_tree_of(uri_b)
+  assert_true(cst_b_after == cst_b_before)
+  assert_true(tree_b_after == tree_b_before)
+  let stats_after = db.cambium_stats()
+  // B stayed cached (did not get wiped by an aggressive R+2 global sweep)
+  assert_true(stats_after.cache_hits > stats_before.cache_hits)
+}
+
+///|
+test "db/cambium: CancelToken propagates without poisoning last_compiled_pkg_skeleton" {
+  let db = LspDb::new()
+  let pkg = "/repo/cancel"
+  let uri = "file:///repo/cancel/m.gmbt"
+  ignore(db.set_document(uri, "pub fn k() -> Int { 1 }\n", version=1))
+  db.mark_compiled(uri, pkg)
+  let saved_skel = db.get_by_uri(uri).unwrap().last_compiled_pkg_skeleton
+  assert_true(saved_skel is Some(_))
+
+  // Trigger a new edit and cancel mid-flight
+  ignore(db.set_document(uri, "pub fn k() -> Int { 2 }\n", version=2))
+  let tok = db.begin_generation()
+  tok.cancel()
+  let mut cst_cancelled = false
+  let _ = db.try_cst_of(uri) catch {
+    _ => {
+      cst_cancelled = true
+      @cst.parse_cst("")
+    }
+  }
+  assert_true(cst_cancelled)
+
+  let mut tree_cancelled = false
+  let _ = db.try_item_tree_of(uri) catch {
+    _ => {
+      tree_cancelled = true
+      db.item_tree_of(uri)
+    }
+  }
+  assert_true(tree_cancelled)
+
+  let mut skel_cancelled = false
+  let _ = db.try_pkg_skeleton_of(pkg) catch {
+    _ => {
+      skel_cancelled = true
+      db.pkg_skeleton_of(pkg)
+    }
+  }
+  assert_true(skel_cancelled)
+
+  // Calling `mark_compiled` while cancelled MUST NOT poison `last_compiled_pkg_skeleton`
+  db.mark_compiled(uri, pkg)
+  assert_true(
+    db.get_by_uri(uri).unwrap().last_compiled_pkg_skeleton == saved_skel,
+  )
+
+  // After clearing cancellation, queries succeed.
+  db.clear_cancellation()
+  let parsed = db.try_cst_of(uri)
+  assert_eq(parsed.root.text(), "pub fn k() -> Int { 2 }\n")
+}
+
+///|
+test "db/cambium: Incremental-vs-Fresh LspDb equivalence across multi-step edit sequence" {
+  let inc = LspDb::new()
+  let pkg = "/repo/eq"
+  let uri_a = "file:///repo/eq/a.gmbt"
+  let uri_b = "file:///repo/eq/b.gmbt"
+
+  let steps : Array[#(
+    a : String,
+    b : String,
+    cfg : String,
+    macro_fp : String,
+    close_b : Bool,
+  )] = [
+    #(
+      a = "pub fn f(x : Int) -> Int {\n  x + 1\n}\n",
+      b = "pub struct S { val : Int }\n",
+      cfg = "",
+      macro_fp = "m1",
+      close_b = false,
+    ),
+    // Trivia edit
+    #(
+      a = "// note\npub fn f(x : Int) -> Int {\n  x  +  1\n}\n",
+      b = "pub struct S { val : Int }\n",
+      cfg = "",
+      macro_fp = "m1",
+      close_b = false,
+    ),
+    // Body edit
+    #(
+      a = "// note\npub fn f(x : Int) -> Int {\n  x * 99\n}\n",
+      b = "pub struct S { val : Int }\n",
+      cfg = "",
+      macro_fp = "m1",
+      close_b = false,
+    ),
+    // Signature + config + macro change
+    #(
+      a = "pub fn f(x : Int, y : Int) -> Int {\n  x + y\n}\n",
+      b = "pub struct S { val : Int, tag : String }\n",
+      cfg = "mbt_compat = \"strict\"",
+      macro_fp = "m2",
+      close_b = false,
+    ),
+    // Close b, then reopen b with new body
+    #(
+      a = "pub fn f(x : Int, y : Int) -> Int {\n  x + y\n}\n",
+      b = "pub struct S { val : Int }\n",
+      cfg = "mbt_compat = \"strict\"",
+      macro_fp = "m2",
+      close_b = true,
+    ),
+  ]
+
+  let mut ver : Int32 = 1
+  for step in steps {
+    ignore(inc.set_document(uri_a, step.a, version=ver))
+    if step.close_b {
+      inc.remove_document(uri_b)
+    }
+    ignore(inc.set_document(uri_b, step.b, version=ver))
+    inc.set_pkg_config(pkg, step.cfg)
+    inc.set_macro_fingerprint(pkg, step.macro_fp)
+
+    // Compare persistent incremental DB against a brand-new fresh LspDb
+    let fresh = LspDb::new()
+    ignore(fresh.set_document(uri_a, step.a, version=1))
+    ignore(fresh.set_document(uri_b, step.b, version=1))
+    fresh.set_pkg_config(pkg, step.cfg)
+    fresh.set_macro_fingerprint(pkg, step.macro_fp)
+
+    assert_true(inc.cst_of(uri_a) == fresh.cst_of(uri_a))
+    assert_true(inc.cst_of(uri_b) == fresh.cst_of(uri_b))
+    assert_true(inc.item_tree_of(uri_a) == fresh.item_tree_of(uri_a))
+    assert_true(inc.item_tree_of(uri_b) == fresh.item_tree_of(uri_b))
+    assert_true(inc.pkg_skeleton_of(pkg) == fresh.pkg_skeleton_of(pkg))
+    ver += 1
+  }
+}
+
+///|
+test "db/span_index: SpanIndex and InfoIndex return tightest enclosing spans and viewport ranges" {
+  let idx : SpanIndex[String] = SpanIndex::build(
+    [
+      #(start = 0, end = 100, payload = "outer"),
+      #(start = 10, end = 40, payload = "mid"),
+      #(start = 15, end = 25, payload = "inner"),
+      #(start = 20, end = 20, payload = "point"),
+      #(start = 60, end = 80, payload = "sibling"),
+    ],
+  )
+  assert_true(idx.has_entries())
+  assert_eq(idx.count, 5)
+  let at_20 = idx.query_at(20)
+  assert_eq(at_20.length(), 4)
+  assert_true(at_20.contains("point"))
+  assert_true(at_20.contains("inner"))
+  assert_true(at_20.contains("mid"))
+  assert_true(at_20.contains("outer"))
+  assert_false(at_20.contains("sibling"))
+
+  let in_range = idx.query_range(55, 85)
+  assert_true(in_range.contains("sibling"))
+  assert_true(in_range.contains("outer"))
+  assert_false(in_range.contains("inner"))
+
+  // Verify `update_analysis` always replaces `ranged_info_tree` (never retains stale entries)
+  let db = LspDb::new()
+  let uri = "file:///repo/idx/t.gmbt"
+  ignore(db.set_document(uri, "pub fn f() -> Int { 1 }\n", version=1))
+  let int_ty : @sema.Ty = Prim(Int32)
+  let e1 : @elab.InfoEntry = {
+    span: @syn.Span::point("/repo/idx/t.gmbt", 1, 1),
+    kind: TermTy(int_ty),
+  }
+  db.update_analysis(
+    uri,
+    @lower.SegmentMap::empty(),
+    [e1],
+    [],
+    ranged_info_tree=[e1.with_range(end_line=1, end_col=10)],
+  )
+  assert_eq(db.get_by_uri(uri).unwrap().ranged_info_tree.length(), 1)
+  db.update_analysis(uri, @lower.SegmentMap::empty(), [], [])
+  assert_eq(db.get_by_uri(uri).unwrap().ranged_info_tree.length(), 0)
+}

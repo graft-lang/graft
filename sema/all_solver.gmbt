@@ -1,0 +1,1685 @@
+// `All[X, Trait]` Constraint Solver
+
+///|
+/// Constraint asserting that every element/field type of `target` implements `trait_id`.
+#derive(Eq, Hash, Debug)
+pub(all) struct AllConstraint {
+  target : Ty
+  trait_id : TraitId
+}
+
+///|
+pub extend AllConstraint with Eq::{equal, not_equal}
+
+///|
+pub extend AllConstraint with Hash::{hash_combine}
+
+///|
+pub extend AllConstraint with Debug::{to_repr}
+
+///|
+/// Recognized subset-preserving row operators for `allContain`.
+#derive(Eq, Hash, Debug)
+pub(all) enum SubsetOp {
+  Pick
+  Drop
+  DropIfPresent
+  Diff
+  Canonical
+}
+
+///|
+pub extend SubsetOp with Eq::{equal, not_equal}
+
+///|
+pub extend SubsetOp with Hash::{hash_combine}
+
+///|
+pub extend SubsetOp with Debug::{to_repr}
+
+///|
+/// Evidence proving a single element type implements a trait.
+#derive(Eq, Debug)
+pub(all) enum ElemTraitProof {
+  Instance(Instance)
+  LocalBound(Ty, TraitId)
+  FromAllAssumption(container~ : Ty, elem~ : Ty)
+  SealedIntrinsic(SealedIntrinsicTrait)
+}
+
+///|
+pub extend ElemTraitProof with Eq::{equal, not_equal}
+
+///|
+pub extend ElemTraitProof with Debug::{to_repr}
+
+///|
+/// Constructive proof tree produced by `Env::solve_all_constraint`.
+#derive(Eq, Debug)
+pub(all) enum AllProof {
+  Empty
+  Singleton(elem~ : Ty, proof~ : ElemTraitProof)
+  Concat(left~ : AllProof, right~ : AllProof)
+  Contain(sub~ : Ty, big~ : Ty, big_proof~ : AllProof)
+  MapLift(source~ : Ty, mapper~ : Ty, source_proof~ : AllProof)
+  Assumed(target~ : Ty)
+}
+
+///|
+pub extend AllProof with Eq::{equal, not_equal}
+
+///|
+pub extend AllProof with Debug::{to_repr}
+
+///|
+/// Outcome of solving `All[target, trait_id]`.
+#derive(Eq, Debug)
+pub(all) enum AllSolveResult {
+  Proved(AllProof)
+  Stuck(Array[AllConstraint])
+  Failed(reason~ : String)
+}
+
+///|
+pub extend AllSolveResult with Eq::{equal, not_equal}
+
+///|
+pub extend AllSolveResult with Debug::{to_repr}
+
+///|
+priv struct AllSolveCtx {
+  local_all : Array[AllConstraint]
+  local_bounds : Array[(Ty, TraitId)]
+  subset_facts : Array[(Ty, Ty)]
+  subset_defs : Array[(TypeId, SubsetOp)]
+  map_defs : Array[TypeId]
+  concat_defs : Array[TypeId]
+  match_env : MatchTypeEnv?
+  visited : Array[AllConstraint]
+}
+
+///|
+fn same_all_constraint(a : AllConstraint, b : AllConstraint) -> Bool {
+  same_trait_id(a.trait_id, b.trait_id) && same_ty_canonical(a.target, b.target)
+}
+
+///|
+fn same_elem_bound(a : (Ty, TraitId), b : (Ty, TraitId)) -> Bool {
+  same_ty_canonical(a.0, b.0) && same_trait_id(a.1, b.1)
+}
+
+///|
+fn contains_all_constraint(
+  xs : Array[AllConstraint],
+  item : AllConstraint,
+) -> Bool {
+  xs.any(fn(x) { same_all_constraint(x, item) })
+}
+
+///|
+fn contains_elem_bound(
+  xs : Array[(Ty, TraitId)],
+  item : (Ty, TraitId),
+) -> Bool {
+  xs.any(fn(x) { same_elem_bound(x, item) })
+}
+
+///|
+/// Returns the `SubsetOp` tag if `def` is a recognized subset-preserving operator
+/// (`Pick`, `Drop`, `DropIfPresent`, `Diff`) or explicitly listed in `extra_subset_defs`.
+pub fn subset_op_for_type_id(
+  def : TypeId,
+  extra_subset_defs~ : Array[(TypeId, SubsetOp)] = [],
+) -> SubsetOp? {
+  for entry in extra_subset_defs {
+    if same_type_id(entry.0, def) {
+      return Some(entry.1)
+    }
+  }
+  if !is_tuple_intrinsic_pkg(def.pkg) {
+    return None
+  }
+  match def.name {
+    "Pick" => Some(Pick)
+    "Drop" => Some(Drop)
+    "DropIfPresent" => Some(DropIfPresent)
+    "Diff" => Some(Diff)
+    "Canonical" => Some(Canonical)
+    _ => None
+  }
+}
+
+///|
+/// Returns whether `def` denotes the canonical `Concat` operator.
+pub fn is_concat_type_id(
+  def : TypeId,
+  extra_concat_defs~ : Array[TypeId] = [],
+) -> Bool {
+  extra_concat_defs.any(fn(d) { same_type_id(d, def) }) ||
+  (is_tuple_intrinsic_pkg(def.pkg) && def.name == "Concat")
+}
+
+///|
+/// Returns whether `def` denotes the canonical `Map` operator.
+pub fn is_map_type_id(
+  def : TypeId,
+  extra_map_defs~ : Array[TypeId] = [],
+) -> Bool {
+  extra_map_defs.any(fn(d) { same_type_id(d, def) }) ||
+  (is_tuple_intrinsic_pkg(def.pkg) && def.name == "Map")
+}
+
+///|
+/// Applies a unary type constructor / mapper `mapper` to `arg`.
+/// Supports bare constructors (`Option`, `Array`, `Nullable`), placeholder applications
+/// (`Option[_]`, `Array[_]`, `Result[_, E]`), and `MatchTypeApp` mappers.
+/// Already-applied 0-hole types (e.g. `Array[Bool]`) act as constant type functions
+/// rather than appending an extra argument.
+pub fn apply_type_fun(mapper : Ty, arg : Ty) -> Ty {
+  match mapper {
+    Param("_") => arg
+    Param(_) | Skolem(..) | Meta(_) =>
+      .MatchTypeApp(def={ pkg: "", name: "Apply", }, args=[mapper, arg])
+    Option(Param("_")) => .Option(arg)
+    Named(def~, args=[]) =>
+      if def.is_builtin("Option") {
+        .Option(arg)
+      } else {
+        .Named(def~, args=[arg])
+      }
+    MatchTypeApp(def~, args=[]) => .MatchTypeApp(def~, args=[arg])
+    _ => {
+      let free : Array[String] = []
+      mapper.collect_params(free)
+      if free.contains("_") {
+        let bindings : Map[String, Ty] = Map([("_", arg)])
+        mapper.subst(bindings)
+      } else {
+        mapper
+      }
+    }
+  }
+}
+
+///|
+/// Applies elimination rules (`allSingleton` elim + `allConcat` elim) to
+/// decompose in-scope `All` assumptions into element-level bounds and tail `All` assumptions.
+///
+/// For example:
+/// - `All[(V,), C]` => `V : C`
+/// - `All[#(K : V, ..Rest), C]` => `V : C`, `All[Rest, C]`
+/// - `All[Concat[A, B], C]` => `All[A, C]`, `All[B, C]`
+pub fn elim_all_constraints(
+  assumptions : Array[AllConstraint],
+  concat_defs~ : Array[TypeId] = [],
+) -> (Array[(Ty, TraitId)], Array[AllConstraint]) {
+  let elem_bounds : Array[(Ty, TraitId)] = []
+  let out_all : Array[AllConstraint] = []
+  let work : Array[AllConstraint] = assumptions.copy()
+  let mut idx = 0
+  while idx < work.length() {
+    let cur = work[idx]
+    idx += 1
+    if !contains_all_constraint(out_all, cur) {
+      out_all.push(cur)
+    }
+    match cur.target {
+      Tuple(items) =>
+        for item in items {
+          let b = (item, cur.trait_id)
+          if !contains_elem_bound(elem_bounds, b) {
+            elem_bounds.push(b)
+          }
+        }
+      NamedTuple(fields) =>
+        for f in fields {
+          let b = (f.1, cur.trait_id)
+          if !contains_elem_bound(elem_bounds, b) {
+            elem_bounds.push(b)
+          }
+        }
+      TupleSpine(segs) =>
+        for seg in segs {
+          match seg {
+            Elem(v) => {
+              let b = (v, cur.trait_id)
+              if !contains_elem_bound(elem_bounds, b) {
+                elem_bounds.push(b)
+              }
+            }
+            Splice(tail) => {
+              let sub : AllConstraint = {
+                target: tail,
+                trait_id: cur.trait_id,
+              }
+              if !contains_all_constraint(work, sub) {
+                work.push(sub)
+              }
+            }
+            Mapped(r, f) => {
+              let sub : AllConstraint = {
+                target: TupleSpine([Mapped(r, f)]),
+                trait_id: cur.trait_id,
+              }
+              if !contains_all_constraint(work, sub) {
+                work.push(sub)
+              }
+            }
+          }
+        }
+      RowSpine(segs) =>
+        for seg in segs {
+          match seg {
+            Field(_, v) => {
+              let b = (v, cur.trait_id)
+              if !contains_elem_bound(elem_bounds, b) {
+                elem_bounds.push(b)
+              }
+            }
+            Splice(rest) => {
+              let sub : AllConstraint = {
+                target: rest,
+                trait_id: cur.trait_id,
+              }
+              if !contains_all_constraint(work, sub) {
+                work.push(sub)
+              }
+            }
+            Mapped(r, f) => {
+              let sub : AllConstraint = {
+                target: RowSpine([Mapped(r, f)]),
+                trait_id: cur.trait_id,
+              }
+              if !contains_all_constraint(work, sub) {
+                work.push(sub)
+              }
+            }
+          }
+        }
+      MatchTypeApp(def~, args=[a, b]) if is_concat_type_id(
+        def,
+        extra_concat_defs=concat_defs,
+      ) => {
+        let ca : AllConstraint = { target: a, trait_id: cur.trait_id, }
+        let cb : AllConstraint = { target: b, trait_id: cur.trait_id, }
+        if !contains_all_constraint(work, ca) {
+          work.push(ca)
+        }
+        if !contains_all_constraint(work, cb) {
+          work.push(cb)
+        }
+      }
+      _ => ()
+    }
+  }
+  (elem_bounds, out_all)
+}
+
+///|
+fn is_concrete_row_subset(
+  sub : Array[(String, Ty)],
+  big : Array[(String, Ty)],
+) -> Bool {
+  for sf in sub {
+    let mut found = false
+    for bf in big {
+      if bf.0 == sf.0 && same_ty_canonical(bf.1, sf.1) {
+        found = true
+        break
+      }
+    }
+    if !found {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_concrete_tuple_subset(sub : Array[Ty], big : Array[Ty]) -> Bool {
+  for s in sub {
+    if !big.any(fn(b) { same_ty_canonical(b, s) }) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn prove_elem_trait(elem : Ty, trait_id : TraitId) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> ElemTraitProof? {
+  for lb in ctx.local_bounds {
+    if same_ty_canonical(lb.0, elem) && env.trait_entails(lb.1, trait_id) {
+      return Some(LocalBound(elem, trait_id))
+    }
+  }
+  if sealed_intrinsic_trait(trait_id) is Some(st) {
+    match satisfies_sealed_trait(elem, st, local_bounds=ctx.local_bounds) {
+      Satisfied => return Some(SealedIntrinsic(st))
+      Refuted | Unknown => return None
+    }
+  }
+  match env.search_instance(trait_id, elem, local_bounds=ctx.local_bounds) {
+    Unique(inst) => Some(Instance(inst))
+    Ambiguous(_) | Missing | Overflow => None
+  }
+}
+
+///|
+fn ty_contains_abstract(ty : Ty) -> Bool {
+  match ty {
+    Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | MatchTypeApp(..)
+    | AssocProj(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | Error => true
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | CompileError(_) => false
+    Option(inner) => ty_contains_abstract(inner)
+    Named(args~, ..) => args.any(ty_contains_abstract)
+    Tuple(items) => items.any(ty_contains_abstract)
+    NamedTuple(fields) => fields.any(fn(f) { ty_contains_abstract(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) => ty_contains_abstract(t)
+            Splice(t) => ty_contains_abstract(t)
+            Mapped(r, f) => ty_contains_abstract(r) || ty_contains_abstract(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) => ty_contains_abstract(k) || ty_contains_abstract(v)
+            Splice(t) => ty_contains_abstract(t)
+            Mapped(r, f) => ty_contains_abstract(r) || ty_contains_abstract(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_abs = match err {
+        Typed(t) => ty_contains_abstract(t)
+        MaybeError(t) => ty_contains_abstract(t)
+        _ => false
+      }
+      params.any(ty_contains_abstract) ||
+        using_tys.any(ty_contains_abstract) ||
+        ty_contains_abstract(ret) ||
+        err_abs
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      let err_abs = match err {
+        Typed(t) => ty_contains_abstract(t)
+        MaybeError(t) => ty_contains_abstract(t)
+        _ => false
+      }
+      ty_contains_abstract(args) || ty_contains_abstract(ret) || err_abs
+    }
+  }
+}
+
+///|
+fn Env::ty_arg_has_non_concrete_mapper_piece(
+  self : Env,
+  ty : Ty,
+  match_env : MatchTypeEnv?,
+) -> Bool {
+  match ty {
+    Meta(_)
+    | Error
+    | MatchTypeApp(..)
+    | AssocProj(..)
+    | FromStructApp(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | CompileError(_) => true
+    Option(inner) => self.ty_arg_has_non_concrete_mapper_piece(inner, match_env)
+    Named(def~, args~) =>
+      self.aliases.contains(def) ||
+      self.gmbt_aliases.contains(def) ||
+      self.suppressed_aliases.contains(def) ||
+      (match_env is Some(me) && me.lookup(def) is Some(_)) ||
+      (is_tuple_intrinsic_pkg(def.pkg) && is_intrinsic_type_op_name(def.name)) ||
+      args.any(
+        fn(a) { self.ty_arg_has_non_concrete_mapper_piece(a, match_env) },
+      )
+    Tuple(items) =>
+      items.any(
+        fn(a) { self.ty_arg_has_non_concrete_mapper_piece(a, match_env) },
+      )
+    NamedTuple(fields) =>
+      fields.any(
+        fn(f) { self.ty_arg_has_non_concrete_mapper_piece(f.1, match_env) },
+      )
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) =>
+              self.ty_arg_has_non_concrete_mapper_piece(t, match_env)
+            Mapped(r, f) =>
+              self.ty_arg_has_non_concrete_mapper_piece(r, match_env) ||
+              self.ty_arg_has_non_concrete_mapper_piece(f, match_env)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) =>
+              self.ty_arg_has_non_concrete_mapper_piece(k, match_env) ||
+              self.ty_arg_has_non_concrete_mapper_piece(v, match_env)
+            Splice(t) => self.ty_arg_has_non_concrete_mapper_piece(t, match_env)
+            Mapped(r, f) =>
+              self.ty_arg_has_non_concrete_mapper_piece(r, match_env) ||
+              self.ty_arg_has_non_concrete_mapper_piece(f, match_env)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_bad = match err {
+        Typed(t) | MaybeError(t) =>
+          self.ty_arg_has_non_concrete_mapper_piece(t, match_env)
+        _ => false
+      }
+      params.any(
+        fn(p) { self.ty_arg_has_non_concrete_mapper_piece(p, match_env) },
+      ) ||
+      using_tys.any(
+        fn(u) { self.ty_arg_has_non_concrete_mapper_piece(u, match_env) },
+      ) ||
+      self.ty_arg_has_non_concrete_mapper_piece(ret, match_env) ||
+      err_bad
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      let err_bad = match err {
+        Typed(t) | MaybeError(t) =>
+          self.ty_arg_has_non_concrete_mapper_piece(t, match_env)
+        _ => false
+      }
+      self.ty_arg_has_non_concrete_mapper_piece(args, match_env) ||
+      self.ty_arg_has_non_concrete_mapper_piece(ret, match_env) ||
+      err_bad
+    }
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_) => false
+  }
+}
+
+///|
+/// Checks whether `mapper` is a concrete nominal type constructor (e.g. `Option[_]`,
+/// `Array[_]`, `Box[_]`, `Result[_, E]`), rejecting Match Types, type aliases,
+/// intrinsic type ops, abstract HKT Skolems/Params, and 0-hole constant mappers.
+fn Env::is_concrete_nominal_mapper(
+  self : Env,
+  mapper : Ty,
+  match_env : MatchTypeEnv?,
+) -> Bool {
+  match mapper {
+    Option(inner) =>
+      count_hkt_holes(inner) == 1 &&
+      !self.ty_arg_has_non_concrete_mapper_piece(inner, match_env)
+    Named(def~, args~) => {
+      if self.aliases.contains(def) ||
+        self.gmbt_aliases.contains(def) ||
+        self.suppressed_aliases.contains(def) {
+        return false
+      }
+      if match_env is Some(me) && me.lookup(def) is Some(_) {
+        return false
+      }
+      if is_tuple_intrinsic_pkg(def.pkg) &&
+        is_intrinsic_type_op_name(def.name) {
+        return false
+      }
+      if args.is_empty() {
+        self.nominal_arity(def) == Some(1)
+      } else {
+        self.nominal_arity(def) == Some(args.length()) &&
+        count_hkt_holes(mapper) == 1 &&
+        !args.any(
+          fn(a) { self.ty_arg_has_non_concrete_mapper_piece(a, match_env) },
+        )
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn has_unconditional_map_lift(trait_id : TraitId, mapper : Ty) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> Bool {
+  if !env.is_concrete_nominal_mapper(mapper, ctx.match_env) {
+    return false
+  }
+  let probe : Ty = Skolem(
+    id=SkolemId::from_raw(-99999),
+    name="__graft_map_lift_probe",
+    level=0,
+  )
+  let applied = apply_type_fun(mapper, probe)
+  if applied == mapper {
+    return false
+  }
+  env.search_instance(
+    trait_id,
+    applied,
+    local_bounds=ctx.local_bounds,
+  ) is Unique(_)
+}
+
+///|
+/// Checks whether `self` has a sound blanket trait lifting rule `∀T. (T : C) => (F[T] : C)`
+/// for a concrete nominal constructor `F` with zero extra unsatisfied bounds (taking
+/// `local_bounds` into account for extra free parameters such as `E : C` in `Result[_, E]`).
+pub fn Env::has_blanket_map_lift(
+  self : Env,
+  trait_id : TraitId,
+  mapper : Ty,
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  match_env? : MatchTypeEnv,
+) -> Bool {
+  if !self.is_concrete_nominal_mapper(mapper, match_env) {
+    return false
+  }
+  let probe : Ty = Skolem(
+    id=SkolemId::from_raw(-99999),
+    name="__graft_map_lift_probe",
+    level=0,
+  )
+  let applied = apply_type_fun(mapper, probe)
+  if applied == mapper {
+    return false
+  }
+  let probe_bounds = local_bounds.copy()
+  probe_bounds.push((probe, trait_id))
+  self.search_instance(trait_id, applied, local_bounds=probe_bounds) is Unique(
+    _
+  )
+}
+
+///|
+fn collect_concrete_row_labels(ty : Ty, seen : Map[String, Bool]) -> String? {
+  match ty {
+    NamedTuple(fields) => {
+      for f in fields {
+        if seen.contains(f.0) {
+          return Some(f.0)
+        }
+        seen[f.0] = true
+      }
+      None
+    }
+    RowSpine(segs) => {
+      for seg in segs {
+        match seg {
+          Field(Label(k), _) => {
+            if seen.contains(k) {
+              return Some(k)
+            }
+            seen[k] = true
+          }
+          Field(_, _) => ()
+          Splice(sub) =>
+            if collect_concrete_row_labels(sub, seen) is Some(dup) {
+              return Some(dup)
+            }
+          Mapped(sub, _) =>
+            if collect_concrete_row_labels(sub, seen) is Some(dup) {
+              return Some(dup)
+            }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn concrete_row_has_key(fields : Array[(String, Ty)], key : String) -> Bool {
+  for f in fields {
+    if f.0 == key {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn validate_spine_for_all(ty : Ty) using (ctx : AllSolveCtx) -> String? {
+  match ty {
+    TupleSpine(segs) => {
+      for seg in segs {
+        match seg {
+          Splice(tail) | Mapped(tail, _) => {
+            if satisfies_sealed_trait(
+              tail,
+              Tuple,
+              local_bounds=ctx.local_bounds,
+            ) is Refuted {
+              return Some(
+                "TupleSpine splice '\{tail.to_gmbt_source()}' is not a Tuple",
+              )
+            }
+            if validate_spine_for_all(tail) is Some(reason) {
+              return Some(reason)
+            }
+          }
+          Elem(_) => ()
+        }
+      }
+      None
+    }
+    RowSpine(segs) => {
+      for seg in segs {
+        match seg {
+          Field(k, _) =>
+            if satisfies_sealed_trait(
+              k,
+              Label,
+              local_bounds=ctx.local_bounds,
+            ) is Refuted {
+              return Some(
+                "RowSpine field key '\{k.to_gmbt_source()}' is not a Label",
+              )
+            }
+          Splice(rest) | Mapped(rest, _) => {
+            if satisfies_sealed_trait(
+              rest,
+              NamedTuple,
+              local_bounds=ctx.local_bounds,
+            ) is Refuted {
+              return Some(
+                "RowSpine splice '\{rest.to_gmbt_source()}' is not a NamedTuple",
+              )
+            }
+            if validate_spine_for_all(rest) is Some(reason) {
+              return Some(reason)
+            }
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn spine_segments_satisfied(ty : Ty) using (ctx : AllSolveCtx) -> Bool {
+  match ty {
+    TupleSpine(segs) =>
+      segs.all(
+        fn(seg) {
+          match seg {
+            Elem(_) => true
+            Splice(tail) | Mapped(tail, _) =>
+              satisfies_sealed_trait(
+                tail,
+                Tuple,
+                local_bounds=ctx.local_bounds,
+              ) is Satisfied && spine_segments_satisfied(tail)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.all(
+        fn(seg) {
+          match seg {
+            Field(k, _) =>
+              satisfies_sealed_trait(
+                k,
+                Label,
+                local_bounds=ctx.local_bounds,
+              ) is Satisfied
+            Splice(rest) | Mapped(rest, _) =>
+              satisfies_sealed_trait(
+                rest,
+                NamedTuple,
+                local_bounds=ctx.local_bounds,
+              ) is Satisfied && spine_segments_satisfied(rest)
+          }
+        },
+      )
+    _ => true
+  }
+}
+
+///|
+priv enum SubsetOpValidation {
+  Valid
+  Invalid(String)
+  Stuck
+}
+
+///|
+fn validate_label_tuple_spine(
+  op_name : String,
+  selector : Ty,
+  segs : Array[TupleSeg],
+  big : Ty,
+  check_missing : Bool,
+  local_bounds : Array[(Ty, TraitId)],
+) using (ctx : AllSolveCtx) -> SubsetOpValidation {
+  if validate_spine_for_all(selector) is Some(reason) {
+    return Invalid(reason)
+  }
+  let key_seen : Map[String, Bool] = Map([])
+  for seg in segs {
+    if seg is Elem(k) {
+      if satisfies_sealed_trait(k, Label, local_bounds~) is Refuted {
+        return Invalid("\{op_name} key '\{k.to_gmbt_source()}' is not a Label")
+      }
+      if k is Label(name) {
+        if check_missing {
+          if key_seen.contains(name) {
+            return Invalid("duplicate label '\{name}' in \{op_name}")
+          }
+          key_seen[name] = true
+          if big is NamedTuple(fields) && !concrete_row_has_key(fields, name) {
+            let msg = if op_name == "Pick" {
+              "field \"\{name}\" not found in Pick"
+            } else {
+              "cannot drop missing field \"\{name}\""
+            }
+            return Invalid(msg)
+          }
+        }
+      }
+    }
+  }
+  Stuck
+}
+
+///|
+fn validate_subset_op_for_all(
+  op : SubsetOp,
+  def : TypeId,
+  args : Array[Ty],
+) using (ctx : AllSolveCtx) -> SubsetOpValidation {
+  let local_bounds = ctx.local_bounds
+  if op is Canonical {
+    if args.length() != 1 {
+      return Invalid(
+        "subset operator '\{def}' expects 1 argument, got \{args.length()}",
+      )
+    }
+    let big = args[0]
+    if find_nested_compile_error(big) is Some(parts) {
+      return Invalid(format_compile_error(parts))
+    }
+    if satisfies_sealed_trait(big, NamedTuple, local_bounds~) is Refuted {
+      return Invalid(
+        "subset operator '\{def}' requires a NamedTuple, got '\{big.to_gmbt_source()}'",
+      )
+    }
+    if validate_spine_for_all(big) is Some(reason) {
+      return Invalid(reason)
+    }
+    let big_labels : Map[String, Bool] = Map([])
+    if collect_concrete_row_labels(big, big_labels) is Some(dup) {
+      return Invalid("duplicate label '\{dup}' in '\{big.to_gmbt_source()}'")
+    }
+    return Valid
+  }
+  if args.length() != 2 {
+    return Invalid(
+      "subset operator '\{def}' expects 2 arguments, got \{args.length()}",
+    )
+  }
+  let big = args[0]
+  let selector = args[1]
+  if find_nested_compile_error(big) is Some(parts) {
+    return Invalid(format_compile_error(parts))
+  }
+  if find_nested_compile_error(selector) is Some(parts) {
+    return Invalid(format_compile_error(parts))
+  }
+  if satisfies_sealed_trait(big, NamedTuple, local_bounds~) is Refuted {
+    return Invalid(
+      "subset operator '\{def}' requires a NamedTuple, got '\{big.to_gmbt_source()}'",
+    )
+  }
+  if validate_spine_for_all(big) is Some(reason) {
+    return Invalid(reason)
+  }
+  let big_labels : Map[String, Bool] = Map([])
+  if collect_concrete_row_labels(big, big_labels) is Some(dup) {
+    return Invalid("duplicate label '\{dup}' in '\{big.to_gmbt_source()}'")
+  }
+  match op {
+    Pick => {
+      if satisfies_sealed_trait(selector, Tuple, local_bounds~) is Refuted {
+        return Invalid(
+          "Pick requires a Tuple of Labels, got '\{selector.to_gmbt_source()}'",
+        )
+      }
+      match selector {
+        Tuple(ks) => {
+          let key_seen : Map[String, Bool] = Map([])
+          let mut has_unknown = false
+          for k in ks {
+            match satisfies_sealed_trait(k, Label, local_bounds~) {
+              Refuted =>
+                return Invalid("Pick key '\{k.to_gmbt_source()}' is not a Label")
+              Unknown => has_unknown = true
+              Satisfied =>
+                if k is Label(name) {
+                  if key_seen.contains(name) {
+                    return Invalid("duplicate label '\{name}' in Pick")
+                  }
+                  key_seen[name] = true
+                  if big is NamedTuple(fields) &&
+                    !concrete_row_has_key(fields, name) {
+                    return Invalid("field \"\{name}\" not found in Pick")
+                  }
+                } else if big is NamedTuple(_) {
+                  has_unknown = true
+                }
+            }
+          }
+          if has_unknown { Stuck } else { Valid }
+        }
+        TupleSpine(segs) =>
+          validate_label_tuple_spine("Pick", selector, segs, big, true, local_bounds)
+        _ => Stuck
+      }
+    }
+    Drop => {
+      let is_lbl_sat = satisfies_sealed_trait(selector, Label, local_bounds~)
+      let is_tup_sat = satisfies_sealed_trait(selector, Tuple, local_bounds~)
+      if is_lbl_sat is Refuted && is_tup_sat is Refuted {
+        return Invalid(
+          "Drop requires a Label or Tuple of Labels, got '\{selector.to_gmbt_source()}'",
+        )
+      }
+      match selector {
+        Label(name) =>
+          if big is NamedTuple(fields) && !concrete_row_has_key(fields, name) {
+            Invalid("cannot drop missing field \"\{name}\"")
+          } else {
+            Valid
+          }
+        Tuple(ks) => {
+          let key_seen : Map[String, Bool] = Map([])
+          let mut has_unknown = false
+          for k in ks {
+            match satisfies_sealed_trait(k, Label, local_bounds~) {
+              Refuted =>
+                return Invalid("Drop key '\{k.to_gmbt_source()}' is not a Label")
+              Unknown => has_unknown = true
+              Satisfied =>
+                if k is Label(name) {
+                  if key_seen.contains(name) {
+                    return Invalid("duplicate label '\{name}' in Drop")
+                  }
+                  key_seen[name] = true
+                  if big is NamedTuple(fields) &&
+                    !concrete_row_has_key(fields, name) {
+                    return Invalid("cannot drop missing field \"\{name}\"")
+                  }
+                } else if big is NamedTuple(_) {
+                  has_unknown = true
+                }
+            }
+          }
+          if has_unknown { Stuck } else { Valid }
+        }
+        TupleSpine(segs) =>
+          validate_label_tuple_spine("Drop", selector, segs, big, true, local_bounds)
+        _ =>
+          if is_lbl_sat is Satisfied && !(big is NamedTuple(_)) {
+            Valid
+          } else {
+            Stuck
+          }
+      }
+    }
+    DropIfPresent => {
+      let is_lbl_sat = satisfies_sealed_trait(selector, Label, local_bounds~)
+      let is_tup_sat = satisfies_sealed_trait(selector, Tuple, local_bounds~)
+      if is_lbl_sat is Refuted && is_tup_sat is Refuted {
+        return Invalid(
+          "DropIfPresent requires a Label or Tuple of Labels, got '\{selector.to_gmbt_source()}'",
+        )
+      }
+      match selector {
+        Label(_) => Valid
+        Tuple(ks) => {
+          let mut has_unknown = false
+          for k in ks {
+            match satisfies_sealed_trait(k, Label, local_bounds~) {
+              Refuted =>
+                return Invalid(
+                  "DropIfPresent key '\{k.to_gmbt_source()}' is not a Label",
+                )
+              Unknown => has_unknown = true
+              Satisfied => ()
+            }
+          }
+          if has_unknown { Stuck } else { Valid }
+        }
+        TupleSpine(segs) =>
+          validate_label_tuple_spine(
+            "DropIfPresent",
+            selector,
+            segs,
+            big,
+            false,
+            local_bounds,
+          )
+        _ => if is_lbl_sat is Satisfied { Valid } else { Stuck }
+      }
+    }
+    Diff => {
+      let sel_row = satisfies_sealed_trait(selector, NamedTuple, local_bounds~)
+      if sel_row is Refuted {
+        return Invalid(
+          "Diff requires a NamedTuple, got '\{selector.to_gmbt_source()}'",
+        )
+      }
+      if validate_spine_for_all(selector) is Some(reason) {
+        return Invalid(reason)
+      }
+      let rhs_labels : Map[String, Bool] = Map([])
+      if collect_concrete_row_labels(selector, rhs_labels) is Some(dup) {
+        return Invalid(
+          "duplicate label '\{dup}' in '\{selector.to_gmbt_source()}'",
+        )
+      }
+      if sel_row is Satisfied { Valid } else { Stuck }
+    }
+    Canonical => Valid
+  }
+}
+
+///|
+fn validate_concat_for_all(a : Ty, b : Ty) using (
+  ctx : AllSolveCtx,
+) -> String? {
+  let local_bounds = ctx.local_bounds
+  if find_nested_compile_error(a) is Some(parts) {
+    return Some(format_compile_error(parts))
+  }
+  if find_nested_compile_error(b) is Some(parts) {
+    return Some(format_compile_error(parts))
+  }
+  let a_tup = satisfies_sealed_trait(a, Tuple, local_bounds~)
+  let b_tup = satisfies_sealed_trait(b, Tuple, local_bounds~)
+  let a_row = satisfies_sealed_trait(a, NamedTuple, local_bounds~)
+  let b_row = satisfies_sealed_trait(b, NamedTuple, local_bounds~)
+  if a_tup is Refuted && a_row is Refuted {
+    return Some(
+      "Concat requires Tuple or NamedTuple, got '\{a.to_gmbt_source()}'",
+    )
+  }
+  if b_tup is Refuted && b_row is Refuted {
+    return Some(
+      "Concat requires Tuple or NamedTuple, got '\{b.to_gmbt_source()}'",
+    )
+  }
+  if (a_tup is Satisfied && b_tup is Refuted) ||
+    (b_tup is Satisfied && a_tup is Refuted) ||
+    (a_row is Satisfied && b_row is Refuted) ||
+    (b_row is Satisfied && a_row is Refuted) {
+    return Some(
+      "Concat operands must both be Tuple or both be NamedTuple, got '\{a.to_gmbt_source()}' and '\{b.to_gmbt_source()}'",
+    )
+  }
+  if !(a_row is Refuted) && !(b_row is Refuted) {
+    let seen : Map[String, Bool] = Map([])
+    if collect_concrete_row_labels(a, seen) is Some(dup) {
+      return Some("duplicate label '\{dup}' in Concat")
+    }
+    if collect_concrete_row_labels(b, seen) is Some(dup) {
+      return Some("duplicate label '\{dup}' in Concat")
+    }
+  }
+  None
+}
+
+///|
+fn combine_all_proofs(proofs : Array[AllProof]) -> AllProof {
+  if proofs.is_empty() {
+    return Empty
+  }
+  let mut acc = proofs[proofs.length() - 1]
+  let mut i = proofs.length() - 2
+  while i >= 0 {
+    acc = Concat(left=proofs[i], right=acc)
+    i -= 1
+  }
+  acc
+}
+
+///|
+fn empty_all_batch() -> #(
+  proofs : Array[AllProof],
+  stuck : Array[AllConstraint],
+  fail_msg : String?,
+) {
+  #(proofs = [], stuck = [], fail_msg = None)
+}
+
+///|
+fn step_all_batch(
+  acc : #(
+    proofs : Array[AllProof],
+    stuck : Array[AllConstraint],
+    fail_msg : String?,
+  ),
+  sub_res : AllSolveResult,
+) -> #(
+  proofs : Array[AllProof],
+  stuck : Array[AllConstraint],
+  fail_msg : String?,
+) {
+  let #(proofs~, stuck~, ..) = acc
+  match sub_res {
+    Proved(p) => {
+      proofs.push(p)
+      #(proofs~, stuck~, fail_msg = None)
+    }
+    Stuck(cs) => {
+      for c in cs {
+        if !contains_all_constraint(stuck, c) {
+          stuck.push(c)
+        }
+      }
+      #(proofs~, stuck~, fail_msg = None)
+    }
+    Failed(reason~) => #(proofs~, stuck~, fail_msg = Some(reason))
+  }
+}
+
+///|
+fn finish_all_batch(
+  acc : #(
+    proofs : Array[AllProof],
+    stuck : Array[AllConstraint],
+    fail_msg : String?,
+  ),
+) -> AllSolveResult {
+  let #(proofs~, stuck~, fail_msg~) = acc
+  match fail_msg {
+    Some(reason) => .Failed(reason~)
+    None =>
+      if !stuck.is_empty() {
+        .Stuck(stuck)
+      } else {
+        .Proved(combine_all_proofs(proofs))
+      }
+  }
+}
+
+///|
+fn solve_all_inner(target : Ty, trait_id : TraitId) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> AllSolveResult {
+  let goal : AllConstraint = { target, trait_id, }
+  // Direct assumption in scope (including transitive supertrait entailment, e.g. `All[R, Ord]` -> `All[R, Eq]`).
+  if ctx.local_all.any(
+    fn(a) { same_ty_canonical(a.target, target) && env.trait_entails(a.trait_id, trait_id) },
+  ) {
+    return Proved(Assumed(target~))
+  }
+  if contains_all_constraint(ctx.visited, goal) {
+    return Stuck([goal])
+  }
+  ctx.visited.push(goal)
+  let res : AllSolveResult = match target {
+    CompileError(parts) => .Failed(reason=format_compile_error(parts))
+    // `allEmpty`: `()` and `#()`.
+    Tuple(items) if items.is_empty() => .Proved(Empty)
+    NamedTuple(fields) if fields.is_empty() => .Proved(Empty)
+    TupleSpine(segs) if segs.is_empty() => .Proved(Empty)
+    RowSpine(segs) if segs.is_empty() => .Proved(Empty)
+    // `allSingleton`: `(V,)` and `#(K : V)`.
+    Tuple([v]) =>
+      if find_nested_compile_error(v) is Some(parts) {
+        .Failed(reason=format_compile_error(parts))
+      } else {
+        match prove_elem_trait(v, trait_id) {
+          Some(p) => .Proved(Singleton(elem=v, proof=p))
+          None =>
+            if ty_sealed_family(v) is Abstract ||
+              v.contains_meta() ||
+              ty_contains_abstract(v) {
+              .Stuck([goal])
+            } else {
+              .Failed(
+                reason="element '\{v.to_gmbt_source()}' does not implement '\{trait_id}'",
+              )
+            }
+        }
+      }
+    NamedTuple([(_, v)]) =>
+      if find_nested_compile_error(v) is Some(parts) {
+        .Failed(reason=format_compile_error(parts))
+      } else {
+        match prove_elem_trait(v, trait_id) {
+          Some(p) => .Proved(Singleton(elem=v, proof=p))
+          None =>
+            if ty_sealed_family(v) is Abstract ||
+              v.contains_meta() ||
+              ty_contains_abstract(v) {
+              .Stuck([goal])
+            } else {
+              .Failed(
+                reason="field value '\{v.to_gmbt_source()}' does not implement '\{trait_id}'",
+              )
+            }
+        }
+      }
+    // Concrete N-ary tuple/row via repeated `allConcat` + `allSingleton` (or `allContain`).
+    Tuple(items) => {
+      // Check structural `allContain` against any concrete tuple assumption in `local_all`.
+      for assumed in ctx.local_all {
+        if env.trait_entails(assumed.trait_id, trait_id) &&
+          assumed.target is Tuple(big_items) &&
+          is_concrete_tuple_subset(items, big_items) {
+          ignore(ctx.visited.pop())
+          return Proved(
+            Contain(
+              sub=target,
+              big=assumed.target,
+              big_proof=Assumed(target=assumed.target),
+            ),
+          )
+        }
+      }
+      let mut acc = empty_all_batch()
+      for item in items {
+        acc = step_all_batch(acc, solve_all_inner(.Tuple([item]), trait_id))
+        let #(fail_msg~, ..) = acc
+        if fail_msg is Some(_) {
+          break
+        }
+      }
+      finish_all_batch(acc)
+    }
+    NamedTuple(fields) => {
+      let seen_labels : Map[String, Bool] = Map([])
+      let mut dup_label : String? = None
+      for f in fields {
+        if seen_labels.contains(f.0) {
+          dup_label = Some(f.0)
+          break
+        }
+        seen_labels[f.0] = true
+      }
+      if dup_label is Some(dup) {
+        .Failed(reason="duplicate label '\{dup}' in NamedTuple")
+      } else {
+        for assumed in ctx.local_all {
+          if env.trait_entails(assumed.trait_id, trait_id) &&
+            assumed.target is NamedTuple(big_fields) &&
+            is_concrete_row_subset(fields, big_fields) {
+            ignore(ctx.visited.pop())
+            return Proved(
+              Contain(
+                sub=target,
+                big=assumed.target,
+                big_proof=Assumed(target=assumed.target),
+              ),
+            )
+          }
+        }
+        let mut acc = empty_all_batch()
+        for f in fields {
+          acc = step_all_batch(acc, solve_all_inner(.NamedTuple([f]), trait_id))
+          let #(fail_msg~, ..) = acc
+          if fail_msg is Some(_) {
+            break
+          }
+        }
+        finish_all_batch(acc)
+      }
+    }
+    // Polymorphic spines `(H, ..Tail)` / `#(K : V, ..Rest)` via `allConcat` + `allMapLift`.
+    TupleSpine(segs) => {
+      let mut spine_err : String? = None
+      for seg in segs {
+        match seg {
+          Splice(tail) =>
+            if satisfies_sealed_trait(
+              tail,
+              Tuple,
+              local_bounds=ctx.local_bounds,
+            ) is Refuted {
+              spine_err = Some(
+                "TupleSpine splice '\{tail.to_gmbt_source()}' is not a Tuple",
+              )
+              break
+            }
+          Mapped(tail, _) =>
+            if satisfies_sealed_trait(
+              tail,
+              Tuple,
+              local_bounds=ctx.local_bounds,
+            ) is Refuted {
+              spine_err = Some(
+                "TupleSpine splice '\{tail.to_gmbt_source()}' is not a Tuple",
+              )
+              break
+            }
+          Elem(_) => ()
+        }
+      }
+      if spine_err is Some(reason) {
+        .Failed(reason~)
+      } else {
+        let mut acc = empty_all_batch()
+        for seg in segs {
+          let sub_res = match seg {
+            Elem(v) => solve_all_inner(.Tuple([v]), trait_id)
+            Splice(tail) => solve_all_inner(tail, trait_id)
+            Mapped(r, f) => solve_map_lift(r, f, trait_id)
+          }
+          acc = step_all_batch(acc, sub_res)
+          let #(fail_msg~, ..) = acc
+          if fail_msg is Some(_) {
+            break
+          }
+        }
+        finish_all_batch(acc)
+      }
+    }
+    RowSpine(segs) => {
+      let mut spine_err : String? = None
+      let seen_labels : Map[String, Bool] = Map([])
+      if collect_concrete_row_labels(target, seen_labels) is Some(dup) {
+        spine_err = Some("duplicate label '\{dup}' in RowSpine")
+      }
+      if spine_err is None {
+        for seg in segs {
+          match seg {
+            Field(k, _) =>
+              if satisfies_sealed_trait(
+                k,
+                Label,
+                local_bounds=ctx.local_bounds,
+              ) is Refuted {
+                spine_err = Some(
+                  "RowSpine field key '\{k.to_gmbt_source()}' is not a Label",
+                )
+                break
+              }
+            Splice(rest) =>
+              if satisfies_sealed_trait(
+                rest,
+                NamedTuple,
+                local_bounds=ctx.local_bounds,
+              ) is Refuted {
+                spine_err = Some(
+                  "RowSpine splice '\{rest.to_gmbt_source()}' is not a NamedTuple",
+                )
+                break
+              }
+            Mapped(rest, _) =>
+              if satisfies_sealed_trait(
+                rest,
+                NamedTuple,
+                local_bounds=ctx.local_bounds,
+              ) is Refuted {
+                spine_err = Some(
+                  "RowSpine splice '\{rest.to_gmbt_source()}' is not a NamedTuple",
+                )
+                break
+              }
+          }
+        }
+      }
+      if spine_err is Some(reason) {
+        .Failed(reason~)
+      } else {
+        let mut acc = empty_all_batch()
+        for seg in segs {
+          let sub_res = match seg {
+            Field(_, v) => solve_all_inner(.Tuple([v]), trait_id)
+            Splice(rest) => solve_all_inner(rest, trait_id)
+            Mapped(r, f) => solve_map_lift(r, f, trait_id)
+          }
+          acc = step_all_batch(acc, sub_res)
+          let #(fail_msg~, ..) = acc
+          if fail_msg is Some(_) {
+            break
+          }
+        }
+        finish_all_batch(acc)
+      }
+    }
+    // MatchTypeApp: reduce concrete apps via `MatchTypeEnv` first, then symbolic axioms.
+    MatchTypeApp(def~, args~) => {
+      let mut reduced_res : AllSolveResult? = None
+      if ctx.match_env is Some(me) {
+        try {
+          let reduced = me.eval(
+            target,
+            sema_env=env,
+            local_bounds=ctx.local_bounds,
+          )
+          if find_nested_compile_error(reduced) is Some(parts) {
+            reduced_res = Some(Failed(reason=format_compile_error(parts)))
+          } else if reduced != target {
+            reduced_res = Some(solve_all_inner(reduced, trait_id))
+          }
+        } catch {
+          err => reduced_res = Some(Failed(reason=err.to_string()))
+        }
+      }
+      match reduced_res {
+        Some(done) => done
+        None =>
+          if is_concat_type_id(def, extra_concat_defs=ctx.concat_defs) {
+            if args.length() != 2 {
+              .Failed(reason="Concat expects 2 arguments, got \{args.length()}")
+            } else if validate_concat_for_all(args[0], args[1]) is Some(
+              reason
+            ) {
+              .Failed(reason~)
+            } else {
+              match (
+                solve_all_inner(args[0], trait_id),
+                solve_all_inner(args[1], trait_id),
+              ) {
+                (Proved(lp), Proved(rp)) => .Proved(Concat(left=lp, right=rp))
+                (Failed(reason~), _) => .Failed(reason~)
+                (_, Failed(reason~)) => .Failed(reason~)
+                (Stuck(a), Stuck(b)) => {
+                  let merged = a.copy()
+                  for c in b {
+                    if !contains_all_constraint(merged, c) {
+                      merged.push(c)
+                    }
+                  }
+                  Stuck(merged)
+                }
+                (Stuck(cs), _) => .Stuck(cs)
+                (_, Stuck(cs)) => .Stuck(cs)
+              }
+            }
+          } else if subset_op_for_type_id(
+            def,
+            extra_subset_defs=ctx.subset_defs,
+          ) is Some(op) {
+            match validate_subset_op_for_all(op, def, args) {
+              Invalid(reason) => .Failed(reason~)
+              Stuck => .Stuck([goal])
+              Valid => {
+                let big = args[0]
+                match solve_all_inner(big, trait_id) {
+                  Proved(bp) => .Proved(Contain(sub=target, big~, big_proof=bp))
+                  Stuck(cs) => .Stuck(cs)
+                  Failed(_) => .Stuck([goal])
+                }
+              }
+            }
+          } else if is_map_type_id(def, extra_map_defs=ctx.map_defs) {
+            if args.length() != 2 {
+              .Failed(reason="Map expects 2 arguments, got \{args.length()}")
+            } else {
+              solve_map_lift(args[0], args[1], trait_id)
+            }
+          } else {
+            solve_via_subset_facts(target, trait_id)
+          }
+      }
+    }
+    // `LabelStripPrefix` / `LabelSplitOnce` produce a `Tuple` of `Label`s only
+    // when both operands are proven `Label`s.
+    LabelStripPrefixApp(s, p) => {
+      let ev = eval_label_strip_prefix(s, p, local_bounds=ctx.local_bounds)
+      match ev {
+        CompileError(parts) => .Failed(reason=format_compile_error(parts))
+        Tuple(_) => solve_all_inner(ev, trait_id)
+        _ =>
+          if sealed_intrinsic_trait(trait_id) is Some(Label) &&
+            satisfies_sealed_trait(s, Label, local_bounds=ctx.local_bounds) is Satisfied &&
+            satisfies_sealed_trait(p, Label, local_bounds=ctx.local_bounds) is Satisfied {
+            .Proved(Assumed(target~))
+          } else {
+            solve_via_subset_facts(target, trait_id)
+          }
+      }
+    }
+    LabelSplitOnceApp(s, d) => {
+      let ev = eval_label_split_once(s, d, local_bounds=ctx.local_bounds)
+      match ev {
+        CompileError(parts) => .Failed(reason=format_compile_error(parts))
+        Tuple(_) => solve_all_inner(ev, trait_id)
+        _ =>
+          if sealed_intrinsic_trait(trait_id) is Some(Label) &&
+            satisfies_sealed_trait(s, Label, local_bounds=ctx.local_bounds) is Satisfied &&
+            satisfies_sealed_trait(d, Label, local_bounds=ctx.local_bounds) is Satisfied {
+            .Proved(Assumed(target~))
+          } else {
+            solve_via_subset_facts(target, trait_id)
+          }
+      }
+    }
+    // Expand transparent type aliases and registered Match Types written in `Named` form.
+    Named(def~, args~) =>
+      match env.expand_alias_app(def, args) {
+        Some(expanded) if expanded != target =>
+          solve_all_inner(expanded, trait_id)
+        _ =>
+          match ctx.match_env {
+            Some(me) if me.lookup(def) is Some(_) =>
+              solve_all_inner(.MatchTypeApp(def~, args~), trait_id)
+            _ =>
+              .Failed(
+                reason="All[\{target.to_gmbt_source()}, \{trait_id}] requires a Tuple or NamedTuple",
+              )
+          }
+      }
+    // Abstract variables/applications: check explicit `subset_facts`, otherwise `Stuck`.
+    Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | FromStructApp(_)
+    | AssocProj(..) => solve_via_subset_facts(target, trait_id)
+    // Non-tuple / non-row concrete types cannot satisfy `All[X, Trait]`.
+    _ =>
+      .Failed(
+        reason="All[\{target.to_gmbt_source()}, \{trait_id}] requires a Tuple or NamedTuple",
+      )
+  }
+  ignore(ctx.visited.pop())
+  res
+}
+
+///|
+fn solve_via_subset_facts(target : Ty, trait_id : TraitId) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> AllSolveResult {
+  for fact in ctx.subset_facts {
+    if same_ty_canonical(fact.0, target) {
+      match solve_all_inner(fact.1, trait_id) {
+        Proved(bp) =>
+          return Proved(Contain(sub=target, big=fact.1, big_proof=bp))
+        _ => ()
+      }
+    }
+  }
+  Stuck([{ target, trait_id, }])
+}
+
+///|
+fn apply_and_reduce_mapper(mapper : Ty, elem : Ty) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> Result[Ty, String] {
+  let applied : Ty = match (mapper, ctx.match_env) {
+    (Named(def~, args=[]), Some(me)) if me.lookup(def) is Some(_) =>
+      MatchTypeApp(def~, args=[elem])
+    (Named(def~, args=[Param("_")]), Some(me)) if me.lookup(def) is Some(_) =>
+      MatchTypeApp(def~, args=[elem])
+    _ => apply_type_fun(mapper, elem)
+  }
+  match ctx.match_env {
+    Some(me) =>
+      Ok(me.eval(applied, sema_env=env, local_bounds=ctx.local_bounds)) catch {
+        err => Err(err.to_string())
+      }
+    None => Ok(applied)
+  }
+}
+
+///|
+fn solve_map_lift(source : Ty, mapper : Ty, trait_id : TraitId) using (
+  env : Env,
+  ctx : AllSolveCtx,
+) -> AllSolveResult {
+  if find_nested_compile_error(source) is Some(parts) {
+    return Failed(reason=format_compile_error(parts))
+  }
+  let src_tup = satisfies_sealed_trait(
+    source,
+    Tuple,
+    local_bounds=ctx.local_bounds,
+  )
+  let src_row = satisfies_sealed_trait(
+    source,
+    NamedTuple,
+    local_bounds=ctx.local_bounds,
+  )
+  if src_tup is Refuted && src_row is Refuted {
+    return Failed(
+      reason="Map[\{source.to_gmbt_source()}, \{mapper.to_gmbt_source()}] requires a Tuple or NamedTuple",
+    )
+  }
+  let seen_labels : Map[String, Bool] = Map([])
+  if collect_concrete_row_labels(source, seen_labels) is Some(dup) {
+    return Failed(
+      reason="duplicate label '\{dup}' in '\{source.to_gmbt_source()}'",
+    )
+  }
+  if validate_spine_for_all(source) is Some(reason) {
+    return Failed(reason~)
+  }
+  let is_concrete_container = source is Tuple(_) || source is NamedTuple(_)
+  // Unconditional blanket impl (`impl[T] C for F[T]`) proves `All[Map[R, F], C]`
+  // only when `R` is provably a well-formed Tuple or NamedTuple.
+  if has_unconditional_map_lift(trait_id, mapper) {
+    if !is_concrete_container &&
+      (src_tup is Satisfied || src_row is Satisfied) &&
+      spine_segments_satisfied(source) {
+      return Proved(MapLift(source~, mapper~, source_proof=Empty))
+    }
+  } else if env.has_blanket_map_lift(
+    trait_id,
+    mapper,
+    local_bounds=ctx.local_bounds,
+    match_env?=ctx.match_env,
+  ) {
+    match solve_all_inner(source, trait_id) {
+      Proved(sp) => return Proved(MapLift(source~, mapper~, source_proof=sp))
+      other => if !is_concrete_container { return other }
+    }
+  }
+  // Element-wise solving for concrete tuples/rows (supports Match Type mappers like `Nullable`,
+  // unconditional blanket impls, and specific impls on `F[T]`).
+  match source {
+    Tuple(items) => {
+      let mapped : Array[Ty] = []
+      for it in items {
+        match apply_and_reduce_mapper(mapper, it) {
+          Ok(mt) => mapped.push(mt)
+          Err(reason) => return Failed(reason~)
+        }
+      }
+      solve_all_inner(.Tuple(mapped), trait_id)
+    }
+    NamedTuple(fields) => {
+      let mapped : Array[(String, Ty)] = []
+      for f in fields {
+        match apply_and_reduce_mapper(mapper, f.1) {
+          Ok(mt) => mapped.push((f.0, mt))
+          Err(reason) => return Failed(reason~)
+        }
+      }
+      solve_all_inner(.NamedTuple(mapped), trait_id)
+    }
+    _ => {
+      let stuck_target : Ty = match (src_row, src_tup) {
+        (Satisfied, _) => RowSpine([Mapped(source, mapper)])
+        (_, Satisfied) => TupleSpine([Mapped(source, mapper)])
+        _ => MatchTypeApp(def={ pkg: "", name: "Map", }, args=[source, mapper])
+      }
+      Stuck([{ target: stuck_target, trait_id, }])
+    }
+  }
+}
+
+///|
+/// Solves `All[target, trait_id]` using the structural axioms (`allEmpty`, `allSingleton`,
+/// `allConcat`, `allContain`) plus sound blanket `Map` trait lifting (`allMapLift`).
+pub fn Env::solve_all_constraint(
+  self : Env,
+  target : Ty,
+  trait_id : TraitId,
+  local_all~ : Array[AllConstraint] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  subset_facts~ : Array[(Ty, Ty)] = [],
+  subset_defs~ : Array[(TypeId, SubsetOp)] = [],
+  map_defs~ : Array[TypeId] = [],
+  concat_defs~ : Array[TypeId] = [],
+  match_env? : MatchTypeEnv,
+) -> AllSolveResult {
+  let (elimmed_bounds, elimmed_all) = elim_all_constraints(
+    local_all,
+    concat_defs~,
+  )
+  let merged_bounds = local_bounds.copy()
+  for b in elimmed_bounds {
+    if !contains_elem_bound(merged_bounds, b) {
+      merged_bounds.push(b)
+    }
+  }
+  given env : Env = self
+  given ctx : AllSolveCtx = {
+    local_all: elimmed_all,
+    local_bounds: merged_bounds,
+    subset_facts,
+    subset_defs,
+    map_defs,
+    concat_defs,
+    match_env,
+    visited: [],
+  }
+  solve_all_inner(target, trait_id)
+}

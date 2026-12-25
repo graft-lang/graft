@@ -1,0 +1,1545 @@
+///|
+/// Native host standard-library methods and free functions for `graft/vm`.
+///
+/// All heavy string, builder, array, and map operations run directly in compiled `-O2`
+/// host code while the VM loop handles only glue control flow.
+const MAX_VM_STRING_ALLOC : Int32 = 4_194_304
+
+///|
+fn as_int32(v : Value, ctx : String) using (vm : Vm) -> Int32 raise VmError {
+  match v {
+    Int32(n) => n
+    Int64(n) => n.to_int()
+    UInt32(n) => n.reinterpret_as_int()
+    UInt64(n) => n.to_int()
+    Char(c) => c.to_int()
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!(
+          "{:s}: expected Int, got {:s}",
+          ctx,
+          v.kind_name(),
+        ),
+      )
+  }
+}
+
+///|
+fn as_str(v : Value, ctx : String) using (vm : Vm) -> String raise VmError {
+  match v {
+    Str(s) => s
+    StrBuf(sb) => sb.to_string()
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!(
+          "{:s}: expected String, got {:s}",
+          ctx,
+          v.kind_name(),
+        ),
+      )
+  }
+}
+
+///|
+fn as_byte(v : Value, ctx : String) using (vm : Vm) -> Byte raise VmError {
+  match v {
+    Byte(b) => b
+    Int32(n) => (n & 0xff).to_byte()
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!(
+          "{:s}: expected Byte, got {:s}",
+          ctx,
+          v.kind_name(),
+        ),
+      )
+  }
+}
+
+///|
+fn as_bytes(v : Value, ctx : String) using (vm : Vm) -> Bytes raise VmError {
+  match v {
+    Bytes(bs) => bs
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!(
+          "{:s}: expected Bytes, got {:s}",
+          ctx,
+          v.kind_name(),
+        ),
+      )
+  }
+}
+
+///|
+fn make_str_conv_error(msg : String) -> Value {
+  .Ctor(
+    type_key="StrConvError",
+    name="StrConvError",
+    pos=[Str(msg)],
+    named=empty_named_map,
+  )
+}
+
+///|
+fn make_some(v : Value) -> Value {
+  .Ctor(type_key="Option", name="Some", pos=[v], named=empty_named_map)
+}
+
+///|
+fn make_none() -> Value {
+  value_none
+}
+
+///|
+fn make_ok(v : Value) -> Value {
+  .Ctor(type_key="Result", name="Ok", pos=[v], named=empty_named_map)
+}
+
+///|
+fn make_err(v : Value) -> Value {
+  .Ctor(type_key="Result", name="Err", pos=[v], named=empty_named_map)
+}
+
+///|
+fn find_named_arg(args : Array[Value], name : String) -> Value? {
+  for a in args {
+    match a {
+      Ctor(name="__arg_lbl", pos=[Str(lbl), val], ..) =>
+        if lbl == name {
+          return Some(val)
+        }
+      Ctor(name="__arg_opt", pos=[Str(lbl), val], ..) =>
+        if lbl == name {
+          return match val {
+            Ctor(name="Some", pos=[inner], ..) => Some(inner)
+            _ => None
+          }
+        }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn positional_args(args : Array[Value]) -> Array[Value] {
+  let out : Array[Value] = []
+  for a in args {
+    match a {
+      Ctor(name="__arg_lbl" | "__arg_opt", ..) => ()
+      _ => out.push(a)
+    }
+  }
+  out
+}
+
+///|
+fn arg_named_or_pos(
+  args : Array[Value],
+  name : String,
+  pos_idx : Int32,
+) -> Value? {
+  if find_named_arg(args, name) is Some(v) {
+    return Some(v)
+  }
+  let pos = positional_args(args)
+  if pos_idx >= 0 && pos_idx < pos.length() {
+    Some(pos[pos_idx])
+  } else {
+    None
+  }
+}
+
+///|
+fn require_arg(args : Array[Value], pos_idx : Int32, ctx : String) using (
+  vm : Vm,
+) -> Value raise VmError {
+  let pos = positional_args(args)
+  if pos_idx >= 0 && pos_idx < pos.length() {
+    pos[pos_idx]
+  } else if pos_idx >= 0 && pos_idx < args.length() {
+    match args[pos_idx] {
+      Ctor(name="__arg_lbl", pos=[_, val], ..) => val
+      Ctor(name="__arg_opt", pos=[_, Ctor(name="Some", pos=[val], ..)], ..) =>
+        val
+      other => other
+    }
+  } else {
+    raise vm_runtime_err(
+      @graft_macros.fmt_str!("{:s}: missing argument #{}", ctx, pos_idx),
+    )
+  }
+}
+
+///|
+fn safe_char_from_int(n : Int32, ctx : String) using (
+  vm : Vm,
+) -> Char raise VmError {
+  if n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) {
+    raise vm_runtime_err(
+      @graft_macros.fmt_str!("{:s}: invalid Unicode scalar value {}", ctx, n),
+    )
+  }
+  n.unsafe_to_char()
+}
+
+///|
+fn check_radix(radix : Int32, ctx : String) using (
+  vm : Vm,
+) -> Int32 raise VmError {
+  if radix < 2 || radix > 36 {
+    raise vm_runtime_err(
+      @graft_macros.fmt_str!(
+        "{:s}: radix {} out of valid range 2..=36",
+        ctx,
+        radix,
+      ),
+    )
+  }
+  radix
+}
+
+///|
+fn check_parse_radix(radix : Int32, ctx : String) using (
+  vm : Vm,
+) -> Int32 raise VmError {
+  if radix != 0 && (radix < 2 || radix > 36) {
+    raise vm_runtime_err(
+      @graft_macros.fmt_str!(
+        "{:s}: radix {} out of valid range 0 or 2..=36",
+        ctx,
+        radix,
+      ),
+    )
+  }
+  radix
+}
+
+///|
+fn clamp_slice_bounds(start : Int32, end : Int32, len : Int32) -> #(
+  start : Int32,
+  end : Int32,
+) {
+  let cs = if start < 0 { 0 } else if start > len { len } else { start }
+  let ce = if end < cs { cs } else if end > len { len } else { end }
+  #(start = cs, end = ce)
+}
+
+///|
+/// Decodes one Unicode scalar at UTF-16 code-unit index `i`, validating surrogate pairs
+/// (`lo in 0xDC00..=0xDFFF`) and replacing lone surrogates with U+FFFD so `unsafe_to_char()`
+/// is never invoked on invalid scalar values. Returns `#(ch~, step~)`.
+fn decode_utf16_scalar_at(s : String, i : Int32) -> #(ch : Char, step : Int32) {
+  let cu = s.code_unit_at(i).to_int()
+  if cu >= 0xd800 && cu <= 0xdbff {
+    if i + 1 < s.length() {
+      let lo = s.code_unit_at(i + 1).to_int()
+      if lo >= 0xdc00 && lo <= 0xdfff {
+        let cp = 0x10000 + ((cu - 0xd800) << 10) + (lo - 0xdc00)
+        return #(ch = cp.unsafe_to_char(), step = 2)
+      }
+    }
+    return #(ch = '\u{FFFD}', step = 1)
+  }
+  if cu >= 0xdc00 && cu <= 0xdfff {
+    return #(ch = '\u{FFFD}', step = 1)
+  }
+  #(ch = cu.unsafe_to_char(), step = 1)
+}
+
+///|
+fn count_non_overlapping(haystack : String, needle : String) -> Int32 {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  if nlen == 0 || nlen > hlen {
+    return 0
+  }
+  let mut count : Int32 = 0
+  let mut pos : Int32 = 0
+  while pos <= hlen - nlen {
+    match haystack.clamped_view(start=pos, end=hlen).find(needle) {
+      Some(rel) => {
+        count += 1
+        pos = pos + rel + nlen
+      }
+      None => break
+    }
+  }
+  count
+}
+
+///|
+fn trim_chars_arg(args : Array[Value]) -> Value? {
+  match find_named_arg(args, "chars") {
+    Some(v) => Some(v)
+    None =>
+      match find_named_arg(args, "char_set") {
+        Some(v) => Some(v)
+        None => {
+          let pos = positional_args(args)
+          if !pos.is_empty() {
+            Some(pos[0])
+          } else {
+            None
+          }
+        }
+      }
+  }
+}
+
+///|
+fn dispatch_free_fn(name : String, args : Array[Value]) using (
+  vm : Vm,
+) -> Value raise VmError {
+  match name {
+    "ignore" => .Unit
+    "println" | "eprintln" => .Unit
+    "abort" | "panic" => {
+      let msg = if !args.is_empty() { args[0].display() } else { "abort" }
+      raise vm_runtime_err(@graft_macros.fmt_str!("abort: {:s}", msg))
+    }
+    "fail" => {
+      let msg = if !args.is_empty() { args[0].display() } else { "fail" }
+      raise UnhandledRaise(
+        value=Ctor(
+          type_key="Failure",
+          name="Failure",
+          pos=[Str(msg)],
+          named=empty_named_map,
+        ),
+        trace=vm.current_trace(),
+      )
+    }
+    "StringBuilder" => .StrBuf(VmStrBuf::new())
+    "Map" => {
+      let m = VmMap::new()
+      if !args.is_empty() && args[0] is Arr(pairs) {
+        vm.consume_fuel_n(pairs.length())
+        for p in pairs {
+          if p is Tuple([k, v]) {
+            let w = m.set_work(k, v)
+            if w > 0 {
+              vm.consume_fuel_n(w)
+            }
+          }
+        }
+      }
+      MapVal(m)
+    }
+    "@string.parse_int" => {
+      let pos = positional_args(args)
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("@string.parse_int requires 1 arg")
+      }
+      let s = as_str(pos[0], "@string.parse_int")
+      let base = match arg_named_or_pos(args, "radix", 1) {
+        Some(rv) =>
+          check_parse_radix(
+            as_int32(rv, "@string.parse_int radix"),
+            "@string.parse_int",
+          )
+        None => 10
+      }
+      let n = @string.parse_int(s, radix=base) catch {
+        e =>
+          raise UnhandledRaise(
+            value=make_str_conv_error(@graft_macros.fmt_str!("{}", e)),
+            trace=vm.current_trace(),
+          )
+      }
+      Int32(n)
+    }
+    "@string.parse_int64" => {
+      let pos = positional_args(args)
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("@string.parse_int64 requires 1 arg")
+      }
+      let s = as_str(pos[0], "@string.parse_int64")
+      let base = match arg_named_or_pos(args, "radix", 1) {
+        Some(rv) =>
+          check_parse_radix(
+            as_int32(rv, "@string.parse_int64 radix"),
+            "@string.parse_int64",
+          )
+        None => 10
+      }
+      let n = @string.parse_int64(s, radix=base) catch {
+        e =>
+          raise UnhandledRaise(
+            value=make_str_conv_error(@graft_macros.fmt_str!("{}", e)),
+            trace=vm.current_trace(),
+          )
+      }
+      Int64(n)
+    }
+    "@string.parse_double" => {
+      let pos = positional_args(args)
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("@string.parse_double requires 1 arg")
+      }
+      let s = as_str(pos[0], "@string.parse_double")
+      let d = @string.parse_double(s) catch {
+        e =>
+          raise UnhandledRaise(
+            value=make_str_conv_error(@graft_macros.fmt_str!("{}", e)),
+            trace=vm.current_trace(),
+          )
+      }
+      Double(d)
+    }
+    "@math.sqrt" => .Double(require_double_arg(args, "@math.sqrt").sqrt())
+    "@math.cbrt" => .Double(@math.cbrt(require_double_arg(args, "@math.cbrt")))
+    "@math.exp" => .Double(@math.exp(require_double_arg(args, "@math.exp")))
+    "@math.ln" => .Double(@math.ln(require_double_arg(args, "@math.ln")))
+    "@math.sin" => .Double(@math.sin(require_double_arg(args, "@math.sin")))
+    "@math.cos" => .Double(@math.cos(require_double_arg(args, "@math.cos")))
+    "@math.atan" => .Double(@math.atan(require_double_arg(args, "@math.atan")))
+    "@math.pow" => {
+      let pos = positional_args(args)
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err("@math.pow requires 2 args")
+      }
+      let base = require_double_arg([pos[0]], "@math.pow")
+      let exp = require_double_arg([pos[1]], "@math.pow")
+      Double(@math.pow(base, exp))
+    }
+    "@math.atan2" => {
+      let pos = positional_args(args)
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err("@math.atan2 requires 2 args")
+      }
+      let y = require_double_arg([pos[0]], "@math.atan2")
+      let x = require_double_arg([pos[1]], "@math.atan2")
+      Double(@math.atan2(y, x))
+    }
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!("unknown function '{:s}' in VM", name),
+      )
+  }
+}
+
+///|
+fn normalize_builtin_static_key(mkey : String) -> String {
+  if mkey.has_prefix("@") {
+    match mkey.find(".") {
+      Some(dot) => mkey.clamped_view(start=dot + 1).to_owned()
+      None => mkey
+    }
+  } else {
+    mkey
+  }
+}
+
+///|
+fn split_builtin_static_type_method(mkey : String) -> (String, String)? {
+  let norm = normalize_builtin_static_key(mkey)
+  match norm.find("::") {
+    Some(sep) => {
+      let tname = norm.clamped_view(start=0, end=sep).to_owned()
+      let mname = norm.clamped_view(start=sep + 2).to_owned()
+      if !tname.is_empty() && !mname.is_empty() && !mname.contains("::") {
+        Some((tname, mname))
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+}
+
+///|
+fn split_ufcs_first_pos_arg(args : Array[Value]) -> (Value, Array[Value])? {
+  let mut recv : Value? = None
+  let rest : Array[Value] = []
+  for a in args {
+    match a {
+      Ctor(name="__arg_lbl" | "__arg_opt", ..) => rest.push(a)
+      _ =>
+        if recv is None {
+          recv = Some(a)
+        } else {
+          rest.push(a)
+        }
+    }
+  }
+  match recv {
+    Some(r) => Some((r, rest))
+    None => None
+  }
+}
+
+///|
+fn dispatch_static_method(mkey : String, args : Array[Value]) using (
+  vm : Vm,
+) -> Value raise VmError {
+  let norm_key = normalize_builtin_static_key(mkey)
+  let pos = positional_args(args)
+  match norm_key {
+    "StringBuilder::new" => .StrBuf(VmStrBuf::new())
+    "Array::new"
+    | "FixedArray::new"
+    | "ReadOnlyArray::new"
+    | "Array::default"
+    | "FixedArray::default"
+    | "ReadOnlyArray::default"
+    | "ArrayView::default" => .Arr([])
+    "Array::make" | "FixedArray::make" | "ReadOnlyArray::make" => {
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s} requires 2 args", mkey),
+        )
+      }
+      let len = as_int32(pos[0], mkey)
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s}: negative length {}", mkey, len),
+        )
+      }
+      vm.consume_fuel_n(len)
+      Arr(Array::make(len, pos[1]))
+    }
+    "Array::makei" | "FixedArray::makei" | "ReadOnlyArray::makei" => {
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s} requires 2 args", mkey),
+        )
+      }
+      let len = as_int32(pos[0], mkey)
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s}: negative length {}", mkey, len),
+        )
+      }
+      vm.consume_fuel_n(len)
+      let f = pos[1]
+      let out : Array[Value] = []
+      for i in 0..<len {
+        out.push(vm.call_value(f, [Int32(i)]))
+      }
+      Arr(out)
+    }
+    "Array::from_iter"
+    | "Array::from_fixed_array"
+    | "Array::of"
+    | "FixedArray::from_array"
+    | "FixedArray::from_iter"
+    | "FixedArray::of"
+    | "ReadOnlyArray::from_array"
+    | "ReadOnlyArray::from_iter"
+    | "ReadOnlyArray::of" => {
+      guard !pos.is_empty() && pos[0] is Arr(items) else {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s} expected Array/Iter", mkey),
+        )
+      }
+      vm.consume_fuel_n(items.length())
+      Arr(items.copy())
+    }
+    "Map::new" | "Map::default" => .MapVal(VmMap::new())
+    "Map::from_array" | "Map::from_iter" | "Map::of" => {
+      let m = VmMap::new()
+      if !pos.is_empty() && pos[0] is Arr(pairs) {
+        vm.consume_fuel_n(pairs.length())
+        for p in pairs {
+          if p is Tuple([k, v]) {
+            let w = m.set_work(k, v)
+            if w > 0 {
+              vm.consume_fuel_n(w)
+            }
+          }
+        }
+      }
+      MapVal(m)
+    }
+    "Set::new" | "Set::default" => make_vm_set(VmMap::new())
+    "Set::from_array" | "Set::from_iter" | "Set::of" => {
+      let m = VmMap::new()
+      if !pos.is_empty() && pos[0] is Arr(items) {
+        vm.consume_fuel_n(items.length())
+        for item in items {
+          let w = m.set_work(item, Unit)
+          if w > 0 {
+            vm.consume_fuel_n(w)
+          }
+        }
+      }
+      make_vm_set(m)
+    }
+    "Ref::new" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Ref::new requires 1 arg")
+      }
+      Record(type_name="Ref", fields=Map([("val", pos[0])]))
+    }
+    "String::default" | "StringView::default" => .Str("")
+    "Int::default" | "Int32::default" => .Int32(0)
+    "Int16::default" | "UInt16::default" => .Int32(0)
+    "Int16::from_int"
+    | "Int16::from_int64"
+    | "Int16::from_uint"
+    | "Int16::from_uint64"
+    | "Int16::reinterpret_from_uint16" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err(@graft_macros.fmt_str!("{:s} requires 1 arg", mkey))
+      }
+      Int32(mask_int16(as_int32(pos[0], mkey)))
+    }
+    "Int16::from_byte" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Int16::from_byte requires 1 arg")
+      }
+      Int32(as_byte(pos[0], "Int16::from_byte").to_int())
+    }
+    "UInt16::from_int"
+    | "UInt16::from_int64"
+    | "UInt16::from_uint"
+    | "UInt16::from_uint64"
+    | "UInt16::reinterpret_from_int16" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err(@graft_macros.fmt_str!("{:s} requires 1 arg", mkey))
+      }
+      Int32(mask_uint16(as_int32(pos[0], mkey)))
+    }
+    "UInt16::from_byte" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("UInt16::from_byte requires 1 arg")
+      }
+      Int32(as_byte(pos[0], "UInt16::from_byte").to_int())
+    }
+    "Int64::default" => .Int64(0L)
+    "UInt::default" | "UInt32::default" => .UInt32(0U)
+    "UInt64::default" => .UInt64(0UL)
+    "Float::default" => .Double(0.0)
+    "Float::from_int" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Float::from_int requires 1 arg")
+      }
+      Double(Float::from_int(as_int32(pos[0], "Float::from_int")).to_double())
+    }
+    "Float::from_int64" =>
+      .Double(
+        Float::from_int64(require_int64_arg(args, "Float::from_int64")).to_double(),
+      )
+    "Float::from_uint" =>
+      .Double(
+        Float::from_uint(require_uint32_arg(args, "Float::from_uint")).to_double(),
+      )
+    "Float::from_uint64" =>
+      .Double(
+        Float::from_uint64(require_uint64_arg(args, "Float::from_uint64")).to_double(),
+      )
+    "Float::from_byte" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Float::from_byte requires 1 arg")
+      }
+      Double(Float::from_byte(as_byte(pos[0], "Float::from_byte")).to_double())
+    }
+    "Float::from_double" =>
+      .Double(
+        Float::from_double(require_double_arg(args, "Float::from_double")).to_double(),
+      )
+    "Float::reinterpret_from_int" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Float::reinterpret_from_int requires 1 arg")
+      }
+      Double(
+        Float::reinterpret_from_int(
+          as_int32(pos[0], "Float::reinterpret_from_int"),
+        ).to_double(),
+      )
+    }
+    "Float::reinterpret_from_uint" =>
+      .Double(
+        Float::reinterpret_from_uint(
+          require_uint32_arg(args, "Float::reinterpret_from_uint"),
+        ).to_double(),
+      )
+    "Double::default" => .Double(0.0)
+    "Double::from_int" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Double::from_int requires 1 arg")
+      }
+      Double(as_int32(pos[0], "Double::from_int").to_double())
+    }
+    "Bool::default" => .Bool(false)
+    "Char::default" => .Char('\u0000')
+    "String::make" => {
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err("String::make requires 2 args")
+      }
+      let len = as_int32(pos[0], "String::make")
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("String::make: negative length {}", len),
+        )
+      }
+      if len > MAX_VM_STRING_ALLOC {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "String::make length {} exceeds VM limit ({})",
+            len,
+            MAX_VM_STRING_ALLOC,
+          ),
+        )
+      }
+      let ch = match pos[1] {
+        Char(c) => c
+        Int32(n) => safe_char_from_int(n, "String::make")
+        _ => raise vm_runtime_err("String::make expected Char")
+      }
+      vm.consume_fuel_n(len)
+      let sb = StringBuilder()
+      for _ in 0..<len {
+        sb.write_char(ch)
+      }
+      Str(sb.to_string())
+    }
+    "String::from_array" | "String::from_iter" => {
+      guard !pos.is_empty() && pos[0] is Arr(chars) else {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s} expected Array[Char]", mkey),
+        )
+      }
+      vm.consume_fuel_n(chars.length())
+      let sb = StringBuilder()
+      let mut total_len : Int32 = 0
+      for cv in chars {
+        match cv {
+          Char(c) => {
+            let add_len : Int32 = if c.to_int() > 0xFFFF { 2 } else { 1 }
+            if add_len > MAX_VM_STRING_ALLOC - total_len {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "{:s} length exceeds VM limit ({})",
+                  mkey,
+                  MAX_VM_STRING_ALLOC,
+                ),
+              )
+            }
+            total_len += add_len
+            sb.write_char(c)
+          }
+          Int32(n) => {
+            let c = safe_char_from_int(n, mkey)
+            let add_len : Int32 = if c.to_int() > 0xFFFF { 2 } else { 1 }
+            if add_len > MAX_VM_STRING_ALLOC - total_len {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "{:s} length exceeds VM limit ({})",
+                  mkey,
+                  MAX_VM_STRING_ALLOC,
+                ),
+              )
+            }
+            total_len += add_len
+            sb.write_char(c)
+          }
+          Str(s) => {
+            if s.length() > MAX_VM_STRING_ALLOC - total_len {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "{:s} length exceeds VM limit ({})",
+                  mkey,
+                  MAX_VM_STRING_ALLOC,
+                ),
+              )
+            }
+            total_len += s.length()
+            vm.consume_fuel_n(s.length() / 4)
+            sb.write_string(s)
+          }
+          _ =>
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!("{:s} expected Char element", mkey),
+            )
+        }
+      }
+      Str(sb.to_string())
+    }
+    "Char::from_int" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Char::from_int requires 1 arg")
+      }
+      Char(
+        safe_char_from_int(
+          as_int32(pos[0], "Char::from_int"),
+          "Char::from_int",
+        ),
+      )
+    }
+    "Byte::default" => .Byte(b'\x00')
+    "Bytes::default" | "BytesView::default" => .Bytes(b"")
+    "Bytes::new" => {
+      guard !pos.is_empty() else {
+        raise vm_runtime_err("Bytes::new requires 1 arg")
+      }
+      let len = as_int32(pos[0], "Bytes::new")
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("Bytes::new: negative length {}", len),
+        )
+      }
+      if len > MAX_VM_STRING_ALLOC {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "Bytes::new length {} exceeds VM limit ({})",
+            len,
+            MAX_VM_STRING_ALLOC,
+          ),
+        )
+      }
+      vm.consume_fuel_n(len / 4 + 1)
+      Bytes(Bytes::make(len, b'\x00'))
+    }
+    "Bytes::make" => {
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err("Bytes::make requires 2 args")
+      }
+      let len = as_int32(pos[0], "Bytes::make")
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("Bytes::make: negative length {}", len),
+        )
+      }
+      if len > MAX_VM_STRING_ALLOC {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "Bytes::make length {} exceeds VM limit ({})",
+            len,
+            MAX_VM_STRING_ALLOC,
+          ),
+        )
+      }
+      let fill = as_byte(pos[1], "Bytes::make")
+      vm.consume_fuel_n(len / 4 + 1)
+      Bytes(Bytes::make(len, fill))
+    }
+    "Bytes::makei" => {
+      guard pos.length() >= 2 else {
+        raise vm_runtime_err("Bytes::makei requires 2 args")
+      }
+      let len = as_int32(pos[0], "Bytes::makei")
+      if len < 0 {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("Bytes::makei: negative length {}", len),
+        )
+      }
+      if len > MAX_VM_STRING_ALLOC {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "Bytes::makei length {} exceeds VM limit ({})",
+            len,
+            MAX_VM_STRING_ALLOC,
+          ),
+        )
+      }
+      vm.consume_fuel_n(len)
+      let f = pos[1]
+      let out : Array[Byte] = []
+      for i in 0..<len {
+        let bv = vm.call_value(f, [Int32(i)])
+        out.push(as_byte(bv, "Bytes::makei"))
+      }
+      Bytes(Bytes::from_array(out))
+    }
+    "Bytes::from_array" | "Bytes::from_iter" | "Bytes::from_fixedarray" => {
+      guard !pos.is_empty() && pos[0] is Arr(items) else {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("{:s} expected Array[Byte]", mkey),
+        )
+      }
+      if items.length() > MAX_VM_STRING_ALLOC {
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "{:s} length {} exceeds VM limit ({})",
+            mkey,
+            items.length(),
+            MAX_VM_STRING_ALLOC,
+          ),
+        )
+      }
+      vm.consume_fuel_n(items.length())
+      let out : Array[Byte] = []
+      for bv in items {
+        out.push(as_byte(bv, mkey))
+      }
+      Bytes(Bytes::from_array(out))
+    }
+    _ =>
+      match split_builtin_static_type_method(norm_key) {
+        Some((tname, mname)) if is_known_builtin_type_name(tname) &&
+          is_known_builtin_method(mname) =>
+          match split_ufcs_first_pos_arg(args) {
+            Some((recv, rest)) => dispatch_builtin_method(recv, mname, rest)
+            None =>
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!("{:s} requires receiver argument", mkey),
+              )
+          }
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!("unknown static method '{:s}' in VM", mkey),
+          )
+      }
+  }
+}
+
+///|
+fn dispatch_builtin_method(
+  recv : Value,
+  name : String,
+  args : Array[Value],
+) using (vm : Vm) -> Value raise VmError {
+  // Internal iteration and pattern helpers used by `for..in` and slice patterns.
+  if name == "__iter_items" {
+    return match recv {
+      Arr(xs) => Arr(xs)
+      MapVal(m) => {
+        vm.consume_fuel_n(m.length())
+        let out : Array[Value] = []
+        for pair in m.entries() {
+          out.push(Tuple([pair.0, pair.1]))
+        }
+        Arr(out)
+      }
+      Record(type_name="__vm_set", fields~) =>
+        match fields.get("__m") {
+          Some(MapVal(m)) => {
+            vm.consume_fuel_n(m.length())
+            let out : Array[Value] = []
+            for pair in m.entries() {
+              out.push(pair.0)
+            }
+            Arr(out)
+          }
+          _ => Arr([])
+        }
+      Str(s) => {
+        vm.consume_fuel_n(s.length())
+        let out : Array[Value] = []
+        let mut i : Int32 = 0
+        while i < s.length() {
+          let #(ch~, step~) = decode_utf16_scalar_at(s, i)
+          out.push(Char(ch))
+          i += step
+        }
+        Arr(out)
+      }
+      Bytes(bs) => {
+        vm.consume_fuel_n(bs.length())
+        let out : Array[Value] = []
+        for i in 0..<bs.length() {
+          out.push(Byte(bs[i]))
+        }
+        Arr(out)
+      }
+      _ =>
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!("cannot iterate over {:s}", recv.kind_name()),
+        )
+    }
+  }
+  if name == "__iter_pair" {
+    let a0 = require_arg(args, 0, "__iter_pair")
+    let a1 = require_arg(args, 1, "__iter_pair")
+    return match recv {
+      MapVal(_) => a1
+      _ => Tuple([a0, a1])
+    }
+  }
+  if name == "__pat_elem" {
+    let idx = as_int32(require_arg(args, 0, "__pat_elem"), "__pat_elem")
+    return match recv {
+      Arr(xs) => {
+        if idx < 0 || idx >= xs.length() {
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "pattern index {} out of bounds (len={})",
+              idx,
+              xs.length(),
+            ),
+          )
+        }
+        xs[idx]
+      }
+      Str(s) => {
+        if idx < 0 || idx >= s.length() {
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "string pattern index {} out of bounds (len={})",
+              idx,
+              s.length(),
+            ),
+          )
+        }
+        match s.get_char(idx) {
+          Some(c) => Char(c)
+          None => Int32(s.code_unit_at(idx).to_int())
+        }
+      }
+      Bytes(bs) => {
+        if idx < 0 || idx >= bs.length() {
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "bytes pattern index {} out of bounds (len={})",
+              idx,
+              bs.length(),
+            ),
+          )
+        }
+        Byte(bs[idx])
+      }
+      _ =>
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "cannot index {:s} in pattern",
+            recv.kind_name(),
+          ),
+        )
+    }
+  }
+  if name == "__pat_step_fwd" {
+    // Returns (elem, next_offset) or Missing when out of bounds.
+    // Advances by UTF-16 scalar width (1 or 2) on String, and by 1 on Array/Bytes.
+    let idx = as_int32(require_arg(args, 0, "__pat_step_fwd"), "__pat_step_fwd")
+    return match recv {
+      Arr(xs) =>
+        if idx < 0 || idx >= xs.length() {
+          Missing
+        } else {
+          Tuple([xs[idx], Int32(idx + 1)])
+        }
+      Str(s) =>
+        if idx < 0 || idx >= s.length() {
+          Missing
+        } else {
+          match s.get_char(idx) {
+            Some(c) => {
+              let step : Int32 = if c.to_int() > 0xFFFF { 2 } else { 1 }
+              Tuple([Char(c), Int32(idx + step)])
+            }
+            None => Tuple([Int32(s.code_unit_at(idx).to_int()), Int32(idx + 1)])
+          }
+        }
+      Bytes(bs) =>
+        if idx < 0 || idx >= bs.length() {
+          Missing
+        } else {
+          Tuple([Byte(bs[idx]), Int32(idx + 1)])
+        }
+      _ => Missing
+    }
+  }
+  if name == "__pat_step_bwd" {
+    // Given an exclusive end offset `end_idx`, steps backwards by 1 element (or 1 Unicode scalar on String).
+    // Returns (elem, prev_offset) or Missing if `end_idx <= min_idx`.
+    let end_idx = as_int32(
+      require_arg(args, 0, "__pat_step_bwd"),
+      "__pat_step_bwd end",
+    )
+    let min_idx = as_int32(
+      require_arg(args, 1, "__pat_step_bwd"),
+      "__pat_step_bwd min",
+    )
+    return match recv {
+      Arr(xs) =>
+        if end_idx <= min_idx || end_idx > xs.length() {
+          Missing
+        } else {
+          Tuple([xs[end_idx - 1], Int32(end_idx - 1)])
+        }
+      Str(s) =>
+        if end_idx <= min_idx || end_idx > s.length() {
+          Missing
+        } else {
+          let last_cu = s.code_unit_at(end_idx - 1).to_int()
+          if last_cu >= 0xdc00 && last_cu <= 0xdfff && end_idx - 2 >= min_idx {
+            let hi_cu = s.code_unit_at(end_idx - 2).to_int()
+            if hi_cu >= 0xd800 && hi_cu <= 0xdbff {
+              let cp = 0x10000 + ((hi_cu - 0xd800) << 10) + (last_cu - 0xdc00)
+              return Tuple([Char(cp.unsafe_to_char()), Int32(end_idx - 2)])
+            }
+          }
+          match s.get_char(end_idx - 1) {
+            Some(c) => Tuple([Char(c), Int32(end_idx - 1)])
+            None => Tuple([Int32(last_cu), Int32(end_idx - 1)])
+          }
+        }
+      Bytes(bs) =>
+        if end_idx <= min_idx || end_idx > bs.length() {
+          Missing
+        } else {
+          Tuple([Byte(bs[end_idx - 1]), Int32(end_idx - 1)])
+        }
+      _ => Missing
+    }
+  }
+  if name == "__pat_len" {
+    return match recv {
+      Arr(xs) => Int32(xs.length())
+      Str(s) => Int32(s.length())
+      Bytes(bs) => Int32(bs.length())
+      _ => Int32(-1)
+    }
+  }
+  if name == "__range_inc" {
+    return match recv {
+      Int32(n) => Int32(n + 1)
+      Int64(n) => Int64(n + 1L)
+      UInt32(n) => UInt32(n + 1U)
+      UInt64(n) => UInt64(n + 1UL)
+      Byte(b) => Byte(b + b'\x01')
+      _ =>
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "cannot increment range cursor of type {:s}",
+            recv.kind_name(),
+          ),
+        )
+    }
+  }
+  if name == "__range_dec" {
+    return match recv {
+      Int32(n) => Int32(n - 1)
+      Int64(n) => Int64(n - 1L)
+      UInt32(n) => UInt32(n - 1U)
+      UInt64(n) => UInt64(n - 1UL)
+      Byte(b) => Byte(b - b'\x01')
+      _ =>
+        raise vm_runtime_err(
+          @graft_macros.fmt_str!(
+            "cannot decrement range cursor of type {:s}",
+            recv.kind_name(),
+          ),
+        )
+    }
+  }
+  // Free/static dispatch encoded by compiler.
+  if name.has_prefix("__fn:") {
+    let fname = name.clamped_view(start=5).to_owned()
+    return dispatch_free_fn(fname, args)
+  }
+  if name.contains("::") {
+    return dispatch_static_method(name, args)
+  }
+  match recv {
+    Str(s) => dispatch_string_method(s, name, args)
+    Bytes(bs) => dispatch_bytes_method(bs, name, args)
+    StrBuf(sb) => dispatch_sb_method(sb, name, args)
+    Arr(xs) => dispatch_array_method(xs, name, args)
+    MapVal(m) => dispatch_map_method(m, name, args)
+    Record(type_name="__vm_set", fields~) =>
+      match fields.get("__m") {
+        Some(MapVal(m)) => dispatch_set_method(m, name, args)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "corrupted Set receiver in 'Set::{:s}'",
+              name,
+            ),
+          )
+      }
+    Record(type_name="Ref", fields~) => dispatch_ref_method(fields, name, args)
+    Ctor(type_key~, name=cname, pos~, ..) if (
+        type_key.is_empty() || type_key == "Option"
+      ) &&
+      (cname == "Some" || cname == "None") =>
+      dispatch_option_method(recv, cname, pos, name, args)
+    Ctor(type_key~, name=cname, pos~, ..) if (
+        type_key.is_empty() || type_key == "Result"
+      ) &&
+      (cname == "Ok" || cname == "Err") =>
+      dispatch_result_method(recv, cname, pos, name, args)
+    Int32(_)
+    | Int64(_)
+    | UInt32(_)
+    | UInt64(_)
+    | Byte(_)
+    | Double(_)
+    | Char(_)
+    | Bool(_) => dispatch_scalar_method(recv, name, args)
+    _ =>
+      raise vm_runtime_err(
+        @graft_macros.fmt_str!(
+          "unknown method '{:s}::{:s}' in VM",
+          recv.kind_name(),
+          name,
+        ),
+      )
+  }
+}
+
+///|
+/// Returns `true` when `tname` is a built-in MoonBit 1.0 type supported by the VM.
+fn is_known_builtin_type_name(tname : String) -> Bool {
+  match tname {
+    "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "StringBuilder"
+    | "Array"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "Map"
+    | "Set"
+    | "Ref"
+    | "Option"
+    | "Result"
+    | "Int"
+    | "Int16"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt16"
+    | "UInt32"
+    | "UInt64"
+    | "Byte"
+    | "Float"
+    | "Double"
+    | "Char"
+    | "Bool" => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` when `name` is a built-in free/package function supported by `dispatch_free_fn`.
+fn is_known_builtin_free_fn(name : String) -> Bool {
+  match name {
+    "ignore"
+    | "println"
+    | "eprintln"
+    | "abort"
+    | "panic"
+    | "fail"
+    | "StringBuilder"
+    | "Map"
+    | "@string.parse_int"
+    | "@string.parse_int64"
+    | "@string.parse_double"
+    | "@math.sqrt"
+    | "@math.cbrt"
+    | "@math.exp"
+    | "@math.ln"
+    | "@math.sin"
+    | "@math.cos"
+    | "@math.atan"
+    | "@math.pow"
+    | "@math.atan2" => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` when `mkey` (`Type::method`) is a built-in static constructor/function
+/// or a valid UFCS static call on a known built-in type (`Type::method(recv, ...)`).
+fn is_known_builtin_static_method(mkey : String) -> Bool {
+  let norm = normalize_builtin_static_key(mkey)
+  match norm {
+    "StringBuilder::new"
+    | "Array::new"
+    | "FixedArray::new"
+    | "ReadOnlyArray::new"
+    | "Array::default"
+    | "FixedArray::default"
+    | "ReadOnlyArray::default"
+    | "ArrayView::default"
+    | "Array::make"
+    | "FixedArray::make"
+    | "ReadOnlyArray::make"
+    | "Array::makei"
+    | "FixedArray::makei"
+    | "ReadOnlyArray::makei"
+    | "Array::from_iter"
+    | "Array::from_fixed_array"
+    | "Array::of"
+    | "FixedArray::from_array"
+    | "FixedArray::from_iter"
+    | "FixedArray::of"
+    | "ReadOnlyArray::from_array"
+    | "ReadOnlyArray::from_iter"
+    | "ReadOnlyArray::of"
+    | "Map::new"
+    | "Map::default"
+    | "Map::from_array"
+    | "Map::from_iter"
+    | "Map::of"
+    | "Set::new"
+    | "Set::default"
+    | "Set::from_array"
+    | "Set::from_iter"
+    | "Set::of"
+    | "Ref::new"
+    | "String::default"
+    | "StringView::default"
+    | "Int::default"
+    | "Int32::default"
+    | "Int16::default"
+    | "Int16::from_int"
+    | "Int16::from_int64"
+    | "Int16::from_uint"
+    | "Int16::from_uint64"
+    | "Int16::from_byte"
+    | "Int16::reinterpret_from_uint16"
+    | "UInt16::default"
+    | "UInt16::from_int"
+    | "UInt16::from_int64"
+    | "UInt16::from_uint"
+    | "UInt16::from_uint64"
+    | "UInt16::from_byte"
+    | "UInt16::reinterpret_from_int16"
+    | "Int64::default"
+    | "UInt::default"
+    | "UInt32::default"
+    | "UInt64::default"
+    | "Float::default"
+    | "Float::from_int"
+    | "Float::from_int64"
+    | "Float::from_uint"
+    | "Float::from_uint64"
+    | "Float::from_byte"
+    | "Float::from_double"
+    | "Float::reinterpret_from_int"
+    | "Float::reinterpret_from_uint"
+    | "Double::default"
+    | "Double::from_int"
+    | "Bool::default"
+    | "Char::default"
+    | "String::make"
+    | "String::from_array"
+    | "String::from_iter"
+    | "Char::from_int"
+    | "Byte::default"
+    | "Bytes::default"
+    | "BytesView::default"
+    | "Bytes::new"
+    | "Bytes::make"
+    | "Bytes::makei"
+    | "Bytes::from_array"
+    | "Bytes::from_iter"
+    | "Bytes::from_fixedarray" => true
+    _ =>
+      match split_builtin_static_type_method(norm) {
+        Some((tname, mname)) =>
+          is_known_builtin_type_name(tname) && is_known_builtin_method(mname)
+        None => false
+      }
+  }
+}
+
+///|
+/// Closed-world set of all built-in bare instance method names supported across
+/// `String`, `Bytes`, `StringBuilder`, `Array`/`FixedArray`/`ReadOnlyArray`/`ArrayView`,
+/// `Map`, `Set`, `Ref`, `Option`, `Result`, and scalar primitives (`Int`, `Int64`,
+/// `UInt`, `UInt64`, `Byte`, `Double`, `Char`, `Bool`).
+fn is_known_builtin_method(name : String) -> Bool {
+  match name {
+    // Common / String / StringView / Bytes / BytesView
+    "length"
+    | "is_empty"
+    | "is_blank"
+    | "to_owned"
+    | "to_string"
+    | "trim"
+    | "trim_space"
+    | "trim_start"
+    | "trim_end"
+    | "strip_prefix"
+    | "strip_suffix"
+    | "has_prefix"
+    | "has_suffix"
+    | "starts_with"
+    | "ends_with"
+    | "contains"
+    | "contains_char"
+    | "compare"
+    | "lexical_compare"
+    | "escape"
+    | "equal"
+    | "find"
+    | "rev_find"
+    | "code_unit_at"
+    | "charcode_at"
+    | "get_char"
+    | "clamped_view"
+    | "view"
+    | "exact_view"
+    | "unsafe_view"
+    | "substring"
+    | "sub"
+    | "split_at"
+    | "split"
+    | "replace"
+    | "replace_all"
+    | "pad_start"
+    | "pad_end"
+    | "to_lower"
+    | "to_upper"
+    | "repeat"
+    | "char_length"
+    | "iter"
+    | "iter2"
+    | "rev_iter"
+    | "chars"
+    | "to_array"
+    | "to_bytes"
+    | "to_fixedarray"
+    | "to_readonlyarray"
+    | "copy"
+    | "get"
+    | "at"
+    | "unsafe_get"
+    | "set"
+    | "unsafe_set"
+    | "concat"
+    // StringBuilder
+    | "write_char"
+    | "write_string"
+    | "write_view"
+    | "write_stringview"
+    | "write_object"
+    | "write"
+    | "write_substring"
+    | "write_iter"
+    | "reset"
+    // Array / FixedArray / ReadOnlyArray / ArrayView
+    | "count"
+    | "push"
+    | "pop"
+    | "clear"
+    | "collect"
+    | "rev"
+    | "reverse"
+    | "rev_in_place"
+    | "take"
+    | "drop"
+    | "swap"
+    | "resize"
+    | "truncate"
+    | "enumerate"
+    | "append"
+    | "first"
+    | "last"
+    | "find_index"
+    | "search_by"
+    | "binary_search"
+    | "binary_search_by"
+    | "flat_map"
+    | "filter_map"
+    | "flatten"
+    | "push_iter"
+    | "insert"
+    | "remove"
+    | "search"
+    | "dedup"
+    | "sort"
+    | "sort_by"
+    | "is_sorted"
+    | "retain"
+    | "mapi"
+    | "foldi"
+    | "rev_fold"
+    | "rev_foldi"
+    | "zip"
+    | "partition"
+    | "join"
+    | "map"
+    | "filter"
+    | "any"
+    | "all"
+    | "each"
+    | "eachi"
+    | "rev_each"
+    | "rev_eachi"
+    | "fold"
+    | "fill"
+    | "blit_to"
+    // Map / Set / Ref
+    | "get_or_default"
+    | "get_or_init"
+    | "keys"
+    | "values"
+    | "add"
+    | "insert_and_check"
+    | "remove_and_check"
+    | "union"
+    | "union_in_place"
+    | "intersection"
+    | "difference"
+    | "symmetric_difference"
+    | "is_subset"
+    | "is_disjoint"
+    | "update"
+    | "protect"
+    // Option / Result
+    | "is_none"
+    | "is_some"
+    | "is_ok"
+    | "is_err"
+    | "unwrap"
+    | "unwrap_err"
+    | "unwrap_or"
+    | "unwrap_or_else"
+    | "map_or"
+    | "map_or_else"
+    | "to_option"
+    | "bind"
+    | "or"
+    | "or_else"
+    | "map_err"
+    // Scalars
+    | "to_int"
+    | "to_byte"
+    | "to_uint16"
+    | "to_int16"
+    | "reinterpret_as_uint16"
+    | "reinterpret_as_int16"
+    | "to_int64"
+    | "to_uint"
+    | "reinterpret_as_uint"
+    | "reinterpret_as_int"
+    | "reinterpret_as_uint64"
+    | "reinterpret_as_int64"
+    | "to_uint64"
+    | "to_float"
+    | "reinterpret_as_float"
+    | "to_double"
+    | "to_char"
+    | "unsafe_to_char"
+    | "to_hex"
+    | "abs"
+    | "lnot"
+    | "land"
+    | "lor"
+    | "lxor"
+    | "lsl"
+    | "lsr"
+    | "max"
+    | "min"
+    | "floor"
+    | "ceil"
+    | "round"
+    | "trunc"
+    | "sqrt"
+    | "is_nan"
+    | "is_inf"
+    | "is_neg_inf"
+    | "is_pos_inf"
+    | "is_finite"
+    | "is_ascii"
+    | "is_ascii_alphabetic"
+    | "is_ascii_digit"
+    | "is_ascii_alphanumeric"
+    | "is_ascii_hexdigit"
+    | "is_ascii_uppercase"
+    | "is_ascii_lowercase"
+    | "is_ascii_whitespace"
+    | "to_ascii_lowercase"
+    | "to_ascii_uppercase" => true
+    _ => false
+  }
+}

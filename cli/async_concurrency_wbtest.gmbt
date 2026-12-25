@@ -1,0 +1,1358 @@
+///|
+/// Whitebox concurrency tests covering bounded async task pools, concurrent
+/// workspace and dependency I/O, bounded `gmbt check` doctests with temp-dir
+/// cleanup, and LSP structured cancellation / revision superseding.
+
+///|
+suberror AsyncPoolTestErr {
+  Boom(Int32)
+}
+
+///|
+fn drain_session_client_msgs(session : LspSession) -> Array[Json] {
+  let out : Array[Json] = []
+  let mut keep = true
+  while keep {
+    match (session.client_out_q.try_get() catch {
+      _ => None
+    }) {
+      Some(frame) => {
+        let s = @utf8.decode_lossy(frame[:])
+        match s.find("\r\n\r\n") {
+          Some(idx) => {
+            let body = s.clamped_view(start=idx + 4, end=s.length()).to_owned()
+            if (Some(@json.parse(body)) catch {
+              _ => None
+            }) is Some(j) {
+              out.push(j)
+            }
+          }
+          None => ()
+        }
+      }
+      None => keep = false
+    }
+  }
+  out
+}
+
+///|
+fn make_test_lsp_session() -> LspSession {
+  let (_, dummy_w) = @io.memory_pipe()
+  let style_state : LspStyleState = {
+    default_style: @emit.EmitStyle::pretty(),
+    cli_override: None,
+  }
+  let session = LspSession::new(dummy_w, style_state)
+  session.set_lifecycle(.Running)
+  session
+}
+
+///|
+fn make_did_open_params(uri : String, version : Int32, text : String) -> Json {
+  Json::object(
+    {
+      "textDocument": Json::object(
+        {
+          "uri": Json::string(uri),
+          "languageId": Json::string("graft"),
+          "version": Json::number(version.to_double()),
+          "text": Json::string(text),
+        },
+      ),
+    },
+  )
+}
+
+///|
+fn make_did_change_params(
+  uri : String,
+  version : Int32,
+  text : String,
+) -> Json {
+  Json::object(
+    {
+      "textDocument": Json::object(
+        {
+          "uri": Json::string(uri),
+          "version": Json::number(version.to_double()),
+        },
+      ),
+      "contentChanges": Json::array(
+        [Json::object({ "text": Json::string(text) })],
+      ),
+    },
+  )
+}
+
+///|
+fn make_did_save_params(uri : String, text? : String) -> Json {
+  let obj : Map[String, Json] = Map(
+    [("textDocument", Json::object({ "uri": Json::string(uri) }))],
+  )
+  if text is Some(t) {
+    obj["text"] = Json::string(t)
+  }
+  Json::object(obj)
+}
+
+///|
+fn make_did_close_params(uri : String) -> Json {
+  Json::object({ "textDocument": Json::object({ "uri": Json::string(uri) }) })
+}
+
+///|
+async test "async pool: map_bounded_ordered enforces concurrency bound and preserves input order" {
+  let inputs : Array[Int32] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  let mut active : Int32 = 0
+  let mut peak_active : Int32 = 0
+  let completion_order : Array[Int32] = []
+  let results = map_bounded_ordered(
+    inputs,
+    3,
+    async fn(x) {
+      active += 1
+      if active > peak_active {
+        peak_active = active
+      }
+      let delay_ms : Int32 = (12 - x) * 4
+      @async.sleep(delay_ms)
+      completion_order.push(x)
+      active -= 1
+      x * 10
+    },
+  )
+  assert_eq(active, 0)
+  assert_true(peak_active <= 3)
+  assert_true(peak_active >= 2)
+  assert_eq(results, [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110])
+  assert_true(completion_order != inputs)
+}
+
+///|
+async test "async pool: map_bounded_ordered cancels siblings on error and cleans up permits" {
+  let inputs : Array[Int32] = [0, 1, 2, 3, 4, 5]
+  let mut cancelled_siblings : Int32 = 0
+  let mut caught_boom : Int32 = -1
+  ignore(
+    map_bounded_ordered(
+      inputs,
+      3,
+      async fn(x) {
+        if x == 1 {
+          @async.sleep(10)
+          raise AsyncPoolTestErr::Boom(x)
+        }
+        let res = @async.handle_cancellation(
+          () => {
+            @async.sleep(400)
+            x
+          },
+        )
+        if res is None {
+          cancelled_siblings += 1
+        }
+        x
+      },
+    ) catch {
+      AsyncPoolTestErr::Boom(n) => {
+        caught_boom = n
+        []
+      }
+      _ => []
+    },
+  )
+  assert_eq(caught_boom, 1)
+  assert_true(cancelled_siblings >= 1)
+}
+
+///|
+async test "async pool: map_bounded_ordered_noraise handles empty, single, clamped, and concurrent runs" {
+  let empty : Array[Int32] = map_bounded_ordered_noraise(
+    [],
+    4,
+    async fn(x : Int32) noraise {
+      @async.pause()
+      x + 1
+    },
+  )
+  assert_eq(empty, [])
+  let single = map_bounded_ordered_noraise(
+    [41],
+    4,
+    async fn(x) noraise {
+      @async.pause()
+      x + 1
+    },
+  )
+  assert_eq(single, [42])
+  let clamped = map_bounded_ordered_noraise(
+    [3, 1, 2],
+    0,
+    async fn(x) noraise {
+      @async.pause()
+      x * 2
+    },
+  )
+  assert_eq(clamped, [6, 2, 4])
+  let mut active : Int32 = 0
+  let mut peak : Int32 = 0
+  let ordered = map_bounded_ordered_noraise(
+    [5, 4, 3, 2, 1, 0],
+    2,
+    async fn(x) noraise {
+      active += 1
+      if active > peak {
+        peak = active
+      }
+      @async.sleep((x + 1) * 4)
+      active -= 1
+      x * x
+    },
+  )
+  assert_eq(active, 0)
+  assert_true(peak <= 2)
+  assert_eq(ordered, [25, 16, 9, 4, 1, 0])
+}
+
+///|
+async test "async workspace & deps: concurrent discovery, topo levels, test scan, and dep loading preserve sorted order" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_async_ws_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      // Declare workspace members deliberately out of lexicographic order.
+      @fs.write_text(
+        join_path(ws, "moon.work"),
+        "members = [\n  \"mod_top\",\n  \"mod_right\",\n  \"mod_left\",\n  \"mod_base\",\n]\n",
+        create_mode=CreateOrTruncate,
+      )
+      for name in ["mod_base", "mod_left", "mod_right", "mod_top"] {
+        @fs.mkdir(join_path(ws, name), recursive=true, allow_existing=true)
+      }
+      let base_dir = join_path(ws, "mod_base")
+      let left_dir = join_path(ws, "mod_left")
+      let right_dir = join_path(ws, "mod_right")
+      let top_dir = join_path(ws, "mod_top")
+      @fs.write_text(
+        join_path(base_dir, "moon.mod"),
+        "name = \"org/base\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(base_dir, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(base_dir, "base.gmbt"),
+        "pub fn base_val() -> Int { 1 }\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(base_dir, "pkg.generated.mbti"),
+        "package \"org/base\"\n\n// Values\npub fn base_val() -> Int\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(left_dir, "moon.mod"),
+        "name = \"org/left\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(left_dir, "moon.pkg"),
+        "import {\n  \"org/base\",\n}\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(left_dir, "left.gmbt"),
+        "pub fn left_val() -> Int { @base.base_val() + 1 }\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(left_dir, "pkg.generated.mbti"),
+        "package \"org/left\"\n\n// Values\npub fn left_val() -> Int\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(right_dir, "moon.mod"),
+        "name = \"org/right\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(right_dir, "moon.pkg"),
+        "import {\n  \"org/base\",\n}\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(right_dir, "right.gmbt"),
+        "pub fn right_val() -> Int { @base.base_val() + 2 }\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(right_dir, "pkg.generated.mbti"),
+        "package \"org/right\"\n\n// Values\npub fn right_val() -> Int\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(top_dir, "moon.mod"),
+        "name = \"org/top\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(top_dir, "moon.pkg"),
+        "import {\n  \"org/right\",\n  \"org/left\",\n}\n\nimport {\n  \"org/base\",\n} for \"test\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(top_dir, "top.gmbt"),
+        "pub fn top_val() -> Int { @left.left_val() + @right.right_val() }\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(top_dir, "pkg.generated.mbti"),
+        "package \"org/top\"\n\n// Values\npub fn top_val() -> Int\n",
+        create_mode=CreateOrTruncate,
+      )
+      // Write multiple blackbox test files and emitted/user files for scan & clean checks.
+      for name in ["d_test.gmbt", "b_test.gmbt", "a_test.gmbt", "c_test.gmbt"] {
+        @fs.write_text(
+          join_path(top_dir, name),
+          "test \"\{name}\" { assert_eq(1, 1) }\n",
+          create_mode=CreateOrTruncate,
+        )
+      }
+      @fs.write_text(
+        join_path(top_dir, "_gmbt_top.mbt"),
+        "// emitted\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(top_dir, "custom.gen.mbt"),
+        "// domain codegen must survive clean\n",
+        create_mode=CreateOrTruncate,
+      )
+      let abs_base = @fs.realpath(base_dir)
+      let abs_left = @fs.realpath(left_dir)
+      let abs_right = @fs.realpath(right_dir)
+      let abs_top = @fs.realpath(top_dir)
+      let expected_discovered = [abs_base, abs_left, abs_right, abs_top]
+      expected_discovered.sort()
+      let discovered = discover_gmbt_packages_raw(ws)
+      assert_eq(discovered, expected_discovered)
+      assert_eq(discover_gmbt_packages_raw(ws), expected_discovered)
+      let levels = topo_levels_gmbt_packages(discovered)
+      assert_eq(levels.length(), 3)
+      assert_eq(levels[0], [abs_base])
+      let expected_mid = [abs_left, abs_right]
+      expected_mid.sort()
+      assert_eq(levels[1], expected_mid)
+      assert_eq(levels[2], [abs_top])
+      let scanned_tests = scan_test_sources_with_suffix(top_dir, "_test.gmbt")
+      assert_eq(
+        scanned_tests.map(fn(p) { last_segment(p.0) }),
+        ["a_test.gmbt", "b_test.gmbt", "c_test.gmbt", "d_test.gmbt"],
+      )
+      let deps = discover_pkg_deps(top_dir, "")
+      assert_eq(deps.pkg_name, "org/top")
+      assert_eq(
+        deps.imports.map(fn(i) { i.package_name }),
+        ["org/right", "org/left"],
+      )
+      let user_mbti_names = deps.deps_mbti.filter(
+        fn(m) { m.package_name.has_prefix("org/") },
+      ).map(fn(m) { m.package_name })
+      assert_eq(user_mbti_names, ["org/right", "org/left"])
+      let (t_imps, t_mbti, _) = augment_deps_for_test_scope(
+        top_dir,
+        deps,
+        "test",
+      )
+      assert_eq(
+        t_imps.map(fn(i) { i.package_name }),
+        ["org/right", "org/left", "org/top", "org/base"],
+      )
+      let t_user_mbti = t_mbti.filter(
+        fn(m) { m.package_name.has_prefix("org/") },
+      ).map(fn(m) { m.package_name })
+      assert_eq(t_user_mbti, ["org/right", "org/left", "org/top", "org/base"])
+      let prev_quiet = cli_quiet.val
+      cli_quiet.val = true
+      defer (cli_quiet.val = prev_quiet)
+      let removed = clean_gmbt_under(ws)
+      assert_eq(removed, 1)
+      assert_false(@fs.exists(join_path(top_dir, "_gmbt_top.mbt")))
+      assert_true(@fs.exists(join_path(top_dir, "custom.gen.mbt")))
+    },
+  )
+}
+
+///|
+async test "async doctest: build_doctest_moon_work and build_doctest_moon_mod are deterministic across map insertion orders" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_doctest_det_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      let mod_a = join_path(ws, "a_mod")
+      let mod_b = join_path(ws, "b_mod")
+      let mod_c = join_path(ws, "c_mod")
+      for d in [mod_a, mod_b, mod_c] {
+        @fs.mkdir(d, recursive=true, allow_existing=true)
+      }
+      @fs.write_text(
+        join_path(mod_a, "moon.mod"),
+        "name = \"org/a\"\nversion = \"0.2.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(mod_b, "moon.mod"),
+        "name = \"org/b\"\nversion = \"0.3.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(mod_c, "moon.mod"),
+        "name = \"org/c\"\nversion = \"0.4.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      let map1 : Map[String, String] = Map([])
+      map1["org/c"] = mod_c
+      map1["org/b"] = mod_b
+      let map2 : Map[String, String] = Map([])
+      map2["org/b"] = mod_b
+      map2["org/c"] = mod_c
+      assert_eq(
+        build_doctest_moon_work(mod_a, map1),
+        build_doctest_moon_work(mod_a, map2),
+      )
+      let mm1 = build_doctest_moon_mod("org/a", mod_a, map1)
+      let mm2 = build_doctest_moon_mod("org/a", mod_a, map2)
+      assert_eq(mm1, mm2)
+      assert_true(
+        mm1.find("\"org/b@0.3.0\"").unwrap() <
+          mm1.find("\"org/c@0.4.0\"").unwrap(),
+      )
+    },
+  )
+}
+
+///|
+async test "async doctest: concurrent multi-README execution preserves deterministic order and cleans temp dirs" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_doctest_multi_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.work"),
+        "members = [\n  \"pkg_z\",\n  \"pkg_a\",\n]\n",
+        create_mode=CreateOrTruncate,
+      )
+      let pkg_a = join_path(ws, "pkg_a")
+      let pkg_z = join_path(ws, "pkg_z")
+      @fs.mkdir(pkg_a, recursive=true, allow_existing=true)
+      @fs.mkdir(pkg_z, recursive=true, allow_existing=true)
+      @fs.write_text(
+        join_path(pkg_a, "moon.mod"),
+        "name = \"doc_test/pkg_a\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_a, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_a, "README.mbt.md"),
+        "# A\n```gmbt check\nassert_eq(1 + 1, 2)\n```\n```gmbt check\nassert_eq(2 * 3, 6)\n```\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_z, "moon.mod"),
+        "name = \"doc_test/pkg_z\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_z, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_z, "README.mbt.md"),
+        "# Z\n```gmbt check\nassert_eq(10 - 3, 7)\n```\n",
+        create_mode=CreateOrTruncate,
+      )
+      let prev_quiet = cli_quiet.val
+      cli_quiet.val = true
+      defer (cli_quiet.val = prev_quiet)
+      let total = run_readme_gmbt_doctests(ws, active_target="native")
+      assert_eq(total, 3)
+      // Verify execute_doctest_jobs_bounded preserves deterministic order and cleans
+      // up temp directories on both failure and cancellation.
+      @fs.write_text(
+        join_path(pkg_a, "README.mbt.md"),
+        "# A fail\n```gmbt check\nlet bad_a : Int = \"nope\"\n```\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(pkg_z, "README.mbt.md"),
+        "# Z fail\n```gmbt check\nlet bad_z : Int = \"nope\"\n```\n",
+        create_mode=CreateOrTruncate,
+      )
+      given ctx : DoctestRunCtx = {
+        active_target: "native",
+        json_format: false,
+        quiet: true,
+      }
+      let rm_a = @fs.realpath(join_path(pkg_a, "README.mbt.md"))
+      let rm_z = @fs.realpath(join_path(pkg_z, "README.mbt.md"))
+      let shared_cache : Map[String, @elab.ElabPackageResult] = Map([])
+      let md_a = @fs.read_text(rm_a)
+      let md_z = @fs.read_text(rm_z)
+      let jobs : Array[DoctestJob] = []
+      if prepare_doctest_job_from_loaded(
+        rm_a,
+        md_a,
+        extract_gmbt_doctests(md_a),
+        shared_cache,
+      ) is Some(ja) {
+        jobs.push(ja)
+      }
+      if prepare_doctest_job_from_loaded(
+        rm_z,
+        md_z,
+        extract_gmbt_doctests(md_z),
+        shared_cache,
+      ) is Some(jz) {
+        jobs.push(jz)
+      }
+      assert_eq(jobs.length(), 2)
+      let created_dirs : Array[String] = []
+      let outcomes = execute_doctest_jobs_bounded(
+        jobs,
+        max_concurrency=2,
+        on_tmp_dir=fn(d) { created_dirs.push(d) },
+      )
+      assert_eq(outcomes.length(), 2)
+      assert_eq(outcomes[0].rm_path, rm_a)
+      assert_eq(outcomes[1].rm_path, rm_z)
+      assert_true(outcomes[0].exit_code != 0)
+      assert_true(outcomes[1].exit_code != 0)
+      assert_eq(created_dirs.length(), 2)
+      for td in created_dirs {
+        assert_false(@fs.exists(td))
+      }
+      // Verify mid-flight cancellation also triggers group.add_defer temp-dir removal.
+      let mut cancelled_tmp : String? = None
+      let cancel_task = group.spawn(
+        allow_failure=true,
+        () => {
+          ignore(
+            @async.handle_cancellation(
+              () => {
+                ignore(
+                  execute_doctest_job(
+                    jobs[0],
+                    on_tmp_dir=fn(d) { cancelled_tmp = Some(d) },
+                  ),
+                )
+              },
+            ),
+          )
+        },
+      )
+      for _ in 0..<50 {
+        if cancelled_tmp is Some(_) {
+          break
+        }
+        @async.sleep(5)
+      }
+      cancel_task.cancel()
+      ignore(
+        cancel_task.wait() catch {
+          _ => ()
+        },
+      )
+      assert_true(cancelled_tmp is Some(_))
+      assert_false(@fs.exists(cancelled_tmp.unwrap()))
+    },
+  )
+}
+
+///|
+async test "async lsp: rapid didChange burst cancels superseded sync tasks and commits only newest revision" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_lsp_rapid_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.mod"),
+        "name = \"lsp_async/rapid\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(ws, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      let doc_path = join_path(ws, "main.gmbt")
+      let v1 = "pub fn answer() -> Int {\n  1\n}\n"
+      @fs.write_text(doc_path, v1, create_mode=CreateOrTruncate)
+      let uri = @lsp.path_to_uri(doc_path)
+      let session = make_test_lsp_session()
+      given lsp_session : LspSession = session
+      assert_true(handle_gmbt_did_open(group, make_did_open_params(uri, 1, v1)))
+      let g1 = session.doc_meta_for(uri).generation
+      // Rapidly fire edits v2..v6 (v2..v5 contain broken syntax/types; v6 is clean).
+      let edits : Array[(Int32, String)] = [
+        (2, "pub fn answer() -> Int {\n  \"broken_v2\"\n}\n"),
+        (3, "pub fn answer() -> Int {\n  unknown_v3()\n}\n"),
+        (4, "pub fn answer() -> Int {\n  let x =\n}\n"),
+        (5, "pub fn answer() -> Int {\n  \"broken_v5\"\n}\n"),
+        (6, "pub fn answer() -> Int {\n  42\n}\n"),
+      ]
+      let mut prev_gen = g1
+      for pair in edits {
+        assert_true(
+          handle_gmbt_did_change(
+            group,
+            make_did_change_params(uri, pair.0, pair.1),
+          ),
+        )
+        let cur_gen = session.doc_meta_for(uri).generation
+        assert_true(cur_gen > prev_gen)
+        prev_gen = cur_gen
+      }
+      // Wait for final debounced sync to finish.
+      let final_gen = prev_gen
+      let mut settled = false
+      for _ in 0..<80 {
+        session.state_mu.acquire()
+        let meta = session.doc_meta_for(uri)
+        let done = meta.last_synced_gen == final_gen &&
+          session.debounce_tasks.is_empty()
+        session.state_mu.release()
+        if done {
+          settled = true
+          break
+        }
+        @async.sleep(25)
+      }
+      assert_true(settled)
+      let st = session.db.get_by_uri(uri).unwrap()
+      assert_eq(st.version, 6)
+      assert_false(st.dirty)
+      assert_true(st.out_text.contains("42"))
+      assert_true(session.db.merged_diagnostics(uri).is_empty())
+      let msgs = drain_session_client_msgs(session)
+      let mut last_diags : Array[Json]? = None
+      for msg in msgs {
+        if msg is Object(obj) &&
+          obj.get("method") is Some(
+            String("textDocument/publishDiagnostics")
+          ) &&
+          obj.get("params") is Some(Object(pobj)) &&
+          pobj.get("uri") is Some(String(u)) &&
+          u == uri &&
+          pobj.get("diagnostics") is Some(Array(ds)) {
+          last_diags = Some(ds)
+        }
+      }
+      assert_true(last_diags is Some(_))
+      assert_eq(last_diags.unwrap().length(), 0)
+    },
+  )
+}
+
+///|
+async test "async lsp: in-flight sync task cancelled while blocked on compile_mu releases lock and never commits stale state" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_lsp_cancel_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.mod"),
+        "name = \"lsp_async/cancel\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(ws, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      let doc_path = join_path(ws, "lib.gmbt")
+      let v1 = "pub fn value() -> Int { 10 }\n"
+      let v2 = "pub fn value() -> Int { 99 }\n"
+      @fs.write_text(doc_path, v1, create_mode=CreateOrTruncate)
+      let uri = @lsp.path_to_uri(doc_path)
+      let session = make_test_lsp_session()
+      given lsp_session : LspSession = session
+      // Acquire compile_mu before opening so gen1 blocks inside sync_gmbt_document.
+      session.compile_mu.acquire()
+      session.state_mu.acquire()
+      let gen1 = session.bump_doc_generation(uri)
+      let st1 = session.db.set_document(uri, v1, version=1)
+      st1.set_dirty(true)
+      session.state_mu.release()
+      let mut gen1_entered_critical = false
+      spawn_doc_sync_task(
+        group,
+        uri,
+        gen1,
+        () => {
+          session.compile_mu.acquire()
+          defer session.compile_mu.release()
+          gen1_entered_critical = true
+        },
+      )
+      // Give gen1 a chance to block on compile_mu.
+      @async.sleep(15)
+      assert_false(gen1_entered_critical)
+      // Supersede gen1 with didChange v2 (which cancels gen1's tracked task).
+      assert_true(
+        handle_gmbt_did_change(group, make_did_change_params(uri, 2, v2)),
+      )
+      // Release compile_mu and verify gen1 never entered critical section.
+      session.compile_mu.release()
+      @async.sleep(20)
+      assert_false(gen1_entered_critical)
+      // Wait for gen2 to sync cleanly and ensure compile_mu is free.
+      let gen2 = session.doc_meta_for(uri).generation
+      let mut synced = false
+      for _ in 0..<80 {
+        session.state_mu.acquire()
+        let ok = session.doc_meta_for(uri).last_synced_gen == gen2 &&
+          session.debounce_tasks.is_empty()
+        session.state_mu.release()
+        if ok {
+          synced = true
+          break
+        }
+        @async.sleep(25)
+      }
+      assert_true(synced)
+      assert_true(session.compile_mu.try_acquire())
+      session.compile_mu.release()
+      let st = session.db.get_by_uri(uri).unwrap()
+      assert_eq(st.version, 2)
+      assert_true(st.out_text.contains("99"))
+    },
+  )
+}
+
+///|
+async test "async lsp: freshness fence blocks stale compile from overwriting SWR ide_cache and didClose suppresses post-close diagnostics" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_lsp_swr_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.mod"),
+        "name = \"lsp_async/swr\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(ws, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      let doc_path = join_path(ws, "swr.gmbt")
+      let v1 = "pub fn fresh_fn() -> Int { 7 }\n"
+      @fs.write_text(doc_path, v1, create_mode=CreateOrTruncate)
+      let uri = @lsp.path_to_uri(doc_path)
+      let session = make_test_lsp_session()
+      given lsp_session : LspSession = session
+      let gen1 = session.bump_doc_generation(uri)
+      let st1 = session.db.set_document(uri, v1, version=1)
+      st1.set_dirty(true)
+      ignore(sync_gmbt_document(uri, gen1, write_disk=false))
+      let abs_ws = @fs.realpath(ws)
+      let abs_doc = @fs.realpath(doc_path)
+      let scope_key = lsp_scope_key(doc_path, abs_doc)
+      assert_true(session.ide_cache.get(abs_ws, scope_key) is Some(_))
+      // Stale compile with is_fresh=false must abort before modifying db or SWR ide_cache.
+      let stale_out = compile_package_for_lsp(
+        FocusDoc(uri, false),
+        session.db,
+        session.unified_cache,
+        session.style_state,
+        Some(session.state_mu),
+        Some(session.bg_index_state),
+        ide_cache_opt=session.ide_cache,
+        is_fresh=() => false,
+      )
+      assert_true(stale_out is Cancelled || stale_out is Failed)
+      // Schedule a debounced didChange then immediately didClose; no stale publishDiagnostics may follow.
+      assert_true(
+        handle_gmbt_did_change(
+          group,
+          make_did_change_params(
+            uri,
+            2,
+            "pub fn broken() -> Int { \"err\" }\n",
+          ),
+        ),
+      )
+      assert_true(handle_gmbt_did_close(make_did_close_params(uri)))
+      @async.sleep(LSP_DEBOUNCE_MS + 60)
+      assert_true(session.debounce_tasks.is_empty())
+      assert_true(session.db.get_by_uri(uri) is None)
+      let msgs = drain_session_client_msgs(session)
+      let mut last_diags : Array[Json]? = None
+      for msg in msgs {
+        if msg is Object(obj) &&
+          obj.get("method") is Some(
+            String("textDocument/publishDiagnostics")
+          ) &&
+          obj.get("params") is Some(Object(pobj)) &&
+          pobj.get("uri") is Some(String(u)) &&
+          u == uri &&
+          pobj.get("diagnostics") is Some(Array(ds)) {
+          last_diags = Some(ds)
+        }
+      }
+      assert_true(last_diags is Some(_))
+      assert_eq(last_diags.unwrap().length(), 0)
+    },
+  )
+}
+
+///|
+async test "async lsp: flush_if_dirty after didSave preserves pending_write_disk" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_lsp_save_flush_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.mod"),
+        "name = \"lsp_async/save_flush\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(ws, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      let doc_path = join_path(ws, "save.gmbt")
+      let out_path = @manifest.gmbt_output_path(doc_path)
+      let v1 = "pub fn saved_val() -> Int { 1 }\n"
+      let v2 = "pub fn saved_val() -> Int { 777 }\n"
+      @fs.write_text(doc_path, v1, create_mode=CreateOrTruncate)
+      let uri = @lsp.path_to_uri(doc_path)
+      let session = make_test_lsp_session()
+      given lsp_session : LspSession = session
+      let gen1 = session.bump_doc_generation(uri)
+      let st1 = session.db.set_document(uri, v1, version=1)
+      st1.set_dirty(true)
+      ignore(sync_gmbt_document(uri, gen1, write_disk=true))
+      assert_true(@fs.exists(out_path))
+      assert_true(@fs.read_text(out_path).contains("1"))
+      // Trigger didSave with updated text and immediately flush_if_dirty before bg save runs.
+      @fs.write_text(doc_path, v2, create_mode=CreateOrTruncate)
+      assert_true(
+        handle_gmbt_did_save(group, make_did_save_params(uri, text=v2)),
+      )
+      flush_if_dirty(uri)
+      assert_true(@fs.read_text(out_path).contains("777"))
+      assert_false(session.doc_meta_for(uri).pending_write_disk)
+    },
+  )
+}
+
+///|
+fn drain_upstream_msgs(up : UpstreamHandle) -> Array[Json] {
+  let out : Array[Json] = []
+  let mut keep = true
+  while keep {
+    match (up.in_q.try_get() catch {
+      _ => None
+    }) {
+      Some(frame) => {
+        let s = @utf8.decode_lossy(frame[:])
+        match s.find("\r\n\r\n") {
+          Some(idx) => {
+            let body = s.clamped_view(start=idx + 4, end=s.length()).to_owned()
+            if (Some(@json.parse(body)) catch {
+              _ => None
+            }) is Some(j) {
+              out.push(j)
+            }
+          }
+          None => ()
+        }
+      }
+      None => keep = false
+    }
+  }
+  out
+}
+
+///|
+async test "async lsp: committed upstream frames stay atomic under compile_mu and pending_created_notify survives superseding" {
+  @async.with_task_group(
+    group => {
+      let ws = @fs.tmpdir(prefix="graft_lsp_upstream_atomicity_")
+      group.add_defer(
+        () => {
+          @fs.remove(ws, recursive=true, allow_missing=true) catch {
+            _ => ()
+          }
+        },
+      )
+      @fs.write_text(
+        join_path(ws, "moon.mod"),
+        "name = \"lsp_async/up_atomic\"\nversion = \"0.1.0\"\n",
+        create_mode=CreateOrTruncate,
+      )
+      @fs.write_text(
+        join_path(ws, "moon.pkg"),
+        "import {}\n",
+        create_mode=CreateOrTruncate,
+      )
+      let doc_path = join_path(ws, "mod.gmbt")
+      let out_path = @manifest.gmbt_output_path(doc_path)
+      let v1 = "pub fn compute() -> Int { 10 }\n"
+      let v2 = "pub fn compute() -> Int { 20 }\n"
+      let v3 = "pub fn compute() -> Int { 30 }\n"
+      @fs.write_text(doc_path, v1, create_mode=CreateOrTruncate)
+      let uri = @lsp.path_to_uri(doc_path)
+      let session = make_test_lsp_session()
+      let up = UpstreamHandle::new(1)
+      session.upstream = Some(up)
+      given lsp_session : LspSession = session
+      // Simulate gen1 creating out_path on disk before being superseded by gen2:
+      // pending_created_notify must survive even though out_path now exists on disk.
+      let gen1 = session.bump_doc_generation(uri)
+      let st1 = session.db.set_document(uri, v1, version=1)
+      st1.set_dirty(true)
+      @fs.write_text(
+        out_path,
+        "// created by gen1\n",
+        create_mode=CreateOrTruncate,
+      )
+      session.doc_meta_for(uri).pending_created_notify = true
+      let gen2 = session.bump_doc_generation(uri)
+      assert_true(gen2 > gen1)
+      let st2 = session.db.set_document(uri, v2, version=2)
+      st2.set_dirty(true)
+      // Stale gen1 must not touch upstream or clear pending_created_notify.
+      ignore(sync_gmbt_document(uri, gen1, write_disk=false))
+      assert_eq(drain_upstream_msgs(up).length(), 0)
+      assert_true(session.doc_meta_for(uri).pending_created_notify)
+      assert_false(session.doc_meta_for(uri).moon_opened)
+      // gen2 commits atomically: Created watch notification + didOpen + didChange.
+      ignore(sync_gmbt_document(uri, gen2, write_disk=false))
+      let batch1 = drain_upstream_msgs(up)
+      let methods1 = batch1.map(
+        fn(m) {
+          match m {
+            Object(o) =>
+              match o.get("method") {
+                Some(String(s)) => s
+                _ => ""
+              }
+            _ => ""
+          }
+        },
+      )
+      assert_eq(
+        methods1,
+        [
+          "workspace/didChangeWatchedFiles",
+          "textDocument/didOpen",
+          "textDocument/didChange",
+        ],
+      )
+      assert_false(session.doc_meta_for(uri).pending_created_notify)
+      assert_true(session.doc_meta_for(uri).moon_opened)
+      assert_eq(session.doc_meta_for(uri).moon_version, 2)
+      // gen3 emits only a single monotonic didChange (v=3), no duplicate Created watch event.
+      let gen3 = session.bump_doc_generation(uri)
+      let st3 = session.db.set_document(uri, v3, version=3)
+      st3.set_dirty(true)
+      ignore(sync_gmbt_document(uri, gen3, write_disk=false))
+      let batch2 = drain_upstream_msgs(up)
+      let methods2 = batch2.map(
+        fn(m) {
+          match m {
+            Object(o) =>
+              match o.get("method") {
+                Some(String(s)) => s
+                _ => ""
+              }
+            _ => ""
+          }
+        },
+      )
+      assert_eq(methods2, ["textDocument/didChange"])
+      assert_eq(session.doc_meta_for(uri).moon_version, 3)
+      // Verify wait_created_ack_if_pending ignores premature "moon"-only scan
+      // diagnostics and wakes immediately on "moonc" or empty publishDiagnostics.
+      let out_uri = session.db.get_by_uri(uri).unwrap().out_uri
+      let norm_out = @lsp.normalize_uri(out_uri)
+      session.pending_created_acks[norm_out] = @async.Queue(kind=Unbounded)
+      let mut waiter_done = false
+      let waiter = group.spawn(
+        () => {
+          wait_created_ack_if_pending(uri)
+          waiter_done = true
+        },
+      )
+      @async.sleep(15)
+      assert_false(waiter_done)
+      ensure_emitted_uris_indexed(
+        Json::object(
+          {
+            "uri": Json::string(out_uri),
+            "diagnostics": Json::array(
+              [
+                Json::object(
+                  {
+                    "source": Json::string("moon"),
+                    "message": Json::string("workspace scan warning"),
+                  },
+                ),
+              ],
+            ),
+          },
+        ),
+      )
+      @async.sleep(15)
+      assert_false(waiter_done)
+      assert_true(session.pending_created_acks.contains(norm_out))
+      ensure_emitted_uris_indexed(
+        Json::object(
+          {
+            "uri": Json::string(out_uri),
+            "diagnostics": Json::array(
+              [
+                Json::object(
+                  {
+                    "source": Json::string("moonc"),
+                    "message": Json::string("live index warning"),
+                  },
+                ),
+              ],
+            ),
+          },
+        ),
+      )
+      waiter.wait()
+      assert_true(waiter_done)
+      assert_false(session.pending_created_acks.contains(norm_out))
+      // Empty diagnostics payload also clears pending_created_acks immediately.
+      session.pending_created_acks[norm_out] = @async.Queue(kind=Unbounded)
+      ensure_emitted_uris_indexed(
+        Json::object(
+          { "uri": Json::string(out_uri), "diagnostics": Json::array([]) },
+        ),
+      )
+      assert_false(session.pending_created_acks.contains(norm_out))
+    },
+  )
+}
+
+///|
+async test "async lsp: shutdown tracks pending and replies null when upstream exits prematurely" {
+  @async.with_task_group(
+    group => {
+      let session = make_test_lsp_session()
+      let up = UpstreamHandle::new(1)
+      session.upstream = Some(up)
+      session.set_lifecycle(.Running)
+      given lsp_session : LspSession = session
+      let req = @lsp.make_request(Json::number(99.0), "shutdown")
+      assert_true(handle_client_message(group, req))
+      assert_true(session.pending.contains("n:99"))
+      // Simulate upstream exiting before answering `shutdown`.
+      fail_stranded_upstream_requests()
+      assert_true(session.pending.is_empty())
+      let msgs = drain_session_client_msgs(session)
+      assert_eq(msgs.length(), 1)
+      guard msgs[0] is Object(obj) else { fail("expected response object") }
+      assert_eq(obj.get("id"), Some(Json::number(99.0)))
+      assert_eq(obj.get("result"), Some(Json::null()))
+      assert_true(obj.get("error") is None)
+    },
+  )
+}
+
+///|
+async test "async lsp: offline fallback serves native completion, codeAction, signatureHelp, inlayHint & pull diagnostics" {
+  let session = make_test_lsp_session()
+  given lsp_session : LspSession = session
+  let init_caps = graft_native_initialize_result(Utf16).stringify()
+  assert_true(init_caps.contains("\"signatureHelpProvider\""))
+  assert_true(init_caps.contains("\"inlayHintProvider\":true"))
+
+  let uri = "file:///ws/offline.gmbt"
+  let src = "pub fn add(a : Int, b : Int) -> Int {\n  let x = add(a, )\n  x\n}\n"
+  ignore(session.db.set_document(uri, src, version=1))
+  let td = Json::object({ "uri": Json::string(uri) })
+  let pos_call = Json::object(
+    { "textDocument": td, "position": @lsp.lsp_pos_json(1, 15) },
+  )
+  let range_all = Json::object(
+    { "textDocument": td, "range": @lsp.lsp_range_json(0, 0, 3, 1) },
+  )
+  handle_offline_upstream_request(
+    "textDocument/completion",
+    Json::number(1.0),
+    None,
+    pos_call,
+  )
+  handle_offline_upstream_request(
+    "textDocument/codeAction",
+    Json::number(2.0),
+    None,
+    range_all,
+  )
+  handle_offline_upstream_request(
+    "textDocument/signatureHelp",
+    Json::number(3.0),
+    None,
+    pos_call,
+  )
+  handle_offline_upstream_request(
+    "textDocument/inlayHint",
+    Json::number(4.0),
+    None,
+    range_all,
+  )
+  handle_offline_upstream_request(
+    "textDocument/diagnostic",
+    Json::number(5.0),
+    None,
+    Json::object({ "textDocument": td }),
+  )
+  let msgs = drain_session_client_msgs(session)
+  assert_eq(msgs.length(), 5)
+  for msg in msgs {
+    guard msg is Object(obj) else { fail("expected object response") }
+    assert_true(obj.get("error") is None)
+    assert_true(obj.get("result") is Some(_))
+  }
+  // `textDocument/diagnostic` returns a valid LSP FullDocumentDiagnosticReport.
+  guard msgs[4] is Object(dmsg) &&
+    dmsg.get("result") is Some(Object(drep)) &&
+    drep.get("kind") is Some(String("full")) &&
+    drep.get("items") is Some(Array(_)) else {
+    fail("expected full diagnostic report in offline mode")
+  }
+}
+
+///|
+test "async lsp: compute_macro_site_ok_ranges trims trivia to match VirtualTextMap.node_range & collect_elab_diag_suggestions wires G0223" {
+  let src =
+    #|  #@demo.table("users")
+    #|pub struct User { id : Int }
+    #|
+    #|pub fn q() -> String {
+    #|  let s =   demo#|SELECT id FROM users
+    #|  s
+    #|}
+    #|
+  let path = "/ws/app/site.gmbt"
+  let uri = @lsp.path_to_uri(path)
+  let parsed = @cst.parse_cst(src)
+  let attr_ranges : Array[@coppice.TextRange] = []
+  let tag_ranges : Array[@coppice.TextRange] = []
+  for node in parsed.root.descendants() {
+    match @cst.GKind::from_raw(node.kind()) {
+      Attr =>
+        if @cst.VirtualTextMap::from_node(node) is Some(vmap) {
+          attr_ranges.push(vmap.node_range)
+        }
+      TaggedStrNode =>
+        if @cst.VirtualTextMap::from_node(node) is Some(vmap) {
+          tag_ranges.push(vmap.node_range)
+        }
+      _ => ()
+    }
+  }
+  assert_eq(attr_ranges.length(), 1)
+  assert_eq(tag_ranges.length(), 1)
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/site",
+    files=[(path, "pub struct User { id : Int }\n")],
+  )
+  let lowered = @lower.lower_gmbt_package(elab)
+  let snap : CompileTargetSnap = {
+    uri,
+    path,
+    out_path: @manifest.gmbt_output_path(path),
+    focus_snap: Some({ orig_text: src, recovered_text: src, edits: [], }),
+    encoding: Utf16,
+    prev_info: [],
+    prev_ranged: [],
+    prev_seg: @lower.SegmentMap::empty(),
+    prev_style: @emit.EmitStyle::pretty(),
+    prev_opened: false,
+    cst_errors_empty: true,
+    doc_version: 1,
+  }
+  let ok_ranges = compute_macro_site_ok_ranges(snap, Some(elab), Some(lowered))
+  let db = @lsp.LspDb::new()
+  let st = db.set_document(uri, src, version=1)
+  db.update_analysis(
+    uri,
+    @lower.SegmentMap::empty(),
+    [],
+    [],
+    macro_site_ok_ranges=ok_ranges,
+  )
+  assert_true(st.site_compiled_ok(attr_ranges[0]))
+  assert_true(st.site_compiled_ok(tag_ranges[0]))
+
+  // Verify `collect_elab_diag_suggestions` populates structured G0223 MissingFields quickfixes.
+  let rec_src = "let p : Point = { x: 1 }\n"
+  let mf_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new(path, 1, 17, end_line=1, end_col=25),
+    code="G0223",
+    message="record literal for `Point` is missing field(s)",
+    primary_label="missing: y, z",
+    help="supply the missing field(s): y, z",
+  )
+  let out_sugs : Array[@lsp.DiagnosticSuggestion] = []
+  collect_elab_diag_suggestions([mf_diag], path, uri, Some(rec_src), out_sugs)
+  assert_eq(out_sugs.length(), 1)
+  assert_eq(out_sugs[0].new_text, ", y: _, z: _")
+}
+
+///|
+async test "async fs: apply_outputs_async creates parent dirs, skips unchanged writes, and reports check drift" {
+  let root = @fs.tmpdir(prefix="graft_apply_async_")
+  defer (@fs.remove(root, recursive=true, allow_missing=true) catch {
+    _ => ()
+  })
+  let nested_a = join_path(root, "sub/dir/a.mbt")
+  let nested_b = join_path(root, "sub/dir/b.mbt")
+
+  // First write creates missing parent directories and writes files.
+  let oc1 = apply_outputs_async(
+    [
+      { path: nested_a, content: "pub fn a() -> Int { 1 }\n", },
+      { path: nested_b, content: "pub fn b() -> Int { 2 }\n", },
+    ],
+  )
+  assert_eq(
+    oc1,
+    [
+      WriteOutcome::Written(nested_a),
+      WriteOutcome::Written(nested_b),
+    ],
+  )
+  assert_eq(@fs.read_text(nested_a), "pub fn a() -> Int { 1 }\n")
+  assert_eq(@fs.read_text(nested_b), "pub fn b() -> Int { 2 }\n")
+
+  // Re-applying identical content reports Unchanged without rewriting.
+  let oc2 = apply_outputs_async(
+    [
+      { path: nested_a, content: "pub fn a() -> Int { 1 }\n", },
+      { path: nested_b, content: "pub fn b() -> Int { 2 }\n", },
+    ],
+  )
+  assert_eq(
+    oc2,
+    [
+      WriteOutcome::Unchanged(nested_a),
+      WriteOutcome::Unchanged(nested_b),
+    ],
+  )
+
+  // Check mode on up-to-date files succeeds with UpToDate.
+  let oc3 = apply_outputs_async(
+    [
+      { path: nested_a, content: "pub fn a() -> Int { 1 }\n", },
+      { path: nested_b, content: "pub fn b() -> Int { 2 }\n", },
+    ],
+    check=true,
+  )
+  assert_eq(
+    oc3,
+    [
+      WriteOutcome::UpToDate(nested_a),
+      WriteOutcome::UpToDate(nested_b),
+    ],
+  )
+
+  // Check mode on out-of-date + missing files raises DriverError::CheckFailed with exact items.
+  let missing_c = join_path(root, "sub/dir/c.mbt")
+  let drift_items : Array[String] = try {
+    ignore(
+      apply_outputs_async(
+        [
+          { path: nested_a, content: "pub fn a() -> Int { 99 }\n", },
+          { path: nested_b, content: "pub fn b() -> Int { 2 }\n", },
+          { path: missing_c, content: "pub fn c() -> Int { 3 }\n", },
+        ],
+        check=true,
+      ),
+    )
+    []
+  } catch {
+    DriverError::CheckFailed(items) => items
+    e => abort("unexpected error from apply_outputs_async: \{e}")
+  }
+  assert_eq(
+    drift_items,
+    ["\{nested_a} (out of date)", "\{missing_c} (missing)"],
+  )
+
+  // Non-check write updates changed file and leaves unchanged file untouched.
+  let oc4 = apply_outputs_async(
+    [
+      { path: nested_a, content: "pub fn a() -> Int { 99 }\n", },
+      { path: nested_b, content: "pub fn b() -> Int { 2 }\n", },
+    ],
+  )
+  assert_eq(
+    oc4,
+    [
+      WriteOutcome::Written(nested_a),
+      WriteOutcome::Unchanged(nested_b),
+    ],
+  )
+  assert_eq(@fs.read_text(nested_a), "pub fn a() -> Int { 99 }\n")
+}
+

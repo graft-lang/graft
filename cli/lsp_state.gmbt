@@ -1,0 +1,1099 @@
+///|
+/// Split-lock LSP session state, epoch-fenced elaboration cache, lifecycle FSM,
+/// monotonic upstream versioning, generation fences, and JSON wire helpers.
+
+///|
+/// Persistent in-memory cache for unified LSP elaboration across `didChange` edits:
+/// - `dep_cache`: elaborated external/workspace `uses` dependencies (`std/tuple`, `std/elab/derive`, ...)
+/// - `pkg_main_cache`: elaborated package main files keyed by realpath dir + exact source snapshot,
+///   avoiding re-elaboration of main `.gmbt` files during rapid blackbox `*_test.gmbt` edits.
+priv struct LspUnifiedCache {
+  dep_cache : Map[String, @elab.ElabPackageResult]
+  pkg_main_cache : Map[String, (
+    Array[(String, String)],
+    @elab.ElabPackageResult,
+  )]
+  mut epoch : Int64
+}
+
+///|
+fn LspUnifiedCache::new() -> LspUnifiedCache {
+  { dep_cache: Map([]), pkg_main_cache: Map([]), epoch: 0L, }
+}
+
+///|
+fn LspUnifiedCache::invalidate_dir(
+  self : LspUnifiedCache,
+  abs_dir : String,
+) -> Unit {
+  self.epoch += 1L
+  self.dep_cache.remove(abs_dir)
+  self.pkg_main_cache.remove(abs_dir)
+}
+
+///|
+fn LspUnifiedCache::clear(self : LspUnifiedCache) -> Unit {
+  self.epoch += 1L
+  self.dep_cache.clear()
+  self.pkg_main_cache.clear()
+}
+
+///|
+fn LspUnifiedCache::snapshot_deps(self : LspUnifiedCache) -> (
+  Int64,
+  Map[String, @elab.ElabPackageResult],
+) {
+  let copy : Map[String, @elab.ElabPackageResult] = Map([])
+  for k, v in self.dep_cache {
+    copy[k] = v
+  }
+  (self.epoch, copy)
+}
+
+///|
+fn LspUnifiedCache::commit_deps_if_epoch(
+  self : LspUnifiedCache,
+  expected_epoch : Int64,
+  computed : Map[String, @elab.ElabPackageResult],
+) -> Unit {
+  if self.epoch == expected_epoch {
+    for k, v in computed {
+      self.dep_cache[k] = v
+    }
+  }
+}
+
+///|
+fn LspUnifiedCache::commit_main_if_epoch(
+  self : LspUnifiedCache,
+  expected_epoch : Int64,
+  abs_dir : String,
+  key : Array[(String, String)],
+  elab : @elab.ElabPackageResult,
+) -> Unit {
+  if self.epoch == expected_epoch {
+    self.pkg_main_cache[abs_dir] = (key, elab)
+  }
+}
+
+///|
+const LSP_DEBOUNCE_MS : Int32 = 120
+
+///|
+const LSP_BG_MAX_RETRIES : Int32 = 3
+
+///|
+const LSP_CLOSED_OUT_URIS_CAP : Int32 = 256
+
+///|
+const LSP_REALPATH_CACHE_CAP : Int32 = 1024
+
+///|
+const LSP_UPSTREAM_MAX_RESTARTS : Int32 = 3
+
+///|
+const LSP_CREATED_ACK_RETRY_MS : Int32 = 200
+
+///|
+const LSP_CREATED_ACK_MAX_ATTEMPTS : Int32 = 10
+
+///|
+#@graft_macros.enum_meta
+priv enum LspLifecycle {
+  Uninitialized
+  Running
+  ShuttingDown
+  Exited
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum BgIndexState {
+  Indexing
+  Indexed
+  Failed(Int32)
+}
+
+///|
+priv struct PendingReq {
+  method_name : String
+  meta : @lsp.RewriteMeta
+  orig_params : Json?
+}
+
+///|
+fn is_lsp_resolve_method(method_name : String) -> Bool {
+  match method_name {
+    "completionItem/resolve"
+    | "codeAction/resolve"
+    | "codeLens/resolve"
+    | "inlayHint/resolve"
+    | "documentLink/resolve"
+    | "workspaceSymbol/resolve" => true
+    _ => false
+  }
+}
+
+///|
+/// Enforces LSP 3.17 non-null response invariants for `workspace/diagnostic`
+/// and `*/resolve` requests (returning `{ "items": [] }` or the original item
+/// stripped of unsafe edits/commands instead of spec-violating `null`).
+fn sanitize_lsp_317_result(
+  method_name : String,
+  result : Json,
+  orig_params : Json?,
+) -> Json {
+  if !(result is Null) {
+    return result
+  }
+  if method_name == "workspace/diagnostic" {
+    return Json::object({ "items": Json::array([]) })
+  }
+  if is_lsp_resolve_method(method_name) {
+    if orig_params is Some(Object(obj)) {
+      let safe : Map[String, Json] = Map([])
+      for k, v in obj {
+        if k == "edit" ||
+          k == "textEdit" ||
+          k == "additionalTextEdits" ||
+          k == "command" {
+          continue
+        }
+        safe[k] = v
+      }
+      return Json::object(safe)
+    }
+    return Json::object(Map([]))
+  }
+  result
+}
+
+///|
+priv struct LspStyleState {
+  mut default_style : @emit.EmitStyle
+  cli_override : @emit.EmitStyle?
+}
+
+///|
+fn LspStyleState::resolve_for_manifest(
+  self : LspStyleState,
+  manifest : @manifest.PkgManifest?,
+) -> @emit.EmitStyle {
+  ignore(manifest)
+  if self.cli_override is Some(s) {
+    return s
+  }
+  self.default_style
+}
+
+///|
+/// Per-document synchronization fence and strictly monotonic upstream version
+/// counter sent to `moon lsp --stdio` for each lowered `_gmbt_*.mbt` URI.
+priv struct DocSyncMeta {
+  mut generation : Int32
+  mut moon_version : Int32
+  mut last_synced_gen : Int32
+  mut moon_opened : Bool
+  mut last_sent_code : String
+  mut pending_write_disk : Bool
+  mut pending_created_notify : Bool
+  mut last_compiled_text : String
+  mut last_compiled_green : @coppice.GreenNode?
+  mut last_graft_diags : Array[Json]
+  mut last_suggestions : Array[@lsp.DiagnosticSuggestion]
+  mut last_upstream_diag_params : Json?
+}
+
+///|
+fn DocSyncMeta::new() -> DocSyncMeta {
+  {
+    generation: 0,
+    moon_version: 0,
+    last_synced_gen: 0,
+    moon_opened: false,
+    last_sent_code: "",
+    pending_write_disk: false,
+    pending_created_notify: false,
+    last_compiled_text: "",
+    last_compiled_green: None,
+    last_graft_diags: [],
+    last_suggestions: [],
+    last_upstream_diag_params: None,
+  }
+}
+
+///|
+fn DocSyncMeta::next_moon_version(self : DocSyncMeta) -> Int32 {
+  self.moon_version += 1
+  self.moon_version
+}
+
+///|
+/// Per-process handle to the currently active `moon lsp --stdio` subprocess.
+/// Each spawn receives its own unbounded writer queue and monotonic generation
+/// so stale reader/writer tasks never touch a restarted subprocess.
+priv struct UpstreamHandle {
+  gen : Int32
+  in_q : @async.Queue[Bytes]
+  mut alive : Bool
+}
+
+///|
+fn UpstreamHandle::new(gen : Int32) -> UpstreamHandle {
+  { gen, in_q: @async.Queue(kind=Unbounded), alive: true, }
+}
+
+///|
+fn UpstreamHandle::enqueue(self : UpstreamHandle, msg : Json) -> Unit {
+  if !self.alive {
+    return
+  }
+  let frame = @lsp.encode_frame(msg)
+  ignore(
+    self.in_q.try_put(frame) catch {
+      _ => false
+    },
+  )
+}
+
+///|
+fn UpstreamHandle::close_queue(self : UpstreamHandle) -> Unit {
+  self.alive = false
+  self.in_q.close()
+}
+
+///|
+/// Session state with strict split-lock discipline:
+/// - `compile_mu` -> `state_mu` is the sole lock acquisition order.
+/// - `state_mu` protects ONLY microsecond in-memory mutations (NEVER held across
+///   `@fs`, elaboration, lowering, or blocking wire I/O).
+/// - Client & upstream writes enqueue non-blocking into unbounded `@async.Queue[Bytes]`
+///   drained by dedicated single-writer tasks, eliminating pipe AB-BA cycles.
+priv struct LspSession {
+  db : @lsp.LspDb
+  unified_cache : LspUnifiedCache
+  ide_cache : PkgIdeCache
+  style_state : LspStyleState
+  client_out_q : @async.Queue[Bytes]
+  stderr_ring : StderrRingBuffer
+  compile_mu : @async.Mutex
+  state_mu : @async.Mutex
+  mut lifecycle : LspLifecycle
+  mut exit_code : Int32?
+  mut session_closing : Bool
+  mut upstream : UpstreamHandle?
+  mut pending_upstream : UpstreamHandle?
+  mut upstream_gen_seq : Int32
+  mut upstream_restarts : Int32
+  mut cached_init_params : Json?
+  mut next_internal_id : Int32
+  internal_req_ids : Map[String, String]
+  pending : Map[String, PendingReq]
+  mut sync_seq : Int32
+  doc_meta : Map[String, DocSyncMeta]
+  debounce_tasks : Map[String, (Int32, @async.Task[Unit])]
+  in_flight_req_tasks : Map[String, @async.Task[Unit]?]
+  in_flight_req_ids : Map[String, Json]
+  mut client_snippet_support : Bool
+  bg_index_state : Map[String, BgIndexState]
+  closed_out_uris : Map[String, Bool]
+  closed_out_uris_order : Array[String]
+  cancelled_reqs : Map[String, Bool]
+  realpath_cache : Map[String, String]
+  pending_invalidations : Array[String]
+  pending_created_acks : Map[String, @async.Queue[Unit]]
+}
+
+///|
+fn LspSession::new(
+  _stdout_w : &@io.BinaryWriter,
+  style_state : LspStyleState,
+) -> LspSession {
+  let lifecycle : LspLifecycle = .Uninitialized
+  {
+    db: @lsp.LspDb::new(),
+    unified_cache: LspUnifiedCache::new(),
+    ide_cache: PkgIdeCache::new(),
+    style_state,
+    client_out_q: @async.Queue(kind=Unbounded),
+    stderr_ring: StderrRingBuffer::new(),
+    compile_mu: @async.Mutex::Mutex(),
+    state_mu: @async.Mutex::Mutex(),
+    lifecycle,
+    exit_code: None,
+    session_closing: false,
+    upstream: None,
+    pending_upstream: None,
+    upstream_gen_seq: 0,
+    upstream_restarts: 0,
+    cached_init_params: None,
+    next_internal_id: 1,
+    internal_req_ids: Map([]),
+    pending: Map([]),
+    sync_seq: 0,
+    doc_meta: Map([]),
+    debounce_tasks: Map([]),
+    in_flight_req_tasks: Map([]),
+    in_flight_req_ids: Map([]),
+    client_snippet_support: false,
+    bg_index_state: Map([]),
+    closed_out_uris: Map([]),
+    closed_out_uris_order: [],
+    cancelled_reqs: Map([]),
+    realpath_cache: Map([]),
+    pending_invalidations: [],
+    pending_created_acks: Map([]),
+  }
+}
+
+///|
+/// Arms a race-free latch queue for `norm_out`. Caller MUST hold `state_mu`.
+fn LspSession::arm_created_ack_locked(
+  self : LspSession,
+  norm_out : String,
+) -> Unit {
+  if !self.pending_created_acks.contains(norm_out) {
+    self.pending_created_acks[norm_out] = @async.Queue(kind=Unbounded)
+  }
+}
+
+///|
+/// Completes and removes the latch queue for `norm_out`, waking all current and
+/// future waiters without lost-wakeup windows. Caller MUST hold `state_mu`.
+fn LspSession::ack_created_locked(
+  self : LspSession,
+  norm_out : String,
+) -> Unit {
+  if self.pending_created_acks.get(norm_out) is Some(q) {
+    self.pending_created_acks.remove(norm_out)
+    q.close()
+  }
+}
+
+///|
+/// Completes and clears every pending created-ack latch. Caller MUST hold `state_mu`.
+fn LspSession::clear_all_created_acks_locked(self : LspSession) -> Unit {
+  for _, q in self.pending_created_acks {
+    q.close()
+  }
+  self.pending_created_acks.clear()
+}
+
+///|
+fn LspSession::set_lifecycle(self : LspSession, state : LspLifecycle) -> Unit {
+  self.lifecycle = state
+}
+
+///|
+fn send_client_msg(msg : Json) using (session : LspSession) -> Unit {
+  let frame = @lsp.encode_frame(msg)
+  ignore(
+    session.client_out_q.try_put(frame) catch {
+      _ => false
+    },
+  )
+}
+
+///|
+fn send_client_ok(id_j : Json, result : Json) using (
+  session : LspSession,
+) -> Unit {
+  send_client_msg(@lsp.make_response_ok(id_j, result))
+}
+
+///|
+fn send_client_err(id_j : Json, code : Int32, message : String) using (
+  session : LspSession,
+) -> Unit {
+  send_client_msg(@lsp.make_response_err(id_j, code, message))
+}
+
+///|
+/// Atomically checks that `id_key_opt` has not been cancelled/responded to,
+/// removes it from `in_flight_req_tasks`, and enqueues an OK response.
+/// Caller MUST hold `session.state_mu`.
+fn send_client_req_ok_locked(
+  id_key_opt : String?,
+  id_j : Json,
+  result : Json,
+) using (session : LspSession) -> Bool {
+  if id_key_opt is Some(k) {
+    if !session.in_flight_req_tasks.contains(k) {
+      return false
+    }
+    session.in_flight_req_tasks.remove(k)
+    session.in_flight_req_ids.remove(k)
+  }
+  send_client_ok(id_j, result)
+  true
+}
+
+///|
+/// Atomically checks that `id_key_opt` is still active under `state_mu`,
+/// removes it from `in_flight_req_tasks`, and enqueues an OK response.
+async fn send_client_req_ok(
+  id_key_opt : String?,
+  id_j : Json,
+  result : Json,
+) using (session : LspSession) -> Bool noraise {
+  session.state_mu.acquire()
+  let sent = send_client_req_ok_locked(id_key_opt, id_j, result)
+  session.state_mu.release()
+  sent
+}
+
+///|
+/// Atomically checks that `id_key_opt` is still active under `state_mu`,
+/// removes it from `in_flight_req_tasks`, and enqueues an error response.
+async fn send_client_req_err(
+  id_key_opt : String?,
+  id_j : Json,
+  code : Int32,
+  message : String,
+) using (session : LspSession) -> Bool noraise {
+  session.state_mu.acquire()
+  let sent = if id_key_opt is Some(k) {
+    if !session.in_flight_req_tasks.contains(k) {
+      false
+    } else {
+      session.in_flight_req_tasks.remove(k)
+      session.in_flight_req_ids.remove(k)
+      send_client_err(id_j, code, message)
+      true
+    }
+  } else {
+    send_client_err(id_j, code, message)
+    true
+  }
+  session.state_mu.release()
+  sent
+}
+
+///|
+async fn send_upstream_msg(msg : Json) using (
+  session : LspSession,
+) -> Unit noraise {
+  session.state_mu.acquire()
+  let up_opt = session.upstream
+  session.state_mu.release()
+  if up_opt is Some(up) {
+    up.enqueue(msg)
+  }
+}
+
+///|
+fn LspSession::doc_meta_for(self : LspSession, uri : String) -> DocSyncMeta {
+  let key = @lsp.normalize_uri(uri)
+  match self.doc_meta.get(key) {
+    Some(m) => m
+    None => {
+      let m = DocSyncMeta::new()
+      self.doc_meta[key] = m
+      m
+    }
+  }
+}
+
+///|
+fn LspSession::is_moon_opened(self : LspSession, uri : String) -> Bool {
+  match self.doc_meta.get(@lsp.normalize_uri(uri)) {
+    Some(m) => m.moon_opened
+    None => false
+  }
+}
+
+///|
+/// Coordinated cache invalidation entrypoint across `LspUnifiedCache` and
+/// `PkgIdeCache` so file edits, saves, and watched-file events never leave
+/// one cache stale while clearing the other. Caller MUST hold `state_mu`.
+fn LspSession::invalidate_pkg_caches(
+  self : LspSession,
+  pkg_dir : String,
+  evicted_macro_dirs~ : Array[String] = [],
+  clear_failed_macros~ : Bool = false,
+  invalidate_unified~ : Bool = true,
+  clear_all_unified~ : Bool = false,
+  preserve_swr~ : Bool = false,
+) -> Unit {
+  if pkg_dir.is_empty() {
+    if invalidate_unified || clear_all_unified {
+      self.unified_cache.clear()
+    }
+    if !preserve_swr {
+      self.ide_cache.clear()
+    } else if !evicted_macro_dirs.is_empty() || clear_failed_macros {
+      self.ide_cache.invalidate_macros_for_dirs(
+        evicted_macro_dirs,
+        clear_failed=clear_failed_macros,
+      )
+    }
+    return
+  }
+  if clear_all_unified {
+    self.unified_cache.clear()
+  } else if invalidate_unified {
+    self.unified_cache.invalidate_dir(pkg_dir)
+  }
+  if !preserve_swr {
+    self.ide_cache.invalidate_dir(pkg_dir)
+  }
+  if !evicted_macro_dirs.is_empty() || clear_failed_macros {
+    self.ide_cache.invalidate_macros_for_dirs(
+      evicted_macro_dirs,
+      clear_failed=clear_failed_macros,
+    )
+  }
+}
+
+///|
+fn LspSession::bump_doc_generation(self : LspSession, uri : String) -> Int32 {
+  self.sync_seq += 1
+  let meta = self.doc_meta_for(uri)
+  meta.generation = self.sync_seq
+  meta.generation
+}
+
+///|
+fn LspSession::record_closed_out_uri(
+  self : LspSession,
+  norm_out : String,
+) -> Unit {
+  if !self.closed_out_uris.contains(norm_out) {
+    self.closed_out_uris_order.push(norm_out)
+    self.closed_out_uris[norm_out] = true
+    while self.closed_out_uris_order.length() > LSP_CLOSED_OUT_URIS_CAP {
+      let oldest = self.closed_out_uris_order.remove(0)
+      self.closed_out_uris.remove(oldest)
+    }
+  }
+}
+
+///|
+async fn LspSession::cached_realpath(
+  self : LspSession,
+  path : String,
+) -> String noraise {
+  self.state_mu.acquire()
+  let hit = self.realpath_cache.get(path)
+  self.state_mu.release()
+  if hit is Some(resolved) {
+    return resolved
+  }
+  let resolved = @fs.realpath(path) catch {
+    _ => path
+  }
+  self.state_mu.acquire()
+  if self.realpath_cache.length() > LSP_REALPATH_CACHE_CAP {
+    self.realpath_cache.clear()
+  }
+  self.realpath_cache[path] = resolved
+  self.state_mu.release()
+  resolved
+}
+
+///|
+async fn LspSession::is_active_before_shutdown(
+  self : LspSession,
+) -> Bool noraise {
+  self.state_mu.acquire()
+  defer self.state_mu.release()
+  if self.session_closing {
+    return false
+  }
+  match self.lifecycle {
+    ShuttingDown | Exited => false
+    Uninitialized | Running => true
+  }
+}
+
+///|
+/// Returns `true` when `uri` is still open at `expected_gen`, the session is
+/// `Running`, and the current task is not being cancelled.
+fn LspSession::is_doc_gen_current(
+  self : LspSession,
+  uri : String,
+  expected_gen : Int32,
+) -> Bool {
+  if !(self.lifecycle is Running) || @async.is_being_cancelled() {
+    return false
+  }
+  let key = @lsp.normalize_uri(uri)
+  match self.doc_meta.get(key) {
+    Some(meta) =>
+      meta.generation == expected_gen && self.db.get_by_uri(uri) is Some(_)
+    None => false
+  }
+}
+
+///|
+/// Registers an active per-URI debounce/background-compile task under `state_mu`,
+/// cancelling any superseded task for `uri`. Returns `false` (and cancels `task`)
+/// if `gen` is already superseded or the document/session is no longer active.
+fn LspSession::register_sync_task(
+  self : LspSession,
+  uri : String,
+  gen : Int32,
+  task : @async.Task[Unit],
+) -> Bool {
+  let key = @lsp.normalize_uri(uri)
+  if self.is_doc_gen_current(uri, gen) {
+    if self.debounce_tasks.get(key) is Some((_, prev)) {
+      prev.cancel()
+    }
+    self.debounce_tasks[key] = (gen, task)
+    true
+  } else {
+    task.cancel()
+    false
+  }
+}
+
+///|
+fn LspSession::cancel_debounce(self : LspSession, uri : String) -> Unit {
+  let key = @lsp.normalize_uri(uri)
+  if self.debounce_tasks.get(key) is Some((_, task)) {
+    task.cancel()
+    self.debounce_tasks.remove(key)
+  }
+}
+
+///|
+fn LspSession::finish_debounce(
+  self : LspSession,
+  uri : String,
+  gen : Int32,
+) -> Unit {
+  let key = @lsp.normalize_uri(uri)
+  if self.debounce_tasks.get(key) is Some((cur_gen, _)) && cur_gen == gen {
+    self.debounce_tasks.remove(key)
+  }
+}
+
+///|
+async fn LspSession::cancel_all_debounces(
+  self : LspSession,
+  reply_cancelled~ : Bool = false,
+) -> Unit noraise {
+  self.state_mu.acquire()
+  let tasks : Array[@async.Task[Unit]] = []
+  for _, entry in self.debounce_tasks {
+    tasks.push(entry.1)
+  }
+  self.debounce_tasks.clear()
+  let cancelled_ids : Array[Json] = []
+  for k, task_opt in self.in_flight_req_tasks {
+    if task_opt is Some(task) {
+      tasks.push(task)
+    }
+    if reply_cancelled {
+      if self.in_flight_req_ids.get(k) is Some(id_j) {
+        cancelled_ids.push(id_j)
+      }
+    }
+  }
+  self.in_flight_req_tasks.clear()
+  self.in_flight_req_ids.clear()
+  self.clear_all_created_acks_locked()
+  self.state_mu.release()
+  for id_j in cancelled_ids {
+    let frame = @lsp.encode_frame(
+      @lsp.make_response_err(id_j, -32800, "Request cancelled"),
+    )
+    ignore(
+      self.client_out_q.try_put(frame) catch {
+        _ => false
+      },
+    )
+  }
+  for task in tasks {
+    task.cancel()
+  }
+}
+
+///|
+/// Records cancellation only for an actually pending upstream request (avoiding
+/// unbounded `cancelled_reqs` leaks) without poisoning `db` globally.
+async fn LspSession::mark_request_cancelled(
+  self : LspSession,
+  id_key : String,
+) -> Bool noraise {
+  self.state_mu.acquire()
+  let was_pending = self.pending.contains(id_key)
+  if was_pending {
+    self.cancelled_reqs[id_key] = true
+  }
+  let task_opt = self.in_flight_req_tasks.get(id_key)
+  if task_opt is Some(_) {
+    self.in_flight_req_tasks.remove(id_key)
+    self.in_flight_req_ids.remove(id_key)
+  }
+  self.state_mu.release()
+  if task_opt is Some(Some(task)) {
+    task.cancel()
+  }
+  was_pending
+}
+
+///|
+/// Consumes and clears any cancellation marker for `id_key`.
+fn LspSession::take_request_cancelled(
+  self : LspSession,
+  id_key : String,
+) -> Bool {
+  let was = self.cancelled_reqs.contains(id_key)
+  if was {
+    self.cancelled_reqs.remove(id_key)
+  }
+  was
+}
+
+///|
+/// Applies incremental `didChange` edits to a plain `.mbt` document in `db.client_encoding()`
+/// and returns `(next_text, utf16_converted_params)` so forwarded `didChange` range edits to
+/// `moon lsp` stay exact in UTF-16 even when the client negotiated `utf-8` or `utf-32`.
+fn apply_and_convert_plain_did_change(
+  db : @lsp.LspDb,
+  uri : String,
+  params : Json,
+  changes : Array[Json],
+) -> (String, Json) {
+  let enc = db.client_encoding()
+  let base = db.get_doc_text(uri).unwrap_or("")
+  if enc is Utf16 {
+    let next_text = @lsp.apply_content_changes(base, changes, encoding=Utf16)
+    return (next_text, params)
+  }
+  let mut cur = base
+  let mut cached_li = db.get_plain_line_index(uri)
+  let fwd_changes : Array[Json] = []
+  for chg in changes {
+    let converted_chg : Json = match chg {
+      Object(cobj) =>
+        match extract_range_field(cobj) {
+          Some(r) => {
+            let li = match cached_li {
+              Some(existing) => existing
+              None => @coppice.LineIndex::new(cur)
+            }
+            let u16_sc = @lsp.col_client_to_utf16(cur, li, r.sl, r.sc, enc)
+            let u16_ec = @lsp.col_client_to_utf16(cur, li, r.el, r.ec, enc)
+            let next_c : Map[String, Json] = Map([])
+            for k, v in cobj {
+              if k == "range" {
+                next_c[k] = @lsp.lsp_range_json(r.sl, u16_sc, r.el, u16_ec)
+              } else if k != "rangeLength" {
+                next_c[k] = v
+              }
+            }
+            Json::object(next_c)
+          }
+          None => chg
+        }
+      _ => chg
+    }
+    fwd_changes.push(converted_chg)
+    cur = @lsp.apply_content_changes(cur, [chg], encoding=enc)
+    cached_li = None
+  }
+  let next_params : Json = match params {
+    Object(pobj) => {
+      let np : Map[String, Json] = Map([])
+      for k, v in pobj {
+        if k == "contentChanges" {
+          np[k] = Json::array(fwd_changes)
+        } else {
+          np[k] = v
+        }
+      }
+      Json::object(np)
+    }
+    _ => params
+  }
+  (cur, next_params)
+}
+
+///|
+fn extract_doc_uri(params : Json) -> String? {
+  match params {
+    Object(obj) =>
+      match obj.get("textDocument") {
+        Some(Object(td)) =>
+          match td.get("uri") {
+            Some(String(u)) => Some(u)
+            _ => None
+          }
+        _ =>
+          match obj.get("item") {
+            Some(Object(it)) =>
+              match it.get("uri") {
+                Some(String(u)) => Some(u)
+                _ => None
+              }
+            _ => None
+          }
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_did_open(params : Json) -> #(
+  uri : String,
+  text : String,
+  version : Int32,
+  language_id : String,
+)? {
+  match params {
+    Object(obj) =>
+      match obj.get("textDocument") {
+        Some(Object(td)) => {
+          let language_id = match td.get("languageId") {
+            Some(String(lang)) => lang
+            _ => ""
+          }
+          match (td.get("uri"), td.get("text"), td.get("version")) {
+            (Some(String(u)), Some(String(t)), Some(Number(v, ..))) =>
+              Some(#(uri = u, text = t, version = v.to_int(), language_id~))
+            (Some(String(u)), Some(String(t)), _) =>
+              Some(#(uri = u, text = t, version = 1, language_id~))
+            _ => None
+          }
+        }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_did_change(params : Json) -> #(
+  uri : String,
+  changes : Array[Json],
+  version : Int32,
+)? {
+  match params {
+    Object(obj) =>
+      match (obj.get("textDocument"), obj.get("contentChanges")) {
+        (Some(Object(td)), Some(Array(changes))) =>
+          match td.get("uri") {
+            Some(String(u)) if !changes.is_empty() => {
+              let version : Int32 = match td.get("version") {
+                Some(Number(v, ..)) => v.to_int()
+                _ => 1
+              }
+              Some(#(uri = u, changes~, version~))
+            }
+            _ => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_did_save(params : Json) -> #(uri : String, text : String?)? {
+  match params {
+    Object(obj) =>
+      match obj.get("textDocument") {
+        Some(Object(td)) =>
+          match td.get("uri") {
+            Some(String(u)) => {
+              let text = match obj.get("text") {
+                Some(String(t)) => Some(t)
+                _ => None
+              }
+              Some(#(uri = u, text~))
+            }
+            _ => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_inspect_uri(params : Json) -> String? {
+  if extract_doc_uri(params) is Some(u) {
+    return Some(u)
+  }
+  match params {
+    Object(obj) =>
+      match obj.get("uri") {
+        Some(String(u)) => Some(u)
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_request_gmbt_uri(params : Json) -> String? {
+  if extract_doc_uri(params) is Some(u) && @lsp.is_gmbt_uri(u) {
+    return Some(u)
+  }
+  if params is Object(obj) && obj.get("item") is Some(Object(item_obj)) {
+    if item_obj.get("uri") is Some(String(u)) && @lsp.is_gmbt_uri(u) {
+      return Some(u)
+    }
+  }
+  None
+}
+
+///|
+fn extract_pos_field(obj : Map[String, Json]) -> (Int32, Int32)? {
+  match obj.get("position") {
+    Some(Object(pos_obj)) =>
+      match (pos_obj.get("line"), pos_obj.get("character")) {
+        (Some(Number(ln, ..)), Some(Number(ch, ..))) =>
+          Some((ln.to_int(), ch.to_int()))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_range_field(obj : Map[String, Json]) -> #(
+  sl : Int32,
+  sc : Int32,
+  el : Int32,
+  ec : Int32,
+)? {
+  match obj.get("range") {
+    Some(Object(robj)) =>
+      match (robj.get("start"), robj.get("end")) {
+        (Some(Object(s)), Some(Object(e))) =>
+          match (
+            s.get("line"),
+            s.get("character"),
+            e.get("line"),
+            e.get("character"),
+          ) {
+            (
+              Some(Number(sl, ..)),
+              Some(Number(sc, ..)),
+              Some(Number(el, ..)),
+              Some(Number(ec, ..)),
+            ) =>
+              Some(
+                #(
+                  sl = sl.to_int(),
+                  sc = sc.to_int(),
+                  el = el.to_int(),
+                  ec = ec.to_int(),
+                ),
+              )
+            _ => None
+          }
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn extract_positions_field(params : Json) -> Array[(Int32, Int32)] {
+  let out : Array[(Int32, Int32)] = []
+  guard params is Object(obj) else { return out }
+  guard obj.get("positions") is Some(Array(items)) else { return out }
+  for it in items {
+    if it is Object(pobj) &&
+      pobj.get("line") is Some(Number(ln, ..)) &&
+      pobj.get("character") is Some(Number(ch, ..)) {
+      out.push((ln.to_int(), ch.to_int()))
+    }
+  }
+  out
+}
+
+///|
+fn extract_tab_size(params : Json) -> Int32? {
+  guard params is Object(obj) else { return None }
+  guard obj.get("options") is Some(Object(opts)) else { return None }
+  match opts.get("tabSize") {
+    Some(Number(n, ..)) => {
+      let sz = n.to_int()
+      if sz > 0 && sz <= 16 {
+        Some(sz)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn extract_emit_style_from_init_params(params : Json) -> @emit.EmitStyle? {
+  guard params is Object(obj) else { return None }
+  guard obj.get("initializationOptions") is Some(Object(init_opts)) else {
+    return None
+  }
+  match init_opts.get("emitStyle") {
+    Some(String(s)) => @emit.EmitStyle::parse(s)
+    _ => None
+  }
+}
+
+///|
+fn extract_emit_style_from_config_change(params : Json) -> @emit.EmitStyle? {
+  guard params is Object(obj) else { return None }
+  guard obj.get("settings") is Some(Object(settings)) else { return None }
+  match settings.get("graft") {
+    Some(Object(graft_cfg)) =>
+      match graft_cfg.get("emitStyle") {
+        Some(String(s)) => @emit.EmitStyle::parse(s)
+        _ => None
+      }
+    _ =>
+      match settings.get("emitStyle") {
+        Some(String(s)) => @emit.EmitStyle::parse(s)
+        _ => None
+      }
+  }
+}
+
+///|
+fn make_mbt_did_open(out_uri : String, code : String, version : Int32) -> Json {
+  @lsp.make_notification(
+    "textDocument/didOpen",
+    params=Json::object(
+      {
+        "textDocument": Json::object(
+          {
+            "uri": Json::string(out_uri),
+            "languageId": Json::string("moonbit"),
+            "version": Json::number(version.to_double()),
+            "text": Json::string(code),
+          },
+        ),
+      },
+    ),
+  )
+}
+
+///|
+fn make_mbt_did_change(
+  out_uri : String,
+  code : String,
+  version : Int32,
+) -> Json {
+  @lsp.make_notification(
+    "textDocument/didChange",
+    params=Json::object(
+      {
+        "textDocument": Json::object(
+          {
+            "uri": Json::string(out_uri),
+            "version": Json::number(version.to_double()),
+          },
+        ),
+        "contentChanges": Json::array(
+          [Json::object({ "text": Json::string(code) })],
+        ),
+      },
+    ),
+  )
+}

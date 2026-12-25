@@ -1,0 +1,1787 @@
+///|
+/// Unified `mbt_compat = "strict"` 6-rule + `#graft.export_mbt` 4-invariant
+/// semantic auditor operating directly on `ElabPackageResult`, `CoreDecl`,
+/// `@sema.Ty`, imported `@iface.GmbtiFile`s, and emitted `_gmbt_*.mbt` files.
+///
+/// Tracks compiler-synthesized `*Dict` names explicitly (no false positives
+/// on user domain types such as `@zstd.ZstdDict`).
+
+///|
+/// A single `mbt_compat = "strict"`, `#graft.export_mbt`, or `#doc(hidden)` violation.
+#derive(Eq, Debug)
+pub(all) struct CompatViolation {
+  rule : String
+  message : String
+  help : String
+  span : @syn.Span
+}
+
+///|
+pub extend CompatViolation with Eq::{equal, not_equal}
+
+///|
+pub extend CompatViolation with Debug::{to_repr}
+
+///|
+pub impl Show for CompatViolation with fn output(self, logger) {
+  let help_part = if self.help.is_empty() {
+    ""
+  } else {
+    " (help: \{self.help})"
+  }
+  logger.write_string(
+    "[\{self.rule}] at \{self.span}: \{self.message}\{help_part}",
+  )
+}
+
+///|
+pub extend CompatViolation with Show::{output, to_string}
+
+///|
+priv struct CompatViolationSink {
+  violations : Array[CompatViolation]
+}
+
+///|
+priv struct AuditScope {
+  label : String
+  span : @syn.Span
+}
+
+///|
+fn push_compat_violation(
+  spec : #(rule : String, message : String, help : String, span : @syn.Span),
+) using (sink : CompatViolationSink) -> Unit {
+  let #(rule~, message~, help~, span~) = spec
+  sink.violations.push({ rule, message, help, span, })
+}
+
+///|
+fn compat_is_public_vis(vis : @syn.Visibility) -> Bool {
+  match vis {
+    PubReadonly | PubAll | PubOpen => true
+    _ => false
+  }
+}
+
+///|
+fn compat_attr_is_doc_hidden(raw_attr : String) -> Bool {
+  let trimmed = raw_attr.trim().to_owned()
+  if !trimmed.has_prefix("#doc(") {
+    return false
+  }
+  let buf = StringBuilder()
+  for i in 0..<trimmed.length() {
+    let cu = trimmed.code_unit_at(i)
+    if cu != 0x20 && cu != 0x09 && cu != 0x0a && cu != 0x0d {
+      if cu.to_int().to_char() is Some(ch) {
+        buf.write_char(ch)
+      }
+    }
+  }
+  buf.to_string() == "#doc(hidden)"
+}
+
+///|
+fn compat_has_doc_hidden(attrs : Array[String]) -> Bool {
+  attrs.any(compat_attr_is_doc_hidden)
+}
+
+///|
+fn compat_has_export_mbt(attrs : Array[String]) -> Bool {
+  attrs.any(fn(a) { @attr.is_graft_directive(a, "export_mbt") })
+}
+
+///|
+fn compat_has_monomorph_or_specialize(attrs : Array[String]) -> Bool {
+  attrs.any(
+    fn(a) {
+      @attr.is_graft_directive(a, "monomorph") ||
+      @attr.is_graft_directive(a, "specialize")
+    },
+  )
+}
+
+///|
+fn compat_has_monomorph(attrs : Array[String]) -> Bool {
+  attrs.any(fn(a) { @attr.is_graft_directive(a, "monomorph") })
+}
+
+///|
+priv struct CompatAuditIndex {
+  synthesized_dicts : Map[String, Bool]
+  match_type_names : Map[String, Bool]
+  erased_type_names : Map[String, Bool]
+  assoc_trait_names : Map[String, Bool]
+  hkt_trait_names : Map[String, Bool]
+  mono_only_fn_names : Map[String, Bool]
+  existing_pub_names : Map[String, Bool]
+  export_mbt_names : Map[String, @syn.Span]
+  assoc_impl_rules : Array[CstAssocImplRule]
+  match_env : @sema.MatchTypeEnv
+  sema_env : @sema.Env
+  pkg_name : String
+  pkg_aliases : Map[String, String]
+}
+
+///|
+fn split_top_level_commas(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut depth : Int32 = 0
+  let mut start = 0
+  let mut in_str = false
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if in_str {
+      if cu == 0x5c && i + 1 < n {
+        i += 2
+        continue
+      }
+      if cu == 0x22 {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x22 {
+      in_str = true
+    } else if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+      depth += 1
+    } else if (cu == 0x29 || cu == 0x5d || cu == 0x7d) && depth > 0 {
+      depth -= 1
+    } else if cu == 0x2c && depth == 0 {
+      let piece = s.clamped_view(start~, end=i).to_owned().trim().to_owned()
+      if !piece.is_empty() {
+        out.push(piece)
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  let tail = s.clamped_view(start~, end=n).to_owned().trim().to_owned()
+  if !tail.is_empty() {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+fn has_outer_matching_delim(s : String, open_cu : Int, close_cu : Int) -> Bool {
+  let n = s.length()
+  if n < 2 ||
+    s.code_unit_at(0).to_int() != open_cu ||
+    s.code_unit_at(n - 1).to_int() != close_cu {
+    return false
+  }
+  let mut depth : Int32 = 0
+  let mut in_str = false
+  let mut in_char = false
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i).to_int()
+    if in_str {
+      if cu == 0x5c && i + 1 < n {
+        i += 2
+        continue
+      }
+      if cu == 0x22 {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if in_char {
+      if cu == 0x5c && i + 1 < n {
+        i += 2
+        continue
+      }
+      if cu == 0x27 {
+        in_char = false
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x22 {
+      in_str = true
+    } else if cu == 0x27 {
+      in_char = true
+    } else if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+      depth += 1
+    } else if (cu == 0x29 || cu == 0x5d || cu == 0x7d) && depth > 0 {
+      depth -= 1
+      if depth == 0 && i < n - 1 {
+        return false
+      }
+    }
+    i += 1
+  }
+  depth == 0
+}
+
+///|
+/// Parses `#graft.export_mbt((T1, ...) as name, T as name2)` entries into
+/// structured `#(args~, export_name~)` named-tuple records.
+fn parse_export_mbt_entries(
+  attrs : Array[String],
+  arity~ : Int32 = -1,
+) -> Array[#(args : Array[String], export_name : String)] {
+  let entries : Array[#(args : Array[String], export_name : String)] = []
+  for a in attrs {
+    guard @attr.extract_graft_directive_inner(a, "export_mbt") is Some(inner) else {
+      continue
+    }
+    for part in split_top_level_commas(inner) {
+      // Split on top-level ` as ` outside string/char literals and nested delimiters.
+      let mut as_idx : Int32 = -1
+      let mut depth : Int32 = 0
+      let mut in_str = false
+      let mut in_char = false
+      let pn = part.length()
+      let mut i = 0
+      while i < pn {
+        let cu = part.code_unit_at(i).to_int()
+        if in_str {
+          if cu == 0x5c && i + 1 < pn {
+            i += 2
+            continue
+          }
+          if cu == 0x22 {
+            in_str = false
+          }
+          i += 1
+          continue
+        }
+        if in_char {
+          if cu == 0x5c && i + 1 < pn {
+            i += 2
+            continue
+          }
+          if cu == 0x27 {
+            in_char = false
+          }
+          i += 1
+          continue
+        }
+        if cu == 0x22 {
+          in_str = true
+        } else if cu == 0x27 {
+          in_char = true
+        } else if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+          depth += 1
+        } else if (cu == 0x29 || cu == 0x5d || cu == 0x7d) && depth > 0 {
+          depth -= 1
+        } else if depth == 0 && i + 4 <= pn {
+          if part.clamped_view(start=i, end=i + 4) == " as " {
+            as_idx = i
+          }
+        }
+        i += 1
+      }
+      if as_idx > 0 {
+        let lhs = part.clamped_view(
+          start=0,
+          end=as_idx,
+        ).to_owned().trim().to_owned()
+        let exp_name = part.clamped_view(
+          start=as_idx + 4,
+          end=pn,
+        ).to_owned().trim().to_owned()
+        let targs : Array[String] = if has_outer_matching_delim(
+          lhs,
+          0x5b,
+          0x5d,
+        ) {
+          split_top_level_commas(
+            lhs.clamped_view(start=1, end=lhs.length() - 1).to_owned(),
+          )
+        } else if has_outer_matching_delim(lhs, 0x28, 0x29) {
+          let inner_parens = lhs
+            .clamped_view(start=1, end=lhs.length() - 1)
+            .to_owned()
+            .trim()
+            .to_owned()
+          let split_args = split_top_level_commas(inner_parens)
+          if arity == 1 &&
+            (inner_parens.is_empty() ||
+              inner_parens.has_suffix(",") ||
+              split_args.length() != 1) {
+            [lhs]
+          } else {
+            split_args
+          }
+        } else {
+          [lhs]
+        }
+        entries.push(#(args = targs, export_name = exp_name))
+      } else {
+        entries.push(#(args = [part], export_name = ""))
+      }
+    }
+  }
+  entries
+}
+
+///|
+fn compat_parse_export_ty_arg(arg_src : String) using (
+  idx : CompatAuditIndex,
+) -> @sema.Ty {
+  let trimmed = arg_src.trim().to_owned()
+  if trimmed == "_" {
+    .Param("_")
+  } else if trimmed == "true" {
+    .ConstBool(true)
+  } else if trimmed == "false" {
+    .ConstBool(false)
+  } else if cst_parse_int64_text(trimmed) is Some(n) {
+    .ConstInt(n)
+  } else {
+    let parsed = @cst.parse_cst("type __E = \{trimmed}")
+    let empty_ctx = BodyElabCtx::minimal(
+      pkg_name=idx.pkg_name,
+      file_path="<export_mbt>",
+      line_index=parsed.line_index,
+      pkg_aliases=idx.pkg_aliases,
+      sema_env=idx.sema_env,
+      match_env=idx.match_env,
+      mbt_compat_strict=true,
+    )
+    for item in cst_child_nodes(parsed.root) {
+      if @cst.GKind::from_raw(item.kind()) == TypeAliasItem {
+        let mut saw_eq = false
+        for el in cst_sig_elements(item) {
+          match el {
+            Token(tok) =>
+              if @cst.GKind::from_raw(tok.kind()) == Eq {
+                saw_eq = true
+              }
+            Node(sub) =>
+              if saw_eq {
+                return empty_ctx.lower_ty(sub) catch {
+                  _ => @sema.Ty::Error
+                }
+              }
+          }
+        }
+      }
+    }
+    let fallback : @sema.Ty =.Error
+    fallback
+  }
+}
+
+///|
+fn compat_ty_is_ground(ty : @sema.Ty, allow_hkt_hole~ : Bool = false) -> Bool {
+  match ty {
+    Param(p) => allow_hkt_hole && p == "_"
+    Skolem(..) | Quant(_) | Meta(_) | Error => false
+    Prim(_) | Label(_) | ConstBool(_) | ConstInt(_) | TraitObj(_) => true
+    Option(inner) => compat_ty_is_ground(inner, allow_hkt_hole~)
+    FromStructApp(inner) => compat_ty_is_ground(inner, allow_hkt_hole~)
+    Named(args~, ..) =>
+      args.all(fn(a) { compat_ty_is_ground(a, allow_hkt_hole~) })
+    MatchTypeApp(args~, ..) =>
+      args.all(fn(a) { compat_ty_is_ground(a, allow_hkt_hole~) })
+    AssocProj(base~, args~, ..) =>
+      compat_ty_is_ground(base, allow_hkt_hole=false) &&
+        args.all(fn(a) { compat_ty_is_ground(a, allow_hkt_hole=false) })
+    Tuple(es) => es.all(fn(e) { compat_ty_is_ground(e, allow_hkt_hole=false) })
+    NamedTuple(fs) =>
+      fs.all(fn(f) { compat_ty_is_ground(f.1, allow_hkt_hole=false) })
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.all(fn(p) { compat_ty_is_ground(p, allow_hkt_hole=false) }) &&
+        using_tys.all(fn(u) { compat_ty_is_ground(u, allow_hkt_hole=false) }) &&
+        compat_ty_is_ground(ret, allow_hkt_hole=false)
+    FnFromTuple(args~, ret~, ..) =>
+      compat_ty_is_ground(args, allow_hkt_hole=false) &&
+        compat_ty_is_ground(ret, allow_hkt_hole=false)
+    _ => false
+  }
+}
+
+///|
+/// Audits a semantic `@sema.Ty` against Rules 1, 3, 4 (synthesized `*Dict`,
+/// Match Types / `const N` / `Fn[Args, R]`, `#(...)` / 1-ary `(T,)`).
+fn audit_ty_strict(ty : @sema.Ty) using (
+  idx : CompatAuditIndex,
+  sink : CompatViolationSink,
+  scope : AuditScope,
+) -> Unit {
+  let context_label = scope.label
+  let span = scope.span
+  match ty {
+    Named(def~, args~) => {
+      let full_key = if def.pkg.is_empty() {
+        def.name
+      } else {
+        "\{def.pkg}::\{def.name}"
+      }
+      if idx.synthesized_dicts.contains(def.name) ||
+        idx.synthesized_dicts.contains(full_key) {
+        push_compat_violation(
+          #(
+            rule = "M0001",
+            message = "\{context_label} leaks synthesized dictionary type `\{def.name}` under `mbt_compat = \"strict\"`",
+            help = "keep associated-type/HKT dictionaries private or `#doc(hidden)`, or export concrete functions with `#graft.export_mbt(...)`",
+            span~,
+          ),
+        )
+      }
+      if idx.match_type_names.contains(def.name) ||
+        idx.match_type_names.contains(full_key) {
+        push_compat_violation(
+          #(
+            rule = "M0003",
+            message = "\{context_label} exposes Match Type `\{def.name}` under `mbt_compat = \"strict\"`",
+            help = "use a concrete nominal type at the pure-MoonBit boundary or move to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+      if idx.sema_env.is_erased_type(def) ||
+        idx.erased_type_names.contains(full_key) ||
+        (def.pkg.is_empty() && idx.erased_type_names.contains(def.name)) {
+        push_compat_violation(
+          #(
+            rule = "M0003",
+            message = "\{context_label} exposes `#graft.erased` type `\{def.name}` under `mbt_compat = \"strict\"`",
+            help = "erased types have no runtime representation; remove from public signatures or move to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+      for a in args {
+        audit_ty_strict(a)
+      }
+    }
+    AssocProj(base~, assoc~, args~, ..) => {
+      push_compat_violation(
+        #(
+          rule = "M0001",
+          message = "\{context_label} exposes associated-type projection `\{base.to_display_source()}::\{assoc}` under `mbt_compat = \"strict\"`",
+          help = "export concrete zero-`*Dict` entrypoints with `#graft.export_mbt(...)` or move to a Graft-only subpackage",
+          span~,
+        ),
+      )
+      for a in args {
+        audit_ty_strict(a)
+      }
+    }
+    MatchTypeApp(def~, args~) => {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes unreduced Match Type `\{def.name}` under `mbt_compat = \"strict\"`",
+          help = "move Match-Type APIs to a Graft-only subpackage or export concrete functions with `#graft.export_mbt(...)`",
+          span~,
+        ),
+      )
+      for a in args {
+        audit_ty_strict(a)
+      }
+    }
+    FromStructApp(inner) => {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes `FromStruct[...]` under `mbt_compat = \"strict\"`",
+          help = "move structural row APIs to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+          span~,
+        ),
+      )
+      audit_ty_strict(inner)
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes Graft-only `Fn[Args, R]` type under `mbt_compat = \"strict\"`",
+          help = "replace `Fn[Args, R]` with a standard MoonBit function type `(A, B) -> R`",
+          span~,
+        ),
+      )
+      audit_ty_strict(args)
+      audit_ty_strict(ret)
+      audit_err_ty_strict(err)
+    }
+    ConstInt(_) | ConstBool(_) | Label(_) =>
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes Graft type-level constant/label `\{ty.to_display_source()}` under `mbt_compat = \"strict\"`",
+          help = "use standard MoonBit nominal types at the pure-MoonBit boundary",
+          span~,
+        ),
+      )
+    NamedTuple(fields) => {
+      push_compat_violation(
+        #(
+          rule = "M0004",
+          message = "\{context_label} exposes anonymous NamedTuple `#(...)` under `mbt_compat = \"strict\"`",
+          help = "replace anonymous `#(...)` with a nominal MoonBit `pub struct`",
+          span~,
+        ),
+      )
+      for f in fields {
+        audit_ty_strict(f.1)
+      }
+    }
+    RowSpine(_) =>
+      push_compat_violation(
+        #(
+          rule = "M0004",
+          message = "\{context_label} exposes anonymous NamedTuple row spine under `mbt_compat = \"strict\"`",
+          help = "replace row-polymorphic `#(...)` with a nominal MoonBit `pub struct`",
+          span~,
+        ),
+      )
+    Tuple(elems) => {
+      if elems.length() == 1 {
+        push_compat_violation(
+          #(
+            rule = "M0004",
+            message = "\{context_label} exposes 1-ary positional tuple `(T,)` under `mbt_compat = \"strict\"`",
+            help = "replace `(T,)` with `T` or a nominal wrapper struct to prevent erasure ambiguity in pure MoonBit",
+            span~,
+          ),
+        )
+      }
+      for e in elems {
+        audit_ty_strict(e)
+      }
+    }
+    TupleSpine(_) =>
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes generic tuple spine under `mbt_compat = \"strict\"`",
+          help = "move variadic tuple APIs to a Graft-only subpackage",
+          span~,
+        ),
+      )
+    Option(inner) => audit_ty_strict(inner)
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        audit_ty_strict(p)
+      }
+      for u in using_tys {
+        audit_ty_strict(u)
+      }
+      audit_ty_strict(ret)
+      audit_err_ty_strict(err)
+    }
+    TraitObj(def~) =>
+      if idx.assoc_trait_names.contains(def.name) ||
+        idx.hkt_trait_names.contains(def.name) {
+        push_compat_violation(
+          #(
+            rule = "M0005",
+            message = "\{context_label} references Graft-only trait object `&\{def.name}` under `mbt_compat = \"strict\"`",
+            help = "use a standard MoonBit trait at the pure-MoonBit boundary",
+            span~,
+          ),
+        )
+      }
+    CompileError(_) =>
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes `CompileError[...]` under `mbt_compat = \"strict\"`",
+          help = "move compile-time type-level diagnostics to a Graft-only subpackage",
+          span~,
+        ),
+      )
+    LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _) =>
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "\{context_label} exposes label type operator under `mbt_compat = \"strict\"`",
+          help = "move label-level type functions to a Graft-only subpackage",
+          span~,
+        ),
+      )
+    Prim(_) | Param(_) | Skolem(..) | Quant(_) | Meta(_) | Error => ()
+  }
+}
+
+///|
+/// Audits error effect types (`raise E` / `raise? E`) against the strict pure-MoonBit boundary.
+fn audit_err_ty_strict(err : @sema.ErrTy) using (
+  idx : CompatAuditIndex,
+  sink : CompatViolationSink,
+  scope : AuditScope,
+) -> Unit {
+  match err {
+    Typed(t) => {
+      given err_scope : AuditScope = {
+        label: "\{scope.label} `raise` type",
+        span: scope.span,
+      }
+      audit_ty_strict(t)
+    }
+    MaybeError(t) => {
+      given err_scope : AuditScope = {
+        label: "\{scope.label} `raise` type",
+        span: scope.span,
+      }
+      audit_ty_strict(t)
+    }
+    None | DefaultError | Noraise => ()
+  }
+}
+
+///|
+fn audit_ty_in_scope(ty : @sema.Ty, label : String, span : @syn.Span) using (
+  idx : CompatAuditIndex,
+  sink : CompatViolationSink,
+) -> Unit {
+  given cur_scope : AuditScope = { label, span, }
+  audit_ty_strict(ty)
+}
+
+///|
+/// Instantiates a type from a `#graft.export_mbt` signature by substituting
+/// concrete type/const arguments, applying multi-arg HKT templates if needed,
+/// reducing `AssocProj` via known `assoc_impl_rules`, and evaluating Match Types.
+fn compat_eval_export_ty(
+  ty : @sema.Ty,
+  subst : Map[String, @sema.Ty],
+  span : @syn.Span,
+) using (idx : CompatAuditIndex) -> @sema.Ty {
+  let subbed = ty.subst(subst)
+  let pre = resolve_assoc_projs_with_rules(subbed, idx.assoc_impl_rules)
+  let ev = idx.match_env.eval(pre, sema_env=idx.sema_env, span~) catch {
+    _ => pre
+  }
+  let post = resolve_assoc_projs_with_rules(ev, idx.assoc_impl_rules)
+  if post != ev {
+    idx.match_env.eval(post, sema_env=idx.sema_env, span~) catch {
+      _ => post
+    }
+  } else {
+    post
+  }
+}
+
+///|
+/// Audits all 4 `#graft.export_mbt(...)` invariants on a `CoreDecl::Func`.
+fn audit_export_mbt_fn(
+  vis : @syn.Visibility,
+  owner : String?,
+  name : String,
+  type_params : Array[@syn.TypeParam],
+  params : Array[CoreParam],
+  ret : @sema.Ty,
+  err : @sema.ErrTy,
+  attrs : Array[String],
+  has_using : Bool,
+  span : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  // Invariant 1: top-level `pub fn` paired with `#graft.specialize` or `#graft.monomorph` ONLY.
+  if owner is Some(_) || !compat_is_public_vis(vis) {
+    push_compat_violation(
+      #(
+        rule = "E-EXPORT-MBT-NON-FN",
+        message = "`#graft.export_mbt(...)` on `\{name}` is only allowed on top-level `pub fn` declarations (never methods or private functions)",
+        help = "move `#graft.export_mbt(...)` to a top-level `pub fn`, or use compile-time macros for methods",
+        span~,
+      ),
+    )
+    return
+  }
+  if !compat_has_monomorph_or_specialize(attrs) {
+    push_compat_violation(
+      #(
+        rule = "E-EXPORT-MBT-NON-FN",
+        message = "`#graft.export_mbt(...)` on `pub fn \{name}` must be paired with `#graft.specialize(...)` or `#graft.monomorph`",
+        help = "add `#graft.specialize(...)` or `#graft.monomorph` alongside `#graft.export_mbt(...)`",
+        span~,
+      ),
+    )
+  }
+  let entries = parse_export_mbt_entries(attrs, arity=type_params.length())
+  if entries.is_empty() {
+    push_compat_violation(
+      #(
+        rule = "E-EXPORT-MBT-SIG",
+        message = "`#graft.export_mbt(...)` on `pub fn \{name}` must declare at least one `(T, ...) as export_name` entry",
+        help = "write `#graft.export_mbt(ConcreteType as export_name)`",
+        span~,
+      ),
+    )
+    return
+  }
+  let has_opt_or_labelled = params.any(fn(p) { !(p.kind is Positional) })
+  for entry in entries {
+    let #(args = arg_strs, export_name = exp_name) = entry
+    // Invariant 3a: valid export name + collision check
+    if exp_name.is_empty() {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-SIG",
+          message = "`#graft.export_mbt` entry on `\{name}` is missing `as <export_name>`",
+          help = "provide an explicit exported MoonBit function name via `as <name>`",
+          span~,
+        ),
+      )
+      continue
+    }
+    let collides_sibling = !idx.pkg_name.is_empty() &&
+      (!idx.sema_env.lookup_funcs(exp_name, pkg=idx.pkg_name).is_empty() ||
+        idx.sema_env.lookup_struct({ pkg: idx.pkg_name, name: exp_name, })
+        is Some(_) ||
+        idx.sema_env.lookup_enum({ pkg: idx.pkg_name, name: exp_name, })
+        is Some(_) ||
+        idx.sema_env.lookup_trait({ pkg: idx.pkg_name, name: exp_name, })
+        is Some(_))
+    if idx.export_mbt_names.contains(exp_name) {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-COLLISION",
+          message = "duplicate `#graft.export_mbt` export name `\{exp_name}`",
+          help = "choose a unique exported function name for each specialization",
+          span~,
+        ),
+      )
+    } else if idx.existing_pub_names.contains(exp_name) || collides_sibling {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-COLLISION",
+          message = "`#graft.export_mbt` export name `\{exp_name}` collides with an existing declaration in this package",
+          help = "rename the exported function to avoid colliding with existing package items",
+          span~,
+        ),
+      )
+    } else {
+      idx.export_mbt_names[exp_name] = span
+    }
+    // Invariant 2: full groundness of ALL type & const params
+    if arg_strs.length() != type_params.length() {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-PARTIAL",
+          message = "`#graft.export_mbt` entry `as \{exp_name}` binds \{arg_strs.length()} type/const argument(s), but `\{name}` declares \{type_params.length()}",
+          help = "bind EVERY type and `const` parameter to a concrete argument (partial monomorphization is forbidden)",
+          span~,
+        ),
+      )
+      continue
+    }
+    let subst : Map[String, @sema.Ty] = Map([])
+    let mut all_ground = true
+    for i, tp in type_params {
+      let parsed_ty = compat_parse_export_ty_arg(arg_strs[i])
+      let is_hkt_tp = tp.constraints.any(
+        fn(c) {
+          idx.hkt_trait_names.contains(c) ||
+          c == "Functor" ||
+          c == "Applicative" ||
+          c == "Bifunctor"
+        },
+      )
+      if !compat_ty_is_ground(parsed_ty, allow_hkt_hole=is_hkt_tp) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-PARTIAL",
+            message = "`#graft.export_mbt` entry `as \{exp_name}` argument `\{arg_strs[i]}` for parameter `\{tp.name}` is not fully ground",
+            help = "provide a fully concrete type or const value with zero unbound parameters",
+            span~,
+          ),
+        )
+        all_ground = false
+      } else {
+        subst[tp.name] = parsed_ty
+      }
+    }
+    if !all_ground {
+      continue
+    }
+    // Invariant 3b: strict pure-MoonBit check on the instantiated exported signature.
+    let ctx_lbl = "`#graft.export_mbt` export `\{exp_name}`"
+    given export_scope : AuditScope = { label: ctx_lbl, span, }
+    if has_using && has_opt_or_labelled {
+      push_compat_violation(
+        #(
+          rule = "M0006",
+          message = "\{ctx_lbl} mixes `using (...)` with optional or labeled parameters",
+          help = "avoid mixing `using (...)` with optional/labeled parameters on pure-MoonBit exports",
+          span~,
+        ),
+      )
+    }
+    for p in params {
+      let inst_p = compat_eval_export_ty(p.ty, subst, span)
+      audit_ty_strict(inst_p)
+    }
+    let inst_ret = compat_eval_export_ty(ret, subst, span)
+    audit_ty_strict(inst_ret)
+    let inst_err : @sema.ErrTy = match err {
+      Typed(t) => .Typed(compat_eval_export_ty(t, subst, span))
+      MaybeError(t) => .MaybeError(compat_eval_export_ty(t, subst, span))
+      other => other
+    }
+    audit_err_ty_strict(inst_err)
+  }
+}
+
+///|
+fn collect_raw_block_decl_names(
+  code : String,
+  out : Map[String, Bool],
+) -> Unit {
+  let parsed = @cst.parse_cst(code)
+  for item in cst_child_nodes(parsed.root) {
+    let ik = @cst.GKind::from_raw(item.kind())
+    if ik == StructItem ||
+      ik == EnumItem ||
+      ik == SuberrorItem ||
+      ik == TypeAliasItem ||
+      ik == TraitItem ||
+      ik == ConstItem ||
+      ik == LetItem ||
+      ik == ExternItem {
+      let mut saw_kw = false
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwStruct ||
+            tk == KwEnum ||
+            tk == KwSuberror ||
+            tk == KwType ||
+            tk == KwTrait ||
+            tk == KwConst ||
+            tk == KwLet ||
+            tk == KwFn {
+            saw_kw = true
+          } else if saw_kw && (tk == Ident || tk == UpperIdent) {
+            out[tok.text()] = true
+            break
+          }
+        }
+      }
+    } else if ik == FnItem {
+      let mut saw_fn = false
+      let mut saw_cc = false
+      let mut fname = ""
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwFn {
+            saw_fn = true
+          } else if saw_fn && tk == ColonColon {
+            saw_cc = true
+          } else if saw_fn && (tk == Ident || tk == UpperIdent) {
+            if !saw_cc && fname.is_empty() {
+              fname = tok.text()
+            }
+          }
+        }
+      }
+      if !saw_cc && !fname.is_empty() {
+        out[fname] = true
+      }
+    }
+  }
+}
+
+///|
+/// Builds the `CompatAuditIndex` (seeding imported `.gmbti` and local Graft-only
+/// symbols, `*Dict`s, and `AssocImpl` rules) alongside the set of emitted plain
+/// `TypeAlias` names.
+fn build_compat_audit_index(
+  pkg : ElabPackageResult,
+  deps_gmbti : Array[@iface.GmbtiFile],
+  synthesized_dicts : Array[String],
+) -> (CompatAuditIndex, Map[String, Bool]) {
+  let syn_dict_map : Map[String, Bool] = Map([])
+  let match_type_names : Map[String, Bool] = Map([])
+  let erased_type_names : Map[String, Bool] = Map([])
+  let assoc_trait_names : Map[String, Bool] = Map([])
+  let hkt_trait_names : Map[String, Bool] = Map([])
+  let mono_only_fn_names : Map[String, Bool] = Map([])
+  let existing_pub_names : Map[String, Bool] = Map([])
+  let assoc_impl_rules : Array[CstAssocImplRule] = []
+
+  for sd in synthesized_dicts {
+    syn_dict_map[sd] = true
+  }
+  // Seed imported Graft-only symbols and synthesized `*Dict`s from `deps_gmbti`.
+  for raw_gmbti in deps_gmbti {
+    let gmbti = @iface.qualify_file(raw_gmbti)
+    for et in gmbti.erased_types {
+      erased_type_names[et.name] = true
+      erased_type_names["\{gmbti.pkg}::\{et.name}"] = true
+    }
+    for at in gmbti.assoc_traits {
+      assoc_trait_names[at.name] = true
+      syn_dict_map["\{at.name}Dict"] = true
+      syn_dict_map["\{gmbti.pkg}::\{at.name}Dict"] = true
+    }
+    for ai in gmbti.assoc_impls {
+      let rule_tps = ai.type_params.map(fn(tp) { tp.name() })
+      for cp in ai.const_params {
+        rule_tps.push(cp.name)
+      }
+      let defs = ai.assoc_defs.map(fn(d) { (d.name, d.target) })
+      let assoc_params : Map[String, Array[String]] = Map([])
+      for d in ai.assoc_defs {
+        if !d.type_params.is_empty() {
+          assoc_params[d.name] = d.type_params
+        }
+      }
+      assoc_impl_rules.push(
+        {
+          trait_id: ai.trait_id,
+          type_params: rule_tps,
+          self_ty: ai.target,
+          assoc_defs: defs,
+          assoc_params,
+        },
+      )
+    }
+    for ht in gmbti.hkt_traits {
+      hkt_trait_names[ht.name] = true
+      syn_dict_map["\{ht.name}Dict"] = true
+      syn_dict_map["\{gmbti.pkg}::\{ht.name}Dict"] = true
+    }
+    for mt in gmbti.match_types {
+      match_type_names[mt.name] = true
+      match_type_names["\{gmbti.pkg}::\{mt.name}"] = true
+    }
+    for fn_sig in gmbti.funcs {
+      if fn_sig.is_monomorph && fn_sig.export_mbt.is_empty() {
+        mono_only_fn_names[fn_sig.name] = true
+        mono_only_fn_names["\{gmbti.pkg}::\{fn_sig.name}"] = true
+      }
+    }
+  }
+  // Seed local package Match Types, Erased Types, AssocTraits, HktTraits, and existing names.
+  for et in pkg.erased_types {
+    let tid = et.id
+    erased_type_names[tid.name] = true
+    if !tid.pkg.is_empty() {
+      erased_type_names["\{tid.pkg}::\{tid.name}"] = true
+    }
+  }
+  for tid in pkg.match_env.decl_ids() {
+    if !tid.name.has_prefix("__mt_") {
+      match_type_names[tid.name] = true
+      if !tid.pkg.is_empty() {
+        match_type_names["\{tid.pkg}::\{tid.name}"] = true
+      }
+    }
+  }
+  let emitted_type_aliases : Map[String, Bool] = Map([])
+  for f in pkg.files {
+    if f.is_test_file {
+      continue
+    }
+    for d in f.decls {
+      match d {
+        Struct(name~, ..) => existing_pub_names[name] = true
+        TupleStruct(name~, ..) => existing_pub_names[name] = true
+        Enum(name~, ..) => existing_pub_names[name] = true
+        TypeAlias(name~, ..) => {
+          existing_pub_names[name] = true
+          emitted_type_aliases[name] = true
+        }
+        Const(name~, ..) | Let(name~, ..) | ExternFunc(name~, ..) =>
+          existing_pub_names[name] = true
+        AssocTrait(name~, ..) => {
+          existing_pub_names[name] = true
+          assoc_trait_names[name] = true
+          syn_dict_map["\{name}Dict"] = true
+          if !pkg.pkg_name.is_empty() {
+            syn_dict_map["\{pkg.pkg_name}::\{name}Dict"] = true
+          }
+        }
+        AssocImpl(type_params~, trait_id~, self_ty~, assoc_bindings~, ..) =>
+          assoc_impl_rules.push(
+            {
+              trait_id,
+              type_params: type_params.map(fn(tp) { tp.name }),
+              self_ty,
+              assoc_defs: assoc_bindings,
+              assoc_params: Map([]),
+            },
+          )
+        HktTrait(name~, ..) => {
+          existing_pub_names[name] = true
+          hkt_trait_names[name] = true
+          syn_dict_map["\{name}Dict"] = true
+          if !pkg.pkg_name.is_empty() {
+            syn_dict_map["\{pkg.pkg_name}::\{name}Dict"] = true
+          }
+        }
+        Func(owner=None, name~, ..) => existing_pub_names[name] = true
+        RawBlock(code~, ..) =>
+          collect_raw_block_decl_names(code, existing_pub_names)
+        _ => ()
+      }
+    }
+  }
+  for mt in pkg.mono_templates {
+    if mt is Func(owner=None, name~, attrs~, ..) {
+      existing_pub_names[name] = true
+      if compat_has_monomorph(attrs) && !compat_has_export_mbt(attrs) {
+        mono_only_fn_names[name] = true
+      }
+    }
+  }
+  // Build reverse pkg_aliases (`alias -> pkg`) from `pkg.pkg_aliases` (`pkg -> alias`)
+  let fwd_aliases : Map[String, String] = Map([])
+  for full_pkg, al in pkg.pkg_aliases {
+    fwd_aliases[al] = full_pkg
+  }
+  let idx : CompatAuditIndex = {
+    synthesized_dicts: syn_dict_map,
+    match_type_names,
+    erased_type_names,
+    assoc_trait_names,
+    hkt_trait_names,
+    mono_only_fn_names,
+    existing_pub_names,
+    export_mbt_names: Map([]),
+    assoc_impl_rules,
+    match_env: pkg.match_env,
+    sema_env: pkg.sema_env,
+    pkg_name: pkg.pkg_name,
+    pkg_aliases: fwd_aliases,
+  }
+  (idx, emitted_type_aliases)
+}
+
+///|
+fn audit_compat_cst_type_alias(
+  file_path : String,
+  line_index : @coppice.LineIndex,
+  item : @coppice.SyntaxNode,
+  attrs : Array[String],
+  emitted_type_aliases : Map[String, Bool],
+  strict : Bool,
+  sp : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  if compat_has_export_mbt(attrs) {
+    push_compat_violation(
+      #(
+        rule = "E-EXPORT-MBT-NON-FN",
+        message = "`#graft.export_mbt(...)` is forbidden on type alias declarations",
+        help = "only top-level `pub fn` declarations may carry `#graft.export_mbt(...)`",
+        span = sp,
+      ),
+    )
+  }
+  if !strict ||
+    !compat_is_public_vis(cst_parse_visibility(item)) ||
+    compat_has_doc_hidden(attrs) {
+    return
+  }
+  let mut tname = ""
+  let mut saw_kw = false
+  let mut saw_eq = false
+  let mut tps : Array[String] = []
+  let mut rhs_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwType {
+          saw_kw = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if saw_kw &&
+          !saw_eq &&
+          tname.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          tname = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList && !saw_eq {
+          let (parsed_tps, _, _) = cst_parse_type_param_list(sub)
+          tps = parsed_tps.map(fn(tp) { tp.name })
+        } else if saw_eq && rhs_node is None {
+          rhs_node = Some(sub)
+        }
+      }
+    }
+  }
+  if attrs.any(attr_is_erased) {
+    push_compat_violation(
+      #(
+        rule = "M0003",
+        message = "public `#graft.erased` type declaration `\{tname}` is forbidden under `mbt_compat = \"strict\"`",
+        help = "make `\{tname}` private (`priv`), mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+        span = sp,
+      ),
+    )
+  } else if !tname.is_empty() &&
+    !emitted_type_aliases.contains(tname) &&
+    rhs_node is Some(rn) {
+    let before_v = sink.violations.length()
+    let empty_ctx = BodyElabCtx::minimal(
+      pkg_name=idx.pkg_name,
+      file_path~,
+      line_index~,
+      pkg_aliases=idx.pkg_aliases,
+      sema_env=idx.sema_env,
+      match_env=idx.match_env,
+      mbt_compat_strict=true,
+      span_override=sp,
+    )
+    empty_ctx.push_type_params(tps, [])
+    let rhs_ty = empty_ctx.lower_ty(rn, owner_hint=tname) catch {
+      _ => @sema.Ty::Error
+    }
+    empty_ctx.pop_type_params()
+    audit_ty_in_scope(rhs_ty, "public type alias `\{tname}`", sp)
+    if sink.violations.length() == before_v {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "public structural type alias `\{tname}` is erased and forbidden under `mbt_compat = \"strict\"`",
+          help = "make `\{tname}` private, mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+          span = sp,
+        ),
+      )
+    }
+  }
+}
+
+///|
+/// Scans raw CST sources for erased-from-`CoreDecl` items (`MatchTypeItem`,
+/// erased/structural `TypeAliasItem`), misplaced `#graft.export_mbt(...)`
+/// attributes, and `using (...)` clauses on `FnItem`s.
+fn audit_compat_cst_sources(
+  pkg : ElabPackageResult,
+  emitted_type_aliases : Map[String, Bool],
+  strict : Bool,
+  fn_has_using : Map[String, Bool],
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  for f in pkg.files {
+    if f.is_test_file || f.src.is_empty() {
+      continue
+    }
+    let parsed = @cst.parse_cst(f.src)
+    for item in cst_child_nodes(parsed.root) {
+      let ik = @cst.GKind::from_raw(item.kind())
+      let attrs = cst_extract_attrs(item)
+      let sp = cst_node_span(f.path, parsed.line_index, item)
+      if ik == MatchTypeItem {
+        if compat_has_export_mbt(attrs) {
+          push_compat_violation(
+            #(
+              rule = "E-EXPORT-MBT-NON-FN",
+              message = "`#graft.export_mbt(...)` is forbidden on Match Type declarations",
+              help = "only top-level `pub fn` declarations may carry `#graft.export_mbt(...)`",
+              span = sp,
+            ),
+          )
+        }
+        if strict &&
+          compat_is_public_vis(cst_parse_visibility(item)) &&
+          !compat_has_doc_hidden(attrs) {
+          push_compat_violation(
+            #(
+              rule = "M0003",
+              message = "public Match Type declaration is forbidden under `mbt_compat = \"strict\"`",
+              help = "make the Match Type private, mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+              span = sp,
+            ),
+          )
+        }
+      } else if ik == TypeAliasItem {
+        audit_compat_cst_type_alias(
+          f.path,
+          parsed.line_index,
+          item,
+          attrs,
+          emitted_type_aliases,
+          strict,
+          sp,
+        )
+      } else if ik == ConstItem || ik == LetItem || ik == ImplItem ||
+        ik == ExternItem {
+        if compat_has_export_mbt(attrs) {
+          push_compat_violation(
+            #(
+              rule = "E-EXPORT-MBT-NON-FN",
+              message = "`#graft.export_mbt(...)` is permitted ONLY on top-level `pub fn` declarations",
+              help = "only top-level `pub fn` declarations may carry `#graft.export_mbt(...)`",
+              span = sp,
+            ),
+          )
+        }
+      } else if ik == FnItem && cst_find_child(item, UsingClause) is Some(_) {
+        let mut fname = ""
+        let mut owner_s = ""
+        let mut saw_fn = false
+        let mut saw_cc = false
+        for el in cst_sig_elements(item) {
+          if el is Token(tok) {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwFn {
+              saw_fn = true
+            } else if saw_fn && tk == ColonColon {
+              saw_cc = true
+            } else if saw_fn && (tk == Ident || tk == UpperIdent) {
+              if saw_cc {
+                owner_s = fname
+                fname = tok.text()
+                saw_cc = false
+              } else if fname.is_empty() {
+                fname = tok.text()
+              }
+            }
+          }
+        }
+        let key = if owner_s.is_empty() {
+          fname
+        } else {
+          "\{owner_s}::\{fname}"
+        }
+        if !key.is_empty() {
+          fn_has_using[key] = true
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Audits a `CoreDecl::Func` signature against `#graft.export_mbt(...)`
+/// invariants and `mbt_compat = "strict"` boundary rules (`M0001`/`M0002`/`M0003`/`M0006`).
+fn audit_compat_func_decl(
+  vis : @syn.Visibility,
+  owner : String?,
+  name : String,
+  type_params : Array[@syn.TypeParam],
+  where_bounds : Array[CoreWhereBound],
+  params : Array[CoreParam],
+  ret : @sema.Ty,
+  err : @sema.ErrTy,
+  attrs : Array[String],
+  span : @syn.Span,
+  strict : Bool,
+  fn_has_using : Map[String, Bool],
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  let sig_key = match owner {
+    Some(ow) => "\{ow}::\{name}"
+    None => name
+  }
+  let has_using = fn_has_using.contains(sig_key)
+  let has_export = compat_has_export_mbt(attrs)
+  // Always enforce all 4 `#graft.export_mbt` invariants whenever present.
+  if has_export {
+    audit_export_mbt_fn(
+      vis,
+      owner,
+      name,
+      type_params,
+      params,
+      ret,
+      err,
+      attrs,
+      has_using,
+      span,
+    )
+  }
+  if !strict || !compat_is_public_vis(vis) || compat_has_doc_hidden(attrs) {
+    return
+  }
+  // Invariant 4: a top-level `pub fn` with `#graft.export_mbt(...)` keeps its
+  // generic template `#doc(hidden)` and exposes only its audited concrete exports.
+  if has_export && owner is None {
+    return
+  }
+  let ctx_lbl = "public function `\{sig_key}`"
+  given fn_scope : AuditScope = { label: ctx_lbl, span, }
+  // Rule 2: unexported `pub` `#graft.monomorph`
+  if compat_has_monomorph(attrs) {
+    push_compat_violation(
+      #(
+        rule = "M0002",
+        message = "public `#graft.monomorph` function `\{sig_key}` is forbidden under `mbt_compat = \"strict\"` without `#graft.export_mbt(...)`",
+        help = "add `#graft.export_mbt(...)` on a top-level `pub fn`, make it private, or move to a Graft-only subpackage",
+        span~,
+      ),
+    )
+  }
+  // Rule 6: `using (...)` mixed with optional/labeled params
+  if has_using && params.any(fn(p) { !(p.kind is Positional) }) {
+    push_compat_violation(
+      #(
+        rule = "M0006",
+        message = "public function `\{sig_key}` mixes `using (...)` with optional or labeled parameters under `mbt_compat = \"strict\"`",
+        help = "split optional/labeled parameters from `using (...)` or move capability ergonomics to a Graft-only subpackage",
+        span~,
+      ),
+    )
+  }
+  // Rule 1 / Rule 5: type param bounds referencing assoc/HKT traits
+  for tp in type_params {
+    for c in tp.constraints {
+      if idx.assoc_trait_names.contains(c) ||
+        idx.hkt_trait_names.contains(c) {
+        push_compat_violation(
+          #(
+            rule = "M0001",
+            message = "\{ctx_lbl} constrains type parameter `\{tp.name}` by assoc/HKT trait `\{c}` (leaks `*Dict` under `mbt_compat = \"strict\"`)",
+            help = "export concrete zero-`*Dict` specializations with `#graft.export_mbt(...)` or move to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+    }
+  }
+  if !where_bounds.is_empty() {
+    push_compat_violation(
+      #(
+        rule = "M0003",
+        message = "\{ctx_lbl} uses Graft `where` constraints under `mbt_compat = \"strict\"`",
+        help = "export concrete entrypoints with `#graft.export_mbt(...)` or move to a Graft-only subpackage",
+        span~,
+      ),
+    )
+  }
+  for p in params {
+    audit_ty_strict(p.ty)
+  }
+  audit_ty_strict(ret)
+  audit_err_ty_strict(err)
+}
+
+///|
+fn audit_compat_using_decl(
+  using_alias : String,
+  items : Array[(String, Bool)],
+  span : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  let src_pkg = idx.pkg_aliases.get(using_alias).unwrap_or(using_alias)
+  for pair in items {
+    let (raw_item, is_hidden) = pair
+    if is_hidden {
+      continue
+    }
+    // Extract base symbol name from `type Foo as Bar` / `trait T` / `foo as bar`
+    let mut sym = raw_item.trim().to_owned()
+    if sym.has_prefix("type ") {
+      sym = sym.clamped_view(start=5, end=sym.length()).to_owned()
+    } else if sym.has_prefix("trait ") {
+      sym = sym.clamped_view(start=6, end=sym.length()).to_owned()
+    }
+    if sym.find(" as ") is Some(ai) {
+      sym = sym.clamped_view(start=0, end=ai).to_owned()
+    }
+    let qkey = if src_pkg.is_empty() { sym } else { "\{src_pkg}::\{sym}" }
+    if idx.synthesized_dicts.contains(sym) ||
+      idx.synthesized_dicts.contains(qkey) {
+      push_compat_violation(
+        #(
+          rule = "M0001",
+          message = "`pub using @\{using_alias}` re-exports synthesized dictionary `\{sym}` under `mbt_compat = \"strict\"`",
+          help = "mark dictionary re-exports `#doc(hidden)` or remove from `pub using`",
+          span~,
+        ),
+      )
+    } else if idx.match_type_names.contains(qkey) {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "`pub using @\{using_alias}` re-exports Graft-only type `\{sym}` under `mbt_compat = \"strict\"`",
+          help = "do not re-export Match Types on a strict pure-MoonBit boundary",
+          span~,
+        ),
+      )
+    } else if idx.erased_type_names.contains(qkey) ||
+      (src_pkg.is_empty() && idx.erased_type_names.contains(sym)) {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "`pub using @\{using_alias}` re-exports `#graft.erased` type `\{sym}` under `mbt_compat = \"strict\"`",
+          help = "do not re-export `#graft.erased` types on a strict pure-MoonBit boundary",
+          span~,
+        ),
+      )
+    } else if idx.assoc_trait_names.contains(sym) ||
+      idx.hkt_trait_names.contains(sym) {
+      push_compat_violation(
+        #(
+          rule = "M0005",
+          message = "`pub using @\{using_alias}` re-exports Graft-only assoc/HKT trait `\{sym}` under `mbt_compat = \"strict\"`",
+          help = "do not re-export assoc or HKT traits on a strict pure-MoonBit boundary",
+          span~,
+        ),
+      )
+    } else if idx.mono_only_fn_names.contains(qkey) {
+      push_compat_violation(
+        #(
+          rule = "M0002",
+          message = "`pub using @\{using_alias}` re-exports `#graft.monomorph` function `\{sym}` under `mbt_compat = \"strict\"`",
+          help = "re-export only pure-MoonBit functions on a strict boundary",
+          span~,
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn audit_compat_impl_decl(
+  vis : @syn.Visibility,
+  type_params : Array[@syn.TypeParam],
+  where_bounds : Array[CoreWhereBound],
+  trait_name : String,
+  self_ty : @sema.Ty,
+  method_name : String,
+  params : Array[CoreParam],
+  err : @sema.ErrTy?,
+  span : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  if !(compat_is_public_vis(vis) ||
+    !where_bounds.is_empty() ||
+    idx.assoc_trait_names.contains(trait_name) ||
+    idx.hkt_trait_names.contains(trait_name)) {
+    return
+  }
+  let ctx_lbl = "impl `\{trait_name}::\{method_name}`"
+  given impl_scope : AuditScope = { label: ctx_lbl, span, }
+  if idx.assoc_trait_names.contains(trait_name) ||
+    idx.hkt_trait_names.contains(trait_name) {
+    push_compat_violation(
+      #(
+        rule = "M0005",
+        message = "\{ctx_lbl} implements Graft-only assoc/HKT trait `\{trait_name}` under `mbt_compat = \"strict\"`",
+        help = "move assoc/HKT trait impls to a Graft-only subpackage",
+        span~,
+      ),
+    )
+  }
+  for tp in type_params {
+    for c in tp.constraints {
+      if idx.assoc_trait_names.contains(c) ||
+        idx.hkt_trait_names.contains(c) {
+        push_compat_violation(
+          #(
+            rule = "M0001",
+            message = "\{ctx_lbl} constrains type parameter `\{tp.name}` by assoc/HKT trait `\{c}` under `mbt_compat = \"strict\"`",
+            help = "move assoc/HKT bounds to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+    }
+  }
+  if !where_bounds.is_empty() {
+    push_compat_violation(
+      #(
+        rule = "M0003",
+        message = "\{ctx_lbl} uses Graft `where` constraints under `mbt_compat = \"strict\"`",
+        help = "move `where`-constrained impls to a Graft-only subpackage",
+        span~,
+      ),
+    )
+  }
+  audit_ty_strict(self_ty)
+  for p in params {
+    audit_ty_strict(p.ty)
+  }
+  if err is Some(et) {
+    audit_err_ty_strict(et)
+  }
+}
+
+///|
+fn audit_compat_core_decl(
+  decl : CoreDecl,
+  strict : Bool,
+  fn_has_using : Map[String, Bool],
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  match decl {
+    Struct(vis~, name~, fields~, attrs~, span~, ..) => {
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on `struct \{name}` is forbidden",
+            help = "use compile-time macros inside the defining package to generate nominal `.mbt` structs",
+            span~,
+          ),
+        )
+      }
+      if strict &&
+        compat_is_public_vis(vis) &&
+        !compat_has_doc_hidden(attrs) {
+        for fd in fields {
+          audit_ty_in_scope(
+            fd.ty,
+            "public struct `\{name}` field `\{fd.name}`",
+            span,
+          )
+        }
+      }
+    }
+    TupleStruct(vis~, name~, elems~, attrs~, span~, ..) => {
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on tuple struct `\{name}` is forbidden",
+            help = "use compile-time macros inside the defining package to generate nominal `.mbt` structs",
+            span~,
+          ),
+        )
+      }
+      if strict &&
+        compat_is_public_vis(vis) &&
+        !compat_has_doc_hidden(attrs) {
+        for e in elems {
+          audit_ty_in_scope(e, "public tuple struct `\{name}`", span)
+        }
+      }
+    }
+    Enum(vis~, name~, variants~, is_error~, attrs~, span~, ..) => {
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on `\{if is_error { "suberror" } else { "enum" }} \{name}` is forbidden",
+            help = "use compile-time macros inside the defining package to generate nominal `.mbt` enums",
+            span~,
+          ),
+        )
+      }
+      if strict &&
+        compat_is_public_vis(vis) &&
+        !compat_has_doc_hidden(attrs) {
+        let kind_s = if is_error { "suberror" } else { "enum" }
+        for v in variants {
+          for vp in v.params {
+            audit_ty_in_scope(
+              vp.ty,
+              "public \{kind_s} `\{name}::\{v.name}`",
+              span,
+            )
+          }
+        }
+      }
+    }
+    TypeAlias(vis~, name~, target~, span~, ..) =>
+      if strict && compat_is_public_vis(vis) {
+        audit_ty_in_scope(target, "public type alias `\{name}`", span)
+      }
+    Const(vis~, name~, ty~, span~, ..) =>
+      if strict && compat_is_public_vis(vis) {
+        audit_ty_in_scope(ty, "public const `\{name}`", span)
+      }
+    Let(vis~, name~, ty~, value~, span~, ..) =>
+      if strict && compat_is_public_vis(vis) {
+        let check_ty = ty.unwrap_or(value.ty())
+        audit_ty_in_scope(check_ty, "public let `\{name}`", span)
+      }
+    AssocTrait(vis~, name~, supers~, methods~, attrs~, span~, ..) => {
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on trait `\{name}` is forbidden",
+            help = "only top-level `pub fn` declarations may carry `#graft.export_mbt(...)`",
+            span~,
+          ),
+        )
+      }
+      if strict &&
+        compat_is_public_vis(vis) &&
+        !compat_has_doc_hidden(attrs) {
+        push_compat_violation(
+          #(
+            rule = "M0005",
+            message = "public trait `\{name}` declares associated types/GATs, which is forbidden under `mbt_compat = \"strict\"`",
+            help = "make `\{name}` private, mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+            span~,
+          ),
+        )
+        ignore((supers, methods))
+      }
+    }
+    HktTrait(vis~, name~, attrs~, span~, ..) => {
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on HKT trait `\{name}` is forbidden",
+            help = "only top-level `pub fn` declarations may carry `#graft.export_mbt(...)`",
+            span~,
+          ),
+        )
+      }
+      if strict &&
+        compat_is_public_vis(vis) &&
+        !compat_has_doc_hidden(attrs) {
+        push_compat_violation(
+          #(
+            rule = "M0005",
+            message = "public HKT trait `\{name}` (`where Self[_]`) is forbidden under `mbt_compat = \"strict\"`",
+            help = "make `\{name}` private, mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+            span~,
+          ),
+        )
+      }
+    }
+    AssocImpl(attrs~, span~, ..) | HktImpl(attrs~, span~, ..) =>
+      if compat_has_export_mbt(attrs) {
+        push_compat_violation(
+          #(
+            rule = "E-EXPORT-MBT-NON-FN",
+            message = "`#graft.export_mbt(...)` on `impl` is forbidden",
+            help = "use compile-time macros inside the defining package to generate trait impls",
+            span~,
+          ),
+        )
+      }
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      attrs~,
+      span~,
+      ..
+    ) =>
+      audit_compat_func_decl(
+        vis,
+        owner,
+        name,
+        type_params,
+        where_bounds,
+        params,
+        ret,
+        err,
+        attrs,
+        span,
+        strict,
+        fn_has_using,
+      )
+    Using(vis~, pkg=using_alias, items~, span~, ..) =>
+      if strict && compat_is_public_vis(vis) {
+        audit_compat_using_decl(using_alias, items, span)
+      }
+    RawBlock(code~, span~) => audit_raw_block_strict(code, strict, span)
+    ExternFunc(vis~, name~, params~, ret~, span~, ..) =>
+      if strict && compat_is_public_vis(vis) {
+        let ctx_lbl = "public extern fn `\{name}`"
+        for p in params {
+          audit_ty_in_scope(p.ty, ctx_lbl, span)
+        }
+        audit_ty_in_scope(ret, ctx_lbl, span)
+      }
+    Impl(
+      vis~,
+      type_params~,
+      where_bounds~,
+      trait_name~,
+      self_ty~,
+      method_name~,
+      params~,
+      err~,
+      span~,
+      ..
+    ) =>
+      if strict {
+        audit_compat_impl_decl(
+          vis,
+          type_params,
+          where_bounds,
+          trait_name,
+          self_ty,
+          method_name,
+          params,
+          err,
+          span,
+        )
+      }
+    Test(..) => ()
+  }
+}
+
+///|
+/// Audits an elaborated package (`ElabPackageResult`) + imported `@iface.GmbtiFile`s
+/// against all 6 `mbt_compat = "strict"` boundary rules and all 4 `#graft.export_mbt`
+/// invariants.
+pub fn audit_mbt_compat_pkg(
+  pkg : ElabPackageResult,
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  strict~ : Bool = true,
+  synthesized_dicts~ : Array[String] = [],
+  fn_using_keys~ : Array[String] = [],
+) -> Array[CompatViolation] {
+  let violations : Array[CompatViolation] = []
+  let (idx, emitted_type_aliases) = build_compat_audit_index(
+    pkg,
+    deps_gmbti,
+    synthesized_dicts,
+  )
+  given cur_idx : CompatAuditIndex = idx
+  given cur_sink : CompatViolationSink = { violations, }
+  let fn_has_using : Map[String, Bool] = Map([])
+  for uk in fn_using_keys {
+    fn_has_using[uk] = true
+  }
+  audit_compat_cst_sources(pkg, emitted_type_aliases, strict, fn_has_using)
+  for f in pkg.files {
+    if f.is_test_file {
+      continue
+    }
+    for decl in f.decls {
+      audit_compat_core_decl(decl, strict, fn_has_using)
+    }
+  }
+  // Audit all `#graft.monomorph` templates belonging to this package.
+  for mt in pkg.mono_templates {
+    if mt is Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      attrs~,
+      span~,
+      ..
+    ) {
+      // Skip imported templates from other packages (their file path is not in `pkg.files`).
+      let is_local = pkg.files.any(
+        fn(f) { !f.is_test_file && f.path == span.file },
+      )
+      if is_local {
+        audit_compat_func_decl(
+          vis,
+          owner,
+          name,
+          type_params,
+          where_bounds,
+          params,
+          ret,
+          err,
+          attrs,
+          span,
+          strict,
+          fn_has_using,
+        )
+      }
+    }
+  }
+  violations
+}

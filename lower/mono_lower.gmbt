@@ -1,0 +1,1240 @@
+///|
+/// Monomorphization, HKT call lowering, cross-package symbol qualification,
+/// template type matching, `raise?` instantiation, and out-of-line specialization
+/// worklist for `graft/lower`.
+
+///|
+priv struct MonoMatchCtx {
+  tparams : Array[String]
+  bindings : Map[String, @sema.Ty]
+  assoc_hkt_env : AssocHktEnv?
+}
+
+///|
+fn some_ty(ty : @sema.Ty) -> @sema.Ty? {
+  .Some(ty)
+}
+
+///|
+fn push_ty(out : Array[@sema.Ty], ty : @sema.Ty) -> Unit {
+  out.push(ty)
+}
+
+///|
+fn is_prelude_ctor_name(name : String) -> Bool {
+  match name {
+    "Some" | "None" | "Ok" | "Err" => true
+    _ => false
+  }
+}
+
+///|
+fn same_type_id_compat(a : @sema.TypeId, b : @sema.TypeId) -> Bool {
+  if @sema.same_type_id(a, b) {
+    return true
+  }
+  if a.name != b.name {
+    return false
+  }
+  if a.pkg.is_empty() || b.pkg.is_empty() {
+    return true
+  }
+  if a.pkg.has_prefix("@") && !b.pkg.has_prefix("@") {
+    let alias_name = a.pkg.clamped_view(start=1).to_owned()
+    return b.pkg == alias_name || b.pkg.has_suffix("/" + alias_name)
+  }
+  if b.pkg.has_prefix("@") && !a.pkg.has_prefix("@") {
+    let alias_name = b.pkg.clamped_view(start=1).to_owned()
+    return a.pkg == alias_name || a.pkg.has_suffix("/" + alias_name)
+  }
+  false
+}
+
+///|
+fn find_hkt_hole_slot(fargs : Array[@sema.Ty]) -> #(
+  index : Int32,
+  count : Int32,
+) {
+  let mut index = -1
+  let mut count = 0
+  for i, fa in fargs {
+    if fa is Param("_") {
+      index = i
+      count += 1
+    }
+  }
+  #(index~, count~)
+}
+
+///|
+fn unwrap_mapped_elem(f_ty : @sema.Ty, elem : @sema.Ty) -> @sema.Ty? {
+  match f_ty {
+    Option(Param("_")) =>
+      match elem {
+        Option(inner) => .Some(inner)
+        Named(def~, args=[inner]) if def.is_builtin("Option") => .Some(inner)
+        _ => .None
+      }
+    Named(def=fd, args=fargs) =>
+      if fd.is_builtin("Option") &&
+        fargs.length() == 1 &&
+        fargs[0] is Param("_") {
+        match elem {
+          Option(inner) => .Some(inner)
+          Named(def=ed, args=[inner]) if ed.is_builtin("Option") => .Some(inner)
+          _ => .None
+        }
+      } else if fd.is_builtin("Array") &&
+        fargs.length() == 1 &&
+        fargs[0] is Param("_") {
+        match elem {
+          Named(def=ed, args=[inner]) if ed.is_builtin("Array") => .Some(inner)
+          _ => .None
+        }
+      } else {
+        // Generic HKT constructor with EXACTLY ONE `Param("_")` slot, e.g. `Result[_, String]`.
+        let hole = find_hkt_hole_slot(fargs)
+        if hole.count == 1 && hole.index >= 0 {
+          match elem {
+            Named(def=ed, args=eargs) if same_type_id_compat(ed, fd) &&
+              eargs.length() == fargs.length() => {
+              // Verify exact equality of ALL non-hole type arguments.
+              // E.g. `Result[_, String]` must NEVER unwrap `Result[Int, Bool]`.
+              for i in 0..<fargs.length() {
+                if i != hole.index && eargs[i] != fargs[i] {
+                  return.None
+                }
+              }
+              return.Some(eargs[hole.index])
+            }
+            _ => .None
+          }
+        } else {
+          .None
+        }
+      }
+    _ => .None
+  }
+}
+
+///|
+fn invert_mapped_ty(f_ty : @sema.Ty, actual : @sema.Ty) -> @sema.Ty? {
+  match actual {
+    NamedTuple(fields) => {
+      let out : Array[(String, @sema.Ty)] = []
+      for f in fields {
+        match unwrap_mapped_elem(f_ty, f.1) {
+          Some(inner) => out.push((f.0, inner))
+          None => return.None
+        }
+      }
+      return some_ty(.NamedTuple(out))
+    }
+    Tuple(items) => {
+      let out : Array[@sema.Ty] = []
+      for it in items {
+        match unwrap_mapped_elem(f_ty, it) {
+          Some(inner) => out.push(inner)
+          None => return.None
+        }
+      }
+      return some_ty(.Tuple(out))
+    }
+    _ => .None
+  }
+}
+
+///|
+fn infer_hkt_ctor_from_elem(elem : @sema.Ty) -> @sema.Ty? {
+  match elem {
+    Option(_) =>
+      .Some(.Named(def={ pkg: "", name: "Option", }, args=[.Param("_")]))
+    Named(def~, args~) if def.is_builtin("Option") && args.length() == 1 =>
+      .Some(.Named(def~, args=[.Param("_")]))
+    Named(def~, args~) if def.is_builtin("Array") && args.length() == 1 =>
+      .Some(.Named(def~, args=[.Param("_")]))
+    Named(def~, args~) if def.is_builtin("Result") && args.length() == 2 =>
+      .Some(.Named(def~, args=[.Param("_"), args[1]]))
+    Named(def~, args~) if args.length() == 1 =>
+      .Some(.Named(def~, args=[.Param("_")]))
+    Named(def~, args~) if args.length() >= 2 => {
+      let cargs : Array[@sema.Ty] = [.Param("_")]
+      for i in 1..<args.length() {
+        cargs.push(args[i])
+      }
+      return some_ty(.Named(def~, args=cargs))
+    }
+    _ => .None
+  }
+}
+
+///|
+fn match_template_err_in(
+  pat_err : @sema.ErrTy,
+  actual_err : @sema.ErrTy,
+) using (mctx : MonoMatchCtx) -> Unit {
+  match (pat_err, actual_err) {
+    (Typed(p), Typed(a))
+    | (MaybeError(p), Typed(a))
+    | (MaybeError(p), MaybeError(a)) => match_template_ty_in(p, a)
+    _ => ()
+  }
+}
+
+///|
+fn match_hkt_app_template_in(
+  fname : String,
+  fargs : Array[@sema.Ty],
+  actual : @sema.Ty,
+) using (mctx : MonoMatchCtx) -> Unit {
+  if fargs.length() == 1 {
+    match actual {
+      Option(a) => {
+        if !mctx.bindings.contains(fname) {
+          let opt_ctor : @sema.Ty =.Named(
+            def={ pkg: "", name: "Option", },
+            args=[.Param("_")],
+          )
+          mctx.bindings[fname] = opt_ctor
+        }
+        match_template_ty_in(fargs[0], a)
+      }
+      Named(def=adef, args=aargs) if !aargs.is_empty() => {
+        if !mctx.bindings.contains(fname) {
+          let mut picked_hole : Int32? = .None
+          if aargs.length() >= 2 {
+            if !(fargs[0] is Param(_)) &&
+              !(fargs[0] is Error) &&
+              !(fargs[0] is Meta(_)) &&
+              !(fargs[0] is Skolem(..)) &&
+              aargs[0] != fargs[0] {
+              for i in 1..<aargs.length() {
+                if aargs[i] == fargs[0] {
+                  picked_hole = .Some(i)
+                  break
+                }
+              }
+            }
+            if picked_hole is None && mctx.assoc_hkt_env is Some(ahe) {
+              let matched_slots : Array[Int32] = []
+              for imp in ahe.hkt_impls {
+                if imp.template is Named(def=tdef, args=targs) &&
+                  same_type_id_compat(tdef, adef) &&
+                  targs.length() == aargs.length() {
+                  let hole = find_hkt_hole_slot(targs)
+                  if hole.count == 1 && hole.index >= 0 {
+                    let probe : Map[String, @sema.Ty] = Map([])
+                    let mut ok = true
+                    for i in 0..<targs.length() {
+                      if i == hole.index {
+                        continue
+                      }
+                      match_template_ty(targs[i], aargs[i], imp.free_params, probe)
+                      let inst_i = subst_ty(targs[i], probe, Map([]))
+                      if !same_ty_compat(inst_i, aargs[i]) {
+                        ok = false
+                        break
+                      }
+                    }
+                    if ok && !matched_slots.contains(hole.index) {
+                      matched_slots.push(hole.index)
+                    }
+                  }
+                }
+              }
+              if matched_slots.length() == 1 {
+                picked_hole = .Some(matched_slots[0])
+              }
+            }
+          }
+          match picked_hole {
+            Some(hi) => {
+              let cargs : Array[@sema.Ty] = []
+              for i in 0..<aargs.length() {
+                if i == hi {
+                  push_ty(cargs, .Param("_"))
+                } else {
+                  cargs.push(aargs[i])
+                }
+              }
+              mctx.bindings[fname] = .Named(def=adef, args=cargs)
+            }
+            None =>
+              if infer_hkt_ctor_from_elem(actual) is Some(ctor_ty) {
+                mctx.bindings[fname] = ctor_ty
+              }
+          }
+        }
+        let mut hole_arg = aargs[0]
+        if mctx.bindings.get(fname) is Some(Named(args=cargs, ..)) {
+          for i, ca in cargs {
+            if ca is Param("_") && i < aargs.length() {
+              hole_arg = aargs[i]
+              break
+            }
+          }
+        }
+        match_template_ty_in(fargs[0], hole_arg)
+      }
+      _ => ()
+    }
+  } else if fargs.length() >= 2 {
+    match actual {
+      Named(def=adef, args=aargs) if aargs.length() >= fargs.length() => {
+        if !mctx.bindings.contains(fname) {
+          let tmpl_args : Array[@sema.Ty] = []
+          for i in 0..<aargs.length() {
+            if i < fargs.length() {
+              push_ty(tmpl_args, .Param("_"))
+            } else {
+              tmpl_args.push(aargs[i])
+            }
+          }
+          let tmpl_ty : @sema.Ty =.Named(def=adef, args=tmpl_args)
+          mctx.bindings[fname] = tmpl_ty
+        }
+        for i in 0..<fargs.length() {
+          match_template_ty_in(fargs[i], aargs[i])
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn[T : Eq] strip_prefix_slice(
+  actual : Array[T],
+  prefix : Array[T],
+) -> Array[T]? {
+  if prefix.length() > actual.length() {
+    return.None
+  }
+  for i in 0..<prefix.length() {
+    if prefix[i] != actual[i] {
+      return.None
+    }
+  }
+  let rem : Array[T] = []
+  for i in prefix.length()..<actual.length() {
+    rem.push(actual[i])
+  }
+  return.Some(rem)
+}
+
+///|
+fn[T : Eq] strip_suffix_slice(
+  actual : Array[T],
+  suffix : Array[T],
+) -> Array[T]? {
+  if suffix.length() > actual.length() {
+    return.None
+  }
+  let offset = actual.length() - suffix.length()
+  for i in 0..<suffix.length() {
+    if suffix[i] != actual[offset + i] {
+      return.None
+    }
+  }
+  let rem : Array[T] = []
+  for i in 0..<offset {
+    rem.push(actual[i])
+  }
+  return.Some(rem)
+}
+
+///|
+fn match_template_ty_in(pattern : @sema.Ty, actual : @sema.Ty) using (
+  mctx : MonoMatchCtx,
+) -> Unit {
+  match (pattern, actual) {
+    (Param(name), _) if mctx.tparams.contains(name) =>
+      if !mctx.bindings.contains(name) {
+        mctx.bindings[name] = actual
+      }
+    (Option(p), Option(a)) => match_template_ty_in(p, a)
+    (Option(p), Named(def~, args=[a])) if def.is_builtin("Option") =>
+      match_template_ty_in(p, a)
+    (Named(def~, args=[p]), Option(a)) if def.is_builtin("Option") =>
+      match_template_ty_in(p, a)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if same_type_id_compat(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() =>
+      for i in 0..<a1.length() {
+        match_template_ty_in(a1[i], a2[i])
+      }
+    // HKT application `F[A]`, `F[A, B]`, or `MatchTypeApp(Apply, [F, A])` against concrete types.
+    (Named(def=fd, args=fargs), _) if fd.pkg.is_empty() &&
+      mctx.tparams.contains(fd.name) &&
+      !fargs.is_empty() => match_hkt_app_template_in(fd.name, fargs, actual)
+    (MatchTypeApp(def~, args=margs), _) if def.name == "Apply" &&
+      margs.length() >= 2 => {
+      let head_name : String? = match margs[0] {
+        Param(fnm) if mctx.tparams.contains(fnm) => .Some(fnm)
+        Named(def=hd, args=[]) if hd.pkg.is_empty() &&
+          mctx.tparams.contains(hd.name) => .Some(hd.name)
+        _ => .None
+      }
+      match head_name {
+        Some(fnm) => {
+          let fargs : Array[@sema.Ty] = []
+          for i in 1..<margs.length() {
+            fargs.push(margs[i])
+          }
+          match_hkt_app_template_in(fnm, fargs, actual)
+        }
+        None =>
+          if actual is MatchTypeApp(def=d2, args=a2) &&
+            same_type_id_compat(def, d2) &&
+            margs.length() == a2.length() {
+            for i in 0..<margs.length() {
+              match_template_ty_in(margs[i], a2[i])
+            }
+          }
+      }
+    }
+    (
+      MatchTypeApp(def=d1, args=a1),
+      MatchTypeApp(def=d2, args=a2),
+    ) if same_type_id_compat(d1, d2) && a1.length() == a2.length() =>
+      for i in 0..<a1.length() {
+        match_template_ty_in(a1[i], a2[i])
+      }
+    // Solve `Concat[Prefix, Rest]` against concrete `Tuple` / `NamedTuple` when one side is already bound.
+    (
+      MatchTypeApp(def~, args=[lhs_pat, rhs_pat]),
+      Tuple(actual_elems),
+    ) if def.name == "Concat" =>
+      match subst_ty(lhs_pat, mctx.bindings, Map([])) {
+        Tuple(pre) =>
+          if strip_prefix_slice(actual_elems, pre) is Some(rem) {
+            match_template_ty_in(rhs_pat, .Tuple(rem))
+          }
+        _ =>
+          if subst_ty(rhs_pat, mctx.bindings, Map([])) is Tuple(suf) &&
+            strip_suffix_slice(actual_elems, suf) is Some(rem) {
+            match_template_ty_in(lhs_pat, .Tuple(rem))
+          }
+      }
+    (
+      MatchTypeApp(def~, args=[lhs_pat, rhs_pat]),
+      NamedTuple(actual_fields),
+    ) if def.name == "Concat" =>
+      match subst_ty(lhs_pat, mctx.bindings, Map([])) {
+        NamedTuple(pre) =>
+          if strip_prefix_slice(actual_fields, pre) is Some(rem) {
+            match_template_ty_in(rhs_pat, .NamedTuple(rem))
+          }
+        _ =>
+          if subst_ty(rhs_pat, mctx.bindings, Map([])) is NamedTuple(suf) &&
+            strip_suffix_slice(actual_fields, suf) is Some(rem) {
+            match_template_ty_in(lhs_pat, .NamedTuple(rem))
+          }
+      }
+    // Invert known injective row/tuple mappers (`SoaColumns[R]`, `RowPatch[R]`, `Map[R, F]`).
+    (MatchTypeApp(def~, args=[inner_pat]), _)
+    | (Named(def~, args=[inner_pat]), _) if def.name == "SoaColumns" => {
+      let arr_f : @sema.Ty =.Named(
+        def={ pkg: "", name: "Array", },
+        args=[.Param("_")],
+      )
+      if invert_mapped_ty(arr_f, actual) is Some(unwrapped) {
+        match_template_ty_in(inner_pat, unwrapped)
+      }
+    }
+    (MatchTypeApp(def~, args=[inner_pat]), _)
+    | (Named(def~, args=[inner_pat]), _) if def.name == "RowPatch" => {
+      let opt_f : @sema.Ty =.Named(
+        def={ pkg: "", name: "Option", },
+        args=[.Param("_")],
+      )
+      if invert_mapped_ty(opt_f, actual) is Some(unwrapped) {
+        match_template_ty_in(inner_pat, unwrapped)
+      }
+    }
+    (MatchTypeApp(def~, args=[inner_pat, f_pat]), _) if def.name == "Map" =>
+      match f_pat {
+        Param(fname) if mctx.tparams.contains(fname) => {
+          let f_resolved : @sema.Ty? = match mctx.bindings.get(fname) {
+            Some(f) => .Some(f)
+            None =>
+              match actual {
+                NamedTuple(fs) if !fs.is_empty() =>
+                  infer_hkt_ctor_from_elem(fs[0].1)
+                Tuple(ts) if !ts.is_empty() => infer_hkt_ctor_from_elem(ts[0])
+                _ => .None
+              }
+          }
+          if f_resolved is Some(f_ty) {
+            if !mctx.bindings.contains(fname) {
+              mctx.bindings[fname] = f_ty
+            }
+            if invert_mapped_ty(f_ty, actual) is Some(unwrapped) {
+              match_template_ty_in(inner_pat, unwrapped)
+            }
+          }
+        }
+        _ =>
+          if invert_mapped_ty(f_pat, actual) is Some(unwrapped) {
+            match_template_ty_in(inner_pat, unwrapped)
+          }
+      }
+    (Tuple(p1), Tuple(p2)) if p1.length() == p2.length() =>
+      for i in 0..<p1.length() {
+        match_template_ty_in(p1[i], p2[i])
+      }
+    (NamedTuple(f1), NamedTuple(f2)) if f1.length() == f2.length() => {
+      let mut labels_ok = true
+      for i in 0..<f1.length() {
+        if f1[i].0 != f2[i].0 {
+          labels_ok = false
+          break
+        }
+      }
+      if labels_ok {
+        for i in 0..<f1.length() {
+          match_template_ty_in(f1[i].1, f2[i].1)
+        }
+      }
+    }
+    (
+      Arrow(params=p1, using_tys=u1, ret=r1, err=e1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, err=e2, ..),
+    ) if p1.length() == p2.length() && u1.length() == u2.length() => {
+      for i in 0..<p1.length() {
+        match_template_ty_in(p1[i], p2[i])
+      }
+      for i in 0..<u1.length() {
+        match_template_ty_in(u1[i], u2[i])
+      }
+      match_template_ty_in(r1, r2)
+      match_template_err_in(e1, e2)
+    }
+    (
+      FnFromTuple(args=a1, ret=r1, err=e1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, err=e2, ..),
+    ) if u2.is_empty() => {
+      match_template_ty_in(a1, .Tuple(p2))
+      match_template_ty_in(r1, r2)
+      match_template_err_in(e1, e2)
+    }
+    (
+      FnFromTuple(args=a1, ret=r1, err=e1, ..),
+      FnFromTuple(args=a2, ret=r2, err=e2, ..),
+    ) => {
+      match_template_ty_in(a1, a2)
+      match_template_ty_in(r1, r2)
+      match_template_err_in(e1, e2)
+    }
+    (LabelEqApp(a1, b1), LabelEqApp(a2, b2))
+    | (LabelLtApp(a1, b1), LabelLtApp(a2, b2))
+    | (LabelConcatApp(a1, b1), LabelConcatApp(a2, b2))
+    | (LabelStripPrefixApp(a1, b1), LabelStripPrefixApp(a2, b2))
+    | (LabelSplitOnceApp(a1, b1), LabelSplitOnceApp(a2, b2)) => {
+      match_template_ty_in(a1, a2)
+      match_template_ty_in(b1, b2)
+    }
+    (FromStructApp(a1), FromStructApp(a2)) => match_template_ty_in(a1, a2)
+    (
+      AssocProj(base=b1, assoc=a1, args=args1, ..),
+      AssocProj(base=b2, assoc=a2, args=args2, ..),
+    ) if a1 == a2 && args1.length() == args2.length() => {
+      match_template_ty_in(b1, b2)
+      for i in 0..<args1.length() {
+        match_template_ty_in(args1[i], args2[i])
+      }
+    }
+    (
+      AssocProj(base=Param(fname), trait_id~, assoc~, args=pargs),
+      _,
+    ) if mctx.tparams.contains(fname) && !mctx.bindings.contains(fname) =>
+      if mctx.assoc_hkt_env is Some(ahe) {
+        let matched_selfs : Array[@sema.Ty] = []
+        for imp in ahe.assoc_impls {
+          if trait_id is Some(tid) && !tid.name.is_empty() {
+            if imp.trait_id.name != tid.name {
+              continue
+            }
+            if !tid.pkg.is_empty() &&
+              !imp.trait_id.pkg.is_empty() &&
+              imp.trait_id.pkg != tid.pkg {
+              continue
+            }
+          }
+          let tp_names = imp.type_params.map(fn(tp) { tp.name })
+          for ab in imp.assoc_bindings {
+            if ab.0 != assoc {
+              continue
+            }
+            let inst_pargs = pargs.map(fn(a) { subst_ty(a, mctx.bindings, Map([])) })
+            let cand_rhs_opt : @sema.Ty? = if inst_pargs.is_empty() {
+              .Some(ab.1)
+            } else {
+              apply_gat_args(ab.1, inst_pargs, bound_tps=tp_names)
+            }
+            if cand_rhs_opt is Some(cand_rhs) {
+              let probe : Map[String, @sema.Ty] = Map([])
+              match_template_ty(cand_rhs, actual, tp_names, probe)
+              let inst_rhs = subst_ty(cand_rhs, probe, Map([]))
+              if same_ty_compat(inst_rhs, actual) {
+                let inst_self = subst_ty(imp.self_ty, probe, Map([]))
+                if !matched_selfs.contains(inst_self) {
+                  matched_selfs.push(inst_self)
+                }
+              }
+            }
+          }
+        }
+        if matched_selfs.length() == 1 {
+          mctx.bindings[fname] = matched_selfs[0]
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+fn match_template_ty(
+  pattern : @sema.Ty,
+  actual : @sema.Ty,
+  tparams : Array[String],
+  bindings : Map[String, @sema.Ty],
+) -> Unit {
+  given mctx : MonoMatchCtx = { tparams, bindings, assoc_hkt_env:.None, }
+  match_template_ty_in(pattern, actual)
+}
+
+///|
+fn ty_contains_error(ty : @sema.Ty) -> Bool {
+  match ty {
+    Error => true
+    Option(inner) | FromStructApp(inner) => ty_contains_error(inner)
+    Named(args~, ..) | MatchTypeApp(args~, ..) => args.any(ty_contains_error)
+    AssocProj(base~, args~, ..) =>
+      ty_contains_error(base) || args.any(ty_contains_error)
+    Tuple(items) => items.any(ty_contains_error)
+    NamedTuple(fields) => fields.any(fn(f) { ty_contains_error(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_contains_error(t)
+            Mapped(r, f) => ty_contains_error(r) || ty_contains_error(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, t) => ty_contains_error(k) || ty_contains_error(t)
+            Splice(t) => ty_contains_error(t)
+            Mapped(r, f) => ty_contains_error(r) || ty_contains_error(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(ty_contains_error) ||
+        using_tys.any(ty_contains_error) ||
+        ty_contains_error(ret) ||
+        (match err {
+          Typed(et) | MaybeError(et) => ty_contains_error(et)
+          _ => false
+        })
+    FnFromTuple(args~, ret~, err~, ..) =>
+      ty_contains_error(args) ||
+        ty_contains_error(ret) ||
+        (match err {
+          Typed(et) | MaybeError(et) => ty_contains_error(et)
+          _ => false
+        })
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => ty_contains_error(a) || ty_contains_error(b)
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::extract_mono_type_args(
+  self : TupleLowerCtx,
+  tmpl : MonoFnTemplate,
+  raw_callee_ty : @sema.Ty,
+  arg_tys : Array[@sema.Ty],
+  raw_call_ty : @sema.Ty,
+  span : @syn.Span,
+) -> Array[@sema.Ty]? raise TupleLowerError {
+  if tmpl.type_params.is_empty() {
+    return.Some([])
+  }
+  let bindings : Map[String, @sema.Ty] = Map([])
+  given mctx : MonoMatchCtx = {
+    tparams: tmpl.type_params,
+    bindings,
+    assoc_hkt_env: self.assoc_hkt_env,
+  }
+  // Run two matching passes so dependent patterns like `Concat[Prefix, Rest]`
+  // can solve `Rest` after `Prefix` is bound by a later parameter.
+  for _pass in 0..<2 {
+    // Match against already-reduced concrete argument types first so inlined calls
+    // (like `concat(flatten(h), flatten(rest))`) always use the exact runtime arg type
+    // instead of stale definition-site placeholder types.
+    for i in 0..<tmpl.params.length() {
+      if i < arg_tys.length() && ty_is_concrete(arg_tys[i]) {
+        match_template_ty_in(tmpl.params[i].ty, arg_tys[i])
+      }
+    }
+    // Explicit type arguments carrier (`__graft::MonoArgs[...]`), filling any
+    // remaining type params (`Ks`, `N`, `F`, `Label`, `R` in 0-arg calls, etc.).
+    match raw_callee_ty {
+      Named(def~, args=explicit) if def.pkg == "__graft" &&
+        def.name == "MonoArgs" &&
+        explicit.length() == tmpl.type_params.length() =>
+        for i, tp in tmpl.type_params {
+          if !bindings.contains(tp) && !ty_contains_error(explicit[i]) {
+            bindings[tp] = explicit[i]
+          }
+        }
+      Arrow(params=cp, using_tys=cu, ret=cr, ..) => {
+        let all_cp : Array[@sema.Ty] = []
+        for p in cp {
+          all_cp.push(p)
+        }
+        for u in cu {
+          all_cp.push(u)
+        }
+        for i in 0..<tmpl.params.length() {
+          if i < all_cp.length() && !ty_contains_error(all_cp[i]) {
+            match_template_ty_in(tmpl.params[i].ty, all_cp[i])
+          }
+        }
+        if !ty_contains_error(cr) {
+          match_template_ty_in(tmpl.ret, cr)
+        }
+      }
+      _ => ()
+    }
+    // Fallback: match non-concrete argument types and call return type.
+    for i in 0..<tmpl.params.length() {
+      if i < arg_tys.length() && !ty_contains_error(arg_tys[i]) {
+        match_template_ty_in(tmpl.params[i].ty, arg_tys[i])
+      }
+    }
+    if !ty_contains_error(raw_call_ty) {
+      match_template_ty_in(tmpl.ret, raw_call_ty)
+    }
+  }
+
+  let scrut_indices : Array[Int32] = []
+  collect_scrutinee_param_indices(tmpl.body, tmpl.type_params, scrut_indices)
+  let out : Array[@sema.Ty] = []
+  for i, tp in tmpl.type_params {
+    let can_infer_at_emit = !scrut_indices.contains(i) &&
+      !expr_uses_hkt_owner_name(tmpl.body, tp)
+    match bindings.get(tp) {
+      Some(raw_arg) => {
+        let eval_arg = self.eval_ty(raw_arg, span)
+        let resolved : @sema.Ty = match eval_arg {
+          Param(pn) if tmpl.type_params.contains(pn) =>
+            match bindings.get(pn) {
+              Some(Param(_)) | None =>
+                if can_infer_at_emit { .Error } else { eval_arg }
+              Some(mapped) => self.eval_ty(mapped, span)
+            }
+          Meta(_) => if can_infer_at_emit { .Error } else { eval_arg }
+          _ => eval_arg
+        }
+        out.push(resolved)
+      }
+      None =>
+        if !bindings.is_empty() && can_infer_at_emit {
+          push_ty(out, .Error)
+        } else {
+          return.None
+        }
+    }
+  }
+  return.Some(out)
+}
+
+///|
+fn expr_uses_hkt_owner_in(expr : @elab.CoreExpr) using (
+  owner_name : String,
+) -> Bool {
+  match expr {
+    MethodRef(owner~, ..) => owner.pkg.is_empty() && owner.name == owner_name
+    Call(callee~, args~, ..) =>
+      expr_uses_hkt_owner_in(callee) ||
+        args.any(fn(a) { expr_uses_hkt_owner_in(a.1) })
+    MethodCall(receiver~, args~, ..) =>
+      expr_uses_hkt_owner_in(receiver) ||
+        args.any(fn(a) { expr_uses_hkt_owner_in(a.1) })
+    Unary(expr=e, ..)
+    | Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..)
+    | Ascribe(expr=e, ..)
+    | AsTrait(expr=e, ..)
+    | TryBang(body=e, ..)
+    | Raise(value=e, ..)
+    | IsPat(expr=e, ..) => expr_uses_hkt_owner_in(e)
+    Binary(lhs~, rhs~, ..) =>
+      expr_uses_hkt_owner_in(lhs) || expr_uses_hkt_owner_in(rhs)
+    Lambda(body~, ..) => expr_uses_hkt_owner_in(body)
+    Let(val~, body~, ..) | LetPat(val~, body~, ..) =>
+      expr_uses_hkt_owner_in(val) || expr_uses_hkt_owner_in(body)
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) =>
+      stmts.any(fn(s) { expr_uses_hkt_owner_in(s) }) ||
+        expr_uses_hkt_owner_in(last)
+    Tuple(elems~, ..) | Array(elems~, ..) =>
+      elems.any(fn(e) { expr_uses_hkt_owner_in(e) })
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      fields.any(fn(f) { expr_uses_hkt_owner_in(f.1) })
+    If(cond~, then_~, else_~, ..) =>
+      expr_uses_hkt_owner_in(cond) ||
+        expr_uses_hkt_owner_in(then_) ||
+        (match else_ {
+          Some(el) => expr_uses_hkt_owner_in(el)
+          None => false
+        })
+    Match(scrut~, arms~, ..) =>
+      expr_uses_hkt_owner_in(scrut) ||
+        arms.any(fn(a) { expr_uses_hkt_owner_in(a.body) })
+    InlineMatch(arms~, ..) => arms.any(fn(a) { expr_uses_hkt_owner_in(a.body) })
+    _ => false
+  }
+}
+
+///|
+fn expr_uses_hkt_owner_name(expr : @elab.CoreExpr, name : String) -> Bool {
+  given owner_name : String = name
+  expr_uses_hkt_owner_in(expr)
+}
+
+///|
+fn find_active_inline_frame(
+  frames : Array[ActiveInlineFrame],
+  fn_key : String,
+) -> #(prev : ActiveInlineFrame?, depth : Int32) {
+  let mut prev : ActiveInlineFrame? =.None
+  let mut depth = 0
+  for frame in frames {
+    if frame.fn_name == fn_key {
+      prev =.Some(frame)
+      depth += 1
+    }
+  }
+  #(prev~, depth~)
+}
+
+///|
+/// Checks the structurally-decreasing inlining termination boundary AND lexical
+/// `return`-scoping soundness:
+/// - Any `#@graft.monomorph` body containing early `Return` MUST NEVER be inlined
+///   into a caller block (forces out-of-line specialization `specialize_mono_decl`).
+/// - A recursive call to a function already on `active_calls` is inlined ONLY IF
+///   an active `InlineMatch` scrutinee strictly shrinks AND total active inline
+///   depth stays within `max_arity` (`MAX_TUPLE_ARITY = 128`).
+fn TupleLowerCtx::should_inline_mono_call(
+  self : TupleLowerCtx,
+  tmpl : MonoFnTemplate,
+  concrete_args : Array[@sema.Ty],
+) -> Bool {
+  // Never inline a body containing early `return` into a caller.
+  if expr_contains_return(tmpl.body) {
+    return false
+  }
+  let scrut_indices : Array[Int32] = []
+  collect_scrutinee_param_indices(tmpl.body, tmpl.type_params, scrut_indices)
+  for i, arg in concrete_args {
+    if !ty_is_concrete(arg) {
+      let allow_inferred_val = (arg is Error || arg is Meta(_)) &&
+        i < tmpl.type_params.length() &&
+        !scrut_indices.contains(i) &&
+        !expr_uses_hkt_owner_name(tmpl.body, tmpl.type_params[i])
+      if !allow_inferred_val {
+        return false
+      }
+    }
+  }
+  let new_sizes = concrete_args.map(ty_structural_size)
+  let frame_info = find_active_inline_frame(self.active_calls, tmpl.key())
+  if self.inline_steps >= MAX_INLINE_STEPS ||
+    frame_info.depth >= self.max_arity ||
+    self.active_calls.length() >= self.max_arity * 2 {
+    return false
+  }
+  match frame_info.prev {
+    None =>
+      if scrut_indices.is_empty() &&
+        !expr_contains_inline_match_or_tuple_prim(tmpl.body) &&
+        expr_calls_global(tmpl.body, tmpl.name) {
+        false
+      } else {
+        expr_contains_inline_match_or_tuple_prim(tmpl.body) ||
+        !expr_calls_global(tmpl.body, tmpl.name)
+      }
+    Some(prev) => {
+      let check_indices : Array[Int32] = if !prev.scrutinee_param_indices.is_empty() {
+        prev.scrutinee_param_indices
+      } else {
+        let all_idx : Array[Int32] = []
+        for i in 0..<new_sizes.length() {
+          all_idx.push(i)
+        }
+        all_idx
+      }
+      for idx in check_indices {
+        if idx < new_sizes.length() && idx < prev.arg_sizes.length() {
+          if new_sizes[idx] < prev.arg_sizes[idx] {
+            return true
+          } else if new_sizes[idx] > prev.arg_sizes[idx] {
+            return false
+          }
+        }
+      }
+      false
+    }
+  }
+}
+
+///|
+fn extract_pkg_prefix(name : String) -> String {
+  if name.has_prefix("@") {
+    match name.find(".") {
+      Some(dot) => name.clamped_view(start=0, end=dot + 1).to_owned()
+      None => ""
+    }
+  } else {
+    ""
+  }
+}
+
+///|
+fn strip_pkg_prefix_alias(prefix : String) -> String {
+  if prefix.has_prefix("@") && prefix.has_suffix(".") && prefix.length() > 2 {
+    prefix.clamped_view(start=1, end=prefix.length() - 1).to_owned()
+  } else {
+    ""
+  }
+}
+
+///|
+fn is_moonbit_builtin_fn(name : String) -> Bool {
+  match name {
+    "abort"
+    | "ignore"
+    | "panic"
+    | "fail"
+    | "println"
+    | "print"
+    | "inspect"
+    | "debug_inspect"
+    | "assert_eq"
+    | "assert_not_eq"
+    | "assert_true"
+    | "assert_false"
+    | "physical_equal"
+    | "repr"
+    | "dump"
+    | "not"
+    | "min"
+    | "max" => true
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::current_origin_pkg_prefix(self : TupleLowerCtx) -> String {
+  if self.active_calls.is_empty() {
+    ""
+  } else {
+    self.active_calls[self.active_calls.length() - 1].origin_pkg_prefix
+  }
+}
+
+///|
+fn TupleLowerCtx::current_active_maybe_err(
+  self : TupleLowerCtx,
+) -> @sema.ErrTy? {
+  let mut i = self.active_calls.length() - 1
+  while i >= 0 {
+    if self.active_calls[i].resolved_maybe_err is Some(e) {
+      return.Some(e)
+    }
+    i -= 1
+  }
+  return.None
+}
+
+///|
+/// Qualifies cross-package globals, enum constructors, and `Type::Variant` /
+/// `Type::method` references inside inlined `#@graft.monomorph` bodies.
+fn TupleLowerCtx::qualify_inlined_global(
+  self : TupleLowerCtx,
+  name : String,
+) -> String {
+  let prefix = self.current_origin_pkg_prefix()
+  if prefix.is_empty() || name.is_empty() || name.has_prefix("@") {
+    return name
+  }
+  // Handle `Type::Variant` or `Type::method` (qualify unless head is a builtin type).
+  if name.find("::") is Some(cc) {
+    let head = name.clamped_view(start=0, end=cc).to_owned()
+    if head.is_empty() || is_moonbit_builtin_type(head) || head.contains(".") {
+      return name
+    }
+    return @graft_macros.fmt_str!("{:s}{:s}", prefix, name)
+  }
+  if name.contains(".") {
+    return name
+  }
+  let first = name.code_unit_at(0)
+  if first >= 0x41 && first <= 0x5a {
+    // UpperIdent enum constructor or type: keep builtin prelude ctors/types bare,
+    // qualify cross-package user constructors/types.
+    if is_prelude_ctor_name(name) || is_moonbit_builtin_type(name) {
+      return name
+    }
+    return @graft_macros.fmt_str!("{:s}{:s}", prefix, name)
+  }
+  if is_moonbit_builtin_fn(name) {
+    return name
+  }
+  @graft_macros.fmt_str!("{:s}{:s}", prefix, name)
+}
+
+///|
+/// Qualifies a `TypeId` originating from an inlined cross-package `MonoFnTemplate`.
+fn TupleLowerCtx::qualify_inlined_type_id(
+  self : TupleLowerCtx,
+  def : @sema.TypeId,
+) -> @sema.TypeId {
+  let prefix = self.current_origin_pkg_prefix()
+  if prefix.is_empty() || !def.pkg.is_empty() {
+    return def
+  }
+  if !def.name.is_empty() && is_moonbit_builtin_type(def.name) {
+    return def
+  }
+  let pkg_al = strip_pkg_prefix_alias(prefix)
+  if pkg_al.is_empty() {
+    def
+  } else {
+    { pkg: pkg_al, name: def.name, }
+  }
+}
+
+///|
+/// Qualifies a constructor's `(def, name)` originating from an inlined cross-package
+/// `MonoFnTemplate` (preserving prelude `Some`/`None`/`Ok`/`Err` bare).
+fn TupleLowerCtx::qualify_inlined_ctor(
+  self : TupleLowerCtx,
+  def : @sema.TypeId,
+  name : String,
+) -> (@sema.TypeId, String) {
+  let prefix = self.current_origin_pkg_prefix()
+  if prefix.is_empty() {
+    return (def, name)
+  }
+  if def.name.is_empty() {
+    if def.pkg.is_empty() &&
+      !name.is_empty() &&
+      !name.has_prefix("@") &&
+      !is_prelude_ctor_name(name) &&
+      !is_moonbit_builtin_type(name) {
+      let pkg_al = strip_pkg_prefix_alias(prefix)
+      if !pkg_al.is_empty() {
+        return ({ pkg: pkg_al, name: "", }, name)
+      }
+    }
+    return (def, name)
+  }
+  if is_prelude_ctor_name(name) &&
+    def.pkg.is_empty() &&
+    (def.name == "Option" || def.name == "Result") {
+    return (def, name)
+  }
+  (self.qualify_inlined_type_id(def), name)
+}
+
+///|
+fn parse_mono_arg_label(raw_lbl : String) -> #(
+  name : String,
+  is_opt_fwd : Bool,
+) {
+  let is_opt_fwd = raw_lbl.has_suffix("?")
+  let name = if is_opt_fwd || raw_lbl.has_suffix("~") {
+    raw_lbl.clamped_view(start=0, end=raw_lbl.length() - 1).to_owned()
+  } else {
+    raw_lbl
+  }
+  #(name~, is_opt_fwd~)
+}
+
+///|
+fn match_mono_call_args(
+  params : Array[@elab.CoreParam],
+  args : Array[(String?, @elab.CoreExpr)],
+  merged_args : Array[ReducedVal],
+) -> Array[BoundMonoArg]? {
+  let n = params.length()
+  let slots : Array[BoundMonoArg?] = Array::make(n, None)
+  let pos_indices : Array[Int32] = []
+  let label_map : Map[String, Int32] = Map([])
+  for i, p in params {
+    match p.kind {
+      Positional => pos_indices.push(i)
+      Labelled | Optional | Defaulted(_) => label_map[p.id.hint()] = i
+    }
+  }
+  let mut pos_cursor = 0
+  for i, a in args {
+    let rv = merged_args[i]
+    match a.0 {
+      None =>
+        if pos_cursor < pos_indices.length() {
+          let pidx = pos_indices[pos_cursor]
+          pos_cursor += 1
+          slots[pidx] = Some(Provided(rv, false))
+        } else {
+          return.None
+        }
+      Some(raw_lbl) => {
+        let parsed = parse_mono_arg_label(raw_lbl)
+        match label_map.get(parsed.name) {
+          Some(pidx) => {
+            if slots[pidx] is Some(_) {
+              return.None
+            }
+            slots[pidx] = Some(Provided(rv, parsed.is_opt_fwd))
+          }
+          None => return.None
+        }
+      }
+    }
+  }
+  let out : Array[BoundMonoArg] = []
+  for i, p in params {
+    match slots[i] {
+      Some(b) => out.push(b)
+      None => {
+        let bound : BoundMonoArg = match p.kind {
+          Optional => .OmitOptional
+          Defaulted(def_expr) => .OmitDefault(def_expr)
+          Positional | Labelled => return.None
+        }
+        out.push(bound)
+      }
+    }
+  }
+  return.Some(out)
+}
+
+///|
+fn TupleLowerCtx::pkg_prefix_for_type_pkg(
+  self : TupleLowerCtx,
+  type_pkg : String,
+) -> String {
+  if !type_pkg.is_empty() &&
+    !self.blackbox_pkg_alias.is_empty() &&
+    type_pkg == self.blackbox_base_pkg {
+    return @graft_macros.fmt_str!("@{:s}.", self.blackbox_pkg_alias)
+  }
+  if type_pkg.is_empty() || type_pkg == self.current_pkg {
+    return self.current_origin_pkg_prefix()
+  }
+  match self.pkg_aliases.get(type_pkg) {
+    Some(al) if !al.is_empty() => @graft_macros.fmt_str!("@{:s}.", al)
+    _ => self.current_origin_pkg_prefix()
+  }
+}
+
+///|
+fn lookup_mono_fn(
+  ctx : TupleLowerCtx,
+  fn_name : String,
+) -> MonoFnTemplate? {
+  match ctx.mono_fns.get(fn_name) {
+    Some(t) => .Some(t)
+    None => {
+      // Never strip `SomeType::` to match an unrelated free function.
+      if !fn_name.has_prefix("@") {
+        return.None
+      }
+      let dot = match fn_name.find(".") {
+        Some(d) if d > 1 && d + 1 < fn_name.length() => d
+        _ => return.None
+      }
+      let pkg_alias = fn_name.clamped_view(start=1, end=dot).to_owned()
+      let stripped = fn_name
+        .clamped_view(start=dot + 1, end=fn_name.length())
+        .to_owned()
+      // Only match the exact `stripped` key (never further strip `Type::`).
+      guard ctx.mono_fns.get(stripped) is Some(t) else { return.None }
+      // Blackbox test calling `@<own_pkg>.foo`: always resolves to base package template.
+      if !ctx.blackbox_pkg_alias.is_empty() &&
+        pkg_alias == ctx.blackbox_pkg_alias {
+        return.Some(t)
+      }
+      // Never match a bare template that belongs to a local function of the current package.
+      let is_local_fn = match ctx.assoc_hkt_env {
+        Some(ahe) => ahe.local_fn_sigs.contains(stripped)
+        None => false
+      }
+      if is_local_fn {
+        return.None
+      }
+      // When `sema_env` is present, verify `@pkg_alias` resolves to an imported package
+      // that genuinely declares `stripped` and `current_pkg` does not declare a competing local.
+      if ctx.sema_env is Some(senv) {
+        let target_pkg = match senv.resolve_pkg_alias_opt(
+          ctx.current_pkg,
+          pkg_alias,
+        ) {
+          Some(p) => Some(p)
+          None => {
+            let mut found : String? = None
+            for p, al in ctx.pkg_aliases {
+              if al == pkg_alias {
+                found = Some(p)
+                break
+              }
+            }
+            found
+          }
+        }
+        guard target_pkg is Some(tp) else { return.None }
+        if tp == ctx.current_pkg {
+          return.Some(t)
+        }
+        if !ctx.current_pkg.is_empty() &&
+          !senv.lookup_funcs(stripped, pkg=ctx.current_pkg).is_empty() {
+          return.None
+        }
+        return.Some(t)
+      }
+      // Without `sema_env`: if package metadata is present, require `pkg_alias` to be an
+      // explicitly imported alias.
+      if !ctx.pkg_aliases.is_empty() || !ctx.current_pkg.is_empty() {
+        for _, al in ctx.pkg_aliases {
+          if al == pkg_alias {
+            return.Some(t)
+          }
+        }
+        return.None
+      }
+      // Env-less decl-level lowering (`lower_decls_with_env` without `sema_env`/`current_pkg`):
+      // allow only when `assoc_hkt_env` confirmed `stripped` is not a local function.
+      if ctx.assoc_hkt_env is Some(_) {
+        .Some(t)
+      } else {
+        .None
+      }
+    }
+  }
+}

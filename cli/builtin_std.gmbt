@@ -1,0 +1,175 @@
+///|
+/// Built-in `graft-lang/std` sysroot embedded in `graft_cli`.
+/// Lazily materialized once per content hash into the user cache directory so
+/// `.gmbt` packages and `kind = "macro"` plugins can use `std/tuple` and
+/// `std/elab` without listing `graft-lang/std` in `moon.mod`.
+
+let builtin_std_root_cache : Ref[String?] = { val: None, }
+
+let builtin_std_init_sem : @async.Semaphore = @async.Semaphore(1)
+
+let builtin_std_tmp_seq : Ref[Int] = { val: 0, }
+
+///|
+fn builtin_std_parent_dir(path : String) -> String {
+  let mut last : Int32 = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2f {
+      last = i
+    }
+  }
+  if last <= 0 {
+    ""
+  } else {
+    path.clamped_view(start=0, end=last).to_owned()
+  }
+}
+
+///|
+fn resolve_builtin_std_cache_base() -> String {
+  match @env.get_env_var("GRAFT_BUILTIN_STD_CACHE") {
+    Some(d) if !d.is_empty() => return d
+    _ => ()
+  }
+  match @env.get_env_var("XDG_CACHE_HOME") {
+    Some(xdg) if !xdg.is_empty() => return join_path(xdg, "graft/builtin_std")
+    _ => ()
+  }
+  match @env.get_env_var("HOME") {
+    Some(home) if !home.is_empty() =>
+      return join_path(home, ".cache/graft/builtin_std")
+    _ => ()
+  }
+  "/tmp/graft_builtin_std"
+}
+
+///|
+/// Materializes the embedded `graft-lang/std` bundle to a content-addressed
+/// directory on disk (idempotent and concurrent-safe within and across processes).
+async fn ensure_builtin_std_root() -> String? noraise {
+  if builtin_std_root_cache.val is Some(cached) {
+    if is_dir(cached) {
+      return Some(cached)
+    }
+  }
+  builtin_std_init_sem.acquire()
+  defer builtin_std_init_sem.release()
+  if builtin_std_root_cache.val is Some(cached) {
+    if is_dir(cached) {
+      return Some(cached)
+    }
+    builtin_std_root_cache.val = None
+  }
+  let base = resolve_builtin_std_cache_base()
+  let target = join_path(base, builtin_std_bundle_hash)
+  let ready_marker = join_path(target, ".graft_builtin_std_ready")
+  let already_ready = @fs.exists(ready_marker) catch {
+    _ => false
+  }
+  if already_ready && is_dir(target) {
+    let abs = @fs.realpath(target) catch {
+      _ => target
+    }
+    builtin_std_root_cache.val = Some(abs)
+    return Some(abs)
+  }
+  let pid = cli_getpid()
+  let seq = builtin_std_tmp_seq.val
+  builtin_std_tmp_seq.val = seq + 1
+  let staging = "\{target}.tmp.\{pid}.\{seq}"
+  @fs.remove(staging, recursive=true, allow_missing=true) catch {
+    _ => ()
+  }
+  let mk_ok = try {
+    @fs.mkdir(staging, recursive=true, allow_existing=true)
+    for pair in builtin_std_bundle_files() {
+      let (rel, content) = pair
+      let full = join_path(staging, rel)
+      let pdir = builtin_std_parent_dir(full)
+      if !pdir.is_empty() {
+        @fs.mkdir(pdir, recursive=true, allow_existing=true)
+      }
+      @fs.write_text(full, content, create_mode=CreateOrTruncate)
+    }
+    @fs.write_text(
+      join_path(staging, ".graft_builtin_std_ready"),
+      builtin_std_bundle_hash,
+      create_mode=CreateOrTruncate,
+    )
+    true
+  } catch {
+    _ => false
+  }
+  if !mk_ok {
+    @fs.remove(staging, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+    return None
+  }
+  // Atomic publish; if another process won the race and published `target`, reuse it.
+  let renamed = try {
+    @fs.rename(staging, target, replace=true)
+    true
+  } catch {
+    _ => false
+  }
+  if !renamed {
+    @fs.remove(staging, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+    let race_ok = (@fs.exists(ready_marker) catch {
+      _ => false
+    }) &&
+      is_dir(target)
+    if !race_ok {
+      return None
+    }
+  }
+  let abs = @fs.realpath(target) catch {
+    _ => target
+  }
+  builtin_std_root_cache.val = Some(abs)
+  Some(abs)
+}
+
+///|
+/// Canonicalizes short `std/...` package paths to `graft-lang/std/...` so
+/// compiler intrinsics and VM ABI prefixes remain uniform.
+fn canonical_builtin_std_pkg_name(pkg_path : String) -> String {
+  match pkg_path {
+    "std" => "graft-lang/std"
+    "std/tuple" => "graft-lang/std/tuple"
+    "std/elab" => "graft-lang/std/elab"
+    "std/elab/parse" => "graft-lang/std/elab/parse"
+    "std/elab/schema" => "graft-lang/std/elab/schema"
+    "std/elab/testing" => "graft-lang/std/elab/testing"
+    _ => pkg_path
+  }
+}
+
+///|
+/// Maps a canonical `graft-lang/std/...` (or short `std/...`) package path to
+/// its subdirectory inside the materialized built-in sysroot.
+fn builtin_std_rel_subdir(pkg_path : String) -> String? {
+  match canonical_builtin_std_pkg_name(pkg_path) {
+    "graft-lang/std" => Some("")
+    "graft-lang/std/tuple" => Some("tuple")
+    "graft-lang/std/elab" => Some("elab")
+    "graft-lang/std/elab/parse" => Some("elab/parse")
+    "graft-lang/std/elab/schema" => Some("elab/schema")
+    "graft-lang/std/elab/testing" => Some("elab/testing")
+    _ => None
+  }
+}
+
+///|
+async fn resolve_builtin_std_pkg_dir(pkg_path : String) -> String? noraise {
+  guard builtin_std_rel_subdir(pkg_path) is Some(sub) else { return None }
+  guard ensure_builtin_std_root() is Some(root) else { return None }
+  let cand = if sub.is_empty() { root } else { join_path(root, sub) }
+  if is_dir(cand) {
+    Some(cand)
+  } else {
+    None
+  }
+}

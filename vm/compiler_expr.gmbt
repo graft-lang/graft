@@ -1,0 +1,1184 @@
+///|
+fn compile_func_value(
+  func : @syntax.Func,
+  dst : Int32,
+  name_hint : String,
+  self_rec_reg~ : Int32 = -1,
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let param_arr = func.parameters.to_array()
+  let ret_type_name = match func.return_type {
+    Some(rt) => state.resolve_syntax_type_name(rt, ctx.pkg, ctx.imports)
+    None => ""
+  }
+  let child = FnCtx::new(
+    name_hint,
+    ctx.pkg,
+    "",
+    param_arr,
+    [],
+    ctx.imports,
+    span_of(func.loc),
+    ret_type_name~,
+    self_rec_reg~,
+  )
+  state.ctx_stack.push(child)
+  {
+    given ctx : FnCtx = child
+    compile_fn_prologue()
+    let ret_r = ctx.alloc_reg()
+    compile_expr(func.body, ret_r, expected_type=ret_type_name)
+    ignore(ctx.emit(Return(src=ret_r)))
+  }
+  ignore(state.ctx_stack.pop())
+  let fn_id = state.funcs.length()
+  state.funcs.push(child.finish())
+  ignore(ctx.emit(MakeClosure(dst~, fn_id~)))
+}
+
+///|
+fn compile_fn_prologue() using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> Unit raise VmError {
+  // Allocate parameter slots at r0..r(params.length()-1).
+  let param_regs : Array[Int32] = []
+  for pd in ctx.params {
+    let r = ctx.alloc_reg()
+    param_regs.push(r)
+    ctx.push_local(pd.name, r)
+  }
+  // Initialize omitted optional / `?` parameters.
+  for i, p in ctx.param_exprs {
+    match p {
+      Optional(default~, ..) => {
+        let pr = param_regs[i]
+        let skip = ctx.emit(JumpIfNotMissing(src=pr, target=0))
+        compile_expr(default, pr)
+        ctx.patch_jump(skip, ctx.code.length())
+      }
+      QuestionOptional(..) => {
+        let pr = param_regs[i]
+        let present = ctx.emit(JumpIfNotMissing(src=pr, target=0))
+        ignore(
+          ctx.emit(
+            MakeCtor(
+              dst=pr,
+              type_key="Option",
+              name="None",
+              pos_start=0,
+              pos_count=0,
+              named_names=[],
+              named_start=0,
+            ),
+          ),
+        )
+        ctx.patch_jump(present, ctx.code.length())
+      }
+      _ => ()
+    }
+  }
+}
+
+///|
+fn compile_interp_elems(elems : Array[@syntax.InterpElem], dst : Int32) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> Unit raise VmError {
+  if elems.is_empty() {
+    ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(Str("")))))
+    return
+  }
+  let start = ctx.alloc_block(elems.length())
+  for i, el in elems {
+    match el {
+      Literal(repr~, ..) =>
+        ignore(
+          ctx.emit(
+            LoadConst(
+              dst=start + i,
+              idx=ctx.add_const(Str(unescape_str(repr))),
+            ),
+          ),
+        )
+      Expr(expr~, ..) => compile_expr(expr, start + i)
+      Source(src) => {
+        let saved_span = ctx.cur_span
+        defer {
+          ctx.cur_span = saved_span
+        }
+        let wrapped = @graft_macros.fmt_str!(
+          "fn __graft_interp__() {{ {:s} }}",
+          src.source,
+        )
+        let (impls, reports) = @parser.parse_string(
+          wrapped,
+          name=saved_span.file,
+        )
+        if !reports.is_empty() {
+          raise ParseError(
+            message=@graft_macros.fmt_str!(
+              "invalid interpolation '{:s}': {}",
+              src.source,
+              reports[0],
+            ),
+            file=saved_span.file,
+          )
+        }
+        let mut found = false
+        for item in impls {
+          if item is TopFuncDef(decl_body=DeclBody(expr=inner_e), ..) {
+            compile_expr(inner_e, start + i)
+            found = true
+            break
+          }
+        }
+        if !found {
+          ignore(
+            ctx.emit(
+              LoadConst(dst=start + i, idx=ctx.add_const(Str(src.source))),
+            ),
+          )
+        }
+      }
+    }
+  }
+  ignore(ctx.emit(StrConcat(dst~, start~, count=elems.length())))
+}
+
+///|
+fn compile_cases(
+  scrut_reg : Int32,
+  cases : Array[@syntax.Case],
+  dst : Int32,
+  on_fallthrough_raise : Bool,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let end_jumps : Array[Int32] = []
+  let arm_mark = ctx.next_reg
+  for c in cases {
+    let saved_locals = ctx.locals.length()
+    let fail_jumps : Array[Int32] = []
+    compile_pat_match(c.pattern, scrut_reg, fail_jumps)
+    if c.guard_ is Some(ge) {
+      let gr = ctx.alloc_reg()
+      compile_expr(ge, gr, keep_is_bindings=true)
+      fail_jumps.push(ctx.emit(JumpIfFalse(cond=gr, target=0)))
+    }
+    compile_expr(c.body, dst, expected_type~)
+    end_jumps.push(ctx.emit(Jump(target=0)))
+    let next_pc = ctx.code.length()
+    for fj in fail_jumps {
+      ctx.patch_jump(fj, next_pc)
+    }
+    while ctx.locals.length() > saved_locals {
+      ignore(ctx.locals.pop())
+    }
+    ctx.restore_reg(arm_mark)
+  }
+  if on_fallthrough_raise {
+    ignore(ctx.emit(Raise(val=scrut_reg)))
+  } else {
+    let msg_r = ctx.alloc_reg()
+    ignore(
+      ctx.emit(
+        LoadConst(
+          dst=msg_r,
+          idx=ctx.add_const(Str("non-exhaustive match in VM")),
+        ),
+      ),
+    )
+    ignore(ctx.emit(Raise(val=msg_r)))
+  }
+  let end_pc = ctx.code.length()
+  for ej in end_jumps {
+    ctx.patch_jump(ej, end_pc)
+  }
+}
+
+///|
+fn compile_expr(
+  expr : @syntax.Expr,
+  dst : Int32,
+  expected_type~ : String = "",
+  keep_is_bindings~ : Bool = false,
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  ctx.cur_span = span_of(expr.loc())
+  match expr {
+    Unit(..) => ignore(ctx.emit(LoadUnit(dst~)))
+    Group(expr=inner, ..) | As(expr=inner, ..) =>
+      compile_expr(inner, dst, expected_type~, keep_is_bindings~)
+    Constraint(expr=inner, ty~, ..) => {
+      let resolved = state.resolve_syntax_type_name(ty, ctx.pkg, ctx.imports)
+      let next_exp = if !resolved.is_empty() { resolved } else { expected_type }
+      compile_expr(inner, dst, expected_type=next_exp, keep_is_bindings~)
+    }
+    Constant(c~, ..) => {
+      let v = constant_to_value(c, span=ctx.cur_span)
+      match v {
+        Bool(b) => ignore(ctx.emit(LoadBool(dst~, val=b)))
+        Int32(n) => ignore(ctx.emit(LoadInt32(dst~, val=n)))
+        _ => ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(v))))
+      }
+    }
+    Interp(elems~, ..) | BytesInterp(elems~, ..) =>
+      compile_interp_elems(elems.to_array(), dst)
+    MultilineString(elems~, ..) => {
+      let parts = elems.to_array()
+      if parts.is_empty() {
+        ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(Str("")))))
+      } else {
+        let count = parts.length() * 2 - 1
+        let start = ctx.alloc_block(count)
+        let mut cursor : Int32 = 0
+        for i, el in parts {
+          if i > 0 {
+            ignore(
+              ctx.emit(
+                LoadConst(dst=start + cursor, idx=ctx.add_const(Str("\n"))),
+              ),
+            )
+            cursor += 1
+          }
+          match el {
+            String(s) =>
+              ignore(
+                ctx.emit(
+                  LoadConst(dst=start + cursor, idx=ctx.add_const(Str(s))),
+                ),
+              )
+            Interp(ie) => compile_interp_elems(ie.to_array(), start + cursor)
+          }
+          cursor += 1
+        }
+        ignore(ctx.emit(StrConcat(dst~, start~, count=cursor)))
+      }
+    }
+    Ident(id~, ..) => {
+      let #(pkg = pkg_alias, name~) = longident_to_parts(id.name)
+      compile_ident_or_ctor(pkg_alias, name, dst)
+    }
+    Constr(constr~, ..) => {
+      let mut emitted_const = false
+      let cname = constr.name.name
+      match constr.extra_info {
+        Package(p) => {
+          let real_pkg = ctx.imports.get(p).unwrap_or(p)
+          if (real_pkg == "moonbitlang/core/math" || real_pkg == "math") &&
+            cname == "PI" {
+            ignore(
+              ctx.emit(LoadConst(dst~, idx=ctx.add_const(Double(@math.PI)))),
+            )
+            emitted_const = true
+          } else {
+            let gname = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, cname)
+            if state.known_globals.contains(gname) {
+              ignore(ctx.emit(LoadGlobal(dst~, name=gname)))
+              emitted_const = true
+            }
+          }
+        }
+        NoExtraInfo => {
+          let local_g = if !ctx.pkg.is_empty() {
+            @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, cname)
+          } else {
+            cname
+          }
+          if state.known_globals.contains(local_g) {
+            ignore(ctx.emit(LoadGlobal(dst~, name=local_g)))
+            emitted_const = true
+          }
+        }
+        _ => ()
+      }
+      if !emitted_const {
+        let type_key = resolve_ctor_type_key(constr, expected_type~)
+        ignore(
+          ctx.emit(
+            MakeCtor(
+              dst~,
+              type_key~,
+              name=cname,
+              pos_start=0,
+              pos_count=0,
+              named_names=[],
+              named_start=0,
+            ),
+          ),
+        )
+      }
+    }
+    Method(type_name~, method_name~, ..) => {
+      let #(pkg = pkg_alias, name = tname) = longident_to_parts(type_name.name)
+      match resolve_method_fn(pkg_alias, tname, method_name.name) {
+        Some(fid) =>
+          ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(FnRef(fn_id=fid)))))
+        None => {
+          let full = match pkg_alias {
+            Some(al) =>
+              @graft_macros.fmt_str!(
+                "@{:s}.{:s}::{:s}",
+                al,
+                tname,
+                method_name.name,
+              )
+            None =>
+              @graft_macros.fmt_str!("{:s}::{:s}", tname, method_name.name)
+          }
+          ignore(ctx.emit(LoadGlobal(dst~, name=full)))
+        }
+      }
+    }
+    Unary(op~, expr=inner, ..) => {
+      let mark = ctx.next_reg
+      let #(name = op_name, ..) = longident_to_parts(op.name)
+      let saved_locals = ctx.locals.length()
+      let src = ctx.alloc_reg()
+      compile_expr(inner, src)
+      if op_name == "!" {
+        while ctx.locals.length() > saved_locals {
+          ignore(ctx.locals.pop())
+        }
+      }
+      match op_name {
+        "-" => ignore(ctx.emit(Unary(dst~, op=Neg, src~)))
+        "+" => ignore(ctx.emit(Move(dst~, src~)))
+        "!" => ignore(ctx.emit(Unary(dst~, op=Not, src~)))
+        _ =>
+          raise CompileError(
+            message=@graft_macros.fmt_str!(
+              "unsupported unary op '{:s}'",
+              op_name,
+            ),
+            span=span_of(expr.loc()),
+          )
+      }
+      ctx.restore_reg(mark)
+    }
+    Infix(op~, lhs~, rhs~, loc~) => {
+      let #(name = op_name, ..) = longident_to_parts(op.name)
+      if op_name == "&&" {
+        let saved_locals = ctx.locals.length()
+        compile_expr(lhs, dst, keep_is_bindings=true)
+        let jmp_false = ctx.emit(JumpIfFalse(cond=dst, target=0))
+        compile_expr(rhs, dst, keep_is_bindings~)
+        ctx.patch_jump(jmp_false, ctx.code.length())
+        if !keep_is_bindings {
+          while ctx.locals.length() > saved_locals {
+            ignore(ctx.locals.pop())
+          }
+        }
+        return
+      }
+      if op_name == "||" {
+        let saved_locals = ctx.locals.length()
+        compile_expr(lhs, dst)
+        while ctx.locals.length() > saved_locals {
+          ignore(ctx.locals.pop())
+        }
+        let jmp_true = ctx.emit(JumpIfTrue(cond=dst, target=0))
+        compile_expr(rhs, dst)
+        while ctx.locals.length() > saved_locals {
+          ignore(ctx.locals.pop())
+        }
+        ctx.patch_jump(jmp_true, ctx.code.length())
+        return
+      }
+      if op_name == "|>" {
+        compile_pipe(lhs, rhs, loc, dst, expected_type~)
+        return
+      }
+      match binop_of_str(op_name) {
+        Some(bop) => {
+          let mark = ctx.next_reg
+          let lr = ctx.alloc_reg()
+          let rr = ctx.alloc_reg()
+          compile_expr(lhs, lr)
+          compile_expr(rhs, rr)
+          ignore(ctx.emit(Binary(dst~, op=bop, lhs=lr, rhs=rr)))
+          ctx.restore_reg(mark)
+        }
+        None =>
+          raise CompileError(
+            message=@graft_macros.fmt_str!(
+              "unsupported binary op '{:s}'",
+              op_name,
+            ),
+            span=span_of(expr.loc()),
+          )
+      }
+    }
+    Pipe(lhs~, rhs~, loc~) =>
+      compile_pipe(lhs, rhs, loc, dst, expected_type~)
+    RevPipe(lhs~, rhs~, loc~) =>
+      compile_rev_pipe(lhs, rhs, loc, dst, expected_type~)
+    Tuple(exprs~, ..) => {
+      let mark = ctx.next_reg
+      let arr = exprs.to_array()
+      let start = ctx.alloc_block(arr.length())
+      for i, e in arr {
+        compile_expr(e, start + i)
+      }
+      ignore(ctx.emit(MakeTuple(dst~, start~, count=arr.length())))
+      ctx.restore_reg(mark)
+    }
+    Array(exprs~, ..) => {
+      let mark = ctx.next_reg
+      let arr = exprs.to_array()
+      let start = ctx.alloc_block(arr.length())
+      for i, e in arr {
+        compile_expr(e, start + i)
+      }
+      ignore(ctx.emit(MakeArr(dst~, start~, count=arr.length())))
+      ctx.restore_reg(mark)
+    }
+    ArraySpread(elems~, ..) => {
+      ignore(ctx.emit(MakeArr(dst~, start=0, count=0)))
+      for el in elems {
+        let mark = ctx.next_reg
+        match el {
+          Regular(e) => {
+            let v = ctx.alloc_reg()
+            compile_expr(e, v)
+            let tmp = ctx.alloc_reg()
+            ignore(
+              ctx.emit(
+                CallMethod(
+                  dst=tmp,
+                  recv=dst,
+                  name="push",
+                  arg_start=v,
+                  arg_count=1,
+                ),
+              ),
+            )
+          }
+          Spread(expr=se, ..) => {
+            let s = ctx.alloc_reg()
+            compile_expr(se, s)
+            let tmp = ctx.alloc_reg()
+            ignore(
+              ctx.emit(
+                CallMethod(
+                  dst=tmp,
+                  recv=dst,
+                  name="append",
+                  arg_start=s,
+                  arg_count=1,
+                ),
+              ),
+            )
+          }
+        }
+        ctx.restore_reg(mark)
+      }
+    }
+    Map(elems~, ..) => {
+      let mark = ctx.next_reg
+      let arr = elems.to_array()
+      let start = ctx.alloc_block(arr.length() * 2)
+      for i, el in arr {
+        let kv = constant_to_value(el.key, span=ctx.cur_span)
+        ignore(ctx.emit(LoadConst(dst=start + i * 2, idx=ctx.add_const(kv))))
+        compile_expr(el.expr, start + i * 2 + 1)
+      }
+      ignore(ctx.emit(MakeMap(dst~, start~, pair_count=arr.length())))
+      ctx.restore_reg(mark)
+    }
+    Record(type_name~, fields~, ..) =>
+      compile_record(type_name, fields, dst, expected_type~)
+    RecordUpdate(record~, fields~, ..) =>
+      compile_record_update(record, fields, dst)
+    Field(record~, accessor~, ..) => {
+      let mark = ctx.next_reg
+      let rec_r = ctx.alloc_reg()
+      compile_expr(record, rec_r)
+      match accessor {
+        Label(lbl) =>
+          ignore(ctx.emit(GetField(dst~, target=rec_r, field=lbl.name)))
+        Index(tuple_index~, ..) =>
+          ignore(ctx.emit(GetTupleIdx(dst~, target=rec_r, index=tuple_index)))
+        Newtype(..) =>
+          ignore(ctx.emit(GetTupleIdx(dst~, target=rec_r, index=0)))
+      }
+      ctx.restore_reg(mark)
+    }
+    Mutate(record~, accessor~, field~, augmented_by~, ..) => {
+      let mark = ctx.next_reg
+      let rec_r = ctx.alloc_reg()
+      compile_expr(record, rec_r)
+      let fname = match accessor {
+        Label(lbl) => lbl.name
+        _ =>
+          raise CompileError(
+            message="unsupported non-label mutation target",
+            span=span_of(expr.loc()),
+          )
+      }
+      match augmented_by {
+        None => {
+          let rhs_r = ctx.alloc_reg()
+          compile_expr(field, rhs_r)
+          ignore(ctx.emit(SetField(target=rec_r, field=fname, val=rhs_r)))
+        }
+        Some(op_var) => {
+          let #(name = op_name, ..) = longident_to_parts(op_var.name)
+          match augmented_op_of_str(op_name) {
+            Some(bop) => {
+              // Read old field value BEFORE evaluating RHS so RHS side effects cannot corrupt old value.
+              let old_r = ctx.alloc_reg()
+              ignore(ctx.emit(GetField(dst=old_r, target=rec_r, field=fname)))
+              let rhs_r = ctx.alloc_reg()
+              compile_expr(field, rhs_r)
+              let next_r = ctx.alloc_reg()
+              ignore(ctx.emit(Binary(dst=next_r, op=bop, lhs=old_r, rhs=rhs_r)))
+              ignore(ctx.emit(SetField(target=rec_r, field=fname, val=next_r)))
+            }
+            None =>
+              raise CompileError(
+                message=@graft_macros.fmt_str!(
+                  "unsupported augmented mutation op '{:s}'",
+                  op_name,
+                ),
+                span=span_of(expr.loc()),
+              )
+          }
+        }
+      }
+      ctx.restore_reg(mark)
+      ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    ArrayGet(array~, index~, ..) => {
+      let mark = ctx.next_reg
+      let arr_r = ctx.alloc_reg()
+      let idx_r = ctx.alloc_reg()
+      compile_expr(array, arr_r)
+      compile_expr(index, idx_r)
+      ignore(ctx.emit(GetIndex(dst~, target=arr_r, index=idx_r)))
+      ctx.restore_reg(mark)
+    }
+    ArraySet(array~, index~, value~, ..) => {
+      let mark = ctx.next_reg
+      let arr_r = ctx.alloc_reg()
+      let idx_r = ctx.alloc_reg()
+      let val_r = ctx.alloc_reg()
+      compile_expr(array, arr_r)
+      compile_expr(index, idx_r)
+      compile_expr(value, val_r)
+      ignore(ctx.emit(SetIndex(target=arr_r, index=idx_r, val=val_r)))
+      ctx.restore_reg(mark)
+      ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    ArrayAugmentedSet(op~, array~, index~, value~, ..) => {
+      let #(name = op_name, ..) = longident_to_parts(op.name)
+      match augmented_op_of_str(op_name) {
+        Some(bop) => {
+          let mark = ctx.next_reg
+          let arr_r = ctx.alloc_reg()
+          let idx_r = ctx.alloc_reg()
+          let old_r = ctx.alloc_reg()
+          let rhs_r = ctx.alloc_reg()
+          let next_r = ctx.alloc_reg()
+          compile_expr(array, arr_r)
+          compile_expr(index, idx_r)
+          // Read old element BEFORE evaluating RHS so RHS side effects cannot corrupt old value.
+          ignore(ctx.emit(GetIndex(dst=old_r, target=arr_r, index=idx_r)))
+          compile_expr(value, rhs_r)
+          ignore(ctx.emit(Binary(dst=next_r, op=bop, lhs=old_r, rhs=rhs_r)))
+          ignore(ctx.emit(SetIndex(target=arr_r, index=idx_r, val=next_r)))
+          ctx.restore_reg(mark)
+          ignore(ctx.emit(LoadUnit(dst~)))
+        }
+        None =>
+          raise CompileError(
+            message=@graft_macros.fmt_str!(
+              "unsupported array augmented op '{:s}'",
+              op_name,
+            ),
+            span=span_of(expr.loc()),
+          )
+      }
+    }
+    ArrayGetSlice(array~, start_index~, end_index~, ..) => {
+      let mark = ctx.next_reg
+      let arr_r = ctx.alloc_reg()
+      let s_r = ctx.alloc_reg()
+      let e_r = ctx.alloc_reg()
+      compile_expr(array, arr_r)
+      match start_index {
+        Some(se) => compile_expr(se, s_r)
+        None => ignore(ctx.emit(LoadInt32(dst=s_r, val=0)))
+      }
+      match end_index {
+        Some(ee) => compile_expr(ee, e_r)
+        None =>
+          ignore(
+            ctx.emit(
+              CallMethod(
+                dst=e_r,
+                recv=arr_r,
+                name="length",
+                arg_start=0,
+                arg_count=0,
+              ),
+            ),
+          )
+      }
+      let args_s = ctx.alloc_block(2)
+      ignore(ctx.emit(Move(dst=args_s, src=s_r)))
+      ignore(ctx.emit(Move(dst=args_s + 1, src=e_r)))
+      ignore(
+        ctx.emit(
+          CallMethod(
+            dst~,
+            recv=arr_r,
+            name="__slice",
+            arg_start=args_s,
+            arg_count=2,
+          ),
+        ),
+      )
+      ctx.restore_reg(mark)
+    }
+    Apply(func~, args~, ..) => compile_apply(func, args, dst, expected_type~)
+    DotApply(method_name~, args~, return_self~, ..) =>
+      compile_dot_apply(
+        dot_apply_receiver(expr),
+        method_name,
+        args,
+        return_self,
+        dst,
+      )
+    Sequence(exprs~, last_expr~, ..) => {
+      let mark = ctx.next_reg
+      for e in exprs {
+        let tmp = ctx.alloc_reg()
+        compile_expr(e, tmp)
+        ctx.restore_reg(mark)
+      }
+      compile_expr(last_expr, dst, expected_type~)
+      ctx.restore_reg(mark)
+    }
+    Let(pattern~, expr=val_expr, body~, ..) => {
+      let entry_mark = ctx.next_reg
+      let saved_locals = ctx.locals.length()
+      let vr = ctx.alloc_reg()
+      let eval_mark = ctx.next_reg
+      let val_expected = match pattern {
+        Constraint(ty~, ..) =>
+          state.resolve_syntax_type_name(ty, ctx.pkg, ctx.imports)
+        _ => ""
+      }
+      compile_expr(val_expr, vr, expected_type=val_expected)
+      ctx.restore_reg(eval_mark)
+      compile_simple_let_pat(pattern, vr)
+      compile_expr(body, dst, expected_type~)
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    LetMut(binder~, ty~, expr=val_expr, body~, ..) => {
+      let entry_mark = ctx.next_reg
+      let saved_locals = ctx.locals.length()
+      let vr = ctx.alloc_reg()
+      let eval_mark = ctx.next_reg
+      let val_expected = match ty {
+        Some(t) => state.resolve_syntax_type_name(t, ctx.pkg, ctx.imports)
+        None => ""
+      }
+      compile_expr(val_expr, vr, expected_type=val_expected)
+      ctx.restore_reg(eval_mark)
+      if expr_captures_var_in_nested_fn(binder.name, body, false) {
+        let box_r = ctx.alloc_reg()
+        ignore(ctx.emit(MakeArr(dst=box_r, start=vr, count=1)))
+        ctx.push_boxed_local(binder.name, box_r)
+      } else {
+        ctx.push_local(binder.name, vr)
+      }
+      compile_expr(body, dst, expected_type~)
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    LetFn(name~, func~, body~, ..) => {
+      let entry_mark = ctx.next_reg
+      let saved_locals = ctx.locals.length()
+      let fr = ctx.alloc_reg()
+      // Push local first so recursive self-calls capture/reference `fr` via explicit `UpvalSrc::SelfRec`.
+      ctx.push_local(name.name, fr)
+      compile_func_value(func, fr, name.name, self_rec_reg=fr)
+      compile_expr(body, dst, expected_type~)
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    LetAnd(bindings~, body~, ..) => {
+      let entry_mark = ctx.next_reg
+      let saved_locals = ctx.locals.length()
+      let pairs = bindings.to_array()
+      let box_regs : Array[Int32] = []
+      let init_unit = ctx.alloc_reg()
+      ignore(ctx.emit(LoadUnit(dst=init_unit)))
+      for p in pairs {
+        let box_r = ctx.alloc_reg()
+        ignore(ctx.emit(MakeArr(dst=box_r, start=init_unit, count=1)))
+        box_regs.push(box_r)
+        ctx.push_boxed_local(p.0.name, box_r)
+      }
+      let zero_r = ctx.alloc_reg()
+      ignore(ctx.emit(LoadInt32(dst=zero_r, val=0)))
+      for i, p in pairs {
+        let fn_r = ctx.alloc_reg()
+        compile_func_value(p.2, fn_r, p.0.name)
+        ignore(ctx.emit(SetIndex(target=box_regs[i], index=zero_r, val=fn_r)))
+      }
+      compile_expr(body, dst, expected_type~)
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    Assign(var_~, expr=rhs_expr, augmented_by~, ..) => {
+      let mark = ctx.next_reg
+      let #(name = vname, ..) = longident_to_parts(var_.name)
+      match ctx.find_local_slot(vname) {
+        Some(slot) if !slot.is_boxed =>
+          match augmented_by {
+            None => {
+              let rhs_r = ctx.alloc_reg()
+              compile_expr(rhs_expr, rhs_r)
+              ignore(ctx.emit(Move(dst=slot.reg, src=rhs_r)))
+            }
+            Some(op_var) => {
+              let #(name = op_name, ..) = longident_to_parts(op_var.name)
+              match augmented_op_of_str(op_name) {
+                Some(bop) => {
+                  let old_r = ctx.alloc_reg()
+                  ignore(ctx.emit(Move(dst=old_r, src=slot.reg)))
+                  let rhs_r = ctx.alloc_reg()
+                  compile_expr(rhs_expr, rhs_r)
+                  ignore(
+                    ctx.emit(
+                      Binary(dst=slot.reg, op=bop, lhs=old_r, rhs=rhs_r),
+                    ),
+                  )
+                }
+                None =>
+                  raise CompileError(
+                    message=@graft_macros.fmt_str!(
+                      "unsupported augmented assign op '{:s}'",
+                      op_name,
+                    ),
+                    span=span_of(expr.loc()),
+                  )
+              }
+            }
+          }
+        Some(slot) => {
+          let zero = ctx.alloc_reg()
+          ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+          match augmented_by {
+            None => {
+              let rhs_r = ctx.alloc_reg()
+              compile_expr(rhs_expr, rhs_r)
+              ignore(ctx.emit(SetIndex(target=slot.reg, index=zero, val=rhs_r)))
+            }
+            Some(op_var) => {
+              let #(name = op_name, ..) = longident_to_parts(op_var.name)
+              match augmented_op_of_str(op_name) {
+                Some(bop) => {
+                  let old_r = ctx.alloc_reg()
+                  ignore(
+                    ctx.emit(GetIndex(dst=old_r, target=slot.reg, index=zero)),
+                  )
+                  let rhs_r = ctx.alloc_reg()
+                  compile_expr(rhs_expr, rhs_r)
+                  let next_r = ctx.alloc_reg()
+                  ignore(
+                    ctx.emit(Binary(dst=next_r, op=bop, lhs=old_r, rhs=rhs_r)),
+                  )
+                  ignore(
+                    ctx.emit(SetIndex(target=slot.reg, index=zero, val=next_r)),
+                  )
+                }
+                None =>
+                  raise CompileError(
+                    message=@graft_macros.fmt_str!(
+                      "unsupported augmented assign op '{:s}'",
+                      op_name,
+                    ),
+                    span=span_of(expr.loc()),
+                  )
+              }
+            }
+          }
+        }
+        None => {
+          let stack_idx = state.ctx_stack.length() - 1
+          match resolve_upval_in_stack(stack_idx, vname) {
+            Some(up) if up.is_boxed => {
+              let box_r = ctx.alloc_reg()
+              let zero = ctx.alloc_reg()
+              ignore(ctx.emit(LoadUpval(dst=box_r, idx=up.idx)))
+              ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+              match augmented_by {
+                None => {
+                  let rhs_r = ctx.alloc_reg()
+                  compile_expr(rhs_expr, rhs_r)
+                  ignore(
+                    ctx.emit(SetIndex(target=box_r, index=zero, val=rhs_r)),
+                  )
+                }
+                Some(op_var) => {
+                  let #(name = op_name, ..) = longident_to_parts(op_var.name)
+                  match augmented_op_of_str(op_name) {
+                    Some(bop) => {
+                      let old_r = ctx.alloc_reg()
+                      ignore(
+                        ctx.emit(GetIndex(dst=old_r, target=box_r, index=zero)),
+                      )
+                      let rhs_r = ctx.alloc_reg()
+                      compile_expr(rhs_expr, rhs_r)
+                      let next_r = ctx.alloc_reg()
+                      ignore(
+                        ctx.emit(
+                          Binary(dst=next_r, op=bop, lhs=old_r, rhs=rhs_r),
+                        ),
+                      )
+                      ignore(
+                        ctx.emit(
+                          SetIndex(target=box_r, index=zero, val=next_r),
+                        ),
+                      )
+                    }
+                    None =>
+                      raise CompileError(
+                        message=@graft_macros.fmt_str!(
+                          "unsupported augmented assign op '{:s}'",
+                          op_name,
+                        ),
+                        span=span_of(expr.loc()),
+                      )
+                  }
+                }
+              }
+            }
+            _ =>
+              raise CompileError(
+                message=@graft_macros.fmt_str!(
+                  "cannot assign to unknown local '{:s}'",
+                  vname,
+                ),
+                span=span_of(expr.loc()),
+              )
+          }
+        }
+      }
+      ctx.restore_reg(mark)
+      ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    If(cond~, ifso~, ifnot~, ..) => {
+      let entry_mark = ctx.next_reg
+      let saved_locals = ctx.locals.length()
+      let cr = ctx.alloc_reg()
+      compile_expr(cond, cr, keep_is_bindings=true)
+      let jmp_else = ctx.emit(JumpIfFalse(cond=cr, target=0))
+      compile_expr(ifso, dst, expected_type~)
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+      ctx.restore_reg(entry_mark)
+      match ifnot {
+        Some(else_e) => {
+          let jmp_end = ctx.emit(Jump(target=0))
+          ctx.patch_jump(jmp_else, ctx.code.length())
+          compile_expr(else_e, dst, expected_type~)
+          ctx.patch_jump(jmp_end, ctx.code.length())
+        }
+        None => {
+          let jmp_end = ctx.emit(Jump(target=0))
+          ctx.patch_jump(jmp_else, ctx.code.length())
+          ignore(ctx.emit(LoadUnit(dst~)))
+          ctx.patch_jump(jmp_end, ctx.code.length())
+        }
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    Is(expr=target_expr, pat~, ..) => {
+      let tr = ctx.alloc_reg()
+      compile_expr(target_expr, tr)
+      let saved_locals = ctx.locals.length()
+      let fails : Array[Int32] = []
+      compile_pat_match(pat, tr, fails)
+      ignore(ctx.emit(LoadBool(dst~, val=true)))
+      let done = ctx.emit(Jump(target=0))
+      let fpc = ctx.code.length()
+      for fj in fails {
+        ctx.patch_jump(fj, fpc)
+      }
+      ignore(ctx.emit(LoadBool(dst~, val=false)))
+      ctx.patch_jump(done, ctx.code.length())
+      if !keep_is_bindings {
+        while ctx.locals.length() > saved_locals {
+          ignore(ctx.locals.pop())
+        }
+      }
+    }
+    Guard(cond~, otherwise~, body~, ..) => {
+      let saved_locals = ctx.locals.length()
+      match cond {
+        Is(expr=target_expr, pat~, ..) => {
+          let tr = ctx.alloc_reg()
+          compile_expr(target_expr, tr)
+          let fails : Array[Int32] = []
+          compile_pat_match(pat, tr, fails)
+          compile_expr(body, dst, expected_type~)
+          while ctx.locals.length() > saved_locals {
+            ignore(ctx.locals.pop())
+          }
+          let end_ok = ctx.emit(Jump(target=0))
+          let fail_pc = ctx.code.length()
+          for fj in fails {
+            ctx.patch_jump(fj, fail_pc)
+          }
+          match otherwise {
+            Some(ow) => compile_expr(ow, dst, expected_type~)
+            None => {
+              let msg_r = ctx.alloc_reg()
+              ignore(
+                ctx.emit(
+                  LoadConst(
+                    dst=msg_r,
+                    idx=ctx.add_const(Str("guard invariant failed")),
+                  ),
+                ),
+              )
+              ignore(ctx.emit(Raise(val=msg_r)))
+            }
+          }
+          ctx.patch_jump(end_ok, ctx.code.length())
+        }
+        _ => {
+          let cr = ctx.alloc_reg()
+          compile_expr(cond, cr, keep_is_bindings=true)
+          let jmp_fail = ctx.emit(JumpIfFalse(cond=cr, target=0))
+          compile_expr(body, dst, expected_type~)
+          while ctx.locals.length() > saved_locals {
+            ignore(ctx.locals.pop())
+          }
+          let jmp_end = ctx.emit(Jump(target=0))
+          ctx.patch_jump(jmp_fail, ctx.code.length())
+          match otherwise {
+            Some(ow) => compile_expr(ow, dst, expected_type~)
+            None => {
+              let msg_r = ctx.alloc_reg()
+              ignore(
+                ctx.emit(
+                  LoadConst(
+                    dst=msg_r,
+                    idx=ctx.add_const(Str("guard condition failed")),
+                  ),
+                ),
+              )
+              ignore(ctx.emit(Raise(val=msg_r)))
+            }
+          }
+          ctx.patch_jump(jmp_end, ctx.code.length())
+        }
+      }
+      while ctx.locals.length() > saved_locals {
+        ignore(ctx.locals.pop())
+      }
+    }
+    Match(expr=scrut_expr, cases~, ..) => {
+      let entry_mark = ctx.next_reg
+      let sr = ctx.alloc_reg()
+      compile_expr(scrut_expr, sr)
+      compile_cases(sr, cases.to_array(), dst, false, expected_type~)
+      ctx.restore_reg(entry_mark)
+    }
+    While(loop_cond~, loop_body~, while_else~, label~, ..) =>
+      compile_while(loop_cond, loop_body, while_else, label, dst, expected_type~)
+    ForEach(
+      patterns~,
+      expr=iter_expr,
+      init~,
+      continue_block~,
+      body~,
+      else_block~,
+      label~,
+      ..
+    ) =>
+      compile_for_each(
+        patterns,
+        iter_expr,
+        init,
+        continue_block,
+        body,
+        else_block,
+        label,
+        dst,
+        expected_type~,
+      )
+    For(binders~, condition~, continue_block~, body~, for_else~, label~, ..) =>
+      compile_for_state(
+        binders,
+        condition,
+        continue_block,
+        body,
+        for_else,
+        label,
+        dst,
+        expected_type~,
+      )
+    Break(arg~, label~, ..) =>
+      compile_break(arg, label, dst, span_of(expr.loc()))
+    Continue(args~, label~, ..) =>
+      compile_continue(args, label, dst, span_of(expr.loc()))
+    Return(return_value~, ..) => {
+      let rv = ctx.alloc_reg()
+      match return_value {
+        Some(e) => compile_expr(e, rv, expected_type=ctx.ret_type_name)
+        None => ignore(ctx.emit(LoadUnit(dst=rv)))
+      }
+      emit_unwind_to(0)
+      ignore(ctx.emit(Return(src=rv)))
+      ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    Raise(err_value~, ..) => {
+      let er = ctx.alloc_reg()
+      compile_expr(err_value, er)
+      ignore(ctx.emit(Raise(val=er)))
+      ignore(ctx.emit(LoadUnit(dst~)))
+    }
+    Try(body~, catch_~, try_else~, ..) => {
+      let err_reg = ctx.alloc_reg()
+      let push_pc = ctx.emit(TryPush(handler_pc=0, err_reg~))
+      ctx.unwind_scopes.push(TryScope(loop_depth=ctx.loops.length(), err_reg~))
+      let body_expected = if try_else is Some(_) { "" } else { expected_type }
+      compile_expr(body, dst, expected_type=body_expected)
+      ignore(ctx.unwind_scopes.pop())
+      ignore(ctx.emit(TryPop))
+      let ok_done : Array[Int32] = []
+      if try_else is Some(else_cases) {
+        let body_val = ctx.alloc_reg()
+        ignore(ctx.emit(Move(dst=body_val, src=dst)))
+        compile_cases(body_val, else_cases.to_array(), dst, false, expected_type~)
+      }
+      ok_done.push(ctx.emit(Jump(target=0)))
+      let handler_pc = ctx.code.length()
+      ctx.patch_jump(push_pc, handler_pc)
+      let catch_arr = catch_.to_array()
+      if catch_arr.is_empty() {
+        ignore(ctx.emit(Raise(val=err_reg)))
+      } else {
+        compile_cases(err_reg, catch_arr, dst, true, expected_type~)
+      }
+      let end_pc = ctx.code.length()
+      for j in ok_done {
+        ctx.patch_jump(j, end_pc)
+      }
+    }
+    TryOperator(body~, kind~, ..) =>
+      match kind {
+        Exclamation => {
+          let err_reg = ctx.alloc_reg()
+          let push_pc = ctx.emit(TryPush(handler_pc=0, err_reg~))
+          ctx.unwind_scopes.push(
+            TryScope(loop_depth=ctx.loops.length(), err_reg~),
+          )
+          compile_expr(body, dst, expected_type~)
+          ignore(ctx.unwind_scopes.pop())
+          ignore(ctx.emit(TryPop))
+          let done = ctx.emit(Jump(target=0))
+          ctx.patch_jump(push_pc, ctx.code.length())
+          let tag_r = ctx.alloc_reg()
+          ignore(
+            ctx.emit(LoadConst(dst=tag_r, idx=ctx.add_const(Str("abort")))),
+          )
+          ignore(
+            ctx.emit(
+              CallMethod(
+                dst~,
+                recv=tag_r,
+                name="__fn:abort",
+                arg_start=err_reg,
+                arg_count=1,
+              ),
+            ),
+          )
+          ctx.patch_jump(done, ctx.code.length())
+        }
+      }
+    Defer(expr=cleanup, body~, ..) => {
+      let err_reg = ctx.alloc_reg()
+      let push_pc = ctx.emit(TryPush(handler_pc=0, err_reg~))
+      let locals_snap = ctx.locals.copy()
+      ctx.unwind_scopes.push(
+        DeferScope(
+          cleanup~,
+          loop_depth=ctx.loops.length(),
+          err_reg~,
+          locals_snapshot=locals_snap,
+        ),
+      )
+      compile_expr(body, dst, expected_type~)
+      ignore(ctx.unwind_scopes.pop())
+      ignore(ctx.emit(TryPop))
+      let tmp_ok = ctx.alloc_reg()
+      compile_expr(cleanup, tmp_ok)
+      let done = ctx.emit(Jump(target=0))
+      ctx.patch_jump(push_pc, ctx.code.length())
+      let tmp_err = ctx.alloc_reg()
+      compile_expr(cleanup, tmp_err)
+      ignore(ctx.emit(Raise(val=err_reg)))
+      ctx.patch_jump(done, ctx.code.length())
+    }
+    ErrDefer(expr=cleanup, body~, ..) => {
+      let err_reg = ctx.alloc_reg()
+      let push_pc = ctx.emit(TryPush(handler_pc=0, err_reg~))
+      ctx.unwind_scopes.push(TryScope(loop_depth=ctx.loops.length(), err_reg~))
+      compile_expr(body, dst, expected_type~)
+      ignore(ctx.unwind_scopes.pop())
+      ignore(ctx.emit(TryPop))
+      let done = ctx.emit(Jump(target=0))
+      ctx.patch_jump(push_pc, ctx.code.length())
+      let tmp_err = ctx.alloc_reg()
+      compile_expr(cleanup, tmp_err)
+      ignore(ctx.emit(Raise(val=err_reg)))
+      ctx.patch_jump(done, ctx.code.length())
+    }
+    Function(func~, ..) => compile_func_value(func, dst, "<lambda>")
+    LabelledBlock(label~, body~, ..) => {
+      let entry_mark = ctx.next_reg
+      ctx.loops.push(
+        {
+          label: Some(label.name),
+          result_reg: dst,
+          expected_type,
+          binder_regs: [],
+          cond_pc: -1,
+          continue_arg_pc_is_step: false,
+          continue_pcs: [],
+          continue_step_pcs: [],
+          break_pcs: [],
+          is_block: true,
+        },
+      )
+      compile_expr(body, dst, expected_type~)
+      let after_pc = ctx.code.length()
+      let finished = ctx.loops.pop().unwrap()
+      for bpc in finished.break_pcs {
+        ctx.patch_jump(bpc, after_pc)
+      }
+      ctx.restore_reg(entry_mark)
+    }
+    _ =>
+      raise CompileError(
+        message="unsupported expression construct in VM compiler",
+        span=span_of(expr.loc()),
+      )
+  }
+}

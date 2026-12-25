@@ -1,0 +1,446 @@
+///|
+/// Strictly guardrailed intra-procedural `#locals(f)` synthesis for MoonBit 1.0.
+///
+/// Operates exclusively on `CoreDecl::Func` (NEVER `CoreDecl::Impl`) and enforces
+/// all 5 hard guardrails:
+/// 1. At most ONE `#locals(f)` parameter per function (multi-arg `#locals(f, g)`
+///    triggers `[0042]` and duplicate lines trigger `[0043]`); among multiple
+///    eligible candidates, picks the hottest / loop-called direct callback.
+/// 2. Parameter must be non-`Optional` (and non-`Defaulted`, avoiding `[4162]`),
+///    typed as `Arrow(..)`, not mutated, and the function must not carry
+///    `#inline(never)` or an existing `#locals`.
+/// 3. Function body (and defaulted param exprs) must be free of `Passthrough`/
+///    `Raw`/unlowered nodes, call `f` at least once, and EVERY syntactic
+///    occurrence of `f` must be a direct `Call(callee=Local(f), ...)` outside
+///    any `Lambda`/`LetFn`/`Defer` (100% immune to `[4163]`).
+/// 4. Strict body size ceiling (`<= MAX_LOCALS_BODY_NODES` AST expression nodes)
+///    to prevent JS code-size blowup on large HOFs.
+/// 5. Always respects user-written `#locals(...)`.
+
+///|
+const MAX_LOCALS_BODY_NODES : Int32 = 25
+
+///|
+/// Returns `true` iff `attrs` already contains a user-written `#locals` or `#locals(...)`.
+fn has_locals_attr(attrs : Array[String]) -> Bool {
+  attrs.any(
+    fn(raw) {
+      let t = raw.trim().to_owned()
+      if t == "#locals" {
+        return true
+      }
+      if !t.has_prefix("#locals") {
+        return false
+      }
+      let rest = t.clamped_view(start=7, end=t.length()).trim().to_owned()
+      rest.has_prefix("(") && rest.has_suffix(")")
+    },
+  )
+}
+
+///|
+/// Returns `true` iff `attrs` contains `#inline(never)` (whitespace-insensitive).
+fn has_inline_never_attr(attrs : Array[String]) -> Bool {
+  attrs.any(
+    fn(raw) {
+      let t = raw.trim().to_owned()
+      if !t.has_prefix("#inline") {
+        return false
+      }
+      let rest = t.clamped_view(start=7, end=t.length()).trim().to_owned()
+      if !rest.has_prefix("(") || !rest.has_suffix(")") {
+        return false
+      }
+      let inner = rest.clamped_view(start=1, end=rest.length() - 1).trim().to_owned()
+      inner == "never"
+    },
+  )
+}
+
+///|
+/// Counts `CoreExpr` AST nodes in `expr`, stopping early once `limit + 1` is reached.
+fn count_core_expr_nodes_bounded(
+  expr : @elab.CoreExpr,
+  limit : Int32,
+  acc : Ref[Int32],
+) -> Unit {
+  if acc.val > limit {
+    return
+  }
+  acc.val += 1
+  if acc.val > limit {
+    return
+  }
+  visit_core_expr_children(
+    expr,
+    fn(child) { count_core_expr_nodes_bounded(child, limit, acc) },
+  )
+}
+
+///|
+fn count_core_expr_nodes(expr : @elab.CoreExpr, limit : Int32) -> Int32 {
+  let acc : Ref[Int32] = { val: 0, }
+  count_core_expr_nodes_bounded(expr, limit, acc)
+  acc.val
+}
+
+///|
+priv struct LocalsUsageScan {
+  mut direct_calls : Int32
+  mut loop_calls : Int32
+  mut invalid : Bool
+}
+
+///|
+fn pat_binds_local_id(pat : @elab.CorePat, pid : Int32) -> Bool {
+  let ids : Array[Int32] = []
+  pat_collect_bound_ids(pat, ids)
+  ids.any(fn(id) { id == pid })
+}
+
+///|
+fn scan_params_defaults_for_locals(
+  params : Array[@elab.CoreParam],
+  pid : Int32,
+  in_closure : Bool,
+  in_loop : Bool,
+  scan : LocalsUsageScan,
+) -> Unit {
+  for p in params {
+    if p.kind is Defaulted(de) {
+      scan_expr_for_locals(de, pid, in_closure, in_loop, scan)
+      if scan.invalid {
+        return
+      }
+    }
+  }
+}
+
+///|
+fn scan_arms_for_locals(
+  arms : Array[@elab.CoreArm],
+  pid : Int32,
+  in_closure : Bool,
+  in_loop : Bool,
+  scan : LocalsUsageScan,
+) -> Unit {
+  for arm in arms {
+    if pat_binds_local_id(arm.pat, pid) {
+      continue
+    }
+    if arm.guard_ is Some(g) {
+      scan_expr_for_locals(g, pid, in_closure, in_loop, scan)
+      if scan.invalid {
+        return
+      }
+    }
+    scan_expr_for_locals(arm.body, pid, in_closure, in_loop, scan)
+    if scan.invalid {
+      return
+    }
+  }
+}
+
+///|
+/// Scans `expr` to verify that EVERY syntactic occurrence of `pid` is strictly
+/// a direct `Call(callee=Local(pid), ...)` outside any `Lambda`/`LetFn`/`Defer`.
+fn scan_expr_for_locals(
+  expr : @elab.CoreExpr,
+  pid : Int32,
+  in_closure : Bool,
+  in_loop : Bool,
+  scan : LocalsUsageScan,
+) -> Unit {
+  if scan.invalid {
+    return
+  }
+  match expr {
+    Local(id, ..) =>
+      if id.id() == pid {
+        // Any non-direct-call occurrence (passed as arg, returned, stored,
+        // receiver of MethodCall, ascribed, etc.) disqualifies `#locals`.
+        scan.invalid = true
+      }
+    Call(callee~, args~, ..) => {
+      match callee {
+        Local(id, ..) if id.id() == pid =>
+          if in_closure {
+            scan.invalid = true
+            return
+          } else {
+            scan.direct_calls += 1
+            if in_loop {
+              scan.loop_calls += 1
+            }
+          }
+        _ => scan_expr_for_locals(callee, pid, in_closure, in_loop, scan)
+      }
+      if scan.invalid {
+        return
+      }
+      for a in args {
+        scan_expr_for_locals(a.1, pid, in_closure, in_loop, scan)
+        if scan.invalid {
+          return
+        }
+      }
+    }
+    Lambda(params~, body~, ..) => {
+      scan_params_defaults_for_locals(params, pid, true, in_loop, scan)
+      if !scan.invalid && !params.any(fn(p) { p.id.id() == pid }) {
+        scan_expr_for_locals(body, pid, true, in_loop, scan)
+      }
+    }
+    LetFn(binder~, params~, fn_body~, body~, ..) => {
+      scan_params_defaults_for_locals(params, pid, true, in_loop, scan)
+      if !scan.invalid &&
+        binder.id() != pid &&
+        !params.any(fn(p) { p.id.id() == pid }) {
+        scan_expr_for_locals(fn_body, pid, true, in_loop, scan)
+      }
+      if !scan.invalid && binder.id() != pid {
+        scan_expr_for_locals(body, pid, in_closure, in_loop, scan)
+      }
+    }
+    Defer(expr=d, body~, ..) => {
+      scan_expr_for_locals(d, pid, true, in_loop, scan)
+      if !scan.invalid {
+        scan_expr_for_locals(body, pid, in_closure, in_loop, scan)
+      }
+    }
+    Let(binder~, val~, body~, ..) => {
+      scan_expr_for_locals(val, pid, in_closure, in_loop, scan)
+      if !scan.invalid && binder.id() != pid {
+        scan_expr_for_locals(body, pid, in_closure, in_loop, scan)
+      }
+    }
+    LetPat(pat~, val~, body~, ..) => {
+      scan_expr_for_locals(val, pid, in_closure, in_loop, scan)
+      if !scan.invalid && !pat_binds_local_id(pat, pid) {
+        scan_expr_for_locals(body, pid, in_closure, in_loop, scan)
+      }
+    }
+    While(cond~, body~, ..) => {
+      scan_expr_for_locals(cond, pid, in_closure, true, scan)
+      if !scan.invalid {
+        scan_expr_for_locals(body, pid, in_closure, true, scan)
+      }
+    }
+    For(inits~, cond~, steps~, body~, else_~, ..) => {
+      for it in inits {
+        scan_expr_for_locals(it.2, pid, in_closure, in_loop, scan)
+        if scan.invalid {
+          return
+        }
+      }
+      if !inits.any(fn(it) { it.0.id() == pid }) {
+        if cond is Some(c) {
+          scan_expr_for_locals(c, pid, in_closure, true, scan)
+        }
+        for st in steps {
+          if scan.invalid {
+            return
+          }
+          scan_expr_for_locals(st.1, pid, in_closure, true, scan)
+        }
+        if !scan.invalid {
+          scan_expr_for_locals(body, pid, in_closure, true, scan)
+        }
+      }
+      if !scan.invalid && else_ is Some(el) {
+        scan_expr_for_locals(el, pid, in_closure, in_loop, scan)
+      }
+    }
+    ForEach(pats~, iter~, body~, else_~, ..) => {
+      scan_expr_for_locals(iter, pid, in_closure, in_loop, scan)
+      if !scan.invalid && !pats.any(fn(p) { pat_binds_local_id(p, pid) }) {
+        scan_expr_for_locals(body, pid, in_closure, true, scan)
+      }
+      if !scan.invalid && else_ is Some(el) {
+        scan_expr_for_locals(el, pid, in_closure, in_loop, scan)
+      }
+    }
+    Match(scrut~, arms~, ..) => {
+      scan_expr_for_locals(scrut, pid, in_closure, in_loop, scan)
+      if !scan.invalid {
+        scan_arms_for_locals(arms, pid, in_closure, in_loop, scan)
+      }
+    }
+    Try(body~, catch_~, noraise_~, ..) => {
+      scan_expr_for_locals(body, pid, in_closure, in_loop, scan)
+      if !scan.invalid {
+        scan_arms_for_locals(catch_, pid, in_closure, in_loop, scan)
+      }
+      if !scan.invalid && noraise_ is Some(nr) {
+        scan_arms_for_locals(nr, pid, in_closure, in_loop, scan)
+      }
+    }
+    Passthrough(..) | Raw(..) | Hole(..) | InlineMatch(..) | TuplePrim(..) =>
+      scan.invalid = true
+    _ =>
+      visit_core_expr_children(
+        expr,
+        fn(child) {
+          scan_expr_for_locals(child, pid, in_closure, in_loop, scan)
+        },
+      )
+  }
+}
+
+///|
+fn insert_locals_attr(
+  attrs : Array[String],
+  param_name : String,
+) -> Array[String] {
+  let out = attrs.copy()
+  let attr_str = @graft_macros.fmt_str!("#locals({:s})", param_name)
+  let mut hidden_idx = -1
+  for i, a in out {
+    if is_doc_hidden_attr(a) {
+      hidden_idx = i
+      break
+    }
+  }
+  if hidden_idx >= 0 {
+    out.insert(hidden_idx, attr_str)
+  } else {
+    out.push(attr_str)
+  }
+  out
+}
+
+///|
+/// Automatically synthesizes a single `#locals(f)` attribute on small/medium
+/// `CoreDecl::Func` declarations when all 5 hard guardrails pass.
+/// Never touches `CoreDecl::Impl`.
+fn infer_locals_attr_decl(decl : @elab.CoreDecl) -> @elab.CoreDecl {
+  guard decl is Func(
+    vis~,
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs~,
+    docs~,
+    span~,
+  ) else {
+    return decl
+  }
+  if params.is_empty() {
+    return decl
+  }
+  // Guardrails 2 & 5: respect `#inline(never)` and existing `#locals(...)`.
+  if has_inline_never_attr(attrs) || has_locals_attr(attrs) {
+    return decl
+  }
+  // Guardrail 3: body & default param expressions must not contain opaque code.
+  if expr_has_opaque_for_owned(body) {
+    return decl
+  }
+  for p in params {
+    if p.kind is Defaulted(de) && expr_has_opaque_for_owned(de) {
+      return decl
+    }
+  }
+  // Guardrail 4: strict AST body size ceiling (prevents JS code-size blowup).
+  if count_core_expr_nodes(body, MAX_LOCALS_BODY_NODES) > MAX_LOCALS_BODY_NODES {
+    return decl
+  }
+  let mutated : Map[Int32, Bool] = Map([])
+  collect_mutated_locals(body, using out = mutated)
+  let seen_names : Map[String, Bool] = Map([])
+  let mut best_name : String? = None
+  let mut best_loop_calls : Int32 = -1
+  let mut best_direct_calls : Int32 = -1
+  for p in params {
+    let hint = p.id.hint()
+    if hint == "_" {
+      continue
+    }
+    let base = if hint.is_empty() {
+      "v"
+    } else if hint == "self" {
+      "self"
+    } else {
+      @quote.sanitize_ident(hint)
+    }
+    let collided = seen_names.contains(base)
+    let mut candidate = base
+    let mut suffix = 1
+    while seen_names.contains(candidate) {
+      candidate = @graft_macros.fmt_str!("{:s}_{}", base, suffix)
+      suffix += 1
+    }
+    seen_names[candidate] = true
+    // Guardrail 2: non-Optional (and non-Defaulted), clean ident, Arrow type.
+    if collided ||
+      hint.is_empty() ||
+      hint.has_prefix("_") ||
+      base != hint ||
+      !(p.kind is Positional || p.kind is Labelled) {
+      continue
+    }
+    if !(normalize_spine_for_lower(p.ty) is Arrow(..)) {
+      continue
+    }
+    let pid = p.id.id()
+    if mutated.contains(pid) {
+      continue
+    }
+    let scan : LocalsUsageScan = {
+      direct_calls: 0,
+      loop_calls: 0,
+      invalid: false,
+    }
+    scan_params_defaults_for_locals(params, pid, false, false, scan)
+    scan.direct_calls = 0
+    scan.loop_calls = 0
+    if !scan.invalid {
+      scan_expr_for_locals(body, pid, false, false, scan)
+    }
+    if scan.invalid || scan.direct_calls < 1 {
+      continue
+    }
+    // Guardrail 1: pick single best candidate (prefer loop-called, then hottest, then first).
+    let is_better = match best_name {
+      None => true
+      Some(_) =>
+        if scan.loop_calls > best_loop_calls {
+          true
+        } else if scan.loop_calls == best_loop_calls &&
+          scan.direct_calls > best_direct_calls {
+          true
+        } else {
+          false
+        }
+    }
+    if is_better {
+      best_name = Some(candidate)
+      best_loop_calls = scan.loop_calls
+      best_direct_calls = scan.direct_calls
+    }
+  }
+  guard best_name is Some(winner) else { return decl }
+  @elab.CoreDecl::Func(
+    vis~,
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs=insert_locals_attr(attrs, winner),
+    docs~,
+    span~,
+  )
+}
