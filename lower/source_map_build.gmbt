@@ -1,0 +1,1149 @@
+///|
+priv struct SourceMapBuilder {
+  src_indices : Map[String, LineIndex]
+  segs : Array[SegmentEntry]
+}
+
+///|
+fn lookup_src_index(file : String) using (b : SourceMapBuilder) -> LineIndex? {
+  if b.src_indices.get(file) is Some(idx) {
+    return.Some(idx)
+  }
+  let mut found : LineIndex? = None
+  for key, idx in b.src_indices {
+    if src_file_matches(key, file) {
+      if found is Some(_) {
+        return.None
+      }
+      found = Some(idx)
+    }
+  }
+  found
+}
+
+///|
+fn emit_segment(
+  src_file : String,
+  ranges : #(src_range : TextRange, out_range : TextRange),
+  kind : SegmentKind,
+  caps : SegmentCaps,
+) using (b : SourceMapBuilder) -> Unit {
+  let #(src_range~, out_range~) = ranges
+  b.segs.push({ src_file, src_range, out_range, kind, caps, })
+}
+
+///|
+fn validate_crlf_line_bounds(
+  sr : TextRange,
+  or_ : TextRange,
+  src_index : LineIndex,
+) -> #(start_idx : Int32, end_idx : Int32)? {
+  if sr.length() <= or_.length() || sr.length() == 0 || or_.length() == 0 {
+    return.None
+  }
+  let (start_line, _) = src_index.offset_to_line_col(sr.start)
+  let (end_line, _) = src_index.offset_to_line_col(sr.end)
+  let start_idx = start_line - 1
+  let end_idx = end_line - 1
+  if start_idx < 0 ||
+    end_idx <= start_idx ||
+    end_idx >= src_index.line_starts.length() {
+    return.None
+  }
+  // Reject spans whose endpoints land mid-CRLF (between `\r` and `\n`).
+  if sr.start > src_index.line_ends[start_idx] ||
+    sr.end > src_index.line_ends[end_idx] {
+    return.None
+  }
+  let mut lf_len = 0
+  let mut crlf_count = 0
+  for idx in start_idx..<=end_idx {
+    let seg_s = if idx == start_idx {
+      sr.start
+    } else {
+      src_index.line_starts[idx]
+    }
+    let seg_e = if idx == end_idx { sr.end } else { src_index.line_ends[idx] }
+    if seg_e < seg_s {
+      return.None
+    }
+    lf_len += seg_e - seg_s
+    if idx < end_idx {
+      let nl_len = src_index.line_starts[idx + 1] - src_index.line_ends[idx]
+      if nl_len == 2 {
+        crlf_count += 1
+      } else if nl_len != 1 {
+        return.None
+      }
+      lf_len += 1
+    }
+  }
+  if crlf_count == 0 || lf_len != or_.length() {
+    return.None
+  }
+  return.Some(#(start_idx~, end_idx~))
+}
+
+///|
+/// Attempts to emit per-line `Exact` segments (split only at 2-unit `\r\n` line
+/// breaks, with 1-unit `Projected` segments for each `\r\n` -> `\n` newline) when
+/// a multiline CRLF source block matches `or_` character-for-character after `\r\n`
+/// normalization. Returns `true` when emitted, or `false` if lengths do not match.
+fn try_push_crlf_exact_segments(
+  src_file : String,
+  sr : TextRange,
+  or_ : TextRange,
+  caps : SegmentCaps,
+  src_index : LineIndex,
+) using (b : SourceMapBuilder) -> Bool {
+  guard validate_crlf_line_bounds(sr, or_, src_index) is Some(
+    #(start_idx~, end_idx~),
+  ) else {
+    return false
+  }
+  let mut run_src_s = sr.start
+  let mut run_out_s = or_.start
+  let mut out_cur = or_.start
+  for idx in start_idx..<=end_idx {
+    let seg_s = if idx == start_idx {
+      sr.start
+    } else {
+      src_index.line_starts[idx]
+    }
+    let seg_e = if idx == end_idx { sr.end } else { src_index.line_ends[idx] }
+    out_cur += seg_e - seg_s
+    if idx < end_idx {
+      let nl_s = src_index.line_ends[idx]
+      let nl_e = src_index.line_starts[idx + 1]
+      if nl_e - nl_s == 2 {
+        if out_cur > run_out_s {
+          emit_segment(
+            src_file,
+            #(
+              src_range = TextRange::new(run_src_s, nl_s),
+              out_range = TextRange::new(run_out_s, out_cur),
+            ),
+            .Exact,
+            caps,
+          )
+        }
+        emit_segment(
+          src_file,
+          #(
+            src_range = TextRange::new(nl_s, nl_e),
+            out_range = TextRange::new(out_cur, out_cur + 1),
+          ),
+          .Projected,
+          caps,
+        )
+        out_cur += 1
+        run_src_s = nl_e
+        run_out_s = out_cur
+      } else {
+        out_cur += 1
+      }
+    } else if out_cur > run_out_s {
+      emit_segment(
+        src_file,
+        #(
+          src_range = TextRange::new(run_src_s, seg_e),
+          out_range = TextRange::new(run_out_s, out_cur),
+        ),
+        .Exact,
+        caps,
+      )
+    }
+  }
+  true
+}
+
+///|
+fn resolve_output_span_src_range(
+  sp : OutputSpan,
+  src_index : LineIndex,
+) -> TextRange {
+  let src_col = if sp.src.col > 0 { sp.src.col } else { 1 }
+  let src_s = src_index.line_col_to_offset(sp.src.line, src_col)
+  let src_e = if sp.src_end_line > 0 {
+    let end_col = if sp.src_end_col > 0 { sp.src_end_col } else { 1 }
+    let by_lc = src_index.line_col_to_offset(sp.src_end_line, end_col)
+    if sp.kind is Exact &&
+      sp.src_utf16_len > 0 &&
+      sp.src_end_line == sp.src.line {
+      let raw_e = src_s + sp.src_utf16_len
+      if raw_e > src_index.total_len {
+        src_index.total_len
+      } else {
+        raw_e
+      }
+    } else {
+      by_lc
+    }
+  } else if sp.kind is Exact && sp.src_utf16_len > 0 {
+    let raw_e = src_s + sp.src_utf16_len
+    if raw_e > src_index.total_len {
+      src_index.total_len
+    } else {
+      raw_e
+    }
+  } else {
+    let line_idx = sp.src.line - 1
+    if line_idx >= 0 && line_idx < src_index.line_ends.length() {
+      src_index.line_ends[line_idx]
+    } else {
+      src_s
+    }
+  }
+  TextRange::new(src_s, src_e)
+}
+
+///|
+fn push_output_span(sp : OutputSpan) using (b : SourceMapBuilder) -> Unit {
+  if sp.src.file.is_empty() || sp.src.line <= 0 {
+    return
+  }
+  guard lookup_src_index(sp.src.file) is Some(src_index) else { return }
+  let sr = resolve_output_span_src_range(sp, src_index)
+  let or_ = sp.out_range
+  match sp.kind {
+    Exact =>
+      if sr.length() == or_.length() {
+        emit_segment(
+          sp.src.file,
+          #(src_range = sr, out_range = or_),
+          .Exact,
+          sp.caps,
+        )
+      } else if !try_push_crlf_exact_segments(
+        sp.src.file,
+        sr,
+        or_,
+        sp.caps,
+        src_index,
+      ) {
+        emit_segment(
+          sp.src.file,
+          #(src_range = sr, out_range = or_),
+          .Projected,
+          sp.caps,
+        )
+      }
+    Projected =>
+      emit_segment(
+        sp.src.file,
+        #(src_range = sr, out_range = or_),
+        .Projected,
+        sp.caps,
+      )
+    Synthesized =>
+      emit_segment(
+        sp.src.file,
+        #(src_range = TextRange::new(0, 0), out_range = or_),
+        .Synthesized(origin=sr),
+        sp.caps,
+      )
+  }
+}
+
+///|
+/// Builds an O(log N) UTF-16 `SegmentMap` directly from emit-time `OutputSpan`
+/// records, preserving `Exact`, `Projected`, and `Synthesized(origin~)` fidelity.
+pub fn SegmentMap::from_output_spans(
+  spans : Array[OutputSpan],
+  src_indices : Map[String, LineIndex],
+) -> SegmentMap {
+  let builder : SourceMapBuilder = { src_indices, segs: [], }
+  given b : SourceMapBuilder = builder
+  for sp in spans {
+    push_output_span(sp)
+  }
+  SegmentMap::new(builder.segs)
+}
+
+///|
+/// Computes the real source end `(line, col)` of a declaration starting at `start_span`
+/// inside `src_text` (scanning balanced `{ ... }` / line end), avoiding emitted-line-count
+/// distortion in both `Compact` and `Pretty` modes.
+fn find_source_decl_end(
+  src_text : String,
+  src_index : LineIndex,
+  start_span : @syn.Span,
+) -> (Int32, Int32)? {
+  if start_span.line <= 0 {
+    return.None
+  }
+  let sc = if start_span.col > 0 { start_span.col } else { 1 }
+  let start_off = src_index.line_col_to_offset(start_span.line, sc)
+  let n = src_text.length()
+  if start_off < 0 || start_off >= n {
+    return.None
+  }
+  let mut i = start_off
+  let mut brace_depth = 0
+  let mut paren_depth = 0
+  let mut bracket_depth = 0
+  let mut seen_brace = false
+  let mut last_non_ws = start_off
+  while i < n {
+    let cu = src_text.code_unit_at(i)
+    if cu == 0x22 || cu == 0x27 {
+      let quote = cu
+      last_non_ws = i
+      i += 1
+      while i < n {
+        let qcu = src_text.code_unit_at(i)
+        if qcu == 0x5c {
+          i += 2
+        } else if qcu == quote {
+          last_non_ws = i
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < n && src_text.code_unit_at(i + 1) == 0x2f {
+      // Stop at top-level `///|` block separator if we already saw content.
+      if brace_depth == 0 &&
+        paren_depth == 0 &&
+        bracket_depth == 0 &&
+        i + 3 < n &&
+        src_text.code_unit_at(i + 2) == 0x2f &&
+        src_text.code_unit_at(i + 3) == 0x7c &&
+        last_non_ws > start_off {
+        break
+      }
+      i += 2
+      while i < n && src_text.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x23 && i + 1 < n && src_text.code_unit_at(i + 1) == 0x7c {
+      last_non_ws = i + 1
+      i += 2
+      while i < n && src_text.code_unit_at(i) != 0x0a {
+        let rcu = src_text.code_unit_at(i)
+        if rcu != 0x20 && rcu != 0x09 && rcu != 0x0d {
+          last_non_ws = i
+        }
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x7b {
+      brace_depth += 1
+      seen_brace = true
+      last_non_ws = i
+    } else if cu == 0x7d {
+      if brace_depth > 0 {
+        brace_depth -= 1
+      }
+      last_non_ws = i
+      if seen_brace &&
+        brace_depth == 0 &&
+        paren_depth == 0 &&
+        bracket_depth == 0 {
+        i += 1
+        break
+      }
+    } else if cu == 0x28 {
+      paren_depth += 1
+      last_non_ws = i
+    } else if cu == 0x29 {
+      if paren_depth > 0 {
+        paren_depth -= 1
+      }
+      last_non_ws = i
+    } else if cu == 0x5b {
+      bracket_depth += 1
+      last_non_ws = i
+    } else if cu == 0x5d {
+      if bracket_depth > 0 {
+        bracket_depth -= 1
+      }
+      last_non_ws = i
+    } else if cu == 0x0a {
+      if !seen_brace &&
+        brace_depth == 0 &&
+        paren_depth == 0 &&
+        bracket_depth == 0 &&
+        last_non_ws > start_off {
+        // Check if next line is blank or starts a new top-level decl/separator.
+        let mut j = i + 1
+        while j < n &&
+          (src_text.code_unit_at(j) == 0x20 ||
+            src_text.code_unit_at(j) == 0x09) {
+          j += 1
+        }
+        if j >= n ||
+          src_text.code_unit_at(j) == 0x0a ||
+          src_text.code_unit_at(j) == 0x0d ||
+          (j + 3 < n &&
+            src_text.code_unit_at(j) == 0x2f &&
+            src_text.code_unit_at(j + 1) == 0x2f &&
+            src_text.code_unit_at(j + 2) == 0x2f &&
+            src_text.code_unit_at(j + 3) == 0x7c) {
+          break
+        }
+      }
+    } else if cu != 0x20 && cu != 0x09 && cu != 0x0d {
+      last_non_ws = i
+    }
+    i += 1
+  }
+  let end_off = if last_non_ws + 1 <= n { last_non_ws + 1 } else { n }
+  return.Some(src_index.offset_to_line_col(end_off))
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum RemapAnchor {
+  Point
+  RangeStart
+  RangeEnd
+}
+
+///|
+fn RemapAnchor::shift_at_insertion(self : RemapAnchor) -> Bool {
+  !self.is_range_end()
+}
+
+///|
+fn RemapAnchor::interior_to_end(self : RemapAnchor) -> Bool {
+  !self.is_range_start()
+}
+
+///|
+priv struct EditRemapCtx {
+  spans : Array[#(
+    new_start : Int64,
+    new_end : Int64,
+    old_start : Int64,
+    old_end : Int64,
+  )]
+}
+
+///|
+fn clamp_i64_offset(v : Int64) -> Int32 {
+  if v <= 0L {
+    0
+  } else if v >= 2147483647L { 2147483647 } else { v.to_int() }
+}
+
+///|
+fn build_edit_remap_ctx(edits : Array[@coppice.TextEdit]) -> EditRemapCtx? {
+  let sorted = edits.copy()
+  sorted.sort_by(
+    fn(a, b) {
+      let sc = Compare::compare(a.range.start(), b.range.start())
+      if sc != 0 {
+        sc
+      } else {
+        Compare::compare(a.range.end(), b.range.end())
+      }
+    },
+  )
+  for i in 1..<sorted.length() {
+    if sorted[i - 1].range.end() > sorted[i].range.start() {
+      return.None
+    }
+  }
+  let spans : Array[#(
+    new_start : Int64,
+    new_end : Int64,
+    old_start : Int64,
+    old_end : Int64,
+  )] = Array(capacity=sorted.length())
+  let mut delta : Int64 = 0L
+  for edit in sorted {
+    let old_start = edit.range.start().to_int().to_int64()
+    let old_end = edit.range.end().to_int().to_int64()
+    let new_start = old_start + delta
+    let new_end = new_start + edit.replacement.length().to_int64()
+    delta += edit.replacement.length().to_int64() - (old_end - old_start)
+    spans.push(#(new_start~, new_end~, old_start~, old_end~))
+  }
+  return.Some({ spans, })
+}
+
+///|
+fn last_span_starting_before(offset : Int64) using (
+  ctx : EditRemapCtx,
+) -> Int32 {
+  let mut lo = 0
+  let mut hi = ctx.spans.length() - 1
+  let mut ans = -1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    let #(new_start~, ..) = ctx.spans[mid]
+    if new_start < offset {
+      ans = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  ans
+}
+
+///|
+fn map_point_backward(offset : Int64, anchor : RemapAnchor) using (
+  ctx : EditRemapCtx,
+) -> Int32 {
+  let last_before = last_span_starting_before(offset)
+  let mut delta : Int64 = 0L
+  if last_before >= 0 {
+    let #(new_end~, old_start~, old_end~, ..) = ctx.spans[last_before]
+    if offset < new_end {
+      return clamp_i64_offset(
+        if anchor.interior_to_end() { old_end } else { old_start },
+      )
+    }
+    delta = old_end - new_end
+  }
+  let mut i = last_before + 1
+  while i < ctx.spans.length() {
+    let #(new_start~, new_end~, old_start~, old_end~) = ctx.spans[i]
+    if new_start != offset {
+      break
+    }
+    if new_start == new_end {
+      if !anchor.shift_at_insertion() {
+        return clamp_i64_offset(offset + delta)
+      }
+      delta = old_end - new_end
+    } else {
+      return clamp_i64_offset(old_start)
+    }
+    i += 1
+  }
+  clamp_i64_offset(offset + delta)
+}
+
+///|
+fn map_range_backward(range : TextRange) using (
+  ctx : EditRemapCtx,
+) -> TextRange {
+  if range.start == range.end {
+    let p = map_point_backward(range.start.to_int64(), .Point)
+    TextRange::new(p, p)
+  } else {
+    let s = map_point_backward(range.start.to_int64(), .RangeStart)
+    let e = map_point_backward(range.end.to_int64(), .RangeEnd)
+    TextRange::new(s, e)
+  }
+}
+
+///|
+fn range_touched_by_edits(range : TextRange) using (
+  ctx : EditRemapCtx,
+) -> Bool {
+  let rs = range.start.to_int64()
+  let re = range.end.to_int64()
+  let last_before = last_span_starting_before(rs)
+  let mut i = if last_before >= 0 { last_before } else { 0 }
+  while i < ctx.spans.length() {
+    let #(
+      new_start = ns,
+      new_end = ne,
+      old_start = os,
+      old_end = oe,
+    ) = ctx.spans[i]
+    if rs < re {
+      if ns >= re {
+        break
+      }
+      if !(ns == ne && os == oe) {
+        if ns < re && ne > rs {
+          return true
+        }
+        if ns == ne && os < oe && rs < ns && ns < re {
+          return true
+        }
+      }
+    } else {
+      if ns >= rs {
+        break
+      }
+      if !(ns == ne && os == oe) && ns < rs && rs < ne {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+fn remap_segment_entry(seg : SegmentEntry) using (
+  ctx : EditRemapCtx,
+) -> SegmentEntry {
+  match seg.kind {
+    Exact => {
+      let orig_src = map_range_backward(seg.src_range)
+      let touched = range_touched_by_edits(seg.src_range)
+      let next_kind : SegmentKind = if !touched &&
+        orig_src.length() == seg.out_range.length() {
+        .Exact
+      } else {
+        .Projected
+      }
+      {
+        src_file: seg.src_file,
+        src_range: orig_src,
+        out_range: seg.out_range,
+        kind: next_kind,
+        caps: seg.caps,
+      }
+    }
+    Projected => {
+      let orig_src = map_range_backward(seg.src_range)
+      {
+        src_file: seg.src_file,
+        src_range: orig_src,
+        out_range: seg.out_range,
+        kind: SegmentKind::Projected,
+        caps: seg.caps,
+      }
+    }
+    Synthesized(origin~) => {
+      let orig_origin = map_range_backward(origin)
+      let orig_src = if seg.src_range.start == 0 && seg.src_range.end == 0 {
+        seg.src_range
+      } else {
+        map_range_backward(seg.src_range)
+      }
+      {
+        src_file: seg.src_file,
+        src_range: orig_src,
+        out_range: seg.out_range,
+        kind: SegmentKind::Synthesized(origin=orig_origin),
+        caps: seg.caps,
+      }
+    }
+  }
+}
+
+///|
+/// Projects every `src_range` and `Synthesized(origin~)` in this `SegmentMap` backward across
+/// non-overlapping recovery `edits` (from recovered-source coordinates back to original-source
+/// coordinates) with zero drift, matching `@coppice.map_range_backward` semantics.
+///
+/// Any `Exact` segment whose recovered source range overlapped a non-noop edit (or whose
+/// mapped source length no longer equals `out_range.length()`) is downgraded to `Projected`
+/// to preserve the 1:1 verbatim invariant on `Exact` segments.
+pub fn SegmentMap::remap_source_edits(
+  self : SegmentMap,
+  edits : Array[@coppice.TextEdit],
+  src_file~ : String = "",
+) -> SegmentMap {
+  if edits.is_empty() || self.is_empty() {
+    return self
+  }
+  guard build_edit_remap_ctx(edits) is Some(remap_ctx) else { return self }
+  given ctx : EditRemapCtx = remap_ctx
+  let remapped : Array[SegmentEntry] = Array(capacity=self.by_out.length())
+  for seg in self.by_out {
+    if !src_file.is_empty() && !src_file_matches(seg.src_file, src_file) {
+      remapped.push(seg)
+    } else {
+      remapped.push(remap_segment_entry(seg))
+    }
+  }
+  SegmentMap::new(remapped)
+}
+
+///|
+fn is_ascii_ws_cu(cu : UInt16) -> Bool {
+  cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d
+}
+
+///|
+fn skip_ascii_ws_and_comments(
+  s : String,
+  pos : Int32,
+  allow_comments : Bool,
+) -> Int32 {
+  let n = s.length()
+  let mut i = pos
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if is_ascii_ws_cu(cu) {
+      i += 1
+    } else if allow_comments &&
+      cu == 0x2f &&
+      i + 1 < n &&
+      s.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && s.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+fn is_closing_delim_cu(cu : UInt16) -> Bool {
+  cu == 0x29 || cu == 0x5d || cu == 0x7d
+}
+
+///|
+/// Matches `out_slice` against `src` starting at `src_s`, ignoring ASCII
+/// whitespace, line comments in `src`, and optional trailing commas before
+/// `)`, `]`, or `}`, while comparing quoted literals verbatim.
+fn match_ws_normalized_end(
+  src : String,
+  src_s : Int32,
+  out_slice : String,
+) -> Int32? {
+  let sn = src.length()
+  let on = out_slice.length()
+  let mut si = skip_ascii_ws_and_comments(src, src_s, true)
+  let mut oi = skip_ascii_ws_and_comments(out_slice, 0, false)
+  let mut last_end = si
+  while oi < on {
+    let ocu = out_slice.code_unit_at(oi)
+    if ocu == 0x2c {
+      let onext = skip_ascii_ws_and_comments(out_slice, oi + 1, false)
+      if onext < on && is_closing_delim_cu(out_slice.code_unit_at(onext)) {
+        oi = onext
+        let snext = skip_ascii_ws_and_comments(src, si, true)
+        if snext < sn && src.code_unit_at(snext) == 0x2c {
+          let s_after = skip_ascii_ws_and_comments(src, snext + 1, true)
+          if s_after < sn &&
+            src.code_unit_at(s_after) == out_slice.code_unit_at(onext) {
+            si = s_after
+            last_end = snext + 1
+          }
+        }
+        continue
+      }
+    }
+    si = skip_ascii_ws_and_comments(src, si, true)
+    if si < sn &&
+      src.code_unit_at(si) == 0x2c &&
+      ocu != 0x2c &&
+      is_closing_delim_cu(ocu) {
+      let s_after = skip_ascii_ws_and_comments(src, si + 1, true)
+      if s_after < sn && src.code_unit_at(s_after) == ocu {
+        si = s_after
+      }
+    }
+    if si >= sn {
+      return None
+    }
+    let scu = src.code_unit_at(si)
+    if scu != ocu {
+      return None
+    }
+    if ocu == 0x22 || ocu == 0x27 {
+      let quote = ocu
+      si += 1
+      oi += 1
+      while oi < on {
+        if si >= sn {
+          return None
+        }
+        let sc = src.code_unit_at(si)
+        let oc = out_slice.code_unit_at(oi)
+        if sc != oc {
+          return None
+        }
+        si += 1
+        oi += 1
+        if oc == 0x5c && oi < on && si < sn {
+          if src.code_unit_at(si) != out_slice.code_unit_at(oi) {
+            return None
+          }
+          si += 1
+          oi += 1
+          continue
+        }
+        if oc == quote {
+          break
+        }
+      }
+      last_end = si
+    } else {
+      si += 1
+      oi += 1
+      last_end = si
+    }
+    si = skip_ascii_ws_and_comments(src, si, true)
+    oi = skip_ascii_ws_and_comments(out_slice, oi, false)
+  }
+  if last_end > src_s { Some(last_end) } else { None }
+}
+
+///|
+fn is_expr_ident_cu(cu : UInt16) -> Bool {
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+fn scan_balanced_delim(src : String, open_pos : Int32) -> Int32 {
+  let n = src.length()
+  if open_pos >= n {
+    return open_pos
+  }
+  let open_cu = src.code_unit_at(open_pos)
+  let close_cu : UInt16 = match open_cu {
+    0x28 => 0x29
+    0x5b => 0x5d
+    0x7b => 0x7d
+    _ => return open_pos
+  }
+  let mut i = open_pos + 1
+  let mut depth : Int32 = 1
+  while i < n && depth > 0 {
+    let cu = src.code_unit_at(i)
+    if cu == 0x22 || cu == 0x27 {
+      let q = cu
+      i += 1
+      while i < n {
+        let qc = src.code_unit_at(i)
+        if qc == 0x5c {
+          i += 2
+        } else if qc == q {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < n && src.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && src.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x23 && i + 1 < n && src.code_unit_at(i + 1) == 0x7c {
+      i += 2
+      while i < n && src.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == open_cu {
+      depth += 1
+    } else if cu == close_cu {
+      depth -= 1
+      if depth == 0 {
+        return i + 1
+      }
+    }
+    i += 1
+  }
+  i
+}
+
+///|
+/// Scans a source expression starting at `src_s` over one base atom plus at
+/// most `chain_steps` postfix `.field` / `(...)` / `[...]` operations so
+/// transformed expression marks never bleed across `,`, `;`, or `)` to EOL.
+fn find_source_expr_end(
+  src : String,
+  src_s : Int32,
+  chain_steps : Int32,
+) -> Int32? {
+  let n = src.length()
+  let mut i = skip_ascii_ws_and_comments(src, src_s, true)
+  if i >= n {
+    return None
+  }
+  if src.code_unit_at(i) == 0x40 {
+    i += 1
+    while i < n &&
+      (is_expr_ident_cu(src.code_unit_at(i)) ||
+        src.code_unit_at(i) == 0x2f ||
+        src.code_unit_at(i) == 0x2d) {
+      i += 1
+    }
+    if i < n && src.code_unit_at(i) == 0x2e {
+      i += 1
+    }
+  }
+  let cu = src.code_unit_at(i)
+  if cu == 0x23 && i + 1 < n && src.code_unit_at(i + 1) == 0x28 {
+    i = scan_balanced_delim(src, i + 1)
+  } else if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+    i = scan_balanced_delim(src, i)
+  } else if cu == 0x22 || cu == 0x27 {
+    let q = cu
+    i += 1
+    while i < n {
+      let qc = src.code_unit_at(i)
+      if qc == 0x5c {
+        i += 2
+      } else if qc == q {
+        i += 1
+        break
+      } else {
+        i += 1
+      }
+    }
+  } else if is_expr_ident_cu(cu) {
+    while i < n && is_expr_ident_cu(src.code_unit_at(i)) {
+      i += 1
+    }
+    if i + 1 < n &&
+      src.code_unit_at(i) == 0x3a &&
+      src.code_unit_at(i + 1) == 0x3a {
+      i += 2
+      while i < n && is_expr_ident_cu(src.code_unit_at(i)) {
+        i += 1
+      }
+    }
+  } else {
+    return None
+  }
+  if i < n {
+    let tc = src.code_unit_at(i)
+    if tc == 0x21 || tc == 0x24 || tc == 0x23 || tc == 0x22 {
+      return None
+    }
+  }
+  let mut steps_left = chain_steps
+  while steps_left > 0 {
+    let next = skip_ascii_ws_and_comments(src, i, true)
+    if next >= n {
+      break
+    }
+    let nc = src.code_unit_at(next)
+    if nc == 0x2e {
+      if next + 1 < n && src.code_unit_at(next + 1) == 0x2e {
+        let mut j = skip_ascii_ws_and_comments(src, next + 2, true)
+        if j < n && is_expr_ident_cu(src.code_unit_at(j)) {
+          while j < n && is_expr_ident_cu(src.code_unit_at(j)) {
+            j += 1
+          }
+          i = j
+          steps_left -= 1
+          continue
+        }
+        break
+      }
+      let mut j = skip_ascii_ws_and_comments(src, next + 1, true)
+      if j < n && is_expr_ident_cu(src.code_unit_at(j)) {
+        while j < n && is_expr_ident_cu(src.code_unit_at(j)) {
+          j += 1
+        }
+        i = j
+        steps_left -= 1
+        continue
+      }
+      break
+    } else if nc == 0x28 || nc == 0x5b {
+      let after = scan_balanced_delim(src, next)
+      if after > next {
+        i = after
+        steps_left -= 1
+        continue
+      }
+      break
+    } else if nc == 0x7b && !has_newline_between(src, i, next) {
+      let after = scan_balanced_delim(src, next)
+      if after > next {
+        i = after
+        steps_left -= 1
+        continue
+      }
+      break
+    } else {
+      break
+    }
+  }
+  if steps_left == 0 && i > src_s { Some(i) } else { None }
+}
+
+///|
+fn has_newline_between(src : String, start : Int32, end : Int32) -> Bool {
+  let limit = if end < src.length() { end } else { src.length() }
+  let mut idx = start
+  while idx < limit {
+    let cu = src.code_unit_at(idx)
+    if cu == 0x0a || cu == 0x0d {
+      return true
+    }
+    idx += 1
+  }
+  false
+}
+
+///|
+/// Scans a source lambda or trailing block starting at `src_s`:
+/// - `{ ... }` (trailing block or auto-wrapped context block): exact balanced `{ ... }`
+/// - `[async] fn (...) ... { ... }`: scans header through matching `{ ... }`
+/// - `(...) => { ... }` or `x => { ... }`: scans header through matching `{ ... }`
+/// Returns `None` for non-braced forms so callers fall back without truncating.
+fn find_source_lambda_end(src : String, src_s : Int32) -> Int32? {
+  let n = src.length()
+  let i = skip_ascii_ws_and_comments(src, src_s, true)
+  if i >= n {
+    return None
+  }
+  let cu = src.code_unit_at(i)
+  if cu == 0x7b {
+    let after = scan_balanced_delim(src, i)
+    return if after > src_s { Some(after) } else { None }
+  }
+  if cu == 0x28 {
+    let after_p = scan_balanced_delim(src, i)
+    let j = skip_ascii_ws_and_comments(src, after_p, true)
+    if j + 1 < n &&
+      src.code_unit_at(j) == 0x3d &&
+      src.code_unit_at(j + 1) == 0x3e {
+      let b = skip_ascii_ws_and_comments(src, j + 2, true)
+      if b < n && src.code_unit_at(b) == 0x7b {
+        let after = scan_balanced_delim(src, b)
+        return if after > src_s { Some(after) } else { None }
+      }
+    }
+    return None
+  }
+  if is_expr_ident_cu(cu) {
+    let mut k = i
+    while k < n && is_expr_ident_cu(src.code_unit_at(k)) {
+      k += 1
+    }
+    let word = src.clamped_view(start=i, end=k)
+    let mut cur = k
+    let mut is_fn_lam = word == "fn"
+    if word == "async" {
+      let next = skip_ascii_ws_and_comments(src, k, true)
+      if next + 2 <= n &&
+        src.clamped_view(start=next, end=next + 2) == "fn" &&
+        (next + 2 >= n || !is_expr_ident_cu(src.code_unit_at(next + 2))) {
+        is_fn_lam = true
+        cur = next + 2
+      }
+    }
+    if is_fn_lam {
+      let mut scan = skip_ascii_ws_and_comments(src, cur, true)
+      let mut pdepth = 0
+      let mut bdepth = 0
+      while scan < n {
+        let sc = src.code_unit_at(scan)
+        if sc == 0x28 {
+          pdepth += 1
+          scan += 1
+        } else if sc == 0x29 {
+          if pdepth == 0 {
+            return None
+          }
+          pdepth -= 1
+          scan += 1
+        } else if sc == 0x5b {
+          bdepth += 1
+          scan += 1
+        } else if sc == 0x5d {
+          if bdepth == 0 {
+            return None
+          }
+          bdepth -= 1
+          scan += 1
+        } else if sc == 0x7b && pdepth == 0 && bdepth == 0 {
+          let after = scan_balanced_delim(src, scan)
+          return if after > src_s { Some(after) } else { None }
+        } else if (sc == 0x3b || sc == 0x7d) && pdepth == 0 && bdepth == 0 {
+          return None
+        } else if sc == 0x2f && scan + 1 < n && src.code_unit_at(scan + 1) == 0x2f {
+          scan = skip_ascii_ws_and_comments(src, scan, true)
+        } else {
+          scan += 1
+        }
+      }
+      return None
+    }
+    let j = skip_ascii_ws_and_comments(src, k, true)
+    if j + 1 < n &&
+      src.code_unit_at(j) == 0x3d &&
+      src.code_unit_at(j + 1) == 0x3e {
+      let b = skip_ascii_ws_and_comments(src, j + 2, true)
+      if b < n && src.code_unit_at(b) == 0x7b {
+        let after = scan_balanced_delim(src, b)
+        return if after > src_s { Some(after) } else { None }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Emits child `Exact` line sub-spans for each non-empty trimmed line of a
+/// whitespace-normalized multiline `out_slice` matched sequentially in `src`.
+fn emit_exact_line_subspans(
+  output_spans : Array[OutputSpan],
+  src_text : String,
+  src_index : LineIndex,
+  src_file : String,
+  src_s : Int32,
+  src_e : Int32,
+  code : String,
+  out_s : Int32,
+  out_e : Int32,
+) -> Unit {
+  let mut cur_src = src_s
+  let mut pos = out_s
+  while pos < out_e {
+    let mut nl = pos
+    while nl < out_e && code.code_unit_at(nl) != 0x0a {
+      nl += 1
+    }
+    let mut ls = pos
+    let mut le = nl
+    while ls < le &&
+      (code.code_unit_at(ls) == 0x20 || code.code_unit_at(ls) == 0x09) {
+      ls += 1
+    }
+    while le > ls &&
+      (code.code_unit_at(le - 1) == 0x20 ||
+        code.code_unit_at(le - 1) == 0x09 ||
+        code.code_unit_at(le - 1) == 0x0d) {
+      le -= 1
+    }
+    let tlen = le - ls
+    if tlen >= 2 && cur_src + tlen <= src_e {
+      let line_view = code.clamped_view(start=ls, end=le)
+      let mut found : Int32 = -1
+      let limit = src_e - tlen
+      let mut scan = cur_src
+      while scan <= limit {
+        if src_text.clamped_view(start=scan, end=scan + tlen) == line_view {
+          found = scan
+          break
+        }
+        scan += 1
+      }
+      if found >= 0 {
+        let (sl, sc) = src_index.offset_to_line_col(found)
+        let (el, ec) = src_index.offset_to_line_col(found + tlen)
+        output_spans.push(
+          {
+            src: @syn.Span::point(src_file, sl, sc),
+            src_end_line: el,
+            src_end_col: ec,
+            src_utf16_len: tlen,
+            out_range: TextRange::new(ls, le),
+            kind: Exact,
+            caps: SegmentCaps::full(),
+          },
+        )
+        cur_src = found + tlen
+      }
+    }
+    pos = nl + 1
+  }
+}

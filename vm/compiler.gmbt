@@ -1,0 +1,585 @@
+///|
+fn resolve_owner_parts(lid : @syntax.LongIdent, pkg : PackageSource) -> #(
+  owner_pkg : String,
+  owner_bare : String,
+) {
+  let #(pkg = pkg_al, name = tname) = longident_to_parts(lid)
+  let resolved_pkg = match pkg_al {
+    Some(al) => pkg.imports.get(al).unwrap_or(al)
+    None => pkg.pkg_name
+  }
+  #(owner_pkg = resolved_pkg, owner_bare = tname)
+}
+
+///|
+/// Compiles one or more source packages into a register-bytecode `Module`.
+pub fn compile_packages(pkgs : Array[PackageSource]) -> Module raise VmError {
+  let content_hash = fingerprint_packages(pkgs)
+  given state : CompilerState = CompilerState::new()
+  // Collect parsed items together with package context.
+  let parsed_items : Array[#(pkg : PackageSource, item : @syntax.Impl)] = []
+  for pkg in pkgs {
+    for pair in pkg.files {
+      let (path, source) = pair
+      let (impls, reports) = @parser.parse_string(source, name=path)
+      if !reports.is_empty() {
+        raise ParseError(
+          message=@graft_macros.fmt_str!("{}", reports[0]),
+          file=path,
+        )
+      }
+      for item in impls {
+        parsed_items.push(#(pkg~, item~))
+      }
+    }
+  }
+  // Pass 1: register function slots, method slots, enum ctor owners, struct field orders, and globals.
+  let pending_fns : Array[#(
+    fid : Int32,
+    fctx : FnCtx,
+    body : @syntax.DeclBody,
+    span : @syn.Span,
+  )] = []
+  let pending_lets : Array[#(
+    gname : String,
+    fctx : FnCtx,
+    expr : @syntax.Expr,
+    expected_ty : String,
+    span : @syn.Span,
+  )] = []
+  for entry in parsed_items {
+    let #(pkg~, item~) = entry
+    match item {
+      TopTypeDef(td) =>
+        match td.components {
+          Record(fields~, ..) => {
+            let field_arr = fields.to_array()
+            let names = field_arr.map(fn(f) { f.name.label })
+            let qual = qualified_type_key(pkg.pkg_name, td.tycon)
+            state.type_field_names[qual] = names
+            if pkg.pkg_name.is_empty() ||
+              !state.type_field_names.contains(td.tycon) {
+              state.type_field_names[td.tycon] = names
+            }
+            let ftypes : Map[String, String] = Map([])
+            for fd in field_arr {
+              let ft = state.resolve_syntax_type_name(
+                fd.ty,
+                pkg.pkg_name,
+                pkg.imports,
+              )
+              if !ft.is_empty() {
+                ftypes[fd.name.label] = ft
+              }
+            }
+            state.struct_field_types[qual] = ftypes
+            if pkg.pkg_name.is_empty() ||
+              !state.struct_field_types.contains(td.tycon) {
+              state.struct_field_types[td.tycon] = ftypes
+            }
+            let sdesc = #(name = td.tycon, fields = names)
+            match state.pkg_structs.get(pkg.pkg_name) {
+              Some(arr) => arr.push(sdesc)
+              None => state.pkg_structs[pkg.pkg_name] = [sdesc]
+            }
+          }
+          Variant(ctors) =>
+            for c in ctors {
+              state.register_ctor_owner(pkg.pkg_name, td.tycon, c.name.name)
+            }
+          Error(EnumPayload(ctors)) =>
+            for c in ctors {
+              state.register_ctor_owner(pkg.pkg_name, td.tycon, c.name.name)
+            }
+          Error(NoPayload) | TupleStruct(_) =>
+            state.register_ctor_owner(pkg.pkg_name, td.tycon, td.tycon)
+          ExtensibleEnum(Some(ctors)) =>
+            for c in ctors {
+              state.register_ctor_owner(pkg.pkg_name, td.tycon, c.name.name)
+            }
+          ExtendEnum(target~, constructors~) => {
+            let #(
+              owner_pkg = resolved_pkg,
+              owner_bare = tname,
+            ) = resolve_owner_parts(target.name, pkg)
+            for c in constructors {
+              state.register_ctor_owner(resolved_pkg, tname, c.name.name)
+            }
+          }
+          _ => ()
+        }
+      TopFuncDef(fun_decl~, decl_body~, ..) => {
+        if !(decl_body is DeclBody(..)) {
+          continue
+        }
+        let #(owner_pkg~, owner_bare~) = match fun_decl.type_name {
+          Some(tn) => resolve_owner_parts(tn.name, pkg)
+          None => #(owner_pkg = "", owner_bare = "")
+        }
+        let owner = if owner_bare.is_empty() {
+          ""
+        } else {
+          qualified_type_key(owner_pkg, owner_bare)
+        }
+        let params_arr = match fun_decl.decl_params {
+          Some(ps) => ps.to_array()
+          None => []
+        }
+        let #(entries = mentries, helpers = mhelpers) = extract_macro_entries_and_helpers(
+          fun_decl.attrs,
+        )
+        for h in mhelpers {
+          state.macro_helpers[h] = true
+        }
+        let ret_type_name = match fun_decl.return_type {
+          Some(rt) =>
+            state.resolve_syntax_type_name(rt, pkg.pkg_name, pkg.imports)
+          None => ""
+        }
+        let fctx = FnCtx::new(
+          fun_decl.name.name,
+          pkg.pkg_name,
+          owner,
+          params_arr,
+          mentries,
+          pkg.imports,
+          span_of(fun_decl.loc),
+          ret_type_name~,
+        )
+        let fid = state.funcs.length()
+        state.fn_param_types[fid] = extract_param_type_names(
+          params_arr,
+          pkg.pkg_name,
+          pkg.imports,
+        )
+        if !ret_type_name.is_empty() {
+          state.fn_ret_types[fid] = ret_type_name
+        }
+        state.funcs.push(
+          {
+            name: fctx.name,
+            pkg: fctx.pkg,
+            owner_type: fctx.owner_type,
+            params: fctx.params,
+            upval_descs: [],
+            code: [],
+            spans: [],
+            consts: [],
+            frame_size: 0,
+            macro_entries: mentries,
+          },
+        )
+        if owner_bare.is_empty() {
+          if pkg.pkg_name.is_empty() {
+            state.fn_by_name[fun_decl.name.name] = fid
+          } else {
+            let fn_key = @graft_macros.fmt_str!(
+              "{:s}::{:s}",
+              pkg.pkg_name,
+              fun_decl.name.name,
+            )
+            state.fn_by_name[fn_key] = fid
+          }
+        } else {
+          state.register_method(
+            owner_pkg,
+            owner_bare,
+            fun_decl.name.name,
+            fid,
+            track_candidate=true,
+          )
+        }
+        for me in mentries {
+          match me.0 {
+            DeclElab => state.decl_elabs[me.1] = fid
+            BodyElab => state.body_elabs[me.1] = fid
+            TermElab => state.term_elabs[me.1] = fid
+            IdeElab => state.ide_elabs[me.1] = fid
+          }
+        }
+        pending_fns.push(
+          #(fid~, fctx~, body = decl_body, span = span_of(fun_decl.loc)),
+        )
+      }
+      TopImpl(
+        self_ty~,
+        method_name~,
+        params~,
+        ret_ty~,
+        body~,
+        loc~,
+        attrs~,
+        ..
+      ) => {
+        if !(body is DeclBody(..)) {
+          continue
+        }
+        let #(owner_pkg~, owner_bare~) = match self_ty {
+          Some(Name(constr_id~, ..)) => resolve_owner_parts(constr_id.id, pkg)
+          _ => #(owner_pkg = "", owner_bare = "")
+        }
+        let owner = if owner_bare.is_empty() {
+          ""
+        } else {
+          qualified_type_key(owner_pkg, owner_bare)
+        }
+        let #(entries = mentries, helpers = mhelpers) = extract_macro_entries_and_helpers(
+          attrs,
+        )
+        for h in mhelpers {
+          state.macro_helpers[h] = true
+        }
+        let ret_type_name = match ret_ty {
+          Some(rt) =>
+            state.resolve_syntax_type_name(rt, pkg.pkg_name, pkg.imports)
+          None => ""
+        }
+        let params_arr = params.to_array()
+        let fctx = FnCtx::new(
+          method_name.name,
+          pkg.pkg_name,
+          owner,
+          params_arr,
+          mentries,
+          pkg.imports,
+          span_of(loc),
+          ret_type_name~,
+        )
+        let fid = state.funcs.length()
+        state.fn_param_types[fid] = extract_param_type_names(
+          params_arr,
+          pkg.pkg_name,
+          pkg.imports,
+        )
+        if !ret_type_name.is_empty() {
+          state.fn_ret_types[fid] = ret_type_name
+        }
+        state.funcs.push(
+          {
+            name: fctx.name,
+            pkg: fctx.pkg,
+            owner_type: fctx.owner_type,
+            params: fctx.params,
+            upval_descs: [],
+            code: [],
+            spans: [],
+            consts: [],
+            frame_size: 0,
+            macro_entries: mentries,
+          },
+        )
+        if !owner_bare.is_empty() {
+          state.register_method(
+            owner_pkg,
+            owner_bare,
+            method_name.name,
+            fid,
+            track_candidate=true,
+          )
+        }
+        pending_fns.push(#(fid~, fctx~, body~, span = span_of(loc)))
+      }
+      TopLetDef(binder~, ty~, expr~, loc~, ..) => {
+        let gname = if !pkg.pkg_name.is_empty() {
+          @graft_macros.fmt_str!("{:s}::{:s}", pkg.pkg_name, binder.name)
+        } else {
+          binder.name
+        }
+        state.known_globals[gname] = true
+        let expected_ty = match ty {
+          Some(t) =>
+            state.resolve_syntax_type_name(t, pkg.pkg_name, pkg.imports)
+          None => ""
+        }
+        if !expected_ty.is_empty() {
+          state.global_types[gname] = expected_ty
+        }
+        let fctx = FnCtx::new(
+          @graft_macros.fmt_str!("<init:{:s}>", binder.name),
+          pkg.pkg_name,
+          "",
+          [],
+          [],
+          pkg.imports,
+          span_of(loc),
+        )
+        pending_lets.push(
+          #(gname~, fctx~, expr~, expected_ty~, span = span_of(loc)),
+        )
+      }
+      TopTest(..) | TopImport(..) => ()
+      TopExtend(..) | TopTrait(_) | TopImplRelation(..) => ()
+      TopUsing(pkg=using_pkg, names~, ..) => {
+        let target_pkg = pkg.imports.get(using_pkg.name).unwrap_or(
+          using_pkg.name,
+        )
+        let val_map = match state.using_value_aliases.get(pkg.pkg_name) {
+          Some(m) => m
+          None => {
+            let m : Map[String, (String, String)] = Map([])
+            state.using_value_aliases[pkg.pkg_name] = m
+            m
+          }
+        }
+        let ty_map = match state.using_type_aliases.get(pkg.pkg_name) {
+          Some(m) => m
+          None => {
+            let m : Map[String, (String, String)] = Map([])
+            state.using_type_aliases[pkg.pkg_name] = m
+            m
+          }
+        }
+        for pair in names {
+          let (alias_target, kind) = pair
+          let local_name = alias_target.binder.name
+          let orig_name = match alias_target.target {
+            Some(lbl) => lbl.name
+            None => local_name
+          }
+          match kind {
+            Value => val_map[local_name] = (target_pkg, orig_name)
+            Type => ty_map[local_name] = (target_pkg, orig_name)
+            Trait => ()
+          }
+        }
+      }
+      TopExpr(is_main~, loc~, ..) =>
+        raise CompileError(
+          message=if is_main {
+            "`fn main` is not supported in the Graft macro VM"
+          } else {
+            "`fn init` is not supported in the Graft macro VM"
+          },
+          span=span_of(loc),
+        )
+      TopView(loc~, ..) =>
+        raise CompileError(
+          message="`view` declarations are not supported in the Graft macro VM",
+          span=span_of(loc),
+        )
+    }
+  }
+  // Pass 2: compile top-level `let`/`const` initializers.
+  let let_entries : Array[#(gname : String, fid : Int32)] = []
+  for pl in pending_lets {
+    let #(gname~, fctx~, expr~, expected_ty~, ..) = pl
+    state.ctx_stack.push(fctx)
+    given ctx : FnCtx = fctx
+    let vr = ctx.alloc_reg()
+    compile_expr(expr, vr, expected_type=expected_ty)
+    ignore(ctx.emit(StoreGlobal(name=gname, src=vr)))
+    let ur = ctx.alloc_reg()
+    ignore(ctx.emit(LoadUnit(dst=ur)))
+    ignore(ctx.emit(Return(src=ur)))
+    ignore(state.ctx_stack.pop())
+    let fid = state.funcs.length()
+    state.funcs.push(ctx.finish())
+    state.init_fns.push(fid)
+    let_entries.push(#(gname~, fid~))
+  }
+  // Pass 2b: compile function & method bodies.
+  for pf in pending_fns {
+    let #(fid~, fctx~, body = decl_body, ..) = pf
+    if decl_body is DeclBody(expr=body_expr) {
+      state.ctx_stack.push(fctx)
+      given ctx : FnCtx = fctx
+      compile_fn_prologue()
+      let ret_r = ctx.alloc_reg()
+      compile_expr(body_expr, ret_r, expected_type=ctx.ret_type_name)
+      ignore(ctx.emit(Return(src=ret_r)))
+      ignore(state.ctx_stack.pop())
+      state.funcs[fid] = ctx.finish()
+    }
+  }
+  // Pass 2c: honest decidable static validation of compiled calls.
+  // - Rejects unresolved free functions (`__fn:<name>` not in builtin free-fn table).
+  // - Rejects unresolved explicit static calls (`Type::method` not in builtin static-method table).
+  // - Rejects closed-world completely isolated unknown bare method names (names absent from
+  //   both every builtin method table and every user-defined method in the compiled closure).
+  for cfn in state.funcs {
+    for pc, op in cfn.code {
+      if op is CallMethod(name~, ..) {
+        let sp = if pc < cfn.spans.length() {
+          cfn.spans[pc]
+        } else {
+          @syn.Span::empty()
+        }
+        if name.has_prefix("__fn:") {
+          let fname = name.clamped_view(start=5).to_owned()
+          if !is_known_builtin_free_fn(fname) {
+            raise CompileError(
+              message=@graft_macros.fmt_str!(
+                "unknown function '{:s}' in Graft macro VM",
+                fname,
+              ),
+              span=sp,
+            )
+          }
+        } else if name.has_prefix("__") {
+          // Compiler-internal runtime ops (`__iter_items`, `__pat_*`, `__range_*`, `__slice`).
+          ()
+        } else if name.contains("::") {
+          if !is_known_builtin_static_method(name) {
+            raise CompileError(
+              message=@graft_macros.fmt_str!(
+                "unknown static method '{:s}' in Graft macro VM",
+                name,
+              ),
+              span=sp,
+            )
+          }
+        } else if !is_known_builtin_method(name) &&
+          !state.method_candidates.contains(name) {
+          raise CompileError(
+            message=@graft_macros.fmt_str!(
+              "unknown method '{:s}' in Graft macro VM (not defined on any builtin or user type)",
+              name,
+            ),
+            span=sp,
+          )
+        }
+      }
+    }
+  }
+  // Pass 3: topologically order top-level `let`/`const` initializers across
+  // direct `LoadGlobal` reads and transitive `CallDirect`/`FnRef`/`MakeClosure`/
+  // `CallMethod` call chains so macro-emitted globals declared later in a file
+  // (e.g. `xterm256_oklab_lut -> Color::from_ansi256 -> ansi16_palette`) run first.
+  let ordered_init_fns = sort_init_fns_topo(
+    let_entries,
+    state.funcs,
+    state.method_candidates,
+  )
+  {
+    funcs: state.funcs,
+    fn_by_name: state.fn_by_name,
+    method_by_name: state.method_by_name,
+    method_candidates: state.method_candidates,
+    ctor_owner: state.ctor_owner,
+    ctor_owners_all: state.ctor_owners_all,
+    type_fields: state.type_field_names,
+    init_fns: ordered_init_fns,
+    decl_elabs: state.decl_elabs,
+    body_elabs: state.body_elabs,
+    term_elabs: state.term_elabs,
+    ide_elabs: state.ide_elabs,
+    macro_helpers: state.macro_helpers,
+    content_hash,
+  }
+}
+
+///|
+fn collect_init_global_deps(
+  root_fid : Int32,
+  self_gname : String,
+  funcs : Array[CompiledFn],
+  method_candidates : Map[String, Array[(String, Int32)]],
+  let_fid_by_name : Map[String, Int32],
+) -> Array[String] {
+  let seen_fn : Map[Int32, Bool] = Map([(root_fid, true)])
+  let stack : Array[Int32] = [root_fid]
+  let deps : Array[String] = []
+  let seen_dep : Map[String, Bool] = Map([])
+  while !stack.is_empty() {
+    guard stack.pop() is Some(fid) else { break }
+    if fid < 0 || fid >= funcs.length() {
+      continue
+    }
+    let cfn = funcs[fid]
+    for op in cfn.code {
+      match op {
+        LoadGlobal(name~, ..) =>
+          if name != self_gname &&
+            let_fid_by_name.contains(name) &&
+            !seen_dep.contains(name) {
+            seen_dep[name] = true
+            deps.push(name)
+          }
+        CallDirect(fn_id~, ..) | MakeClosure(fn_id~, ..) =>
+          if !seen_fn.contains(fn_id) {
+            seen_fn[fn_id] = true
+            stack.push(fn_id)
+          }
+        LoadConst(idx~, ..) =>
+          if idx >= 0 && idx < cfn.consts.length() {
+            if cfn.consts[idx] is FnRef(fn_id~) && !seen_fn.contains(fn_id) {
+              seen_fn[fn_id] = true
+              stack.push(fn_id)
+            }
+          }
+        CallMethod(name~, ..) =>
+          if !name.has_prefix("__") {
+            if method_candidates.get(name) is Some(cands) {
+              for cand in cands {
+                let cand_fid = cand.1
+                if !seen_fn.contains(cand_fid) {
+                  seen_fn[cand_fid] = true
+                  stack.push(cand_fid)
+                }
+              }
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+  deps
+}
+
+///|
+fn sort_init_fns_topo(
+  let_entries : Array[#(gname : String, fid : Int32)],
+  funcs : Array[CompiledFn],
+  method_candidates : Map[String, Array[(String, Int32)]],
+) -> Array[Int32] {
+  if let_entries.length() <= 1 {
+    return let_entries.map(fn(e) { e.fid })
+  }
+  let let_fid_by_name : Map[String, Int32] = Map([])
+  for e in let_entries {
+    let_fid_by_name[e.gname] = e.fid
+  }
+  let deps_by_name : Map[String, Array[String]] = Map([])
+  for e in let_entries {
+    deps_by_name[e.gname] = collect_init_global_deps(
+      e.fid,
+      e.gname,
+      funcs,
+      method_candidates,
+      let_fid_by_name,
+    )
+  }
+  let state_map : Map[String, Int32] = Map([])
+  let out : Array[Int32] = []
+  fn dfs(gname : String) -> Unit {
+    match state_map.get(gname) {
+      Some(1) | Some(2) => return
+      _ => ()
+    }
+    state_map[gname] = 1
+    if deps_by_name.get(gname) is Some(ds) {
+      for dep in ds {
+        dfs(dep)
+      }
+    }
+    state_map[gname] = 2
+    if let_fid_by_name.get(gname) is Some(fid) {
+      out.push(fid)
+    }
+  }
+  for e in let_entries {
+    dfs(e.gname)
+  }
+  out
+}
+
+///|
+/// Convenience helper compiling a single MoonBit source string into a `Module`.
+pub fn compile_single(
+  source : String,
+  path~ : String = "<eval>",
+) -> Module raise VmError {
+  compile_packages(
+    [{ pkg_name: "", imports: Map([]), files: [(path, source)], }],
+  )
+}

@@ -1,0 +1,634 @@
+///|
+/// Navigation, hierarchy, symbol, highlight, codeLens, documentLink, and
+/// selectionRange response remappers enforcing LSP containment & zero-leak invariants.
+
+///|
+fn pos_le_src(a : Pos[Src, Zero], b : Pos[Src, Zero]) -> Bool {
+  a.line < b.line || (a.line == b.line && a.col <= b.col)
+}
+
+///|
+/// Enforces LSP's `selectionRange ⊆ targetRange` invariant across mixed `Exact`/`Projected` spans.
+fn enforce_selection_in_target(
+  target : SpanRange[Src, Zero],
+  sel : SpanRange[Src, Zero],
+) -> (SpanRange[Src, Zero], SpanRange[Src, Zero]) {
+  if pos_le_src(target.start, sel.start) && pos_le_src(sel.end, target.end) {
+    return (target, sel)
+  }
+  let s = if pos_le_src(target.start, sel.start) {
+    target.start
+  } else {
+    sel.start
+  }
+  let e = if pos_le_src(target.end, sel.end) { sel.end } else { target.end }
+  (SpanRange::new(s, e), sel)
+}
+
+///|
+fn map_upstream_gmbt_range(
+  out_uri : String,
+  range_j : Json,
+  drop_synthesized : Bool,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> (String, SpanRange[Src, Zero])? {
+  let u16_r = upstream_query_range_for_uri_to_utf16(db, out_uri, range_j)
+  match map_out_range_classified_for_cap(out_uri, u16_r, cap_bit) {
+    Exact(gu, sr) => Some((gu, sr))
+    Projected(gu, sr) => Some((gu, sr))
+    Synthesized(gu, sr) => if drop_synthesized { None } else { Some((gu, sr)) }
+    Unmapped => None
+  }
+}
+
+///|
+fn client_col_for_doc(st : DocState, line : Int32, utf16_col : Int32) using (
+  db : LspDb,
+) -> Int32 {
+  col_utf16_to_client(
+    st.text,
+    st.src_coppice_index,
+    line,
+    utf16_col,
+    db.client_encoding,
+  )
+}
+
+///|
+fn remap_origin_selection(
+  origin_out_uri : String,
+  osr : Json,
+  next : Map[String, Json],
+) using (db : LspDb) -> Unit {
+  if origin_out_uri.is_empty() {
+    return
+  }
+  if resolve_out_mapping(origin_out_uri) is Some(_) {
+    match map_upstream_gmbt_range(origin_out_uri, osr, false) {
+      Some((ou, sr)) =>
+        next.set(
+          "originSelectionRange",
+          convert_src_range_to_client_json(db, ou, sr),
+        )
+      None => next.remove("originSelectionRange")
+    }
+  } else {
+    next.set(
+      "originSelectionRange",
+      convert_range_upstream_to_client(db, origin_out_uri, osr),
+    )
+  }
+}
+
+///|
+/// Remaps an upstream UTF-32 `Location` or `LocationLink` into client encoding,
+/// enforcing `targetSelectionRange ⊆ targetRange` and dropping `Unmapped` hits.
+fn rewrite_location_classified(
+  db : LspDb,
+  loc : Json,
+  origin_out_uri~ : String = "",
+  drop_synthesized~ : Bool = false,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) -> Json? {
+  given db : LspDb = db
+  guard loc is Object(obj) else { return None }
+  if decode_row[#(uri : String)](loc) is Some(#(uri~)) {
+    if resolve_out_mapping(uri) is Some(_) {
+      guard obj.get("range") is Some(r) else { return None }
+      guard map_upstream_gmbt_range(uri, r, drop_synthesized, cap_bit~) is Some(
+        (gu, sr)
+      ) else {
+        return None
+      }
+      return Some(
+        lsp_location_json(gu, convert_src_range_to_client_json(db, gu, sr)),
+      )
+    }
+    return Some(convert_location_upstream(db, loc, origin_uri=origin_out_uri))
+  }
+  if decode_row[#(targetUri : String)](loc) is Some(#(targetUri~)) {
+    let next = copy_json_map(obj)
+    if resolve_out_mapping(targetUri) is Some(mapping) {
+      guard obj.get("targetRange") is Some(tr_j) &&
+        obj.get("targetSelectionRange") is Some(tsr_j) else {
+        return None
+      }
+      guard map_upstream_gmbt_range(
+        targetUri,
+        tr_j,
+        drop_synthesized,
+        cap_bit~,
+      ) is Some((_, tr_raw)) else {
+        return None
+      }
+      guard map_upstream_gmbt_range(
+        targetUri,
+        tsr_j,
+        drop_synthesized,
+        cap_bit~,
+      ) is Some((_, tsr_raw)) else {
+        return None
+      }
+      let (tr, tsr) = enforce_selection_in_target(tr_raw, tsr_raw)
+      next.set("targetUri", Json::string(mapping.gmbt_uri))
+      next.set(
+        "targetRange",
+        convert_src_range_to_client_json(db, mapping.gmbt_uri, tr),
+      )
+      next.set(
+        "targetSelectionRange",
+        convert_src_range_to_client_json(db, mapping.gmbt_uri, tsr),
+      )
+    } else {
+      if obj.get("targetRange") is Some(tr) {
+        next.set(
+          "targetRange",
+          convert_range_upstream_to_client(db, targetUri, tr),
+        )
+      }
+      if obj.get("targetSelectionRange") is Some(tsr) {
+        next.set(
+          "targetSelectionRange",
+          convert_range_upstream_to_client(db, targetUri, tsr),
+        )
+      }
+    }
+    if obj.get("originSelectionRange") is Some(osr) {
+      remap_origin_selection(origin_out_uri, osr, next)
+    }
+    return Some(Json::object(next))
+  }
+  Some(loc)
+}
+
+///|
+fn rewrite_nav_locations_response(
+  method_name : String,
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  let drop_synth = method_name == "textDocument/references"
+  let origin_out_uri = if meta.is_gmbt {
+    match db.get_by_uri(meta.orig_uri) {
+      Some(st) => st.out_uri
+      None => gmbt_uri_to_mbt_uri(meta.orig_uri)
+    }
+  } else {
+    meta.orig_uri
+  }
+  if method_name == "textDocument/definition" &&
+    meta.is_gmbt &&
+    db.get_by_uri(meta.orig_uri) is Some(st) {
+    let c_col = client_col_for_doc(st, meta.orig_line, meta.orig_col)
+    if handle_native_definition(
+      db,
+      meta.orig_uri,
+      meta.orig_line,
+      c_col,
+      priority_only=true,
+    ) is Some(loc) {
+      return loc
+    }
+  }
+  let remapped : Json = match result {
+    Array(items) => {
+      let out : Array[Json] = []
+      let seen : Map[String, Bool] = Map([])
+      for it in items {
+        if rewrite_location_classified(
+          db,
+          it,
+          origin_out_uri~,
+          drop_synthesized=drop_synth,
+        ) is Some(mloc) {
+          let key = mloc.stringify()
+          if !seen.contains(key) {
+            seen[key] = true
+            out.push(mloc)
+          }
+        }
+      }
+      Json::array(out)
+    }
+    Object(_) =>
+      rewrite_location_classified(
+        db,
+        result,
+        origin_out_uri~,
+        drop_synthesized=drop_synth,
+      ).unwrap_or(Json::null())
+    _ => result
+  }
+  if method_name == "textDocument/references" &&
+    meta.is_gmbt &&
+    db.get_by_uri(meta.orig_uri) is Some(st) {
+    let rev_locs = collect_reverse_macro_symbol_ref_locs(
+      db,
+      st,
+      meta.orig_line,
+      meta.orig_col,
+    )
+    if !rev_locs.is_empty() {
+      let merged : Array[Json] = []
+      let seen : Map[String, Bool] = Map([])
+      if remapped is Array(existing) {
+        for it in existing {
+          let k = it.stringify()
+          if !seen.contains(k) {
+            seen[k] = true
+            merged.push(it)
+          }
+        }
+      }
+      for rloc in rev_locs {
+        let k = rloc.stringify()
+        if !seen.contains(k) {
+          seen[k] = true
+          merged.push(rloc)
+        }
+      }
+      return Json::array(merged)
+    }
+  }
+  if (method_name == "textDocument/definition" ||
+    method_name == "textDocument/references") &&
+    meta.is_gmbt &&
+    db.get_by_uri(meta.orig_uri) is Some(st) {
+    let is_empty = match remapped {
+      Null => true
+      Array(arr) => arr.is_empty()
+      _ => false
+    }
+    if is_empty {
+      let c_col = client_col_for_doc(st, meta.orig_line, meta.orig_col)
+      if method_name == "textDocument/definition" {
+        if handle_native_definition(
+          db,
+          meta.orig_uri,
+          meta.orig_line,
+          c_col,
+        ) is Some(loc) {
+          return loc
+        }
+      } else {
+        return handle_native_references(
+          db,
+          meta.orig_uri,
+          meta.orig_line,
+          c_col,
+        )
+      }
+    }
+  }
+  remapped
+}
+
+///|
+fn rewrite_document_highlight_response(
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  if !meta.is_gmbt {
+    guard result is Array(items) else { return result }
+    return Json::array(
+      items.map(
+        fn(it) {
+          guard it is Object(obj) else { return it }
+          let next = copy_json_map(obj)
+          if obj.get("range") is Some(r) {
+            next.set(
+              "range",
+              convert_range_upstream_to_client(db, meta.orig_uri, r),
+            )
+          }
+          Json::object(next)
+        },
+      ),
+    )
+  }
+  guard db.get_by_uri(meta.orig_uri) is Some(st) else { return Json::array([]) }
+  let kept : Array[Json] = []
+  let seen : Map[String, Bool] = Map([])
+  if result is Array(items) {
+    for it in items {
+      guard it is Object(obj) && obj.get("range") is Some(r) else { continue }
+      if map_upstream_gmbt_range(st.out_uri, r, true) is Some((gu, sr)) {
+        let range_j = convert_src_range_to_client_json(db, gu, sr)
+        let key = range_j.stringify()
+        if !seen.contains(key) {
+          seen[key] = true
+          let next = copy_json_map(obj)
+          next.set("range", range_j)
+          kept.push(Json::object(next))
+        }
+      }
+    }
+  }
+  if kept.is_empty() {
+    let c_col = client_col_for_doc(st, meta.orig_line, meta.orig_col)
+    return handle_document_highlight(db, meta.orig_uri, meta.orig_line, c_col)
+  }
+  Json::array(kept)
+}
+
+///|
+fn rewrite_workspace_symbol_response(result : Json) using (db : LspDb) -> Json {
+  guard result is Array(items) else { return result }
+  let kept : Array[Json] = []
+  for it in items {
+    guard it is Object(obj) else { continue }
+    if get_str_field(obj, "name") is Some(name) && is_synthesized_symbol(name) {
+      continue
+    }
+    match obj.get("location") {
+      Some(Object(lobj)) if !lobj.contains("range") =>
+        if get_str_field(lobj, "uri") is Some(u) &&
+          resolve_out_mapping(u) is Some(m) {
+          let next = copy_json_map(obj)
+          let nloc = copy_json_map(lobj)
+          nloc.set("uri", Json::string(m.gmbt_uri))
+          next.set("location", Json::object(nloc))
+          kept.push(Json::object(next))
+        } else {
+          kept.push(it)
+        }
+      Some(loc) =>
+        if rewrite_location_classified(db, loc, drop_synthesized=true) is Some(
+          mloc
+        ) {
+          let next = copy_json_map(obj)
+          next.set("location", mloc)
+          kept.push(Json::object(next))
+        }
+      None => kept.push(it)
+    }
+  }
+  Json::array(kept)
+}
+
+///|
+/// Shared remapper for `CallHierarchyItem` & `TypeHierarchyItem` (`selectionRange ⊆ range`).
+fn rewrite_hierarchy_item(item : Json) using (db : LspDb) -> Json? {
+  guard item is Object(obj) else { return None }
+  if get_str_field(obj, "name") is Some(name) && is_synthesized_symbol(name) {
+    return None
+  }
+  guard decode_row[#(uri : String)](item) is Some(#(uri~)) else { return None }
+  match resolve_out_mapping(uri) {
+    Some(mapping) => {
+      guard obj.get("range") is Some(rj) &&
+        obj.get("selectionRange") is Some(srj) else {
+        return None
+      }
+      guard map_upstream_gmbt_range(uri, rj, true) is Some((_, r_raw)) else {
+        return None
+      }
+      guard map_upstream_gmbt_range(uri, srj, true) is Some((_, sr_raw)) else {
+        return None
+      }
+      let (r, sr) = enforce_selection_in_target(r_raw, sr_raw)
+      let next = copy_json_map(obj)
+      next.set("uri", Json::string(mapping.gmbt_uri))
+      next.set(
+        "range",
+        convert_src_range_to_client_json(db, mapping.gmbt_uri, r),
+      )
+      next.set(
+        "selectionRange",
+        convert_src_range_to_client_json(db, mapping.gmbt_uri, sr),
+      )
+      Some(Json::object(next))
+    }
+    None => Some(convert_hierarchy_item_upstream(db, item))
+  }
+}
+
+///|
+fn remap_hierarchy_ranges(uri : String, ranges : Array[Json]) using (
+  db : LspDb,
+) -> Array[Json] {
+  let out : Array[Json] = []
+  let is_out = resolve_out_mapping(uri) is Some(_)
+  for r in ranges {
+    if is_out {
+      if map_upstream_gmbt_range(uri, r, true) is Some((gu, sr)) {
+        out.push(convert_src_range_to_client_json(db, gu, sr))
+      }
+    } else {
+      out.push(convert_range_upstream_to_client(db, uri, r))
+    }
+  }
+  out
+}
+
+///|
+fn rewrite_call_hierarchy_response(
+  method_name : String,
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  guard result is Array(items) else { return result }
+  if method_name == "textDocument/prepareCallHierarchy" {
+    return rewrite_type_hierarchy_response(result)
+  }
+  let out : Array[Json] = []
+  let is_incoming = method_name == "callHierarchy/incomingCalls"
+  let origin_uri = if meta.is_gmbt {
+    match db.get_by_uri(meta.orig_uri) {
+      Some(st) => st.out_uri
+      None => gmbt_uri_to_mbt_uri(meta.orig_uri)
+    }
+  } else {
+    meta.orig_uri
+  }
+  let key = if is_incoming { "from" } else { "to" }
+  for it in items {
+    guard it is Object(obj) && obj.get(key) is Some(item_j) else { continue }
+    let range_uri = if is_incoming {
+      match decode_row[#(uri : String)](item_j) {
+        Some(#(uri~)) => uri
+        None => ""
+      }
+    } else {
+      origin_uri
+    }
+    guard rewrite_hierarchy_item(item_j) is Some(mapped) else { continue }
+    let next = copy_json_map(obj)
+    next.set(key, mapped)
+    if !range_uri.is_empty() && obj.get("fromRanges") is Some(Array(ranges)) {
+      next.set(
+        "fromRanges",
+        Json::array(remap_hierarchy_ranges(range_uri, ranges)),
+      )
+    }
+    out.push(Json::object(next))
+  }
+  Json::array(out)
+}
+
+///|
+fn rewrite_type_hierarchy_response(result : Json) using (db : LspDb) -> Json {
+  guard result is Array(items) else { return result }
+  let out : Array[Json] = []
+  for it in items {
+    if rewrite_hierarchy_item(it) is Some(m) {
+      out.push(m)
+    }
+  }
+  Json::array(out)
+}
+
+///|
+fn rewrite_ranged_item_array(
+  meta : RewriteMeta,
+  result : Json,
+  extra : (Json, Map[String, Json]) -> Unit,
+) using (db : LspDb) -> Json {
+  guard result is Array(items) else { return result }
+  if !meta.is_gmbt {
+    return Json::array(
+      items.map(
+        fn(it) {
+          guard it is Object(obj) else { return it }
+          let next = copy_json_map(obj)
+          if obj.get("range") is Some(r) {
+            next.set(
+              "range",
+              convert_range_upstream_to_client(db, meta.orig_uri, r),
+            )
+          }
+          extra(it, next)
+          Json::object(next)
+        },
+      ),
+    )
+  }
+  guard db.get_by_uri(meta.orig_uri) is Some(st) else { return Json::array([]) }
+  let out : Array[Json] = []
+  for it in items {
+    guard it is Object(obj) && obj.get("range") is Some(r) else { continue }
+    guard map_upstream_gmbt_range(st.out_uri, r, false) is Some((gu, sr)) else {
+      continue
+    }
+    let next = copy_json_map(obj)
+    next.set("range", convert_src_range_to_client_json(db, gu, sr))
+    extra(it, next)
+    out.push(Json::object(next))
+  }
+  Json::array(out)
+}
+
+///|
+fn rewrite_code_lens_response(meta : RewriteMeta, result : Json) using (
+  db : LspDb,
+) -> Json {
+  guard result is Array(items) else { return result }
+  if !meta.is_gmbt {
+    return rewrite_ranged_item_array(
+      meta,
+      result,
+      fn(it, next) {
+        if it is Object(obj) && obj.get("command") is Some(cmd) {
+          match rewrite_command_json_opt(db, cmd) {
+            Some(safe_cmd) => next.set("command", safe_cmd)
+            None => next.remove("command")
+          }
+        }
+      },
+    )
+  }
+  guard db.get_by_uri(meta.orig_uri) is Some(st) else { return Json::array([]) }
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[Json] = []
+  for it in items {
+    guard it is Object(obj) && obj.get("range") is Some(r) else { continue }
+    guard map_upstream_gmbt_range(
+      st.out_uri,
+      r,
+      true,
+      cap_bit=@lower.CAP_HOVER,
+    ) is Some((gu, sr)) else {
+      continue
+    }
+    let next = copy_json_map(obj)
+    next.set("range", convert_src_range_to_client_json(db, gu, sr))
+    let mut cmd_title = ""
+    let mut cmd_id = ""
+    if obj.get("command") is Some(cmd) {
+      guard rewrite_command_json_opt(db, cmd) is Some(rewritten_cmd) else {
+        continue
+      }
+      if rewritten_cmd is Object(cobj) {
+        if cobj.get("title") is Some(String(t)) {
+          cmd_title = t
+        }
+        if cobj.get("command") is Some(String(cid)) {
+          cmd_id = cid
+        }
+      }
+      next.set("command", rewritten_cmd)
+    }
+    // Drop MoonBit-extension-only CodeLenses that break or stack noise on `.gmbt` files.
+    if cmd_id == "moonbit-lsp/format-nth-toplevel" ||
+      cmd_id == "moonbit.action.goToLocations" ||
+      cmd_id == "moonbit.executeReferenceProvider" {
+      continue
+    }
+    let dedup = "\{sr.start.line}:\{sr.start.col}:\{cmd_title}"
+    if !seen.contains(dedup) {
+      seen[dedup] = true
+      out.push(Json::object(next))
+    }
+  }
+  Json::array(out)
+}
+
+///|
+fn rewrite_document_link_response(meta : RewriteMeta, result : Json) using (
+  db : LspDb,
+) -> Json {
+  rewrite_ranged_item_array(
+    meta,
+    result,
+    fn(it, next) {
+      if decode_row[#(target : String)](it) is Some(#(target~)) &&
+        resolve_out_mapping(target) is Some(m) {
+        next.set("target", Json::string(m.gmbt_uri))
+      }
+    },
+  )
+}
+
+///|
+fn rewrite_selection_range_response(meta : RewriteMeta, result : Json) using (
+  db : LspDb,
+) -> Json {
+  guard result is Array(items) else { return result }
+  if meta.is_gmbt {
+    return result
+  }
+  Json::array(
+    items.map(
+      fn(it) { convert_selection_range_upstream(db, meta.orig_uri, it) },
+    ),
+  )
+}
+
+///|
+fn rewrite_passthrough_document_symbol_response(
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  if meta.is_gmbt || meta.orig_uri.is_empty() {
+    return result
+  }
+  match result {
+    Array(items) =>
+      Json::array(
+        items.map(
+          fn(it) { convert_doc_symbol_upstream(db, meta.orig_uri, it) },
+        ),
+      )
+    _ => result
+  }
+}

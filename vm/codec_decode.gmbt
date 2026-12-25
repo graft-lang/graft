@@ -1,0 +1,1046 @@
+///|
+/// Binary bytecode serializer/deserializer for compiled `graft/vm::Module`.
+///
+/// Canonical `.gvm` format:
+/// - Magic header `"GVM\x01"` (4 bytes) + `u64` little-endian `content_hash` + `uleb VM_ABI_VERSION`.
+/// - Interned UTF-8 string pool referenced by compact LEB128 indices.
+/// - Compiled function table with RLE-compressed source spans and IEEE-754 bit-exact constants.
+/// - Sorted deterministic module dispatch tables (`fn_by_name`, `method_by_name`, etc.).
+/// - Trailing 64-bit FNV-1a integrity checksum.
+///
+/// Decoders validate magic, checksum, bounds, tags, UTF-8, string indices,
+/// function ids, constant indices, and trailing bytes — returning `None` on any
+/// mismatch or corruption so callers fall back safely to recompilation.
+const MAX_CODEC_ITEMS : Int32 = 2_000_000
+
+///|
+const MAX_CODEC_STR_BYTES : Int32 = 4_194_304
+
+///|
+const MAX_VM_FRAME_SIZE : Int32 = 65_536
+
+///|
+fn binop_from_tag(tag : Int32) -> BinOp? {
+  let op : BinOp = match tag {
+    0 => .Add
+    1 => .Sub
+    2 => .Mul
+    3 => .Div
+    4 => .Mod
+    5 => .Eq
+    6 => .Ne
+    7 => .Lt
+    8 => .Le
+    9 => .Gt
+    10 => .Ge
+    11 => .BitAnd
+    12 => .BitOr
+    13 => .BitXor
+    14 => .Shl
+    15 => .Shr
+    _ => return None
+  }
+  Some(op)
+}
+
+///|
+fn unop_from_tag(tag : Int32) -> UnOp? {
+  let op : UnOp = match tag {
+    0 => .Neg
+    1 => .Not
+    _ => return None
+  }
+  Some(op)
+}
+
+///|
+fn upval_src_from_tag(tag : Int32) -> UpvalSrc? {
+  let src : UpvalSrc = match tag {
+    0 => .Local
+    1 => .Upval
+    2 => .SelfRec
+    _ => return None
+  }
+  Some(src)
+}
+
+///|
+fn macro_kind_from_tag(tag : Int32) -> MacroEntryKind? {
+  let kind : MacroEntryKind = match tag {
+    0 => .DeclElab
+    1 => .BodyElab
+    2 => .TermElab
+    3 => .IdeElab
+    _ => return None
+  }
+  Some(kind)
+}
+
+///|
+fn fnv1a_slice(bytes : Bytes, len : Int32) -> UInt64 {
+  let mut h : UInt64 = 0xcbf29ce484222325UL
+  for i in 0..<len {
+    h = (h ^ bytes[i].to_int().to_uint64()) * 0x100000001b3UL
+  }
+  h
+}
+
+///|
+priv struct ByteReader {
+  bytes : Bytes
+  end : Int32
+  mut pos : Int32
+}
+
+///|
+fn ByteReader::new(bytes : Bytes, end : Int32) -> ByteReader {
+  { bytes, end, pos: 0, }
+}
+
+///|
+fn ByteReader::read_u8(self : ByteReader) -> Int32? {
+  if self.pos >= self.end {
+    return None
+  }
+  let b = self.bytes[self.pos].to_int()
+  self.pos += 1
+  Some(b)
+}
+
+///|
+fn ByteReader::read_u32_le(self : ByteReader) -> UInt32? {
+  if self.end - self.pos < 4 {
+    return None
+  }
+  let mut acc : UInt32 = 0U
+  for i in 0..<4 {
+    acc = acc |
+      (self.bytes[self.pos + i].to_int().reinterpret_as_uint() << (i * 8))
+  }
+  self.pos += 4
+  Some(acc)
+}
+
+///|
+fn ByteReader::read_u64_le(self : ByteReader) -> UInt64? {
+  if self.end - self.pos < 8 {
+    return None
+  }
+  let mut acc : UInt64 = 0UL
+  for i in 0..<8 {
+    acc = acc | (self.bytes[self.pos + i].to_int().to_uint64() << (i * 8))
+  }
+  self.pos += 8
+  Some(acc)
+}
+
+///|
+fn ByteReader::read_uleb(self : ByteReader) -> Int32? {
+  let mut acc : UInt32 = 0U
+  let mut shift : Int32 = 0
+  while shift < 35 {
+    guard self.read_u8() is Some(b) else { return None }
+    if shift == 28 && (b & 0xf0) != 0 {
+      return None
+    }
+    acc = acc | ((b & 0x7f).reinterpret_as_uint() << shift)
+    if (b & 0x80) == 0 {
+      let signed = acc.reinterpret_as_int()
+      if signed < 0 {
+        return None
+      }
+      return Some(signed)
+    }
+    shift += 7
+  }
+  None
+}
+
+///|
+fn ByteReader::read_sleb(self : ByteReader) -> Int32? {
+  let mut acc : UInt32 = 0U
+  let mut shift : Int32 = 0
+  while shift < 35 {
+    guard self.read_u8() is Some(b) else { return None }
+    if shift == 28 && (b & 0xf0) != 0 {
+      return None
+    }
+    acc = acc | ((b & 0x7f).reinterpret_as_uint() << shift)
+    if (b & 0x80) == 0 {
+      let half = (acc >> 1).reinterpret_as_int()
+      let sign = -(acc & 1U).reinterpret_as_int()
+      return Some(half ^ sign)
+    }
+    shift += 7
+  }
+  None
+}
+
+///|
+fn ByteReader::read_count(self : ByteReader) -> Int32? {
+  guard self.read_uleb() is Some(n) else { return None }
+  if n < 0 || n > MAX_CODEC_ITEMS {
+    return None
+  }
+  Some(n)
+}
+
+///|
+fn ByteReader::read_utf8_str(self : ByteReader) -> String? {
+  guard self.read_uleb() is Some(byte_len) else { return None }
+  if byte_len < 0 ||
+    byte_len > MAX_CODEC_STR_BYTES ||
+    self.end - self.pos < byte_len {
+    return None
+  }
+  let limit = self.pos + byte_len
+  let sb = StringBuilder()
+  while self.pos < limit {
+    let b0 = self.bytes[self.pos].to_int()
+    self.pos += 1
+    if b0 < 0x80 {
+      sb.write_char(b0.unsafe_to_char())
+    } else if (b0 & 0xE0) == 0xC0 {
+      if self.pos >= limit {
+        return None
+      }
+      let b1 = self.bytes[self.pos].to_int()
+      self.pos += 1
+      if (b1 & 0xC0) != 0x80 {
+        return None
+      }
+      let cp : Int32 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      if cp < 0x80 {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+    } else if (b0 & 0xF0) == 0xE0 {
+      if limit - self.pos < 2 {
+        return None
+      }
+      let b1 = self.bytes[self.pos].to_int()
+      let b2 = self.bytes[self.pos + 1].to_int()
+      self.pos += 2
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return None
+      }
+      let cp : Int32 = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+    } else if (b0 & 0xF8) == 0xF0 {
+      if limit - self.pos < 3 {
+        return None
+      }
+      let b1 = self.bytes[self.pos].to_int()
+      let b2 = self.bytes[self.pos + 1].to_int()
+      let b3 = self.bytes[self.pos + 2].to_int()
+      self.pos += 3
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return None
+      }
+      let cp : Int32 = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) |
+        ((b2 & 0x3F) << 6) |
+        (b3 & 0x3F)
+      if cp < 0x10000 || cp > 0x10FFFF {
+        return None
+      }
+      sb.write_char(cp.unsafe_to_char())
+    } else {
+      return None
+    }
+  }
+  Some(sb.to_string())
+}
+
+///|
+priv struct DecodeCtx {
+  r : ByteReader
+  pool : Array[String]
+}
+
+///|
+fn read_pool_str() using (ctx : DecodeCtx) -> String? {
+  guard ctx.r.read_uleb() is Some(idx) else { return None }
+  if idx < 0 || idx >= ctx.pool.length() {
+    return None
+  }
+  Some(ctx.pool[idx])
+}
+
+///|
+fn read_fn_id(fn_count : Int32) using (ctx : DecodeCtx) -> Int32? {
+  guard ctx.r.read_uleb() is Some(fid) else { return None }
+  if fid < 0 || fid >= fn_count {
+    return None
+  }
+  Some(fid)
+}
+
+///|
+fn read_const(fn_count : Int32) using (ctx : DecodeCtx) -> Value? {
+  let r = ctx.r
+  guard r.read_u8() is Some(tag) else { return None }
+  let v : Value = match tag {
+    0 => .Unit
+    1 =>
+      match r.read_u8() {
+        Some(0) => .Bool(false)
+        Some(1) => .Bool(true)
+        _ => return None
+      }
+    2 => {
+      guard r.read_sleb() is Some(n) else { return None }
+      Int32(n)
+    }
+    3 => {
+      guard r.read_u64_le() is Some(u) else { return None }
+      Int64(u.reinterpret_as_int64())
+    }
+    4 => {
+      guard r.read_u32_le() is Some(u) else { return None }
+      UInt32(u)
+    }
+    5 => {
+      guard r.read_u64_le() is Some(u) else { return None }
+      UInt64(u)
+    }
+    6 => {
+      guard r.read_u64_le() is Some(u) else { return None }
+      Double(u.reinterpret_as_double())
+    }
+    7 => {
+      guard r.read_uleb() is Some(cp) else { return None }
+      if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return None
+      }
+      Char(cp.unsafe_to_char())
+    }
+    8 => {
+      guard read_pool_str() is Some(s) else { return None }
+      Str(s)
+    }
+    9 => {
+      guard read_fn_id(fn_count) is Some(fid) else { return None }
+      FnRef(fn_id=fid)
+    }
+    10 => .Missing
+    11 => .SelfRec
+    12 => {
+      guard r.read_u8() is Some(b) else { return None }
+      Byte(b.to_byte())
+    }
+    13 => {
+      guard r.read_uleb() is Some(blen) else { return None }
+      if blen < 0 || blen > MAX_CODEC_STR_BYTES || r.end - r.pos < blen {
+        return None
+      }
+      let out : Array[Byte] = []
+      for _ in 0..<blen {
+        out.push(r.bytes[r.pos])
+        r.pos += 1
+      }
+      Bytes(Bytes::from_array(out))
+    }
+    14 => {
+      guard r.read_sleb() is Some(n) else { return None }
+      if n < -32768 || n > 32767 {
+        return None
+      }
+      Int16(n)
+    }
+    15 => {
+      guard r.read_uleb() is Some(n) else { return None }
+      if n < 0 || n > 65535 {
+        return None
+      }
+      UInt16(n)
+    }
+    16 => {
+      guard r.read_u32_le() is Some(u) else { return None }
+      Float(Float::reinterpret_from_uint(u))
+    }
+    _ => return None
+  }
+  Some(v)
+}
+
+///|
+fn valid_reg(reg : Int32, frame_size : Int32) -> Bool {
+  reg >= 0 && reg < frame_size
+}
+
+///|
+fn valid_reg_range(start : Int32, count : Int32, frame_size : Int32) -> Bool {
+  count >= 0 &&
+  (count == 0 || (start >= 0 && start < frame_size && count <= frame_size - start))
+}
+
+///|
+fn read_reg(frame_size : Int32) using (ctx : DecodeCtx) -> Int32? {
+  guard ctx.r.read_uleb() is Some(reg) && valid_reg(reg, frame_size) else {
+    return None
+  }
+  Some(reg)
+}
+
+///|
+fn read_op(
+  bounds : #(
+    fn_count : Int32,
+    const_count : Int32,
+    op_count : Int32,
+    frame_size : Int32,
+    upval_count : Int32,
+  ),
+) using (ctx : DecodeCtx) -> Op? {
+  let r = ctx.r
+  let #(fn_count~, const_count~, op_count~, frame_size~, upval_count~) = bounds
+  guard r.read_u8() is Some(tag) else { return None }
+  let op : Op = match tag {
+    0 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(idx) && idx >= 0 && idx < const_count else {
+        return None
+      }
+      LoadConst(dst~, idx~)
+    }
+    1 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      LoadUnit(dst~)
+    }
+    2 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      match r.read_u8() {
+        Some(0) => .LoadBool(dst~, val=false)
+        Some(1) => .LoadBool(dst~, val=true)
+        _ => return None
+      }
+    }
+    3 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_sleb() is Some(val) else { return None }
+      LoadInt32(dst~, val~)
+    }
+    4 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      LoadMissing(dst~)
+    }
+    5 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(src) else { return None }
+      Move(dst~, src~)
+    }
+    6 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_pool_str() is Some(name) else { return None }
+      LoadGlobal(dst~, name~)
+    }
+    7 => {
+      guard read_pool_str() is Some(name) else { return None }
+      guard read_reg(frame_size) is Some(src) else { return None }
+      StoreGlobal(name~, src~)
+    }
+    8 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(idx) && idx >= 0 && idx < upval_count else {
+        return None
+      }
+      LoadUpval(dst~, idx~)
+    }
+    9 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_u8() is Some(utag) && unop_from_tag(utag) is Some(uop) else {
+        return None
+      }
+      guard read_reg(frame_size) is Some(src) else { return None }
+      Unary(dst~, op=uop, src~)
+    }
+    10 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_u8() is Some(btag) &&
+        binop_from_tag(btag) is Some(bop) else {
+        return None
+      }
+      guard read_reg(frame_size) is Some(lhs) else { return None }
+      guard read_reg(frame_size) is Some(rhs) else { return None }
+      Binary(dst~, op=bop, lhs~, rhs~)
+    }
+    11 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(start) else { return None }
+      guard r.read_uleb() is Some(count) &&
+        valid_reg_range(start, count, frame_size) else {
+        return None
+      }
+      StrConcat(dst~, start~, count~)
+    }
+    12 => {
+      guard r.read_uleb() is Some(target) && target <= op_count else {
+        return None
+      }
+      Jump(target~)
+    }
+    13 => {
+      guard read_reg(frame_size) is Some(cond) else { return None }
+      guard r.read_uleb() is Some(target) && target <= op_count else {
+        return None
+      }
+      JumpIfFalse(cond~, target~)
+    }
+    14 => {
+      guard read_reg(frame_size) is Some(cond) else { return None }
+      guard r.read_uleb() is Some(target) && target <= op_count else {
+        return None
+      }
+      JumpIfTrue(cond~, target~)
+    }
+    15 => {
+      guard read_reg(frame_size) is Some(src) else { return None }
+      guard r.read_uleb() is Some(target) && target <= op_count else {
+        return None
+      }
+      JumpIfNotMissing(src~, target~)
+    }
+    16 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(start) else { return None }
+      guard r.read_uleb() is Some(count) &&
+        valid_reg_range(start, count, frame_size) else {
+        return None
+      }
+      MakeTuple(dst~, start~, count~)
+    }
+    17 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(start) else { return None }
+      guard r.read_uleb() is Some(count) &&
+        valid_reg_range(start, count, frame_size) else {
+        return None
+      }
+      MakeArr(dst~, start~, count~)
+    }
+    18 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard r.read_uleb() is Some(start) else { return None }
+      guard r.read_uleb() is Some(pair_count) &&
+        pair_count <= frame_size / 2 &&
+        valid_reg_range(start, pair_count * 2, frame_size) else {
+        return None
+      }
+      MakeMap(dst~, start~, pair_count~)
+    }
+    19 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_pool_str() is Some(type_name) else { return None }
+      guard r.read_count() is Some(n) else { return None }
+      let field_names : Array[String] = []
+      for _ in 0..<n {
+        guard read_pool_str() is Some(fn_) else { return None }
+        field_names.push(fn_)
+      }
+      guard r.read_uleb() is Some(start) &&
+        valid_reg_range(start, field_names.length(), frame_size) else {
+        return None
+      }
+      MakeRecord(dst~, type_name~, field_names~, start~)
+    }
+    20 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(base) else { return None }
+      guard r.read_count() is Some(n) else { return None }
+      let field_names : Array[String] = []
+      for _ in 0..<n {
+        guard read_pool_str() is Some(fn_) else { return None }
+        field_names.push(fn_)
+      }
+      guard r.read_uleb() is Some(start) &&
+        valid_reg_range(start, field_names.length(), frame_size) else {
+        return None
+      }
+      UpdateRecord(dst~, base~, field_names~, start~)
+    }
+    21 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_pool_str() is Some(type_key) else { return None }
+      guard read_pool_str() is Some(name) else { return None }
+      guard r.read_uleb() is Some(pos_start) else { return None }
+      guard r.read_uleb() is Some(pos_count) &&
+        valid_reg_range(pos_start, pos_count, frame_size) else {
+        return None
+      }
+      guard r.read_count() is Some(n) else { return None }
+      let named_names : Array[String] = []
+      for _ in 0..<n {
+        guard read_pool_str() is Some(nn) else { return None }
+        named_names.push(nn)
+      }
+      guard r.read_uleb() is Some(named_start) &&
+        valid_reg_range(named_start, named_names.length(), frame_size) else {
+        return None
+      }
+      MakeCtor(
+        dst~,
+        type_key~,
+        name~,
+        pos_start~,
+        pos_count~,
+        named_names~,
+        named_start~,
+      )
+    }
+    22 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_pool_str() is Some(field) else { return None }
+      GetField(dst~, target~, field~)
+    }
+    23 => {
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_pool_str() is Some(field) else { return None }
+      guard read_reg(frame_size) is Some(val) else { return None }
+      SetField(target~, field~, val~)
+    }
+    24 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard r.read_uleb() is Some(index) else { return None }
+      GetTupleIdx(dst~, target~, index~)
+    }
+    25 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_reg(frame_size) is Some(index) else { return None }
+      GetIndex(dst~, target~, index~)
+    }
+    26 => {
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_reg(frame_size) is Some(index) else { return None }
+      guard read_reg(frame_size) is Some(val) else { return None }
+      SetIndex(target~, index~, val~)
+    }
+    27 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_pool_str() is Some(type_key) else { return None }
+      guard read_pool_str() is Some(name) else { return None }
+      TestCtor(dst~, target~, type_key~, name~)
+    }
+    28 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard r.read_uleb() is Some(index) else { return None }
+      GetCtorPos(dst~, target~, index~)
+    }
+    29 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard read_pool_str() is Some(name) else { return None }
+      GetCtorNamed(dst~, target~, name~)
+    }
+    30 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard r.read_uleb() is Some(len) else { return None }
+      TestTupleLen(dst~, target~, len~)
+    }
+    31 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard r.read_uleb() is Some(len) else { return None }
+      match r.read_u8() {
+        Some(0) => .TestArrLen(dst~, target~, len~, is_open=false)
+        Some(1) => .TestArrLen(dst~, target~, len~, is_open=true)
+        _ => return None
+      }
+    }
+    32 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(target) else { return None }
+      guard r.read_uleb() is Some(head) else { return None }
+      guard r.read_uleb() is Some(tail) else { return None }
+      SliceArr(dst~, target~, head~, tail~)
+    }
+    33 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_fn_id(fn_count) is Some(fn_id) else { return None }
+      MakeClosure(dst~, fn_id~)
+    }
+    34 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(callee) else { return None }
+      guard r.read_uleb() is Some(arg_start) else { return None }
+      guard r.read_uleb() is Some(arg_count) &&
+        valid_reg_range(arg_start, arg_count, frame_size) else {
+        return None
+      }
+      Call(dst~, callee~, arg_start~, arg_count~)
+    }
+    35 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_fn_id(fn_count) is Some(fn_id) else { return None }
+      guard r.read_uleb() is Some(arg_start) else { return None }
+      guard r.read_uleb() is Some(arg_count) &&
+        valid_reg_range(arg_start, arg_count, frame_size) else {
+        return None
+      }
+      CallDirect(dst~, fn_id~, arg_start~, arg_count~)
+    }
+    36 => {
+      guard read_reg(frame_size) is Some(dst) else { return None }
+      guard read_reg(frame_size) is Some(recv) else { return None }
+      guard read_pool_str() is Some(name) else { return None }
+      guard r.read_uleb() is Some(arg_start) else { return None }
+      guard r.read_uleb() is Some(arg_count) &&
+        valid_reg_range(arg_start, arg_count, frame_size) else {
+        return None
+      }
+      CallMethod(dst~, recv~, name~, arg_start~, arg_count~)
+    }
+    37 => {
+      guard r.read_uleb() is Some(handler_pc) && handler_pc <= op_count else {
+        return None
+      }
+      guard read_reg(frame_size) is Some(err_reg) else { return None }
+      TryPush(handler_pc~, err_reg~)
+    }
+    38 => .TryPop
+    39 => {
+      guard read_reg(frame_size) is Some(val) else { return None }
+      Raise(val~)
+    }
+    40 => {
+      guard read_reg(frame_size) is Some(src) else { return None }
+      Return(src~)
+    }
+    _ => return None
+  }
+  Some(op)
+}
+
+///|
+fn read_str_i32_map(fn_count : Int32) using (
+  ctx : DecodeCtx,
+) -> Map[String, Int32]? {
+  guard ctx.r.read_count() is Some(n) else { return None }
+  let out : Map[String, Int32] = Map([])
+  for _ in 0..<n {
+    guard read_pool_str() is Some(k) else { return None }
+    guard read_fn_id(fn_count) is Some(fid) else { return None }
+    out[k] = fid
+  }
+  Some(out)
+}
+
+///|
+fn read_str_str_map() using (ctx : DecodeCtx) -> Map[String, String]? {
+  guard ctx.r.read_count() is Some(n) else { return None }
+  let out : Map[String, String] = Map([])
+  for _ in 0..<n {
+    guard read_pool_str() is Some(k) else { return None }
+    guard read_pool_str() is Some(v) else { return None }
+    out[k] = v
+  }
+  Some(out)
+}
+
+///|
+fn read_str_str_arr_map() using (
+  ctx : DecodeCtx,
+) -> Map[String, Array[String]]? {
+  guard ctx.r.read_count() is Some(n) else { return None }
+  let out : Map[String, Array[String]] = Map([])
+  for _ in 0..<n {
+    guard read_pool_str() is Some(k) else { return None }
+    guard ctx.r.read_count() is Some(m) else { return None }
+    let arr : Array[String] = []
+    for _ in 0..<m {
+      guard read_pool_str() is Some(v) else { return None }
+      arr.push(v)
+    }
+    out[k] = arr
+  }
+  Some(out)
+}
+
+///|
+fn read_compiled_fn(fn_count : Int32) using (ctx : DecodeCtx) -> CompiledFn? {
+  let r = ctx.r
+  guard read_pool_str() is Some(name) else { return None }
+  guard read_pool_str() is Some(pkg) else { return None }
+  guard read_pool_str() is Some(owner_type) else { return None }
+  guard r.read_uleb() is Some(frame_size) &&
+    frame_size <= MAX_VM_FRAME_SIZE else {
+    return None
+  }
+  guard r.read_count() is Some(param_count) && frame_size >= param_count else {
+    return None
+  }
+  let params : Array[ParamDesc] = []
+  for _ in 0..<param_count {
+    guard read_pool_str() is Some(pname) else { return None }
+    guard r.read_u8() is Some(flags) && (flags & 0xf8) == 0 else {
+      return None
+    }
+    params.push(
+      {
+        name: pname,
+        is_labelled: (flags & 1) != 0,
+        has_default: (flags & 2) != 0,
+        is_question_opt: (flags & 4) != 0,
+      },
+    )
+  }
+  guard r.read_count() is Some(upval_count) else { return None }
+  let upval_descs : Array[UpvalDesc] = []
+  for _ in 0..<upval_count {
+    guard r.read_u8() is Some(stag) &&
+      upval_src_from_tag(stag) is Some(src) else {
+      return None
+    }
+    guard r.read_uleb() is Some(src_idx) else { return None }
+    upval_descs.push({ src, src_idx, })
+  }
+  guard r.read_count() is Some(me_count) else { return None }
+  let macro_entries : Array[(MacroEntryKind, String)] = []
+  for _ in 0..<me_count {
+    guard r.read_u8() is Some(ktag) &&
+      macro_kind_from_tag(ktag) is Some(kind) else {
+      return None
+    }
+    guard read_pool_str() is Some(mname) else { return None }
+    macro_entries.push((kind, mname))
+  }
+  guard r.read_count() is Some(const_count) else { return None }
+  let consts : Array[Value] = []
+  for _ in 0..<const_count {
+    guard read_const(fn_count) is Some(v) else { return None }
+    consts.push(v)
+  }
+  guard r.read_count() is Some(op_count) else { return None }
+  let bounds = #(
+    fn_count~,
+    const_count~,
+    op_count~,
+    frame_size~,
+    upval_count~,
+  )
+  let code : Array[Op] = []
+  for _ in 0..<op_count {
+    guard read_op(bounds) is Some(op) else { return None }
+    code.push(op)
+  }
+  guard r.read_count() is Some(run_count) else { return None }
+  let spans : Array[@syn.Span] = []
+  for _ in 0..<run_count {
+    guard r.read_uleb() is Some(run_len) &&
+      run_len > 0 &&
+      run_len <= op_count - spans.length() else {
+      return None
+    }
+    guard read_pool_str() is Some(file) else { return None }
+    guard r.read_uleb() is Some(line) else { return None }
+    guard r.read_uleb() is Some(col) else { return None }
+    guard r.read_uleb() is Some(end_line) else { return None }
+    guard r.read_uleb() is Some(end_col) else { return None }
+    let sp : @syn.Span = @syn.Span::new(file, line, col, end_line~, end_col~)
+    for _ in 0..<run_len {
+      spans.push(sp)
+    }
+  }
+  if !spans.is_empty() && spans.length() != op_count {
+    return None
+  }
+  Some(
+    {
+      name,
+      pkg,
+      owner_type,
+      params,
+      upval_descs,
+      code,
+      spans,
+      consts,
+      frame_size,
+      macro_entries,
+    },
+  )
+}
+
+///|
+/// Deserializes a compiled `Module` from `.gvm` bytes produced by `Module::to_bytes`.
+/// Returns `None` on any magic/checksum mismatch, truncation, or corruption.
+pub fn Module::from_bytes(bytes : Bytes) -> Module? {
+  // Minimum size: 4 (magic) + 8 (content_hash) + 8 (checksum) = 20 bytes.
+  if bytes.length() < 20 {
+    return None
+  }
+  // Verify trailing 64-bit integrity checksum before decoding anything.
+  let payload_len = bytes.length() - 8
+  let expected_checksum = fnv1a_slice(bytes, payload_len)
+  let mut actual_checksum : UInt64 = 0UL
+  for i in 0..<8 {
+    actual_checksum = actual_checksum |
+      (bytes[payload_len + i].to_int().to_uint64() << (i * 8))
+  }
+  if actual_checksum != expected_checksum {
+    return None
+  }
+  let r = ByteReader::new(bytes, payload_len)
+  // Header: "GVM\x01" + u64 content_hash + uleb VM_ABI_VERSION
+  guard r.read_u8() is Some(0x47) &&
+    r.read_u8() is Some(0x56) &&
+    r.read_u8() is Some(0x4D) &&
+    r.read_u8() is Some(0x01) else {
+    return None
+  }
+  guard r.read_u64_le() is Some(content_hash) else { return None }
+  guard r.read_uleb() is Some(abi_ver) && abi_ver == VM_ABI_VERSION else {
+    return None
+  }
+  // String pool
+  guard r.read_count() is Some(pool_len) else { return None }
+  let pool : Array[String] = []
+  for _ in 0..<pool_len {
+    guard r.read_utf8_str() is Some(s) else { return None }
+    pool.push(s)
+  }
+  given ctx : DecodeCtx = { r, pool, }
+  // Functions
+  guard r.read_count() is Some(fn_count) else { return None }
+  let funcs : Array[CompiledFn] = []
+  for _ in 0..<fn_count {
+    guard read_compiled_fn(fn_count) is Some(cfn) else { return None }
+    funcs.push(cfn)
+  }
+  guard read_str_i32_map(fn_count) is Some(fn_by_name) else { return None }
+  guard read_str_i32_map(fn_count) is Some(method_by_name) else { return None }
+  guard r.read_count() is Some(mc_count) else { return None }
+  let method_candidates : Map[String, Array[(String, Int32)]] = Map([])
+  for _ in 0..<mc_count {
+    guard read_pool_str() is Some(mname) else { return None }
+    guard r.read_count() is Some(arr_len) else { return None }
+    let arr : Array[(String, Int32)] = []
+    for _ in 0..<arr_len {
+      guard read_pool_str() is Some(owner) else { return None }
+      guard read_fn_id(fn_count) is Some(fid) else { return None }
+      arr.push((owner, fid))
+    }
+    method_candidates[mname] = arr
+  }
+  guard read_str_str_map() is Some(ctor_owner) else { return None }
+  guard read_str_str_arr_map() is Some(ctor_owners_all) else { return None }
+  guard read_str_str_arr_map() is Some(type_fields) else { return None }
+  guard r.read_count() is Some(init_count) else { return None }
+  let init_fns : Array[Int32] = []
+  for _ in 0..<init_count {
+    guard read_fn_id(fn_count) is Some(fid) else { return None }
+    init_fns.push(fid)
+  }
+  guard read_str_i32_map(fn_count) is Some(decl_elabs) else { return None }
+  guard read_str_i32_map(fn_count) is Some(body_elabs) else { return None }
+  guard read_str_i32_map(fn_count) is Some(term_elabs) else { return None }
+  guard read_str_i32_map(fn_count) is Some(ide_elabs) else { return None }
+  guard r.read_count() is Some(helper_count) else { return None }
+  let macro_helpers : Map[String, Bool] = Map([])
+  for _ in 0..<helper_count {
+    guard read_pool_str() is Some(h) else { return None }
+    macro_helpers[h] = true
+  }
+  // Reject any trailing unconsumed garbage bytes.
+  if r.pos != payload_len {
+    return None
+  }
+  // Validate cross-function invariants (closure upvalue bounds and top-level zero-capture calls).
+  for f in funcs {
+    for c in f.consts {
+      if c is FnRef(fn_id~) && !funcs[fn_id].upval_descs.is_empty() {
+        return None
+      }
+    }
+    for op in f.code {
+      match op {
+        MakeClosure(fn_id~, ..) =>
+          for ud in funcs[fn_id].upval_descs {
+            match ud.src {
+              Local =>
+                if !valid_reg(ud.src_idx, f.frame_size) {
+                  return None
+                }
+              Upval =>
+                if ud.src_idx < 0 || ud.src_idx >= f.upval_descs.length() {
+                  return None
+                }
+              SelfRec => ()
+            }
+          }
+        CallDirect(fn_id~, ..) =>
+          if !funcs[fn_id].upval_descs.is_empty() {
+            return None
+          }
+        _ => ()
+      }
+    }
+  }
+  for fid in init_fns {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, fid in fn_by_name {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, fid in method_by_name {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, cands in method_candidates {
+    for pair in cands {
+      if !funcs[pair.1].upval_descs.is_empty() {
+        return None
+      }
+    }
+  }
+  for _, fid in decl_elabs {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, fid in body_elabs {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, fid in term_elabs {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  for _, fid in ide_elabs {
+    if !funcs[fid].upval_descs.is_empty() {
+      return None
+    }
+  }
+  Some(
+    {
+      funcs,
+      fn_by_name,
+      method_by_name,
+      method_candidates,
+      ctor_owner,
+      ctor_owners_all,
+      type_fields,
+      init_fns,
+      decl_elabs,
+      body_elabs,
+      term_elabs,
+      ide_elabs,
+      macro_helpers,
+      content_hash,
+    },
+  )
+}

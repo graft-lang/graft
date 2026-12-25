@@ -1,0 +1,1018 @@
+///|
+priv struct EmittedSymbolIndex {
+  user_types : Map[String, Bool]
+  user_vals : Map[String, Bool]
+  synthesized_dicts : Map[String, Bool]
+}
+
+///|
+/// Audits a `RawBlock` (plain `pub trait`, `pub let`, `pub extern`, etc.) by
+/// parsing its CST structurally so ZERO `RawBlock` declarations bypass `strict`.
+fn audit_raw_block_strict(
+  code : String,
+  strict : Bool,
+  span : @syn.Span,
+) using (idx : CompatAuditIndex, sink : CompatViolationSink) -> Unit {
+  let parsed = @cst.parse_cst(code)
+  for item in cst_child_nodes(parsed.root) {
+    let ik = @cst.GKind::from_raw(item.kind())
+    let attrs = cst_extract_attrs(item)
+    // Invariant 1: `#graft.export_mbt` is forbidden on non-FnItem (even when strict=false)
+    if ik != FnItem && compat_has_export_mbt(attrs) {
+      push_compat_violation(
+        #(
+          rule = "E-EXPORT-MBT-NON-FN",
+          message = "`#graft.export_mbt(...)` is permitted ONLY on top-level `pub fn` declarations",
+          help = "use compile-time macros inside the defining package to generate nominal structs, enums, traits, or impls",
+          span~,
+        ),
+      )
+    }
+    if !strict {
+      continue
+    }
+    let vis = cst_parse_visibility(item)
+    if !compat_is_public_vis(vis) || compat_has_doc_hidden(attrs) {
+      continue
+    }
+    let empty_ctx = BodyElabCtx::minimal(
+      pkg_name=idx.pkg_name,
+      file_path=span.file,
+      line_index=parsed.line_index,
+      pkg_aliases=idx.pkg_aliases,
+      sema_env=idx.sema_env,
+      match_env=idx.match_env,
+      mbt_compat_strict=true,
+      span_override=span,
+    )
+    if ik == TraitItem {
+      // Check supertraits & method signatures (including `using`, bounds, `#graft.monomorph`, `where`, `raise`, `#(...)`)
+      let mut saw_colon = false
+      let mut tname = ""
+      let mut saw_trait = false
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwTrait {
+              saw_trait = true
+            } else if tk == Colon && !tname.is_empty() {
+              saw_colon = true
+            } else if saw_trait &&
+              tname.is_empty() &&
+              (tk == UpperIdent || tk == Ident) {
+              tname = tok.text()
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if saw_colon && sk == NamedType {
+              let raw_super = sub.text().trim().to_owned()
+              if compat_is_sealed_graft_bound(raw_super) {
+                push_compat_violation(
+                  #(
+                    rule = "M0003",
+                    message = "public trait `\{tname}` inherits from Graft-only sealed supertrait `\{raw_super}` under `mbt_compat = \"strict\"`",
+                    help = "remove the sealed supertrait or move `\{tname}` to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              } else if compat_resolve_trait_ref_kind(raw_super) is Some(_) {
+                push_compat_violation(
+                  #(
+                    rule = "M0005",
+                    message = "public trait `\{tname}` inherits from Graft-only assoc/HKT supertrait `\{raw_super}` under `mbt_compat = \"strict\"`",
+                    help = "remove the assoc/HKT supertrait or move `\{tname}` to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              }
+            } else if sk == TraitMethodDecl {
+              let mattrs = cst_extract_attrs(sub)
+              let mut mname = ""
+              let mut mtpl : @coppice.SyntaxNode? = None
+              let mut has_m_using = false
+              let mut has_m_where = false
+              for mel in cst_sig_elements(sub) {
+                match mel {
+                  Token(mtok) => {
+                    let mtk = @cst.GKind::from_raw(mtok.kind())
+                    if mname.is_empty() && (mtk == Ident || mtk == UpperIdent) {
+                      mname = mtok.text()
+                    }
+                  }
+                  Node(msub) => {
+                    let msk = @cst.GKind::from_raw(msub.kind())
+                    if msk == TypeParamList && mtpl is None {
+                      mtpl = Some(msub)
+                    } else if msk == UsingClause {
+                      has_m_using = true
+                    } else if msk == WhereClause {
+                      has_m_where = true
+                    }
+                  }
+                }
+              }
+              let mlbl = "public trait `\{tname}` method `\{mname}`"
+              if compat_has_monomorph(mattrs) {
+                push_compat_violation(
+                  #(
+                    rule = "M0002",
+                    message = "\{mlbl} is marked `#graft.monomorph`, which is forbidden under `mbt_compat = \"strict\"`",
+                    help = "remove `#graft.monomorph` or move trait `\{tname}` to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              }
+              if has_m_using {
+                push_compat_violation(
+                  #(
+                    rule = "M0006",
+                    message = "\{mlbl} uses a Graft `using (...)` clause under `mbt_compat = \"strict\"`",
+                    help = "pass parameters explicitly on pure-MoonBit trait methods or move to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              }
+              if has_m_where {
+                push_compat_violation(
+                  #(
+                    rule = "M0003",
+                    message = "\{mlbl} uses Graft `where` constraints under `mbt_compat = \"strict\"`",
+                    help = "move `where`-constrained trait methods to a Graft-only subpackage",
+                    span~,
+                  ),
+                )
+              }
+              if mtpl is Some(tpl) {
+                audit_compat_type_param_list_cst(tpl, mlbl, span)
+              }
+              let msig : CoreTraitMethodSig = empty_ctx.lower_trait_method_sig(
+                sub,
+                tname,
+              ) catch {
+                _ => continue
+              }
+              given method_scope : AuditScope = { label: mlbl, span, }
+              for p in msig.params {
+                audit_ty_strict(p.ty)
+              }
+              audit_ty_strict(msig.ret)
+              audit_err_ty_strict(msig.err)
+            }
+          }
+        }
+      }
+    } else if ik == LetItem || ik == ConstItem {
+      // Check `pub let [mut] x : T = ...` and `pub const X : T = ...` annotations & initializers.
+      let kw : @cst.GKind = if ik == ConstItem { KwConst } else { KwLet }
+      let kind_lbl = if ik == ConstItem { "const" } else { "let" }
+      let mut saw_colon = false
+      let mut saw_eq = false
+      let mut vname = ""
+      let mut ty_node : @coppice.SyntaxNode? = None
+      let mut val_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == Colon && !saw_eq {
+              saw_colon = true
+            } else if tk == Eq {
+              saw_eq = true
+            } else if !saw_colon &&
+              !saw_eq &&
+              vname.is_empty() &&
+              tk != kw &&
+              tk != KwMut &&
+              (tk == Ident || tk == UpperIdent) {
+              vname = tok.text()
+            }
+          }
+          Node(sub) =>
+            if saw_colon && !saw_eq && ty_node is None {
+              ty_node = Some(sub)
+            } else if saw_eq && val_node is None {
+              val_node = Some(sub)
+            }
+        }
+      }
+      if ty_node is Some(tn) {
+        let lty : @sema.Ty = empty_ctx.lower_ty(tn) catch { _ => .Error }
+        audit_ty_in_scope(lty, "public `\{kind_lbl} \{vname}`", span)
+      } else if val_node is Some(vn) {
+        let vty : @sema.Ty = (empty_ctx.lower_expr(vn, None)).ty() catch {
+          _ => .Error
+        }
+        audit_ty_in_scope(vty, "public `\{kind_lbl} \{vname}`", span)
+      }
+    } else if ik == ExternItem {
+      // Check `pub extern ["..."] fn name(p : T1, ...) -> Ret [raise E]`
+      let mut ename = ""
+      let mut saw_fn = false
+      let mut saw_arrow = false
+      let mut saw_raise = false
+      let mut param_list : @coppice.SyntaxNode? = None
+      let mut ret_node : @coppice.SyntaxNode? = None
+      let mut err_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwFn {
+              saw_fn = true
+            } else if tk == RArrow {
+              saw_arrow = true
+            } else if tk == KwRaise {
+              saw_raise = true
+            } else if saw_fn &&
+              ename.is_empty() &&
+              (tk == Ident || tk == UpperIdent) {
+              ename = tok.text()
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == ParamList && param_list is None {
+              param_list = Some(sub)
+            } else if sk == ReturnType {
+              for rch in cst_child_nodes(sub) {
+                let rk = @cst.GKind::from_raw(rch.kind())
+                if rk == ErrorType {
+                  err_node = Some(rch)
+                } else if ret_node is None {
+                  ret_node = Some(rch)
+                }
+              }
+            } else if sk == ErrorType {
+              err_node = Some(sub)
+            } else if saw_raise && err_node is None {
+              err_node = Some(sub)
+            } else if saw_arrow && ret_node is None && sk != BlockExpr {
+              ret_node = Some(sub)
+            }
+          }
+        }
+      }
+      let ctx_lbl = "public extern fn `\{ename}`"
+      if param_list is Some(pl) {
+        for pnode in cst_child_nodes(pl) {
+          if @cst.GKind::from_raw(pnode.kind()) == Param {
+            let mut saw_col = false
+            for pel in cst_sig_elements(pnode) {
+              match pel {
+                Token(ptok) if @cst.GKind::from_raw(ptok.kind()) == Colon =>
+                  saw_col = true
+                Node(psub) if saw_col => {
+                  let pty : @sema.Ty = empty_ctx.lower_ty(psub) catch {
+                    _ => .Error
+                  }
+                  audit_ty_in_scope(pty, ctx_lbl, span)
+                  break
+                }
+                _ => ()
+              }
+            }
+          }
+        }
+      }
+      if ret_node is Some(rn) {
+        let rty : @sema.Ty = empty_ctx.lower_ty(rn) catch { _ => .Error }
+        audit_ty_in_scope(rty, ctx_lbl, span)
+      }
+      if err_node is Some(en) {
+        if @cst.GKind::from_raw(en.kind()) == ErrorType {
+          let et : @sema.ErrTy = empty_ctx.lower_error_type(en, owner_hint="") catch {
+            _ => .None
+          }
+          audit_err_ty_in_scope(et, ctx_lbl, span)
+        } else {
+          let ety : @sema.Ty = empty_ctx.lower_ty(en) catch { _ => .Error }
+          audit_ty_in_scope(ety, ctx_lbl, span)
+        }
+      }
+    } else if ik == TypeAliasItem {
+      // Check `pub type Wrap #(a : Int)` (newtype), `pub type Alias = T`, and `#graft.erased`
+      let #(
+        name = tname,
+        tp_list_node~,
+        has_eq~,
+        has_newtype_payload~,
+        ..
+      ) = type_alias_item_parts(item)
+      if attrs.any(attr_is_erased) {
+        push_compat_violation(
+          #(
+            rule = "M0003",
+            message = "public `#graft.erased` type declaration `\{tname}` is forbidden under `mbt_compat = \"strict\"`",
+            help = "make `\{tname}` private (`priv`), mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+            span~,
+          ),
+        )
+        continue
+      }
+      let mut tps : Array[String] = []
+      if tp_list_node is Some(tpl) {
+        audit_compat_type_param_list_cst(tpl, "public type `\{tname}`", span)
+        let (parsed_tps, _, _) = cst_parse_type_param_list(tpl)
+        tps = parsed_tps.map(fn(tp) { tp.name })
+      }
+      let mut saw_kw = false
+      let mut saw_eq = false
+      let mut payload_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwType {
+              saw_kw = true
+            } else if tk == Eq {
+              saw_eq = true
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == Attr || sk == Visibility || sk == TypeParamList ||
+              sk == DeriveClause || sk == ErrorNode {
+              continue
+            }
+            if (has_eq && saw_eq) || (!has_eq && has_newtype_payload && saw_kw) {
+              payload_node = Some(sub)
+              break
+            }
+          }
+        }
+      }
+      if payload_node is Some(pn) {
+        empty_ctx.push_type_params(tps, [])
+        let pty : @sema.Ty = empty_ctx.lower_ty(pn, owner_hint=tname) catch {
+          _ => .Error
+        }
+        empty_ctx.pop_type_params()
+        let lbl = if has_newtype_payload && !has_eq {
+          "public newtype `\{tname}`"
+        } else {
+          "public type alias `\{tname}`"
+        }
+        audit_ty_in_scope(pty, lbl, span)
+      }
+    } else if ik == ImplItem {
+      // Check `pub impl [T : ...] Trait for SelfTy with method(...)` including fn-type `impl`s.
+      let mut saw_for = false
+      let mut saw_with = false
+      let mut saw_arrow = false
+      let mut saw_raise = false
+      let mut trait_node : @coppice.SyntaxNode? = None
+      let mut self_node : @coppice.SyntaxNode? = None
+      let mut tpl_node : @coppice.SyntaxNode? = None
+      let mut param_list : @coppice.SyntaxNode? = None
+      let mut ret_node : @coppice.SyntaxNode? = None
+      let mut err_node : @coppice.SyntaxNode? = None
+      let mut has_where = false
+      let mut has_using = false
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwFor {
+              saw_for = true
+            } else if tk == KwWith {
+              saw_with = true
+            } else if saw_with && tk == RArrow {
+              saw_arrow = true
+            } else if saw_with && tk == KwRaise {
+              saw_raise = true
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == TypeParamList && !saw_for && tpl_node is None {
+              tpl_node = Some(sub)
+            } else if sk == WhereClause {
+              has_where = true
+            } else if sk == UsingClause {
+              has_using = true
+            } else if !saw_for && trait_node is None && sk == NamedType {
+              trait_node = Some(sub)
+            } else if saw_for &&
+              !saw_with &&
+              self_node is None &&
+              sk != WhereClause &&
+              sk != Attr &&
+              sk != Visibility {
+              self_node = Some(sub)
+            } else if saw_with && sk == ParamList && param_list is None {
+              param_list = Some(sub)
+            } else if saw_with && sk == ReturnType {
+              for rch in cst_child_nodes(sub) {
+                let rk = @cst.GKind::from_raw(rch.kind())
+                if rk == ErrorType && err_node is None {
+                  err_node = Some(rch)
+                } else if rk != ErrorType && ret_node is None {
+                  ret_node = Some(rch)
+                }
+              }
+            } else if saw_with && sk == ErrorType && err_node is None {
+              err_node = Some(sub)
+            } else if saw_with && saw_raise && err_node is None && sk != BlockExpr {
+              err_node = Some(sub)
+            } else if saw_with && saw_arrow && ret_node is None && sk != BlockExpr {
+              ret_node = Some(sub)
+            }
+          }
+        }
+      }
+      let trait_txt = match trait_node {
+        Some(tn) => tn.text().trim().to_owned()
+        None => ""
+      }
+      let ctx_lbl = if trait_txt.is_empty() {
+        "public `impl`"
+      } else {
+        "public `impl \{trait_txt}`"
+      }
+      if !trait_txt.is_empty() && compat_resolve_trait_ref_kind(trait_txt) is Some(_) {
+        push_compat_violation(
+          #(
+            rule = "M0005",
+            message = "\{ctx_lbl} implements Graft-only assoc/HKT trait `\{trait_txt}` under `mbt_compat = \"strict\"`",
+            help = "move assoc/HKT trait impls to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+      let mut tps : Array[String] = []
+      if tpl_node is Some(tpl) {
+        audit_compat_type_param_list_cst(tpl, ctx_lbl, span)
+        let (parsed_tps, _, _) = cst_parse_type_param_list(tpl)
+        tps = parsed_tps.map(fn(tp) { tp.name })
+      }
+      if has_where {
+        push_compat_violation(
+          #(
+            rule = "M0003",
+            message = "\{ctx_lbl} uses Graft `where` constraints under `mbt_compat = \"strict\"`",
+            help = "move `where`-constrained impls to a Graft-only subpackage",
+            span~,
+          ),
+        )
+      }
+      if has_using {
+        push_compat_violation(
+          #(
+            rule = "M0006",
+            message = "\{ctx_lbl} uses a Graft `using (...)` clause under `mbt_compat = \"strict\"`",
+            help = "remove `using (...)` from trait impl methods under `mbt_compat = \"strict\"`",
+            span~,
+          ),
+        )
+      }
+      empty_ctx.push_type_params(tps, [])
+      if self_node is Some(sn) {
+        let sty : @sema.Ty = empty_ctx.lower_ty(sn) catch { _ => .Error }
+        audit_ty_in_scope(sty, ctx_lbl, span)
+      }
+      if param_list is Some(pl) {
+        for pnode in cst_child_nodes(pl) {
+          if @cst.GKind::from_raw(pnode.kind()) == Param {
+            let mut saw_col = false
+            for pel in cst_sig_elements(pnode) {
+              match pel {
+                Token(ptok) if @cst.GKind::from_raw(ptok.kind()) == Colon =>
+                  saw_col = true
+                Node(psub) if saw_col => {
+                  let pty : @sema.Ty = empty_ctx.lower_ty(psub) catch {
+                    _ => .Error
+                  }
+                  audit_ty_in_scope(pty, ctx_lbl, span)
+                  break
+                }
+                _ => ()
+              }
+            }
+          }
+        }
+      }
+      if ret_node is Some(rn) {
+        let rty : @sema.Ty = empty_ctx.lower_ty(rn) catch { _ => .Error }
+        audit_ty_in_scope(rty, ctx_lbl, span)
+      }
+      if err_node is Some(en) {
+        if @cst.GKind::from_raw(en.kind()) == ErrorType {
+          let et : @sema.ErrTy = empty_ctx.lower_error_type(en, owner_hint="") catch {
+            _ => .None
+          }
+          audit_err_ty_in_scope(et, ctx_lbl, span)
+        } else {
+          let ety : @sema.Ty = empty_ctx.lower_ty(en) catch { _ => .Error }
+          audit_ty_in_scope(ety, ctx_lbl, span)
+        }
+      }
+      empty_ctx.pop_type_params()
+    } else if ik == MatchTypeItem {
+      push_compat_violation(
+        #(
+          rule = "M0003",
+          message = "public Match Type declaration is forbidden under `mbt_compat = \"strict\"`",
+          help = "make the Match Type private, mark `#doc(hidden)`, or move it to a Graft-only subpackage (`mbt_compat = \"off\"`)",
+          span~,
+        ),
+      )
+    } else if ik == StructItem || ik == EnumItem || ik == SuberrorItem {
+      let kind_lbl = if ik == StructItem {
+        "public struct"
+      } else if ik == SuberrorItem {
+        "public suberror"
+      } else {
+        "public enum"
+      }
+      let mut tps : Array[String] = []
+      if cst_find_child(item, TypeParamList) is Some(tpl) {
+        audit_compat_type_param_list_cst(tpl, kind_lbl, span)
+        let (parsed_tps, _, _) = cst_parse_type_param_list(tpl)
+        tps = parsed_tps.map(fn(tp) { tp.name })
+      }
+      empty_ctx.push_type_params(tps, [])
+      for sub in cst_child_nodes(item) {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == FieldDecl {
+          let mut saw_col = false
+          for fel in cst_sig_elements(sub) {
+            match fel {
+              Token(ftok) if @cst.GKind::from_raw(ftok.kind()) == Colon =>
+                saw_col = true
+              Node(fsub) if saw_col => {
+                let fty : @sema.Ty = empty_ctx.lower_ty(fsub) catch { _ => .Error }
+                audit_ty_in_scope(fty, kind_lbl, span)
+                break
+              }
+              _ => ()
+            }
+          }
+        } else if sk == VariantDecl {
+          for vsub in cst_child_nodes(sub) {
+            let vsk = @cst.GKind::from_raw(vsub.kind())
+            if vsk == ParamList || vsk == ParenGroup {
+              for psub in cst_child_nodes(vsub) {
+                let pty : @sema.Ty = empty_ctx.lower_ty(psub) catch { _ => .Error }
+                audit_ty_in_scope(pty, kind_lbl, span)
+              }
+            }
+          }
+        }
+      }
+      empty_ctx.pop_type_params()
+    } else if ik == FnItem {
+      let mut fname = ""
+      let mut saw_fn = false
+      let mut saw_cc = false
+      let mut owner_s = ""
+      let mut tpl_node : @coppice.SyntaxNode? = None
+      let mut param_list : @coppice.SyntaxNode? = None
+      let mut ret_node : @coppice.SyntaxNode? = None
+      let mut err_node : @coppice.SyntaxNode? = None
+      let mut saw_arrow = false
+      let mut saw_raise = false
+      let mut has_where = false
+      let mut has_using = false
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == KwFn {
+              saw_fn = true
+            } else if saw_fn && tk == ColonColon {
+              saw_cc = true
+            } else if tk == RArrow {
+              saw_arrow = true
+            } else if tk == KwRaise {
+              saw_raise = true
+            } else if saw_fn && (tk == Ident || tk == UpperIdent) {
+              if saw_cc {
+                owner_s = fname
+                fname = tok.text()
+                saw_cc = false
+              } else if fname.is_empty() {
+                fname = tok.text()
+              }
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk == TypeParamList && tpl_node is None {
+              tpl_node = Some(sub)
+            } else if sk == ParamList && param_list is None {
+              param_list = Some(sub)
+            } else if sk == WhereClause {
+              has_where = true
+            } else if sk == UsingClause {
+              has_using = true
+            } else if sk == ReturnType {
+              for rch in cst_child_nodes(sub) {
+                let rk = @cst.GKind::from_raw(rch.kind())
+                if rk == ErrorType && err_node is None {
+                  err_node = Some(rch)
+                } else if rk != ErrorType && ret_node is None {
+                  ret_node = Some(rch)
+                }
+              }
+            } else if sk == ErrorType && err_node is None {
+              err_node = Some(sub)
+            } else if saw_raise && err_node is None && sk != BlockExpr {
+              err_node = Some(sub)
+            } else if saw_arrow && ret_node is None && sk != BlockExpr {
+              ret_node = Some(sub)
+            }
+          }
+        }
+      }
+      if !(compat_has_export_mbt(attrs) && owner_s.is_empty()) {
+        let key = if owner_s.is_empty() { fname } else { "\{owner_s}::\{fname}" }
+        let ctx_lbl = "public function `\{key}`"
+        if compat_has_monomorph(attrs) {
+          push_compat_violation(
+            #(
+              rule = "M0002",
+              message = "public `#graft.monomorph` function `\{key}` is forbidden under `mbt_compat = \"strict\"` without `#graft.export_mbt(...)`",
+              help = "add `#graft.export_mbt(...)` on a top-level `pub fn`, make it private, or move to a Graft-only subpackage",
+              span~,
+            ),
+          )
+        }
+        let mut tps : Array[String] = []
+        if tpl_node is Some(tpl) {
+          audit_compat_type_param_list_cst(tpl, ctx_lbl, span)
+          let (parsed_tps, _, _) = cst_parse_type_param_list(tpl)
+          tps = parsed_tps.map(fn(tp) { tp.name })
+        }
+        if has_where {
+          push_compat_violation(
+            #(
+              rule = "M0003",
+              message = "\{ctx_lbl} uses Graft `where` constraints under `mbt_compat = \"strict\"`",
+              help = "export concrete entrypoints with `#graft.export_mbt(...)` or move to a Graft-only subpackage",
+              span~,
+            ),
+          )
+        }
+        empty_ctx.push_type_params(tps, [])
+        if param_list is Some(pl) {
+          let mut has_opt_or_lbl = false
+          for pnode in cst_child_nodes(pl) {
+            if @cst.GKind::from_raw(pnode.kind()) == Param {
+              let ptxt = pnode.text()
+              if ptxt.contains("~") || ptxt.contains("?") {
+                has_opt_or_lbl = true
+              }
+              let mut saw_col = false
+              for pel in cst_sig_elements(pnode) {
+                match pel {
+                  Token(ptok) if @cst.GKind::from_raw(ptok.kind()) == Colon =>
+                    saw_col = true
+                  Node(psub) if saw_col => {
+                    let pty : @sema.Ty = empty_ctx.lower_ty(psub) catch {
+                      _ => .Error
+                    }
+                    audit_ty_in_scope(pty, ctx_lbl, span)
+                    break
+                  }
+                  _ => ()
+                }
+              }
+            }
+          }
+          if has_using && has_opt_or_lbl {
+            push_compat_violation(
+              #(
+                rule = "M0006",
+                message = "public function `\{key}` mixes `using (...)` with optional or labeled parameters under `mbt_compat = \"strict\"`",
+                help = "split optional/labeled parameters from `using (...)` or move capability ergonomics to a Graft-only subpackage",
+                span~,
+              ),
+            )
+          }
+        }
+        if ret_node is Some(rn) {
+          let rty : @sema.Ty = empty_ctx.lower_ty(rn) catch { _ => .Error }
+          audit_ty_in_scope(rty, ctx_lbl, span)
+        }
+        if err_node is Some(en) {
+          if @cst.GKind::from_raw(en.kind()) == ErrorType {
+            let et : @sema.ErrTy = empty_ctx.lower_error_type(
+              en,
+              owner_hint="",
+            ) catch {
+              _ => .None
+            }
+            audit_err_ty_in_scope(et, ctx_lbl, span)
+          } else {
+            let ety : @sema.Ty = empty_ctx.lower_ty(en) catch { _ => .Error }
+            audit_ty_in_scope(ety, ctx_lbl, span)
+          }
+        }
+        empty_ctx.pop_type_params()
+      }
+    } else if ik == UsingDeclItem {
+      if empty_ctx.lower_using_decl_item(item) is Using(
+        vis=uvis,
+        pkg=upkg,
+        items=uitems,
+        ..
+      ) &&
+        compat_is_public_vis(uvis) {
+        audit_compat_using_decl(upkg, uitems, span)
+      }
+    }
+  }
+}
+
+///|
+fn compat_is_synthesized_pub_symbol(name : String) using (
+  syms : EmittedSymbolIndex,
+) -> Bool {
+  if syms.synthesized_dicts.contains(name) {
+    return true
+  }
+  if syms.user_types.contains(name) || syms.user_vals.contains(name) {
+    return false
+  }
+  if name.has_prefix("_gmbt_") && name.contains("__") {
+    return true
+  }
+  if name.contains("_dict_") {
+    return true
+  }
+  false
+}
+
+///|
+/// Audits an emitted `_gmbt_*.mbt` file using `@cst.parse_cst` to verify that:
+/// - Every compiler-synthesized `pub` declaration (`_gmbt_*__*`, `*_dict_*`,
+///   synthesized `*Dict`, or `pub using` re-exporting them) carries `#doc(hidden)` (`M0007`).
+/// - No non-`#doc(hidden)` `pub` signature leaks an explicitly tracked synthesized `*Dict` (`M0001`).
+/// User-declared domain types (e.g. `ZstdDict`) are NEVER misclassified.
+pub fn audit_emitted_doc_hidden(
+  emitted_path : String,
+  code : String,
+  user_types~ : Map[String, Bool] = Map([]),
+  user_vals~ : Map[String, Bool] = Map([]),
+  synthesized_dicts~ : Map[String, Bool] = Map([]),
+) -> Array[CompatViolation] {
+  let violations : Array[CompatViolation] = []
+  if is_gmbt_test_path(emitted_path) {
+    return violations
+  }
+  given cur_sink : CompatViolationSink = { violations, }
+  given cur_syms : EmittedSymbolIndex = {
+    user_types,
+    user_vals,
+    synthesized_dicts,
+  }
+  let parsed = @cst.parse_cst(code)
+  for item in cst_child_nodes(parsed.root) {
+    let vis = cst_parse_visibility(item)
+    if !compat_is_public_vis(vis) {
+      continue
+    }
+    let attrs = cst_extract_attrs(item)
+    if compat_has_doc_hidden(attrs) {
+      continue
+    }
+    let sp = cst_node_span(emitted_path, parsed.line_index, item)
+    let ik = @cst.GKind::from_raw(item.kind())
+    if ik == UsingDeclItem {
+      let mut saw_sym = ""
+      for el in cst_sig_elements(item) {
+        if el is Node(bg) && @cst.GKind::from_raw(bg.kind()) == BraceGroup {
+          for sub in cst_sig_elements(bg) {
+            match sub {
+              Token(tok) => {
+                let tk = @cst.GKind::from_raw(tok.kind())
+                if (tk == Ident || tk == UpperIdent) &&
+                  compat_is_synthesized_pub_symbol(tok.text()) {
+                  saw_sym = tok.text()
+                  break
+                }
+              }
+              Node(entry) if @cst.GKind::from_raw(entry.kind()) ==
+                UsingEntry => {
+                let eattrs = cst_extract_attrs(entry)
+                if compat_has_doc_hidden(eattrs) {
+                  continue
+                }
+                for eel in cst_sig_elements(entry) {
+                  if eel is Token(etok) {
+                    let etk = @cst.GKind::from_raw(etok.kind())
+                    if (etk == Ident || etk == UpperIdent) &&
+                      compat_is_synthesized_pub_symbol(etok.text()) {
+                      saw_sym = etok.text()
+                      break
+                    }
+                  }
+                }
+                if !saw_sym.is_empty() {
+                  break
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+      if !saw_sym.is_empty() {
+        push_compat_violation(
+          #(
+            rule = "M0007",
+            message = "synthesized `pub using` re-exporting compiler artifact `\{saw_sym}` in `\{emitted_path}` is missing `#doc(hidden)`",
+            help = "tag compiler-synthesized `pub using` plumbing with `#doc(hidden)`",
+            span = sp,
+          ),
+        )
+      }
+      continue
+    }
+    // Extract declaration name for `M0007` check.
+    let mut decl_name = ""
+    let mut saw_kw = false
+    for el in cst_sig_elements(item) {
+      if el is Token(tok) {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwFn ||
+          tk == KwStruct ||
+          tk == KwEnum ||
+          tk == KwSuberror ||
+          tk == KwType ||
+          tk == KwTrait ||
+          tk == KwLet ||
+          tk == KwConst {
+          saw_kw = true
+        } else if saw_kw && (tk == Ident || tk == UpperIdent) {
+          decl_name = tok.text()
+          break
+        }
+      }
+    }
+    if !decl_name.is_empty() && compat_is_synthesized_pub_symbol(decl_name) {
+      push_compat_violation(
+        #(
+          rule = "M0007",
+          message = "compiler-synthesized public symbol `\{decl_name}` in `\{emitted_path}` is missing `#doc(hidden)`",
+          help = "tag compiler-synthesized public plumbing with `#doc(hidden)`",
+          span = sp,
+        ),
+      )
+    }
+    // Check non-hidden public signature header for leaked explicitly-tracked `*Dict`s.
+    if !synthesized_dicts.is_empty() {
+      for el in cst_sig_elements(item) {
+        if el is Node(sub) {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == BlockExpr {
+            break
+          }
+          for tok in @cst.lex_cst(sub.text()) {
+            if tok.0 == UpperIdent &&
+              synthesized_dicts.contains(tok.1) &&
+              !user_types.contains(tok.1) {
+              push_compat_violation(
+                #(
+                  rule = "M0001",
+                  message = "emitted public signature in `\{emitted_path}` leaks synthesized dictionary type `\{tok.1}`",
+                  help = "keep associated-type/HKT dictionaries private or `#doc(hidden)`, or export concrete functions with `#graft.export_mbt(...)`",
+                  span = sp,
+                ),
+              )
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  violations
+}
+
+///|
+/// Unified source-level compatibility auditor for CLI and `graft publish`:
+/// elaborates `sources` via `elaborate_gmbt_package`, runs all 6 `mbt_compat = "strict"`
+/// rules + 4 `#graft.export_mbt` invariants, and audits `emitted_files` for `#doc(hidden)`.
+pub fn audit_mbt_compat_sources(
+  pkg_name~ : String = "",
+  sources : Array[(String, String)],
+  emitted_files : Array[(String, String)],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  strict~ : Bool = true,
+  fn_using_keys~ : Array[String] = [],
+) -> Array[CompatViolation] {
+  let pkg : ElabPackageResult = elaborate_gmbt_package(
+    pkg_name~,
+    files=sources,
+    deps_gmbti~,
+    mbt_compat=if strict { Strict } else { Off },
+    tolerant=true,
+  ) catch {
+    e => {
+      let d = e.to_diagnostic()
+      return [
+        {
+          rule: d.code,
+          message: d.message,
+          help: d.help.unwrap_or(""),
+          span: d.span,
+        },
+      ]
+    }
+  }
+  let merged_using_keys : Array[String] = fn_using_keys.copy()
+  for g in deps_gmbti {
+    if g.pkg.is_empty() || g.pkg == pkg_name {
+      for f in g.funcs {
+        if !f.using_params.is_empty() {
+          let key = match f.owner {
+            Some(ow) => "\{ow.name}::\{f.name}"
+            None => f.name
+          }
+          if !merged_using_keys.contains(key) {
+            merged_using_keys.push(key)
+          }
+        }
+      }
+    }
+  }
+  let violations = audit_mbt_compat_pkg(
+    pkg,
+    deps_gmbti~,
+    strict~,
+    fn_using_keys=merged_using_keys,
+  )
+  for d in pkg.diagnostics {
+    if d.code.has_prefix("M000") || d.code.has_prefix("E-EXPORT-MBT") {
+      let v : CompatViolation = {
+        rule: d.code,
+        message: d.message,
+        help: d.help.unwrap_or(""),
+        span: d.span,
+      }
+      if !violations.any(
+        fn(e) { e.rule == v.rule && e.message == v.message && e.span == v.span },
+      ) {
+        violations.push(v)
+      }
+    }
+  }
+  let user_types : Map[String, Bool] = Map([])
+  let user_vals : Map[String, Bool] = Map([])
+  let syn_dicts : Map[String, Bool] = Map([])
+  for g in deps_gmbti {
+    let is_own = g.pkg.is_empty() || g.pkg == pkg_name
+    for at in g.assoc_traits {
+      if is_own {
+        syn_dicts["\{at.name}Dict"] = true
+      }
+      if !g.pkg.is_empty() {
+        syn_dicts["\{g.pkg}::\{at.name}Dict"] = true
+      }
+    }
+    for ht in g.hkt_traits {
+      if is_own {
+        syn_dicts["\{ht.name}Dict"] = true
+      }
+      if !g.pkg.is_empty() {
+        syn_dicts["\{g.pkg}::\{ht.name}Dict"] = true
+      }
+    }
+  }
+  for f in pkg.files {
+    for d in f.decls {
+      match d {
+        Struct(name~, ..) => user_types[name] = true
+        TupleStruct(name~, ..) => user_types[name] = true
+        Enum(name~, ..) => user_types[name] = true
+        TypeAlias(name~, ..) => user_types[name] = true
+        AssocTrait(name~, ..) => {
+          user_types[name] = true
+          syn_dicts["\{name}Dict"] = true
+        }
+        HktTrait(name~, ..) => {
+          user_types[name] = true
+          syn_dicts["\{name}Dict"] = true
+        }
+        Func(owner=None, name~, ..) => user_vals[name] = true
+        Const(name~, ..) | Let(name~, ..) => user_vals[name] = true
+        _ => ()
+      }
+    }
+  }
+  for ef in emitted_files {
+    for v in audit_emitted_doc_hidden(
+      ef.0,
+      ef.1,
+      user_types~,
+      user_vals~,
+      synthesized_dicts=syn_dicts,
+    ) {
+      violations.push(v)
+    }
+  }
+  violations
+}

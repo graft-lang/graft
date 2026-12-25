@@ -1,0 +1,2589 @@
+///|
+/// Unified lowering for associated-type traits/impls (`AssocTrait`, `AssocImpl`),
+/// Rank-1 HKT traits/impls (`HktTrait`, `HktImpl`), `#graft.specialize(...)`,
+/// `#graft.export_mbt(...)`, and `Ty::AssocProj` resolution.
+///
+/// No C FFI, async, or global mutable state.
+
+///|
+priv struct AssocTraitEntry {
+  assoc_names : Array[String]
+  method_rets : Map[String, @sema.Ty]
+  method_sigs : Map[String, @elab.CoreTraitMethodSig]
+  use_standalone_fns : Bool
+}
+
+///|
+priv struct HktTraitEntry {
+  supers : Array[@sema.TraitId]
+  methods : Array[@elab.CoreTraitMethodSig]
+}
+
+///|
+priv struct ImplMethodBody {
+  params : Array[@elab.CoreParam]
+  body : @elab.CoreExpr
+  symbol_refs : Array[@iface.IfaceSymbolRef]
+}
+
+///|
+priv struct AssocMethodHit {
+  inline_key : String
+  dict_ctor : String
+  standalone_fn : String?
+  is_generic : Bool
+  origin_pkg : String
+  origin_pkg_prefix : String
+  type_subst : Map[String, @sema.Ty]
+  ret_ty : @sema.Ty
+  method_tparams : Array[String]
+  method_param_tys : Array[@sema.Ty]
+  body : ImplMethodBody?
+}
+
+///|
+priv struct HktMethodHit {
+  inline_key : String
+  fn_name : String
+  origin_pkg : String
+  origin_pkg_prefix : String
+  type_subst : Map[String, @sema.Ty]
+  body : ImplMethodBody?
+}
+
+///|
+priv struct AssocImplEntry {
+  trait_id : @sema.TraitId
+  type_params : Array[@syn.TypeParam]
+  self_ty : @sema.Ty
+  assoc_bindings : Array[(String, @sema.Ty)]
+  assoc_params : Map[String, Array[String]]
+  dict_ctor : String
+  origin_pkg : String
+  origin_pkg_prefix : String
+  method_names : Array[String]
+  method_bodies : Map[String, ImplMethodBody]
+  has_non_pos_param : Bool
+  from_prod : Bool
+}
+
+///|
+priv struct HktImplEntry {
+  trait_id : @sema.TraitId
+  template : @sema.Ty
+  free_params : Array[String]
+  origin_pkg : String
+  origin_pkg_prefix : String
+  method_fns : Map[String, String]
+  method_bodies : Map[String, ImplMethodBody]
+  from_prod : Bool
+}
+
+///|
+priv struct AssocHktEnv {
+  assoc_traits : Map[String, AssocTraitEntry]
+  hkt_traits : Map[String, HktTraitEntry]
+  assoc_impls : Array[AssocImplEntry]
+  hkt_impls : Array[HktImplEntry]
+  existing_value_names : Map[String, Bool]
+  user_types : Map[String, Bool]
+  local_fn_sigs : Map[String, @sema.Ty]
+  dep_fn_sigs : Map[(String, String), @sema.Ty]
+  pkg_fn_names : Map[String, Map[String, Bool]]
+  inherent_methods : Map[(String, String, String), Bool]
+  current_pkg : String
+  alias_to_pkg : Map[String, String]
+  local_erased_traits : Map[String, Bool]
+  impl_index : @sema.PkgImplIndex?
+  sema_env : @sema.Env?
+}
+
+///|
+priv struct AssocSubstCtx {
+  self_ty : @sema.Ty
+  assoc_map : Map[String, @sema.Ty]
+  assoc_params : Map[String, Array[String]]
+  impl_bindings : Map[String, @sema.Ty]
+}
+
+///|
+fn AssocHktEnv::new(
+  impl_index? : @sema.PkgImplIndex,
+  sema_env? : @sema.Env,
+  current_pkg~ : String = "",
+) -> AssocHktEnv {
+  {
+    assoc_traits: Map([]),
+    hkt_traits: Map([]),
+    assoc_impls: [],
+    hkt_impls: [],
+    existing_value_names: Map([]),
+    user_types: Map([]),
+    local_fn_sigs: Map([]),
+    dep_fn_sigs: Map([]),
+    pkg_fn_names: Map([]),
+    inherent_methods: Map([]),
+    current_pkg,
+    alias_to_pkg: Map([]),
+    local_erased_traits: Map([]),
+    impl_index,
+    sema_env,
+  }
+}
+
+///|
+fn AssocHktEnv::has_inherent_method(
+  self : AssocHktEnv,
+  recv_ty : @sema.Ty,
+  name : String,
+) -> Bool {
+  match recv_ty {
+    Named(def~, ..) =>
+      self.inherent_methods.contains((def.pkg, def.name, name)) ||
+      (def.pkg.is_empty() && self.inherent_methods.contains(("", def.name, name)))
+    _ => false
+  }
+}
+
+///|
+fn AssocHktEnv::pkg_declares_fn(
+  self : AssocHktEnv,
+  pkg : String,
+  name : String,
+) -> Bool {
+  match self.pkg_fn_names.get(pkg) {
+    Some(m) => m.contains(name)
+    None => false
+  }
+}
+
+///|
+fn hex_nibble_lower(v : Int32) -> Char {
+  let d = v & 0xf
+  if d < 10 {
+    (0x30 + d).unsafe_to_char()
+  } else {
+    (0x61 + (d - 10)).unsafe_to_char()
+  }
+}
+
+///|
+/// Prefix-free injective identifier encoder that preserves full ASCII case
+/// distinctions (`FooBar` != `Foobar`) and NEVER emits `_` followed by an
+/// uppercase ASCII letter or digit (`_A`..`_Z`, `_0`..`_9`), leaving those
+/// sequences strictly reserved for structural type/pkg/method delimiters.
+fn mangle_raw_ident(s : String) -> String {
+  let sb = StringBuilder()
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x30 && cu <= 0x39) {
+      sb.write_char(cu.unsafe_to_char())
+    } else if cu == 0x5f {
+      sb.write_string("_u")
+    } else if cu == 0x2f {
+      sb.write_string("_s")
+    } else if cu == 0x2d {
+      sb.write_string("_d")
+    } else {
+      sb.write_string("_x")
+      sb.write_char(hex_nibble_lower((cu >> 12) & 0xf))
+      sb.write_char(hex_nibble_lower((cu >> 8) & 0xf))
+      sb.write_char(hex_nibble_lower((cu >> 4) & 0xf))
+      sb.write_char(hex_nibble_lower(cu & 0xf))
+    }
+  }
+  sb.to_string()
+}
+
+///|
+/// Encodes a trait's `(pkg, name)` into a valid lowercase/underscore-leading
+/// MoonBit identifier while preserving case distinctions (`FooBar` != `Foobar`)
+/// and package identity (`@a.Tr` != `@b.Tr`).
+fn mangle_trait_head(trait_name : String, trait_pkg : String) -> String {
+  let enc_name = mangle_raw_ident(trait_name)
+  let fn_safe_name = if !enc_name.is_empty() &&
+    enc_name.code_unit_at(0) >= 0x41 &&
+    enc_name.code_unit_at(0) <= 0x5a {
+    let sb = StringBuilder()
+    sb.write_char((enc_name.code_unit_at(0).to_int() + 32).unsafe_to_char())
+    sb.write_string(
+      enc_name.clamped_view(start=1, end=enc_name.length()).to_owned(),
+    )
+    sb.to_string()
+  } else {
+    @graft_macros.fmt_str!("_t_{:s}", enc_name)
+  }
+  if trait_pkg.is_empty() || @sema.is_builtin_pkg(trait_pkg) {
+    fn_safe_name
+  } else {
+    @graft_macros.fmt_str!(
+      "_P{:s}_N{:s}",
+      mangle_raw_ident(trait_pkg),
+      fn_safe_name,
+    )
+  }
+}
+
+///|
+/// Mangles a concrete or template type into a collision-free, valid MoonBit
+/// identifier fragment preserving `def.pkg`, case, and type-argument arity
+/// and nesting (`Foo[Bar_Baz]` != `Foo[Bar, Baz]` != `Foo_Bar[Baz]`,
+/// `@a.Box` != `@b.Box`, `Tuple([])` != `NamedTuple([])` != `Unit`).
+fn mangle_ty_fragment(ty : @sema.Ty) -> String {
+  match normalize_spine_for_lower(ty) {
+    Prim(p) => mangle_raw_ident(p.to_source())
+    Option(Param("_")) => "Option_H1"
+    Option(inner) =>
+      @graft_macros.fmt_str!("Option_A1_{:s}_Z", mangle_ty_fragment(inner))
+    Named(def~, args~) => {
+      if def.is_builtin("Option") && args.length() == 1 {
+        return match args[0] {
+          Param("_") => "Option_H1"
+          inner =>
+            @graft_macros.fmt_str!(
+              "Option_A1_{:s}_Z",
+              mangle_ty_fragment(inner),
+            )
+        }
+      }
+      let enc_name = mangle_raw_ident(def.name)
+      let head = if def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg) {
+        enc_name
+      } else {
+        @graft_macros.fmt_str!(
+          "_P{:s}_N{:s}",
+          mangle_raw_ident(def.pkg),
+          enc_name,
+        )
+      }
+      if args.is_empty() {
+        head
+      } else if args.length() == 1 && args[0] is Param("_") {
+        @graft_macros.fmt_str!("{:s}_H1", head)
+      } else {
+        let sb = StringBuilder()
+        @graft_macros.sb_fmt!(sb, "{:s}_A{}_", head, args.length())
+        for i, a in args {
+          if i > 0 {
+            sb.write_string("_C")
+          }
+          let seg = if a is Param("_") {
+            "_H"
+          } else {
+            mangle_ty_fragment(a)
+          }
+          sb.write_string(seg)
+        }
+        sb.write_string("_Z")
+        sb.to_string()
+      }
+    }
+    Param("_") => "_H"
+    Param(name) => @graft_macros.fmt_str!("_V{:s}", mangle_raw_ident(name))
+    ConstInt(n) =>
+      if n == -9223372036854775808L {
+        "_In9223372036854775808"
+      } else if n < 0L {
+        @graft_macros.fmt_str!("_In{}", -n)
+      } else {
+        @graft_macros.fmt_str!("_I{}", n)
+      }
+    ConstBool(true) => "_Bt"
+    ConstBool(false) => "_Bf"
+    Label(s) => @graft_macros.fmt_str!("_L{:s}", mangle_raw_ident(s))
+    Tuple(items) => {
+      let sb = StringBuilder()
+      @graft_macros.sb_fmt!(sb, "_T{}_", items.length())
+      for i, it in items {
+        if i > 0 {
+          sb.write_string("_C")
+        }
+        sb.write_string(mangle_ty_fragment(it))
+      }
+      sb.write_string("_Z")
+      sb.to_string()
+    }
+    NamedTuple(fields) => {
+      let sb = StringBuilder()
+      @graft_macros.sb_fmt!(sb, "_R{}_", fields.length())
+      for i, f in fields {
+        if i > 0 {
+          sb.write_string("_C")
+        }
+        @graft_macros.sb_fmt!(
+          sb,
+          "{:s}_F{:s}",
+          mangle_raw_ident(f.0),
+          mangle_ty_fragment(f.1),
+        )
+      }
+      sb.write_string("_Z")
+      sb.to_string()
+    }
+    _ => @graft_macros.fmt_str!("_X{:s}", hash_mono_str(ty.to_gmbt_source()))
+  }
+}
+
+///|
+fn assoc_dict_struct_name(trait_name : String) -> String {
+  @graft_macros.fmt_str!("{:s}Dict", trait_name)
+}
+
+///|
+fn assoc_dict_ctor_name(
+  trait_name : String,
+  self_ty : @sema.Ty,
+  trait_pkg~ : String = "",
+) -> String {
+  @graft_macros.fmt_str!(
+    "{:s}_D_dict_{:s}",
+    mangle_trait_head(trait_name, trait_pkg),
+    mangle_ty_fragment(self_ty),
+  )
+}
+
+///|
+fn assoc_method_fn_name(dict_ctor : String, method_name : String) -> String {
+  @graft_macros.fmt_str!("{:s}_M{:s}", dict_ctor, mangle_raw_ident(method_name))
+}
+
+///|
+fn hkt_method_fn_name(
+  trait_name : String,
+  mangled_template : String,
+  method_name : String,
+  trait_pkg~ : String = "",
+) -> String {
+  @graft_macros.fmt_str!(
+    "{:s}_K{:s}_M{:s}",
+    mangle_trait_head(trait_name, trait_pkg),
+    mangled_template,
+    mangle_raw_ident(method_name),
+  )
+}
+
+///|
+fn downstream_prefix_for_pkg(
+  target_pkg : String,
+  downstream_pkg : String,
+  pkg_aliases : Map[String, String],
+) -> String {
+  if target_pkg.is_empty() ||
+    target_pkg == "moonbitlang/core/builtin" ||
+    (!downstream_pkg.is_empty() && target_pkg == downstream_pkg) {
+    return ""
+  }
+  match pkg_aliases.get(target_pkg) {
+    Some(al) if !al.is_empty() => "@\{al}."
+    _ => "@\{safe_fallback_pkg_alias(target_pkg)}."
+  }
+}
+
+///|
+fn rewrite_iface_body_symbols(
+  expr : @elab.CoreExpr,
+  symbols : Array[@iface.IfaceSymbolRef],
+  upstream_pkg : String,
+  downstream_pkg : String,
+  pkg_aliases : Map[String, String],
+) -> @elab.CoreExpr {
+  let sym_by_local : Map[String, @iface.IfaceSymbolRef] = Map([])
+  let alias_to_pkg : Map[String, String] = Map([])
+  for sr in symbols {
+    sym_by_local[sr.local_name] = sr
+    if sr.local_name.has_prefix("@") {
+      if split_qualified_global_name(sr.local_name) is Some(#(pkg_alias~, ..)) {
+        if !pkg_alias.is_empty() && !sr.pkg.is_empty() {
+          alias_to_pkg[pkg_alias] = sr.pkg
+        }
+      }
+    }
+  }
+  let resolve_pkg = fn(raw_pkg : String) -> String {
+    if raw_pkg.is_empty() {
+      upstream_pkg
+    } else if raw_pkg == "moonbitlang/core/builtin" {
+      raw_pkg
+    } else if alias_to_pkg.get(raw_pkg) is Some(cp) {
+      cp
+    } else {
+      raw_pkg
+    }
+  }
+  let rewrite_type_id = fn(def : @sema.TypeId) -> @sema.TypeId {
+    if def.name.is_empty() || def.pkg == "moonbitlang/core/builtin" {
+      return def
+    }
+    let key = if def.pkg.is_empty() {
+      def.name
+    } else {
+      "@\{def.pkg}.\{def.name}"
+    }
+    if sym_by_local.get(key) is Some(sr) && !sr.pkg.is_empty() {
+      let cname = if sr.canonical_name.is_empty() {
+        def.name
+      } else {
+        sr.canonical_name
+      }
+      return { pkg: sr.pkg, name: cname, }
+    }
+    if is_moonbit_builtin_type(def.name) {
+      return def
+    }
+    let canon_pkg = resolve_pkg(def.pkg)
+    { pkg: canon_pkg, name: def.name, }
+  }
+  let rewrite_trait_id = fn(tid : @sema.TraitId) -> @sema.TraitId {
+    if tid.name.is_empty() || tid.pkg == "moonbitlang/core/builtin" {
+      return tid
+    }
+    let key = if tid.pkg.is_empty() {
+      tid.name
+    } else {
+      "@\{tid.pkg}.\{tid.name}"
+    }
+    if sym_by_local.get(key) is Some(sr) && !sr.pkg.is_empty() {
+      let cname = if sr.canonical_name.is_empty() {
+        tid.name
+      } else {
+        sr.canonical_name
+      }
+      return { pkg: sr.pkg, name: cname, }
+    }
+    if @sema.is_builtin_prelude_trait_name(tid.name) {
+      return tid
+    }
+    { pkg: resolve_pkg(tid.pkg), name: tid.name, }
+  }
+  let rewrite_ctor = fn(
+    def : @sema.TypeId,
+    name : String,
+  ) -> (@sema.TypeId, String) {
+    if def.pkg == "moonbitlang/core/builtin" {
+      return (def, name)
+    }
+    let bare = if def.name.is_empty() {
+      name
+    } else {
+      "\{def.name}::\{name}"
+    }
+    let key = if def.pkg.is_empty() { bare } else { "@\{def.pkg}.\{bare}" }
+    if sym_by_local.get(key) is Some(sr) && !sr.pkg.is_empty() {
+      if !sr.canonical_name.is_empty() {
+        match sr.canonical_name.find("::") {
+          Some(cc) => {
+            let tname = sr.canonical_name
+              .clamped_view(start=0, end=cc)
+              .to_owned()
+            let vname = sr.canonical_name
+              .clamped_view(start=cc + 2, end=sr.canonical_name.length())
+              .to_owned()
+            return ({ pkg: sr.pkg, name: tname, }, vname)
+          }
+          None => return ({ pkg: sr.pkg, name: def.name, }, sr.canonical_name)
+        }
+      }
+      return ({ pkg: sr.pkg, name: def.name, }, name)
+    }
+    if is_prelude_ctor_name(name) &&
+      def.pkg.is_empty() &&
+      (def.name.is_empty() || def.name == "Option" || def.name == "Result") {
+      return (def, name)
+    }
+    if !def.name.is_empty() && is_moonbit_builtin_type(def.name) {
+      return (def, name)
+    }
+    if !def.name.is_empty() {
+      return (rewrite_type_id(def), name)
+    }
+    if !name.is_empty() && !is_moonbit_builtin_type(name) {
+      return ({ pkg: resolve_pkg(def.pkg), name: "", }, name)
+    }
+    (def, name)
+  }
+  fn rewrite_ty(ty : @sema.Ty) -> @sema.Ty {
+    match ty {
+      Named(def~, args~) =>
+        .Named(def=rewrite_type_id(def), args=args.map(rewrite_ty))
+      MatchTypeApp(def~, args~) =>
+        .MatchTypeApp(def=rewrite_type_id(def), args=args.map(rewrite_ty))
+      TraitObj(def~) => .TraitObj(def=rewrite_trait_id(def))
+      AssocProj(base~, trait_id~, assoc~, args~) =>
+        .AssocProj(
+          base=rewrite_ty(base),
+          trait_id=trait_id.map(rewrite_type_id),
+          assoc~,
+          args=args.map(rewrite_ty),
+        )
+      _ => map_ty_children(ty, rewrite_ty)
+    }
+  }
+  fn rewrite_pat(pat : @elab.CorePat) -> @elab.CorePat {
+    match pat {
+      Ctor(def~, name~, args~) => {
+        let (ndef, nname) = rewrite_ctor(def, name)
+        @elab.CorePat::Ctor(
+          def=ndef,
+          name=nname,
+          args=args.map(fn(a) { (a.0, rewrite_pat(a.1)) }),
+        )
+      }
+      Record(def~, fields~, is_closed~) =>
+        .Record(
+          def=rewrite_type_id(def),
+          fields=fields.map(fn(f) { (f.0, rewrite_pat(f.1)) }),
+          is_closed~,
+        )
+      Bind(id, ty~) => .Bind(id, ty=rewrite_ty(ty))
+      Tuple(ps) => .Tuple(ps.map(rewrite_pat))
+      NamedTuple(fields~, has_rest~, expected_labels~) =>
+        .NamedTuple(
+          fields=fields.map(fn(f) { (f.0, rewrite_pat(f.1)) }),
+          has_rest~,
+          expected_labels~,
+        )
+      Array(prefix~, rest~, suffix~) =>
+        .Array(
+          prefix=prefix.map(rewrite_pat),
+          rest~,
+          suffix=suffix.map(rewrite_pat),
+        )
+      Range(lhs~, rhs~, inclusive~) =>
+        .Range(lhs=rewrite_pat(lhs), rhs=rewrite_pat(rhs), inclusive~)
+      Or(a, b) => .Or(rewrite_pat(a), rewrite_pat(b))
+      Alias(pat=inner, binder~, ty~) =>
+        .Alias(pat=rewrite_pat(inner), binder~, ty=rewrite_ty(ty))
+      Wildcard | Lit(_) => pat
+    }
+  }
+  fn rewrite_global(name : String) -> String {
+    if name.is_empty() {
+      return name
+    }
+    if sym_by_local.get(name) is Some(sr) {
+      let pref = downstream_prefix_for_pkg(sr.pkg, downstream_pkg, pkg_aliases)
+      return "\{pref}\{sr.canonical_name}"
+    }
+    if is_bare_builtin_global_name(name) {
+      return name
+    }
+    if name.has_prefix("@") {
+      if split_qualified_global_name(name) is Some(#(pkg_alias~, fn_name~)) {
+        let target_pkg = match alias_to_pkg.get(pkg_alias) {
+          Some(cp) => cp
+          None => pkg_alias
+        }
+        if target_pkg == downstream_pkg && !downstream_pkg.is_empty() {
+          return fn_name
+        }
+        if pkg_aliases.get(target_pkg) is Some(al) && !al.is_empty() {
+          return "@\{al}.\{fn_name}"
+        }
+        if alias_to_pkg.contains(pkg_alias) {
+          let pref = downstream_prefix_for_pkg(
+            target_pkg,
+            downstream_pkg,
+            pkg_aliases,
+          )
+          return "\{pref}\{fn_name}"
+        }
+      }
+    }
+    name
+  }
+  fn rewrite_err(err : @sema.ErrTy) -> @sema.ErrTy {
+    match err {
+      Typed(t) => .Typed(rewrite_ty(t))
+      MaybeError(t) => .MaybeError(rewrite_ty(t))
+      other => other
+    }
+  }
+  fn rewrite_match_ty_pat(pat : @sema.MatchTyPat) -> @sema.MatchTyPat {
+    match pat {
+      Nominal(def~, args~) =>
+        .Nominal(def=rewrite_type_id(def), args=args.map(rewrite_match_ty_pat))
+      Option(inner) => .Option(rewrite_match_ty_pat(inner))
+      TupleCons(head~, tail~) =>
+        .TupleCons(
+          head=rewrite_match_ty_pat(head),
+          tail=rewrite_match_ty_pat(tail),
+        )
+      TupleExact(items) => .TupleExact(items.map(rewrite_match_ty_pat))
+      NamedCons(key~, val~, rest~) =>
+        .NamedCons(
+          key=rewrite_match_ty_pat(key),
+          val=rewrite_match_ty_pat(val),
+          rest=rewrite_match_ty_pat(rest),
+        )
+      NamedExact(fields) =>
+        .NamedExact(fields.map(fn(f) { (f.0, rewrite_match_ty_pat(f.1)) }))
+      Wildcard | Var(..) | Prim(_) | Label(_) | ConstBool(_) | ConstInt(_)
+      | TupleEmpty | NamedEmpty => pat
+    }
+  }
+  fn rw(e : @elab.CoreExpr) -> @elab.CoreExpr {
+    let rewrite_param = fn(p : @elab.CoreParam) -> @elab.CoreParam {
+      let kind : @elab.CoreParamKind = match p.kind {
+        Defaulted(de) => .Defaulted(rw(de))
+        other => other
+      }
+      { id: p.id, ty: rewrite_ty(p.ty), kind, }
+    }
+    match e {
+      Lit(l, ty~, span~) => .Lit(l, ty=rewrite_ty(ty), span~)
+      Local(id, ty~, span~) => .Local(id, ty=rewrite_ty(ty), span~)
+      Global(name~, ty~, span~) =>
+        .Global(name=rewrite_global(name), ty=rewrite_ty(ty), span~)
+      MethodRef(owner~, name~, ty~, span~) =>
+        .MethodRef(owner=rewrite_type_id(owner), name~, ty=rewrite_ty(ty), span~)
+      Unary(op~, expr=inner, ty~, span~) =>
+        .Unary(op~, expr=rw(inner), ty=rewrite_ty(ty), span~)
+      Binary(op~, lhs~, rhs~, ty~, span~) =>
+        .Binary(op~, lhs=rw(lhs), rhs=rw(rhs), ty=rewrite_ty(ty), span~)
+      Field(record~, name~, ty~, span~) =>
+        .Field(record=rw(record), name~, ty=rewrite_ty(ty), span~)
+      TupleIndex(tuple~, index~, ty~, span~) =>
+        .TupleIndex(tuple=rw(tuple), index~, ty=rewrite_ty(ty), span~)
+      Index(target~, index~, ty~, span~) =>
+        .Index(target=rw(target), index=rw(index), ty=rewrite_ty(ty), span~)
+      Slice(target~, start~, end~, ty~, span~) =>
+        .Slice(
+          target=rw(target),
+          start=start.map(rw),
+          end=end.map(rw),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Call(callee~, args~, ty~, span~) =>
+        .Call(
+          callee=rw(callee),
+          args=args.map(fn(a) { (a.0, rw(a.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      MethodCall(receiver~, name~, args~, cascade~, ty~, span~) =>
+        .MethodCall(
+          receiver=rw(receiver),
+          name~,
+          args=args.map(fn(a) { (a.0, rw(a.1)) }),
+          cascade~,
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Ctor(def~, name~, args~, ty~, span~) => {
+        let (ndef, nname) = rewrite_ctor(def, name)
+        @elab.CoreExpr::Ctor(
+          def=ndef,
+          name=nname,
+          args=args.map(fn(a) { (a.0, rw(a.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      }
+      Record(def~, fields~, ty~, span~) =>
+        .Record(
+          def=rewrite_type_id(def),
+          fields=fields.map(fn(f) { (f.0, rw(f.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      RecordUpdate(base~, def~, fields~, ty~, span~) =>
+        .RecordUpdate(
+          base=rw(base),
+          def=rewrite_type_id(def),
+          fields=fields.map(fn(f) { (f.0, rw(f.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Tuple(elems~, ty~, span~) =>
+        .Tuple(elems=elems.map(rw), ty=rewrite_ty(ty), span~)
+      NamedTuple(fields~, ty~, span~) =>
+        .NamedTuple(
+          fields=fields.map(fn(f) { (f.0, rw(f.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      NamedTupleUpdate(base~, updates~, ty~, span~) =>
+        .NamedTupleUpdate(
+          base=rw(base),
+          updates=updates.map(fn(u) { (u.0, rw(u.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      NamedTupleField(record~, name~, index~, arity~, ty~, span~) =>
+        .NamedTupleField(
+          record=rw(record),
+          name~,
+          index~,
+          arity~,
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      InlineMatch(scrutinee~, arms~, ty~, span~) =>
+        .InlineMatch(
+          scrutinee=rewrite_ty(scrutinee),
+          arms=arms.map(
+            fn(a) {
+              {
+                pat: rewrite_match_ty_pat(a.pat),
+                bound_skolems: a.bound_skolems,
+                body: rw(a.body),
+                span: a.span,
+              }
+            },
+          ),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      TuplePrim(op~, ty~, span~) => {
+        let new_op : @elab.CoreTuplePrim = match op {
+          SplitHead(expr=inner) => .SplitHead(expr=rw(inner))
+          ConsHead(head~, tail~, label~) =>
+            .ConsHead(
+              head=rw(head),
+              tail=rw(tail),
+              label=label.map(rewrite_ty),
+            )
+          ToTuple(expr=inner) => .ToTuple(expr=rw(inner))
+          FromTuple(names~, values~) =>
+            .FromTuple(names=rewrite_ty(names), values=rw(values))
+          FromStruct(struct_ty~, expr=inner) =>
+            .FromStruct(struct_ty=rewrite_ty(struct_ty), expr=rw(inner))
+          ToStruct(struct_ty~, expr=inner) =>
+            .ToStruct(struct_ty=rewrite_ty(struct_ty), expr=rw(inner))
+          CallTupled(callee~, args~) =>
+            .CallTupled(callee=rw(callee), args=rw(args))
+          Untuple(callee~) => .Untuple(callee=rw(callee))
+          LabelName(label~) => .LabelName(label=rewrite_ty(label))
+          FieldGet(expr=inner, label~) =>
+            .FieldGet(expr=rw(inner), label=rewrite_ty(label))
+          CompileError(message~) => .CompileError(message~)
+        }
+        @elab.CoreExpr::TuplePrim(op=new_op, ty=rewrite_ty(ty), span~)
+      }
+      Array(elems~, ty~, span~) =>
+        .Array(elems=elems.map(rw), ty=rewrite_ty(ty), span~)
+      MapLit(entries~, ty~, span~) =>
+        .MapLit(
+          entries=entries.map(fn(en) { (en.0, rw(en.1)) }),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Interp(parts~, span~) =>
+        .Interp(
+          parts=parts.map(
+            fn(p) {
+              match p {
+                Text(s) => .Text(s)
+                Expr(pe) => .Expr(rw(pe))
+              }
+            },
+          ),
+          span~,
+        )
+      Lambda(params~, body~, is_nocancel~, ty~, span~) =>
+        .Lambda(
+          params=params.map(rewrite_param),
+          body=rw(body),
+          is_nocancel~,
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Let(binder~, mutable~, ty~, val~, body~, result_ty~, span~) =>
+        .Let(
+          binder~,
+          mutable~,
+          ty=rewrite_ty(ty),
+          val=rw(val),
+          body=rw(body),
+          result_ty=rewrite_ty(result_ty),
+          span~,
+        )
+      LetPat(pat~, val~, body~, ty~, span~) =>
+        .LetPat(
+          pat=rewrite_pat(pat),
+          val=rw(val),
+          body=rw(body),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      LetFn(
+        binder~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        fn_body~,
+        body~,
+        ty~,
+        span~,
+      ) =>
+        .LetFn(
+          binder~,
+          params=params.map(rewrite_param),
+          ret=rewrite_ty(ret),
+          err=err.map(rewrite_err),
+          is_async~,
+          is_nocancel~,
+          fn_body=rw(fn_body),
+          body=rw(body),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Assign(target~, op~, value~, ty~, span~) =>
+        .Assign(
+          target=rw(target),
+          op~,
+          value=rw(value),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Seq(stmts~, last~, ty~, span~) =>
+        .Seq(stmts=stmts.map(rw), last=rw(last), ty=rewrite_ty(ty), span~)
+      Block(stmts~, last~, ty~, span~) =>
+        .Block(stmts=stmts.map(rw), last=rw(last), ty=rewrite_ty(ty), span~)
+      DotVariant(name~, args~, expected_enum~, ty~, span~) =>
+        .DotVariant(
+          name~,
+          args=args.map(fn(a) { (a.0, rw(a.1)) }),
+          expected_enum=expected_enum.map(rewrite_type_id),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      AsTrait(expr=inner, trait_id~, span~) =>
+        .AsTrait(expr=rw(inner), trait_id=rewrite_trait_id(trait_id), span~)
+      Ascribe(expr=inner, target_ty~, span~) =>
+        .Ascribe(expr=rw(inner), target_ty=rewrite_ty(target_ty), span~)
+      IsPat(expr=inner, pat~, span~) =>
+        .IsPat(expr=rw(inner), pat=rewrite_pat(pat), span~)
+      Guard(cond~, otherwise~, body~, ty~, span~) =>
+        .Guard(
+          cond=rw(cond),
+          otherwise=otherwise.map(rw),
+          body=rw(body),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Defer(is_err~, expr=d, body~, ty~, span~) =>
+        .Defer(is_err~, expr=rw(d), body=rw(body), ty=rewrite_ty(ty), span~)
+      If(cond~, then_~, else_~, ty~, span~) =>
+        .If(
+          cond=rw(cond),
+          then_=rw(then_),
+          else_=else_.map(rw),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Match(scrut~, arms~, ty~, span~) =>
+        .Match(
+          scrut=rw(scrut),
+          arms=arms.map(
+            fn(a) {
+              {
+                pat: rewrite_pat(a.pat),
+                guard_: a.guard_.map(rw),
+                body: rw(a.body),
+                span: a.span,
+              }
+            },
+          ),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      While(cond~, body~, ty~, span~) =>
+        .While(cond=rw(cond), body=rw(body), ty=rewrite_ty(ty), span~)
+      For(inits~, cond~, steps~, body~, else_~, ty~, span~) =>
+        .For(
+          inits=inits.map(fn(it) { (it.0, rewrite_ty(it.1), rw(it.2)) }),
+          cond=cond.map(rw),
+          steps=steps.map(fn(st) { (st.0, rw(st.1)) }),
+          body=rw(body),
+          else_=else_.map(rw),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      ForEach(pats~, iter~, body~, else_~, ty~, span~) =>
+        .ForEach(
+          pats=pats.map(rewrite_pat),
+          iter=rw(iter),
+          body=rw(body),
+          else_=else_.map(rw),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      Try(body~, catch_~, noraise_~, ty~, span~) =>
+        .Try(
+          body=rw(body),
+          catch_=catch_.map(
+            fn(a) {
+              {
+                pat: rewrite_pat(a.pat),
+                guard_: a.guard_.map(rw),
+                body: rw(a.body),
+                span: a.span,
+              }
+            },
+          ),
+          noraise_=noraise_.map(
+            fn(nr) {
+              nr.map(
+                fn(a) {
+                  {
+                    pat: rewrite_pat(a.pat),
+                    guard_: a.guard_.map(rw),
+                    body: rw(a.body),
+                    span: a.span,
+                  }
+                },
+              )
+            },
+          ),
+          ty=rewrite_ty(ty),
+          span~,
+        )
+      TryBang(body~, ty~, span~) =>
+        .TryBang(body=rw(body), ty=rewrite_ty(ty), span~)
+      Return(value~, ty~, span~) =>
+        .Return(value=value.map(rw), ty=rewrite_ty(ty), span~)
+      Raise(value~, ty~, span~) =>
+        .Raise(value=rw(value), ty=rewrite_ty(ty), span~)
+      Break(value~, ty~, span~) =>
+        .Break(value=value.map(rw), ty=rewrite_ty(ty), span~)
+      Continue(args~, ty~, span~) =>
+        .Continue(args=args.map(rw), ty=rewrite_ty(ty), span~)
+      ConstValue(ty~, kind~, result_ty~, span~) =>
+        .ConstValue(
+          ty=rewrite_ty(ty),
+          kind~,
+          result_ty=rewrite_ty(result_ty),
+          span~,
+        )
+      Hole(id~, ty~, span~) => .Hole(id~, ty=rewrite_ty(ty), span~)
+      Passthrough(code~, ty~, span~) =>
+        .Passthrough(code~, ty=rewrite_ty(ty), span~)
+      Raw(code~, ty~, span~) => .Raw(code~, ty=rewrite_ty(ty), span~)
+    }
+  }
+  rw(expr)
+}
+
+///|
+fn subst_self_ty_in_iface_ty(ty : @sema.Ty, self_ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Param("Self") => self_ty
+    Named(def~, args~) if def.pkg.is_empty() && def.name == "Self" =>
+      if args.is_empty() {
+        self_ty
+      } else {
+        apply_hkt_ty(
+          self_ty,
+          args.map(fn(a) { subst_self_ty_in_iface_ty(a, self_ty) }),
+        )
+      }
+    MatchTypeApp(def~, args~) if def.name == "Apply" && args.length() >= 2 =>
+      match args[0] {
+        Param("Self") => {
+          let rest : Array[@sema.Ty] = []
+          for i in 1..<args.length() {
+            rest.push(subst_self_ty_in_iface_ty(args[i], self_ty))
+          }
+          apply_hkt_ty(self_ty, rest)
+        }
+        _ =>
+          map_ty_children(ty, fn(c) { subst_self_ty_in_iface_ty(c, self_ty) })
+      }
+    _ =>
+      map_ty_children(ty, fn(c) { subst_self_ty_in_iface_ty(c, self_ty) })
+  }
+}
+
+///|
+fn subst_self_ty_in_iface_expr(
+  expr : @elab.CoreExpr,
+  self_ty : @sema.Ty,
+) -> @elab.CoreExpr {
+  let self_owner : @sema.TypeId? = match self_ty {
+    Named(def~, ..) => Some(def)
+    _ => None
+  }
+  fn sub_ty(ty : @sema.Ty) -> @sema.Ty {
+    subst_self_ty_in_iface_ty(ty, self_ty)
+  }
+  fn sub_err(err : @sema.ErrTy) -> @sema.ErrTy {
+    match err {
+      Typed(t) => .Typed(sub_ty(t))
+      MaybeError(t) => .MaybeError(sub_ty(t))
+      other => other
+    }
+  }
+  fn sub_pat(pat : @elab.CorePat) -> @elab.CorePat {
+    match pat {
+      Bind(id, ty~) => .Bind(id, ty=sub_ty(ty))
+      Alias(pat=inner, binder~, ty~) =>
+        .Alias(pat=sub_pat(inner), binder~, ty=sub_ty(ty))
+      Ctor(def~, name~, args~) => {
+        let ndef = if def.pkg.is_empty() && def.name == "Self" {
+          self_owner.unwrap_or(def)
+        } else {
+          def
+        }
+        @elab.CorePat::Ctor(
+          def=ndef,
+          name~,
+          args=args.map(fn(a) { (a.0, sub_pat(a.1)) }),
+        )
+      }
+      Record(def~, fields~, is_closed~) => {
+        let ndef = if def.pkg.is_empty() && def.name == "Self" {
+          self_owner.unwrap_or(def)
+        } else {
+          def
+        }
+        @elab.CorePat::Record(
+          def=ndef,
+          fields=fields.map(fn(f) { (f.0, sub_pat(f.1)) }),
+          is_closed~,
+        )
+      }
+      Tuple(ps) => .Tuple(ps.map(sub_pat))
+      NamedTuple(fields~, has_rest~, expected_labels~) =>
+        .NamedTuple(
+          fields=fields.map(fn(f) { (f.0, sub_pat(f.1)) }),
+          has_rest~,
+          expected_labels~,
+        )
+      Array(prefix~, rest~, suffix~) =>
+        .Array(
+          prefix=prefix.map(sub_pat),
+          rest~,
+          suffix=suffix.map(sub_pat),
+        )
+      Range(lhs~, rhs~, inclusive~) =>
+        .Range(lhs=sub_pat(lhs), rhs=sub_pat(rhs), inclusive~)
+      Or(a, b) => .Or(sub_pat(a), sub_pat(b))
+      Wildcard | Lit(_) => pat
+    }
+  }
+  fn sub_expr(e : @elab.CoreExpr) -> @elab.CoreExpr {
+    let sub_param = fn(p : @elab.CoreParam) -> @elab.CoreParam {
+      let kind : @elab.CoreParamKind = match p.kind {
+        Defaulted(de) => .Defaulted(sub_expr(de))
+        other => other
+      }
+      { id: p.id, ty: sub_ty(p.ty), kind, }
+    }
+    match e {
+      MethodRef(owner~, name~, ty~, span~) => {
+        let nowner = if owner.pkg.is_empty() && owner.name == "Self" {
+          self_owner.unwrap_or(owner)
+        } else {
+          owner
+        }
+        @elab.CoreExpr::MethodRef(owner=nowner, name~, ty=sub_ty(ty), span~)
+      }
+      Record(def~, fields~, ty~, span~) => {
+        let ndef = if def.pkg.is_empty() && def.name == "Self" {
+          self_owner.unwrap_or(def)
+        } else {
+          def
+        }
+        @elab.CoreExpr::Record(
+          def=ndef,
+          fields=fields.map(fn(f) { (f.0, sub_expr(f.1)) }),
+          ty=sub_ty(ty),
+          span~,
+        )
+      }
+      RecordUpdate(base~, def~, fields~, ty~, span~) => {
+        let ndef = if def.pkg.is_empty() && def.name == "Self" {
+          self_owner.unwrap_or(def)
+        } else {
+          def
+        }
+        @elab.CoreExpr::RecordUpdate(
+          base=sub_expr(base),
+          def=ndef,
+          fields=fields.map(fn(f) { (f.0, sub_expr(f.1)) }),
+          ty=sub_ty(ty),
+          span~,
+        )
+      }
+      Ctor(def~, name~, args~, ty~, span~) => {
+        let ndef = if def.pkg.is_empty() && def.name == "Self" {
+          self_owner.unwrap_or(def)
+        } else {
+          def
+        }
+        @elab.CoreExpr::Ctor(
+          def=ndef,
+          name~,
+          args=args.map(fn(a) { (a.0, sub_expr(a.1)) }),
+          ty=sub_ty(ty),
+          span~,
+        )
+      }
+      Ascribe(expr=inner, target_ty~, span~) =>
+        .Ascribe(expr=sub_expr(inner), target_ty=sub_ty(target_ty), span~)
+      Let(binder~, mutable~, ty~, val~, body~, result_ty~, span~) =>
+        .Let(
+          binder~,
+          mutable~,
+          ty=sub_ty(ty),
+          val=sub_expr(val),
+          body=sub_expr(body),
+          result_ty=sub_ty(result_ty),
+          span~,
+        )
+      LetPat(pat~, val~, body~, ty~, span~) =>
+        .LetPat(
+          pat=sub_pat(pat),
+          val=sub_expr(val),
+          body=sub_expr(body),
+          ty=sub_ty(ty),
+          span~,
+        )
+      LetFn(
+        binder~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        fn_body~,
+        body~,
+        ty~,
+        span~,
+      ) =>
+        .LetFn(
+          binder~,
+          params=params.map(sub_param),
+          ret=sub_ty(ret),
+          err=err.map(sub_err),
+          is_async~,
+          is_nocancel~,
+          fn_body=sub_expr(fn_body),
+          body=sub_expr(body),
+          ty=sub_ty(ty),
+          span~,
+        )
+      Lambda(params~, body~, is_nocancel~, ty~, span~) =>
+        .Lambda(
+          params=params.map(sub_param),
+          body=sub_expr(body),
+          is_nocancel~,
+          ty=sub_ty(ty),
+          span~,
+        )
+      Local(id, ty~, span~) => .Local(id, ty=sub_ty(ty), span~)
+      Global(name~, ty~, span~) => .Global(name~, ty=sub_ty(ty), span~)
+      IsPat(expr=inner, pat~, span~) =>
+        .IsPat(expr=sub_expr(inner), pat=sub_pat(pat), span~)
+      Match(scrut~, arms~, ty~, span~) =>
+        .Match(
+          scrut=sub_expr(scrut),
+          arms=arms.map(
+            fn(a) {
+              {
+                pat: sub_pat(a.pat),
+                guard_: a.guard_.map(sub_expr),
+                body: sub_expr(a.body),
+                span: a.span,
+              }
+            },
+          ),
+          ty=sub_ty(ty),
+          span~,
+        )
+      For(inits~, cond~, steps~, body~, else_~, ty~, span~) =>
+        .For(
+          inits=inits.map(fn(it) { (it.0, sub_ty(it.1), sub_expr(it.2)) }),
+          cond=cond.map(sub_expr),
+          steps=steps.map(fn(st) { (st.0, sub_expr(st.1)) }),
+          body=sub_expr(body),
+          else_=else_.map(sub_expr),
+          ty=sub_ty(ty),
+          span~,
+        )
+      ForEach(pats~, iter~, body~, else_~, ty~, span~) =>
+        .ForEach(
+          pats=pats.map(sub_pat),
+          iter=sub_expr(iter),
+          body=sub_expr(body),
+          else_=else_.map(sub_expr),
+          ty=sub_ty(ty),
+          span~,
+        )
+      Try(body~, catch_~, noraise_~, ty~, span~) =>
+        .Try(
+          body=sub_expr(body),
+          catch_=catch_.map(
+            fn(a) {
+              {
+                pat: sub_pat(a.pat),
+                guard_: a.guard_.map(sub_expr),
+                body: sub_expr(a.body),
+                span: a.span,
+              }
+            },
+          ),
+          noraise_=noraise_.map(
+            fn(nr) {
+              nr.map(
+                fn(a) {
+                  {
+                    pat: sub_pat(a.pat),
+                    guard_: a.guard_.map(sub_expr),
+                    body: sub_expr(a.body),
+                    span: a.span,
+                  }
+                },
+              )
+            },
+          ),
+          ty=sub_ty(ty),
+          span~,
+        )
+      _ => map_core_expr_children(e, sub_expr)
+    }
+  }
+  sub_expr(expr)
+}
+
+///|
+fn lookup_iface_trait_method_sig(
+  deps_gmbti : Array[@iface.GmbtiFile],
+  trait_id : @sema.TraitId,
+  method_name : String,
+  is_hkt : Bool,
+) -> @iface.IfaceMethodSig? {
+  for g in deps_gmbti {
+    let pkg_matches = trait_id.pkg.is_empty() || g.pkg == trait_id.pkg
+    if !pkg_matches {
+      continue
+    }
+    if is_hkt {
+      for ht in g.hkt_traits {
+        if ht.name == trait_id.name {
+          for ms in ht.methods {
+            if ms.name == method_name {
+              return Some(ms)
+            }
+          }
+        }
+      }
+    } else {
+      for at in g.assoc_traits {
+        if at.name == trait_id.name {
+          for ms in at.methods {
+            if ms.name == method_name {
+              return Some(ms)
+            }
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+fn parse_iface_impl_method_body(
+  pkg : String,
+  m : @iface.IfaceHktMethodBody,
+  type_params~ : Array[String] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  method_sig~ : @iface.IfaceMethodSig? = None,
+  self_ty~ : @sema.Ty? = None,
+) -> ImplMethodBody? {
+  if m.body.trim().is_empty() {
+    return None
+  }
+  let all_tps : Array[String] = []
+  for tp in type_params {
+    if !all_tps.contains(tp) {
+      all_tps.push(tp)
+    }
+  }
+  if method_sig is Some(ms) {
+    for tp in ms.type_params {
+      let n = tp.name()
+      if !all_tps.contains(n) {
+        all_tps.push(n)
+      }
+    }
+  }
+  if self_ty is Some(_) && !all_tps.contains("Self") {
+    all_tps.push("Self")
+  }
+  let tp_s = if all_tps.is_empty() {
+    ""
+  } else {
+    @graft_macros.fmt_str!("[{:s}]", all_tps.join(", "))
+  }
+  let safe_params : Array[String] = []
+  for i, p in m.params {
+    if p.trim().is_empty() {
+      safe_params.push("_p\{i}")
+    } else {
+      safe_params.push(p)
+    }
+  }
+  let ps = safe_params.join(", ")
+  // Build imports from upstream `m.symbols` FIRST so downstream `pkg_aliases`
+  // can NEVER hijack an upstream `@alias.sym`!
+  let imports : Array[@sema.PkgImport] = []
+  let used_aliases : Map[String, Bool] = Map([])
+  let stub_pkg_aliases : Map[String, String] = Map([])
+  for sr in m.symbols {
+    if sr.local_name.has_prefix("@") && !sr.pkg.is_empty() {
+      if split_qualified_global_name(sr.local_name) is Some(#(pkg_alias~, ..)) {
+        if !pkg_alias.is_empty() && !used_aliases.contains(pkg_alias) {
+          used_aliases[pkg_alias] = true
+          imports.push({ alias_: pkg_alias, package_name: sr.pkg, })
+          stub_pkg_aliases[sr.pkg] = pkg_alias
+        }
+      }
+    }
+  }
+  for dep_pkg, al in pkg_aliases {
+    if !dep_pkg.is_empty() && !al.is_empty() && !used_aliases.contains(al) {
+      used_aliases[al] = true
+      imports.push({ alias_: al, package_name: dep_pkg, })
+      if !stub_pkg_aliases.contains(dep_pkg) {
+        stub_pkg_aliases[dep_pkg] = al
+      }
+    }
+  }
+  let is_async = match method_sig {
+    Some(ms) => ms.is_async
+    None => false
+  }
+  let is_nocancel = match method_sig {
+    Some(ms) => ms.is_nocancel
+    None => false
+  }
+  let err_ty : @sema.ErrTy = match method_sig {
+    Some(ms) => ms.err.unwrap_or(.None)
+    None => .None
+  }
+  let async_kw = if is_async { "async " } else { "" }
+  let err_s = match err_ty {
+    None => ""
+    Noraise => " noraise"
+    DefaultError | MaybeError(_) => " raise"
+    Typed(et) =>
+      if ty_contains_error(et) {
+        " raise"
+      } else {
+        " raise \{render_ty_safe_with_aliases(et, pkg, stub_pkg_aliases, None)}"
+      }
+  }
+  let eff_s = if is_nocancel {
+    if err_s.is_empty() {
+      " nocancel"
+    } else {
+      "\{err_s} + nocancel"
+    }
+  } else {
+    err_s
+  }
+  let src = @graft_macros.fmt_str!(
+    "fn{tp_s:s} __iface_impl() {{\n  {async_kw:s}fn({ps:s}){eff_s:s} {{\n{m.body:s}\n  }}\n}}\n",
+  )
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name=pkg,
+    files=[("<gmbti_impl>", src)],
+    imports~,
+    deps_gmbti~,
+    tolerant=true,
+  ) catch {
+    _ => return None
+  }
+  for f in elab.files {
+    for d in f.decls {
+      if d is Func(body=Lambda(params~, body~, ..), ..) {
+        let rewritten = rewrite_iface_body_symbols(
+          body,
+          m.symbols,
+          pkg,
+          current_pkg,
+          pkg_aliases,
+        )
+        let subst_self_param_ty = fn(ty : @sema.Ty) -> @sema.Ty {
+          match self_ty {
+            Some(sty) => subst_self_ty_in_iface_ty(ty, sty)
+            None => ty
+          }
+        }
+        let bound_params : Array[@elab.CoreParam] = []
+        for i, p in params {
+          let raw_ty = match (p.ty, method_sig) {
+            (Error | Meta(_), Some(ms)) if i < ms.params.length() =>
+              ms.params[i].ty
+            _ => p.ty
+          }
+          let bound_kind : @elab.CoreParamKind = match p.kind {
+            Defaulted(de) => {
+              let rw_de = rewrite_iface_body_symbols(
+                de,
+                m.symbols,
+                pkg,
+                current_pkg,
+                pkg_aliases,
+              )
+              @elab.CoreParamKind::Defaulted(
+                match self_ty {
+                  Some(sty) => subst_self_ty_in_iface_expr(rw_de, sty)
+                  None => rw_de
+                },
+              )
+            }
+            other => other
+          }
+          bound_params.push(
+            { id: p.id, ty: subst_self_param_ty(raw_ty), kind: bound_kind, },
+          )
+        }
+        let bound_body = match self_ty {
+          Some(sty) => subst_self_ty_in_iface_expr(rewritten, sty)
+          None => rewritten
+        }
+        return Some(
+          { params: bound_params, body: bound_body, symbol_refs: m.symbols, },
+        )
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Collects all `AssocTrait`, `AssocImpl`, `HktImpl`, and existing value declarations
+/// across a package's `CoreDecl` list (plus imported `deps_gmbti` assoc/HKT impls)
+/// into an `AssocHktEnv`.
+fn ty_has_gat_proj(ty : @sema.Ty) -> Bool {
+  match ty {
+    AssocProj(args~, ..) if !args.is_empty() => true
+    _ => any_ty_children(ty, ty_has_gat_proj)
+  }
+}
+
+///|
+fn assoc_trait_uses_standalone_fns(
+  methods : Array[@elab.CoreTraitMethodSig],
+) -> Bool {
+  methods.any(
+    fn(m) {
+      !m.type_params.is_empty() ||
+      m.params.any(fn(p) { !(p.kind is Positional) || ty_has_gat_proj(p.ty) }) ||
+      ty_has_gat_proj(m.ret)
+    },
+  )
+}
+
+///|
+fn iface_type_param_to_syn(
+  tp : @iface.IfaceTypeParam,
+  current_pkg : String,
+  pkg_aliases : Map[String, String],
+) -> @syn.TypeParam {
+  let raw_bounds : Array[@iface.IfaceTraitBound] = match tp {
+    Plain(bounds~, ..) | Hkt(bounds~, ..) => bounds
+    Const(..) => []
+  }
+  let constraints = raw_bounds.map(
+    fn(b) {
+      if b.trait_id.pkg.is_empty() ||
+        b.trait_id.pkg == current_pkg ||
+        b.trait_id.pkg == "moonbitlang/core/builtin" {
+        b.trait_id.name
+      } else {
+        let pfx = downstream_prefix_for_pkg(
+          b.trait_id.pkg,
+          current_pkg,
+          pkg_aliases,
+        )
+        "\{pfx}\{b.trait_id.name}"
+      }
+    },
+  )
+  { name: tp.name(), constraints, }
+}
+
+///|
+fn iface_method_to_core_trait_sig(
+  m : @iface.IfaceMethodSig,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+) -> @elab.CoreTraitMethodSig {
+  let type_params : Array[@syn.TypeParam] = m.type_params.map(
+    fn(tp) { iface_type_param_to_syn(tp, current_pkg, pkg_aliases) },
+  )
+  let params : Array[@elab.CoreParam] = []
+  for i, p in m.params {
+    let kind : @elab.CoreParamKind = match p.kind {
+      Positional => Positional
+      Labelled => Labelled
+      Optional => Optional
+    }
+    params.push(
+      { id: @elab.LocalId::synthetic(id=i, hint=p.name), ty: p.ty, kind, },
+    )
+  }
+  {
+    name: m.name,
+    type_params,
+    params,
+    ret: m.ret_ty,
+    err: m.err.unwrap_or(.None),
+    is_async: m.is_async,
+    is_nocancel: m.is_nocancel,
+    default_body: None,
+    attrs: [],
+    span: @syn.Span::empty(),
+  }
+}
+
+///|
+fn instantiate_assoc_hit_ret_ty(
+  hit : AssocMethodHit,
+  arg_tys : Array[@sema.Ty],
+) -> @sema.Ty {
+  if hit.method_tparams.is_empty() {
+    return hit.ret_ty
+  }
+  let mb : Map[String, @sema.Ty] = Map([])
+  let n = if hit.method_param_tys.length() < arg_tys.length() {
+    hit.method_param_tys.length()
+  } else {
+    arg_tys.length()
+  }
+  for i in 0..<n {
+    if !ty_contains_error(arg_tys[i]) {
+      match_template_ty(hit.method_param_tys[i], arg_tys[i], hit.method_tparams, mb)
+    }
+  }
+  subst_ty(hit.ret_ty, mb, Map([]))
+}
+
+///|
+fn AssocHktEnv::collect_from_decls(
+  decls : Array[@elab.CoreDecl],
+  impl_index? : @sema.PkgImplIndex,
+  sema_env? : @sema.Env,
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  impl_assoc_type_params~ : Map[String, Array[String]] = Map([]),
+) -> AssocHktEnv {
+  let env = AssocHktEnv::new(impl_index?, sema_env?, current_pkg~)
+  for dep_pkg, al in pkg_aliases {
+    if !al.is_empty() && !env.alias_to_pkg.contains(al) {
+      env.alias_to_pkg[al] = dep_pkg
+    }
+  }
+  for d in decls {
+    match d {
+      AssocTrait(name~, assoc_types~, methods~, ..) => {
+        let method_rets : Map[String, @sema.Ty] = Map([])
+        let method_sigs : Map[String, @elab.CoreTraitMethodSig] = Map([])
+        for m in methods {
+          method_rets[m.name] = m.ret
+          method_sigs[m.name] = m
+        }
+        let entry : AssocTraitEntry = {
+          assoc_names: assoc_types.map(fn(a) { a.name }),
+          method_rets,
+          method_sigs,
+          use_standalone_fns: assoc_trait_uses_standalone_fns(methods),
+        }
+        if !current_pkg.is_empty() {
+          env.assoc_traits[@graft_macros.fmt_str!(
+            "{:s}::{:s}",
+            current_pkg,
+            name,
+          )] = entry
+        }
+        env.assoc_traits[name] = entry
+        env.local_erased_traits[name] = true
+      }
+      HktTrait(name~, supers~, methods~, ..) => {
+        let entry : HktTraitEntry = { supers, methods, }
+        if !current_pkg.is_empty() {
+          env.hkt_traits[@graft_macros.fmt_str!(
+            "{:s}::{:s}",
+            current_pkg,
+            name,
+          )] = entry
+        }
+        env.hkt_traits[name] = entry
+        env.local_erased_traits[name] = true
+      }
+      AssocImpl(
+        type_params~,
+        trait_id~,
+        self_ty~,
+        assoc_bindings~,
+        methods~,
+        span~,
+        ..
+      ) => {
+        let method_names : Array[String] = []
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        let mut has_non_pos_param = false
+        for m in methods {
+          if m is Func(name=mname, params=mparams, body=mbody, ..) {
+            method_names.push(mname)
+            if mparams.any(fn(p) { !(p.kind is Positional) }) {
+              has_non_pos_param = true
+            }
+            method_bodies[mname] = {
+              params: mparams,
+              body: mbody,
+              symbol_refs: [],
+            }
+          }
+        }
+        let self_head = match normalize_spine_for_lower(self_ty) {
+          Named(def~, ..) => def.name
+          Option(_) => "Option"
+          Prim(p) => p.to_source()
+          _ => ""
+        }
+        let ikey = if self_head.is_empty() {
+          trait_id.name
+        } else {
+          "\{trait_id.name}::\{self_head}"
+        }
+        let assoc_params : Map[String, Array[String]] = Map([])
+        for ab in assoc_bindings {
+          match impl_assoc_type_params.get("\{ikey}::\{ab.0}") {
+            Some(tps) if !tps.is_empty() => assoc_params[ab.0] = tps
+            _ =>
+              match impl_assoc_type_params.get("\{trait_id.name}::\{ab.0}") {
+                Some(tps) if !tps.is_empty() => assoc_params[ab.0] = tps
+                _ => ()
+              }
+          }
+        }
+        let dict_ctor = assoc_dict_ctor_name(
+          trait_id.name,
+          self_ty,
+          trait_pkg=trait_id.pkg,
+        )
+        env.assoc_impls.push(
+          {
+            trait_id,
+            type_params,
+            self_ty,
+            assoc_bindings,
+            assoc_params,
+            dict_ctor,
+            origin_pkg: current_pkg,
+            origin_pkg_prefix: "",
+            method_names,
+            method_bodies,
+            has_non_pos_param,
+            from_prod: !is_blackbox_test_path(span.file),
+          },
+        )
+      }
+      HktImpl(type_params~, trait_id~, template~, methods~, span~, ..) => {
+        let mangled = mangle_ty_fragment(template)
+        let free_params = type_params.map(fn(tp) { tp.name })
+        let method_fns : Map[String, String] = Map([])
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        for m in methods {
+          if m is Func(name=mname, params=mparams, body=mbody, ..) {
+            let fn_name = hkt_method_fn_name(
+              trait_id.name,
+              mangled,
+              mname,
+              trait_pkg=trait_id.pkg,
+            )
+            method_fns[mname] = fn_name
+            env.existing_value_names[fn_name] = true
+            method_bodies[mname] = {
+              params: mparams,
+              body: mbody,
+              symbol_refs: [],
+            }
+          }
+        }
+        env.hkt_impls.push(
+          {
+            trait_id,
+            template,
+            free_params,
+            origin_pkg: current_pkg,
+            origin_pkg_prefix: "",
+            method_fns,
+            method_bodies,
+            from_prod: !is_blackbox_test_path(span.file),
+          },
+        )
+      }
+      Func(
+        owner=None,
+        name~,
+        type_params~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        attrs~,
+        ..
+      ) => {
+        if !has_graft_attr(attrs, "monomorph") &&
+          !has_graft_attr(attrs, "export_mbt") {
+          env.existing_value_names[name] = true
+        }
+        if has_graft_attr(attrs, "specialize") {
+          let tp_names = type_params.map(fn(tp) { tp.name })
+          for payload in extract_graft_attr_payload(attrs, "specialize") {
+            for item in split_top_level_commas(payload) {
+              if parse_spec_ty_args(
+                item,
+                type_params.length(),
+                tp_names,
+              ) is Some(targs) {
+                let free_tps : Array[String] = []
+                let free_set : Map[String, Bool] = Map([])
+                given cctx : FreeTParamCollectCtx = {
+                  sema_env,
+                  current_pkg,
+                  out: free_tps,
+                  seen: free_set,
+                }
+                for ta in targs {
+                  collect_spec_free_tparams_in(ta)
+                }
+                let norm_targs = if free_tps.is_empty() {
+                  targs
+                } else {
+                  targs.map(fn(ta) { normalize_tparams_in_ty(ta, free_set) })
+                }
+                let spec_name = format_specialize_name(name, norm_targs)
+                env.existing_value_names[spec_name] = true
+              }
+            }
+          }
+        }
+        if type_params.is_empty() {
+          let sig : @sema.Ty =.Arrow(
+            params=params.map(fn(p) { p.ty }),
+            using_tys=[],
+            ret~,
+            err~,
+            is_async~,
+            is_nocancel~,
+          )
+          env.local_fn_sigs[name] = sig
+          if !current_pkg.is_empty() {
+            match env.pkg_fn_names.get(current_pkg) {
+              Some(m) => m[name] = true
+              None => env.pkg_fn_names[current_pkg] = Map([(name, true)])
+            }
+          }
+        }
+      }
+      Func(owner=Some(o), name~, ..) => {
+        if !o.is_empty() && !name.is_empty() {
+          env.inherent_methods[(current_pkg, o, name)] = true
+          env.inherent_methods[("", o, name)] = true
+        }
+      }
+      ExternFunc(name~, params~, ret~, ..) => {
+        env.existing_value_names[name] = true
+        if !current_pkg.is_empty() {
+          match env.pkg_fn_names.get(current_pkg) {
+            Some(m) => m[name] = true
+            None => env.pkg_fn_names[current_pkg] = Map([(name, true)])
+          }
+        }
+        let sig : @sema.Ty =.Arrow(
+          params=params.map(fn(p) { p.ty }),
+          using_tys=[],
+          ret~,
+          err=.None,
+          is_async=false,
+          is_nocancel=false,
+        )
+        env.local_fn_sigs[name] = sig
+      }
+      Struct(name~, attrs~, ..)
+      | TupleStruct(name~, attrs~, ..)
+      | Enum(name~, attrs~, ..) =>
+        if !has_doc_hidden_attr(attrs) {
+          env.user_types[name] = true
+        }
+      TypeAlias(name~, ..) => env.user_types[name] = true
+      Const(name~, ..) | Let(name~, ..) => env.existing_value_names[name] = true
+      Using(items~, ..) =>
+        for it in items {
+          let entry = parse_reexport_entry(it.0)
+          let local_sym = entry.alias_.unwrap_or(entry.name)
+          if !local_sym.is_empty() {
+            match entry.kind {
+              Type => env.user_types[local_sym] = true
+              Value => env.existing_value_names[local_sym] = true
+              Trait => ()
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  if !deps_gmbti.is_empty() {
+    let trait_methods : Map[String, Array[String]] = Map([])
+    for g in deps_gmbti {
+      if !g.pkg.is_empty() && !g.funcs.is_empty() {
+        let pm = match env.pkg_fn_names.get(g.pkg) {
+          Some(existing) => existing
+          None => {
+            let m : Map[String, Bool] = Map([])
+            env.pkg_fn_names[g.pkg] = m
+            m
+          }
+        }
+        for f in g.funcs {
+          if f.owner is None {
+            pm[f.name] = true
+            if f.type_params.is_empty() {
+              env.dep_fn_sigs[(g.pkg, f.name)] = .Arrow(
+                params=f.params.map(fn(p) { p.ty }),
+                using_tys=f.using_params.map(fn(u) { u.1 }),
+                ret=f.ret_ty,
+                err=f.err.unwrap_or(.None),
+                is_async=f.is_async,
+                is_nocancel=f.is_nocancel,
+              )
+            }
+          } else if f.owner is Some(ow) && !ow.name.is_empty() {
+            let opkg = if ow.pkg.is_empty() { g.pkg } else { ow.pkg }
+            env.inherent_methods[(opkg, ow.name, f.name)] = true
+            env.inherent_methods[(g.pkg, ow.name, f.name)] = true
+          }
+        }
+      }
+      for at in g.assoc_traits {
+        let mnames = at.methods.map(fn(m) { m.name })
+        let qk = @graft_macros.fmt_str!("{:s}::{:s}", g.pkg, at.name)
+        trait_methods[qk] = mnames
+        if !trait_methods.contains(at.name) {
+          trait_methods[at.name] = mnames
+        }
+        let method_rets : Map[String, @sema.Ty] = Map([])
+        let method_sigs : Map[String, @elab.CoreTraitMethodSig] = Map([])
+        for m in at.methods {
+          method_rets[m.name] = m.ret_ty
+          method_sigs[m.name] = iface_method_to_core_trait_sig(
+            m,
+            current_pkg~,
+            pkg_aliases~,
+          )
+        }
+        let use_standalone_fns = at.is_gat ||
+          at.assoc_types.any(fn(a) { !a.type_params.is_empty() }) ||
+          at.methods.any(
+            fn(m) {
+              !m.type_params.is_empty() ||
+              m.params.any(
+                fn(p) { !(p.kind is Positional) || ty_has_gat_proj(p.ty) },
+              ) ||
+              ty_has_gat_proj(m.ret_ty)
+            },
+          )
+        let entry : AssocTraitEntry = {
+          assoc_names: at.assoc_types.map(fn(a) { a.name }),
+          method_rets,
+          method_sigs,
+          use_standalone_fns,
+        }
+        env.assoc_traits[qk] = entry
+        if !env.assoc_traits.contains(at.name) {
+          env.assoc_traits[at.name] = entry
+        }
+      }
+      for ht in g.hkt_traits {
+        let hq = @graft_macros.fmt_str!("{:s}::{:s}", g.pkg, ht.name)
+        let entry : HktTraitEntry = {
+          supers: ht.super_traits.map(fn(b) { b.trait_id }),
+          methods: ht.methods.map(
+            fn(m) {
+              iface_method_to_core_trait_sig(m, current_pkg~, pkg_aliases~)
+            },
+          ),
+        }
+        env.hkt_traits[hq] = entry
+        if !env.hkt_traits.contains(ht.name) {
+          env.hkt_traits[ht.name] = entry
+        }
+      }
+    }
+    let seen_dict : Map[String, Bool] = Map([])
+    for imp in env.assoc_impls {
+      seen_dict[imp.dict_ctor] = true
+    }
+    let seen_hkt : Map[String, Bool] = Map([])
+    for imp in env.hkt_impls {
+      for _, fn_name in imp.method_fns {
+        seen_hkt[fn_name] = true
+      }
+    }
+    for g in deps_gmbti {
+      let is_self_pkg = !current_pkg.is_empty() && g.pkg == current_pkg
+      let pkg_prefix : String = if is_self_pkg {
+        ""
+      } else {
+        match pkg_aliases.get(g.pkg) {
+          Some(al) if !al.is_empty() => @graft_macros.fmt_str!("@{:s}.", al)
+          _ => {
+            let fallback = safe_fallback_pkg_alias(g.pkg)
+            if fallback.is_empty() {
+              ""
+            } else {
+              @graft_macros.fmt_str!("@{:s}.", fallback)
+            }
+          }
+        }
+      }
+      for ai in g.assoc_impls {
+        let dict_ctor = if pkg_prefix.is_empty() || ai.dict_fn.has_prefix("@") {
+          ai.dict_fn
+        } else {
+          @graft_macros.fmt_str!("{:s}{:s}", pkg_prefix, ai.dict_fn)
+        }
+        if seen_dict.contains(dict_ctor) {
+          continue
+        }
+        seen_dict[dict_ctor] = true
+        let qk = @graft_macros.fmt_str!(
+          "{:s}::{:s}",
+          ai.trait_id.pkg,
+          ai.trait_id.name,
+        )
+        let mnames : Array[String] = match trait_methods.get(qk) {
+          Some(ms) => ms.copy()
+          None => trait_methods.get(ai.trait_id.name).unwrap_or([]).copy()
+        }
+        let ai_tp_names = ai.type_params.map(fn(tp) { tp.name() })
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        let mut has_non_pos_param = false
+        for m in ai.methods {
+          if !mnames.contains(m.name) {
+            mnames.push(m.name)
+          }
+          let msig = lookup_iface_trait_method_sig(
+            deps_gmbti,
+            ai.trait_id,
+            m.name,
+            false,
+          )
+          if parse_iface_impl_method_body(
+            g.pkg,
+            m,
+            type_params=ai_tp_names,
+            deps_gmbti~,
+            current_pkg~,
+            pkg_aliases~,
+            method_sig=msig,
+            self_ty=Some(ai.target),
+          ) is Some(mb) {
+            if mb.params.any(fn(p) { !(p.kind is Positional) }) {
+              has_non_pos_param = true
+            }
+            method_bodies[m.name] = mb
+          }
+        }
+        let syn_tps : Array[@syn.TypeParam] = if ai.is_static {
+          []
+        } else {
+          ai.type_params.map(
+            fn(tp) { iface_type_param_to_syn(tp, current_pkg, pkg_aliases) },
+          )
+        }
+        let assoc_bindings = ai.assoc_defs.map(fn(d) { (d.name, d.target) })
+        let assoc_params : Map[String, Array[String]] = Map([])
+        for d in ai.assoc_defs {
+          if !d.type_params.is_empty() {
+            assoc_params[d.name] = d.type_params
+          }
+        }
+        env.assoc_impls.push(
+          {
+            trait_id: ai.trait_id,
+            type_params: syn_tps,
+            self_ty: ai.target,
+            assoc_bindings,
+            assoc_params,
+            dict_ctor,
+            origin_pkg: g.pkg,
+            origin_pkg_prefix: pkg_prefix,
+            method_names: mnames,
+            method_bodies,
+            has_non_pos_param,
+            from_prod: is_self_pkg,
+          },
+        )
+      }
+      for hi in g.hkt_impls {
+        let method_fns : Map[String, String] = Map([])
+        let method_bodies : Map[String, ImplMethodBody] = Map([])
+        let mut dup = false
+        let hi_tp_names = hi.type_params.map(fn(tp) { tp.name() })
+        for fp in hi.free_params {
+          if !hi_tp_names.contains(fp) {
+            hi_tp_names.push(fp)
+          }
+        }
+        for m in hi.methods {
+          let raw_fn = hkt_method_fn_name(
+            hi.trait_id.name,
+            hi.mangled,
+            m.name,
+            trait_pkg=hi.trait_id.pkg,
+          )
+          let qfn = if pkg_prefix.is_empty() || raw_fn.has_prefix("@") {
+            raw_fn
+          } else {
+            @graft_macros.fmt_str!("{:s}{:s}", pkg_prefix, raw_fn)
+          }
+          if seen_hkt.contains(qfn) {
+            dup = true
+          }
+          method_fns[m.name] = qfn
+          let msig = lookup_iface_trait_method_sig(
+            deps_gmbti,
+            hi.trait_id,
+            m.name,
+            true,
+          )
+          if parse_iface_impl_method_body(
+            g.pkg,
+            m,
+            type_params=hi_tp_names,
+            deps_gmbti~,
+            current_pkg~,
+            pkg_aliases~,
+            method_sig=msig,
+            self_ty=Some(hi.template),
+          ) is Some(mb) {
+            method_bodies[m.name] = mb
+          }
+        }
+        if !dup && !method_fns.is_empty() {
+          for _, fn_name in method_fns {
+            seen_hkt[fn_name] = true
+          }
+          env.hkt_impls.push(
+            {
+              trait_id: hi.trait_id,
+              template: hi.template,
+              free_params: hi.free_params,
+              origin_pkg: g.pkg,
+              origin_pkg_prefix: pkg_prefix,
+              method_fns,
+              method_bodies,
+              from_prod: is_self_pkg,
+            },
+          )
+        }
+      }
+    }
+  }
+  for imp in env.assoc_impls {
+    if !imp.origin_pkg_prefix.is_empty() {
+      continue
+    }
+    let qtk = if imp.trait_id.pkg.is_empty() {
+      imp.trait_id.name
+    } else {
+      @graft_macros.fmt_str!("{:s}::{:s}", imp.trait_id.pkg, imp.trait_id.name)
+    }
+    let tr_opt = match env.assoc_traits.get(qtk) {
+      Some(tr) => Some(tr)
+      None => env.assoc_traits.get(imp.trait_id.name)
+    }
+    let is_standalone = (tr_opt is Some(tr) && tr.use_standalone_fns) ||
+      imp.has_non_pos_param
+    if is_standalone {
+      let mangled = mangle_ty_fragment(imp.self_ty)
+      for mname in imp.method_names {
+        let sfn = hkt_method_fn_name(
+          imp.trait_id.name,
+          mangled,
+          mname,
+          trait_pkg=imp.trait_id.pkg,
+        )
+        env.existing_value_names[sfn] = true
+      }
+    } else {
+      env.existing_value_names[imp.dict_ctor] = true
+      for mname in imp.method_names {
+        env.existing_value_names[assoc_method_fn_name(imp.dict_ctor, mname)] = true
+      }
+    }
+  }
+  env
+}
+
+///|
+/// Structural type equality tolerating empty vs qualified `TypeId.pkg` and
+/// `Option(T)` vs `Named(Option, [T])` between elaborated CoreIR and parsed attr types.
+fn same_ty_compat(a : @sema.Ty, b : @sema.Ty) -> Bool {
+  if a == b {
+    return true
+  }
+  match (normalize_spine_for_lower(a), normalize_spine_for_lower(b)) {
+    (Option(x), Option(y)) => same_ty_compat(x, y)
+    (Option(x), Named(def~, args=[y])) if def.is_builtin("Option") =>
+      same_ty_compat(x, y)
+    (Named(def~, args=[x]), Option(y)) if def.is_builtin("Option") =>
+      same_ty_compat(x, y)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if same_type_id_compat(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() => {
+      for i in 0..<a1.length() {
+        if !same_ty_compat(a1[i], a2[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Tuple(t1), Tuple(t2)) if t1.length() == t2.length() => {
+      for i in 0..<t1.length() {
+        if !same_ty_compat(t1[i], t2[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (NamedTuple(f1), NamedTuple(f2)) if f1.length() == f2.length() => {
+      for i in 0..<f1.length() {
+        if f1[i].0 != f2[i].0 || !same_ty_compat(f1[i].1, f2[i].1) {
+          return false
+        }
+      }
+      true
+    }
+    (
+      Arrow(params=p1, using_tys=u1, ret=r1, ..),
+      Arrow(params=p2, using_tys=u2, ret=r2, ..),
+    ) if p1.length() == p2.length() && u1.length() == u2.length() => {
+      for i in 0..<p1.length() {
+        if !same_ty_compat(p1[i], p2[i]) {
+          return false
+        }
+      }
+      for i in 0..<u1.length() {
+        if !same_ty_compat(u1[i], u2[i]) {
+          return false
+        }
+      }
+      same_ty_compat(r1, r2)
+    }
+    _ => false
+  }
+}
+
+///|
+fn fill_gat_holes_in_ty(
+  ty : @sema.Ty,
+  args : Array[@sema.Ty],
+  idx : Ref[Int32],
+) -> @sema.Ty {
+  match ty {
+    Param("_") =>
+      if idx.val < args.length() {
+        let a = args[idx.val]
+        idx.val += 1
+        a
+      } else {
+        ty
+      }
+    _ => map_ty_children(ty, fn(child) { fill_gat_holes_in_ty(child, args, idx) })
+  }
+}
+
+///|
+fn collect_free_gat_params(
+  ty : @sema.Ty,
+  bound : Array[String],
+  out : Array[String],
+) -> Unit {
+  if ty is Param(name) &&
+    name != "_" &&
+    name != "Self" &&
+    !bound.contains(name) &&
+    !out.contains(name) {
+    out.push(name)
+  }
+  visit_ty_children(ty, fn(child) { collect_free_gat_params(child, bound, out) })
+}
+
+///|
+fn apply_gat_args(
+  target : @sema.Ty,
+  args : Array[@sema.Ty],
+  bound_tps~ : Array[String] = [],
+  declared_params~ : Array[String] = [],
+  impl_bindings~ : Map[String, @sema.Ty] = Map([]),
+) -> @sema.Ty? {
+  if args.is_empty() {
+    return Some(
+      if impl_bindings.is_empty() {
+        target
+      } else {
+        subst_ty(target, impl_bindings, Map([]))
+      },
+    )
+  }
+  // Simultaneous capture-avoiding substitution by declared parameter order
+  // (fixes `type Pair[A, B] = (B, A)`, `type Id[A] = A`, `type Const[A] = Int`,
+  // and `impl[E] ... { type Wrap[A] = Result[A, E] }` with `E := A`).
+  if !declared_params.is_empty() {
+    if declared_params.length() != args.length() {
+      return None
+    }
+    let combined = impl_bindings.copy()
+    for i, pname in declared_params {
+      combined[pname] = args[i]
+    }
+    return Some(subst_ty(target, combined, Map([])))
+  }
+  let has_holes = {
+    let probe : Ref[Int32] = { val: 0, }
+    ignore(fill_gat_holes_in_ty(target, args, probe))
+    probe.val == args.length()
+  }
+  if has_holes {
+    let instantiated = @sema.instantiate_hkt_template(
+      target,
+      args,
+      free_subst=impl_bindings,
+    )
+    return Some(instantiated)
+  }
+  match target {
+    Named(def~, args=targs) if targs.is_empty() =>
+      return Some(.Named(def~, args~))
+    Param(pname) =>
+      if !bound_tps.contains(pname) && args.length() == 1 {
+        return Some(args[0])
+      } else {
+        return None
+      }
+    _ => ()
+  }
+  let free_ps : Array[String] = []
+  collect_free_gat_params(target, bound_tps, free_ps)
+  if free_ps.length() == args.length() {
+    let combined = impl_bindings.copy()
+    for i, pname in free_ps {
+      combined[pname] = args[i]
+    }
+    return Some(subst_ty(target, combined, Map([])))
+  }
+  None
+}
+
+///|
+fn resolve_assoc_proj_in(
+  base : @sema.Ty,
+  trait_id : @sema.TypeId?,
+  assoc : String,
+  args : Array[@sema.Ty],
+) using (env : AssocHktEnv) -> @sema.Ty? {
+  let norm_base = normalize_spine_for_lower(base)
+  for imp in env.assoc_impls {
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let tp_names = imp.type_params.map(fn(tp) { tp.name })
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.self_ty, norm_base, tp_names, bindings)
+    let instantiated_self = subst_ty(imp.self_ty, bindings, Map([]))
+    if same_ty_compat(instantiated_self, norm_base) {
+      for ab in imp.assoc_bindings {
+        if ab.0 == assoc {
+          let decl_ps = imp.assoc_params.get(assoc).unwrap_or([])
+          if args.is_empty() {
+            return.Some(subst_ty(ab.1, bindings, Map([])))
+          }
+          if apply_gat_args(
+            ab.1,
+            args,
+            bound_tps=tp_names,
+            declared_params=decl_ps,
+            impl_bindings=bindings,
+          ) is Some(applied) {
+            return.Some(applied)
+          }
+          return.None
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Resolves `Ty::AssocProj(base~, trait_id~, assoc~, args~)` against registered
+/// `AssocImpl`s when `base` matches a concrete impl target.
+fn AssocHktEnv::resolve_assoc_proj(
+  self : AssocHktEnv,
+  base : @sema.Ty,
+  trait_id : @sema.TypeId?,
+  assoc : String,
+  args~ : Array[@sema.Ty] = [],
+) -> @sema.Ty? {
+  given env : AssocHktEnv = self
+  resolve_assoc_proj_in(base, trait_id, assoc, args)
+}
+
+///|
+fn qualify_prod_sym(
+  name : String,
+  from_prod : Bool,
+  blackbox_pkg_alias : String,
+) -> String {
+  if from_prod && !blackbox_pkg_alias.is_empty() && !name.has_prefix("@") {
+    @graft_macros.fmt_str!("@{:s}.{:s}", blackbox_pkg_alias, name)
+  } else {
+    name
+  }
+}
+
+///|
+fn resolve_impl_origin_prefix(
+  origin_pkg_prefix : String,
+  from_prod : Bool,
+  blackbox_pkg_alias : String,
+) -> String {
+  if from_prod && !blackbox_pkg_alias.is_empty() {
+    @graft_macros.fmt_str!("@{:s}.", blackbox_pkg_alias)
+  } else {
+    origin_pkg_prefix
+  }
+}
+
+///|
+fn lookup_assoc_method_in(
+  recv_ty : @sema.Ty,
+  method_name : String,
+  trait_id : @sema.TraitId?,
+  blackbox_pkg_alias : String,
+) using (env : AssocHktEnv) -> AssocMethodHit? {
+  let norm_recv = normalize_spine_for_lower(recv_ty)
+  for imp in env.assoc_impls {
+    if !imp.method_names.contains(method_name) {
+      continue
+    }
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let tp_names = imp.type_params.map(fn(tp) { tp.name })
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.self_ty, norm_recv, tp_names, bindings)
+    let instantiated_self = subst_ty(imp.self_ty, bindings, Map([]))
+    if same_ty_compat(instantiated_self, norm_recv) {
+      let dict_ctor = qualify_prod_sym(
+        imp.dict_ctor,
+        imp.from_prod,
+        blackbox_pkg_alias,
+      )
+      let inline_key = @graft_macros.fmt_str!(
+        "assoc::{:s}::{:s}::{:s}::{:s}",
+        imp.trait_id.pkg,
+        imp.trait_id.name,
+        imp.dict_ctor,
+        method_name,
+      )
+      let qtk = @graft_macros.fmt_str!(
+        "{:s}::{:s}",
+        imp.trait_id.pkg,
+        imp.trait_id.name,
+      )
+      let trait_entry = match env.assoc_traits.get(qtk) {
+        Some(te) => Some(te)
+        None => env.assoc_traits.get(imp.trait_id.name)
+      }
+      let assoc_map : Map[String, @sema.Ty] = Map([])
+      for ab in imp.assoc_bindings {
+        assoc_map[ab.0] = ab.1
+      }
+      given sctx : AssocSubstCtx = {
+        self_ty: norm_recv,
+        assoc_map,
+        assoc_params: imp.assoc_params,
+        impl_bindings: bindings,
+      }
+      let ret_ty : @sema.Ty = match trait_entry {
+        Some(te) =>
+          match te.method_rets.get(method_name) {
+            Some(raw_ret) =>
+              subst_ty(replace_self_and_assoc_ty(raw_ret), bindings, Map([]))
+            None => .Error
+          }
+        None => .Error
+      }
+      let method_tparams : Array[String] = []
+      let method_param_tys : Array[@sema.Ty] = []
+      if trait_entry is Some(te) && te.method_sigs.get(method_name) is Some(msig) {
+        for tp in msig.type_params {
+          method_tparams.push(tp.name)
+        }
+        for p in msig.params {
+          method_param_tys.push(
+            subst_ty(replace_self_and_assoc_ty(p.ty), bindings, Map([])),
+          )
+        }
+      }
+      let use_standalone = (trait_entry is Some(te) && te.use_standalone_fns) ||
+        imp.has_non_pos_param
+      let standalone_fn : String? = if use_standalone {
+        let raw_sfn = hkt_method_fn_name(
+          imp.trait_id.name,
+          mangle_ty_fragment(imp.self_ty),
+          method_name,
+          trait_pkg=imp.trait_id.pkg,
+        )
+        let prefixed = if imp.origin_pkg_prefix.is_empty() ||
+          raw_sfn.has_prefix("@") {
+          raw_sfn
+        } else {
+          @graft_macros.fmt_str!("{:s}{:s}", imp.origin_pkg_prefix, raw_sfn)
+        }
+        Some(qualify_prod_sym(prefixed, imp.from_prod, blackbox_pkg_alias))
+      } else {
+        Some(assoc_method_fn_name(dict_ctor, method_name))
+      }
+      return.Some(
+        {
+          inline_key,
+          dict_ctor,
+          standalone_fn,
+          is_generic: !imp.type_params.is_empty(),
+          origin_pkg: imp.origin_pkg,
+          origin_pkg_prefix: resolve_impl_origin_prefix(
+            imp.origin_pkg_prefix,
+            imp.from_prod,
+            blackbox_pkg_alias,
+          ),
+          type_subst: bindings,
+          ret_ty,
+          method_tparams,
+          method_param_tys,
+          body: imp.method_bodies.get(method_name),
+        },
+      )
+    }
+  }
+  None
+}
+
+///|
+/// Looks up an associated-type trait impl matching concrete receiver type `recv_ty`,
+/// `method_name`, and optional `trait_id`, returning both its inlineable method body
+/// (when available) and dictionary constructor fallback metadata.
+fn AssocHktEnv::lookup_assoc_method(
+  self : AssocHktEnv,
+  recv_ty : @sema.Ty,
+  method_name : String,
+  trait_id? : @sema.TraitId,
+  blackbox_pkg_alias~ : String = "",
+) -> AssocMethodHit? {
+  given env : AssocHktEnv = self
+  lookup_assoc_method_in(recv_ty, method_name, trait_id, blackbox_pkg_alias)
+}
+
+///|
+fn lookup_hkt_method_in(
+  ctor_ty : @sema.Ty,
+  method_name : String,
+  trait_id : @sema.TraitId?,
+  blackbox_pkg_alias : String,
+) using (env : AssocHktEnv) -> HktMethodHit? {
+  let norm_ctor = normalize_spine_for_lower(ctor_ty)
+  for imp in env.hkt_impls {
+    if trait_id is Some(tid) && !tid.name.is_empty() {
+      if imp.trait_id.name != tid.name {
+        continue
+      }
+      if !tid.pkg.is_empty() &&
+        !imp.trait_id.pkg.is_empty() &&
+        imp.trait_id.pkg != tid.pkg {
+        continue
+      }
+    }
+    let bindings : Map[String, @sema.Ty] = Map([])
+    match_template_ty(imp.template, norm_ctor, imp.free_params, bindings)
+    let inst = subst_ty(imp.template, bindings, Map([]))
+    if same_ty_compat(inst, norm_ctor) {
+      if imp.method_fns.get(method_name) is Some(fn_name) {
+        let qfn = qualify_prod_sym(fn_name, imp.from_prod, blackbox_pkg_alias)
+        let inline_key = @graft_macros.fmt_str!(
+          "hkt::{:s}::{:s}::{:s}",
+          imp.trait_id.pkg,
+          fn_name,
+          method_name,
+        )
+        return.Some(
+          {
+            inline_key,
+            fn_name: qfn,
+            origin_pkg: imp.origin_pkg,
+            origin_pkg_prefix: resolve_impl_origin_prefix(
+              imp.origin_pkg_prefix,
+              imp.from_prod,
+              blackbox_pkg_alias,
+            ),
+            type_subst: bindings,
+            body: imp.method_bodies.get(method_name),
+          },
+        )
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Resolves a method call on ANY registered HKT constructor `ctor_ty`
+/// (`Option[_]`, `Result[_, E]`, `Array[_]`, or user `MyBox[_]`), optionally
+/// constrained to `trait_id`, to its inlineable method body and lowered
+/// `#doc(hidden)` impl fn fallback.
+fn AssocHktEnv::lookup_hkt_method(
+  self : AssocHktEnv,
+  ctor_ty : @sema.Ty,
+  method_name : String,
+  trait_id? : @sema.TraitId,
+  blackbox_pkg_alias~ : String = "",
+) -> HktMethodHit? {
+  given env : AssocHktEnv = self
+  lookup_hkt_method_in(ctor_ty, method_name, trait_id, blackbox_pkg_alias)
+}
+

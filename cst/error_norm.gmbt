@@ -1,0 +1,604 @@
+///|
+/// Shared CST syntax error normalization, cascade deduplication, and contextual
+/// enrichment used by both elaboration (`elab/pipeline.gmbt`) and LSP
+/// (`lsp/diagnostics.gmbt`).
+
+///|
+/// Deduplicated, enriched CST syntax diagnostic ready for CLI and LSP consumers.
+#derive(Eq, Debug)
+pub(all) struct NormalizedCstError {
+  message : String
+  range : @coppice.TextRange
+  primary_label : String
+  secondary_range : @coppice.TextRange?
+  secondary_label : String?
+  help : String?
+}
+
+///|
+pub extend NormalizedCstError with Eq::{equal, not_equal}
+
+///|
+pub extend NormalizedCstError with Debug::{to_repr}
+
+///|
+priv struct RankedCstError {
+  norm : NormalizedCstError
+  priority : Int32
+  raw_end : Int32
+  is_missing_sep : Bool
+  is_unclosed : Bool
+}
+
+///|
+fn is_trivia_raw(raw : @coppice.SyntaxKind) -> Bool {
+  GKind::from_raw(raw).is_trivia()
+}
+
+///|
+fn token_starting_at(
+  root : @coppice.SyntaxNode,
+  off : @coppice.TextSize,
+) -> @coppice.SyntaxToken? {
+  match root.token_at_offset(off).right_biased() {
+    Some(tok) if tok.text_range().start() == off => Some(tok)
+    _ => None
+  }
+}
+
+///|
+fn last_sig_token_before(
+  root : @coppice.SyntaxNode,
+  off : @coppice.TextSize,
+) -> @coppice.SyntaxToken? {
+  let start_tok = match root.token_at_offset(off).left_biased() {
+    Some(t) => Some(t)
+    None => root.last_leaf_token()
+  }
+  match start_tok {
+    None => None
+    Some(tok) =>
+      if !is_trivia_raw(tok.kind()) &&
+        GKind::from_raw(tok.kind()) != BlockSep &&
+        tok.text_range().end() <= off {
+        Some(tok)
+      } else {
+        tok.prev_non_trivia_token(is_trivia_raw)
+      }
+  }
+}
+
+///|
+fn is_single_line_short_token(tok : @coppice.SyntaxToken) -> Bool {
+  let k = GKind::from_raw(tok.kind())
+  if k.is_trivia() || k == BlockSep {
+    return false
+  }
+  let txt = tok.text()
+  txt.length() > 0 && txt.length() <= 64 && !txt.contains("\n")
+}
+
+///|
+fn enclosing_container_kind(
+  root : @coppice.SyntaxNode,
+  off : @coppice.TextSize,
+) -> GKind? {
+  let tok_opt = match root.token_at_offset(off).right_biased() {
+    Some(t) => Some(t)
+    None => root.token_at_offset(off).left_biased()
+  }
+  guard tok_opt is Some(tok) else { return None }
+  for anc in tok.ancestors() {
+    let k = GKind::from_raw(anc.kind())
+    match k {
+      StructItem
+      | FieldDecl
+      | EnumItem
+      | SuberrorItem
+      | TraitItem
+      | ImplItem
+      | MatchExpr
+      | MatchArm
+      | MatchTypeItem
+      | NamedTupleType
+      | NamedTupleExpr
+      | NamedTuplePat
+      | LetStmt
+      | GivenStmt
+      | ConstItem
+      | LetItem
+      | QuoteBlockNode => return Some(k)
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn infer_delim_pair(
+  root : @coppice.SyntaxNode,
+  open_off : @coppice.TextSize,
+  message : String,
+) -> (String, String, @coppice.TextRange) {
+  match token_starting_at(root, open_off) {
+    Some(tok) => {
+      let r = tok.text_range()
+      match GKind::from_raw(tok.kind()) {
+        LBrace => ("{", "}", r)
+        LParen => ("(", ")", r)
+        LBracket => ("[", "]", r)
+        _ => {
+          if message.contains("'('") || message.contains("')'") {
+            ("(", ")", r)
+          } else if message.contains("'['") || message.contains("']'") {
+            ("[", "]", r)
+          } else {
+            ("{", "}", r)
+          }
+        }
+      }
+    }
+    None => {
+      let r = @coppice.TextRange::empty(open_off)
+      if message.contains("'('") || message.contains("')'") {
+        ("(", ")", r)
+      } else if message.contains("'['") || message.contains("']'") {
+        ("[", "]", r)
+      } else {
+        ("{", "}", r)
+      }
+    }
+  }
+}
+
+///|
+fn is_closing_delim_kind(k : GKind) -> Bool {
+  k == RParen || k == RBracket || k == RBrace
+}
+
+///|
+fn is_missing_separator_msg(msg : String) -> Bool {
+  msg.has_prefix("expected ',' or ')'") ||
+  msg.has_prefix("expected ',' or ']'") ||
+  msg.has_prefix("expected ',' or '}'")
+}
+
+///|
+fn expected_close_from_sep_msg(msg : String) -> String {
+  if msg.contains("')'") {
+    ")"
+  } else if msg.contains("']'") { "]" } else { "}" }
+}
+
+///|
+fn enrich_single_cst_error(
+  root : @coppice.SyntaxNode,
+  err : CstError,
+) -> RankedCstError {
+  let msg = err.message
+  let is_unclosed = msg.has_prefix("unclosed ")
+  let is_missing_sep = is_missing_separator_msg(msg)
+  let raw_end = err.range.end().to_int()
+  if is_unclosed {
+    let open_off = err.range.start()
+    let close_off = err.range.end()
+    let (open_d, close_d, open_range) = infer_delim_pair(root, open_off, msg)
+    let mismatch_tok = match token_starting_at(root, close_off) {
+      Some(t) if is_closing_delim_kind(GKind::from_raw(t.kind())) => Some(t)
+      _ => None
+    }
+    match mismatch_tok {
+      Some(mt) => {
+        let found = mt.text()
+        let norm : NormalizedCstError = {
+          message: msg,
+          range: mt.text_range(),
+          primary_label: "unexpected '\{found}', expected '\{close_d}'",
+          secondary_range: Some(open_range),
+          secondary_label: Some("unclosed '\{open_d}' opened here"),
+          help: Some(
+            "replace '\{found}' with '\{close_d}' or close the inner '\{open_d}' first",
+          ),
+        }
+        return {
+          norm,
+          priority: 4,
+          raw_end,
+          is_missing_sep: false,
+          is_unclosed: true,
+        }
+      }
+      None => {
+        let anchor_off = match last_sig_token_before(root, close_off) {
+          Some(prev_tok) => prev_tok.text_range().end()
+          None => close_off
+        }
+        let (prim_range, sec_range, sec_label) = if anchor_off >
+          open_range.end() {
+          (
+            @coppice.TextRange::empty(anchor_off),
+            Some(open_range),
+            Some("unclosed '\{open_d}' opened here"),
+          )
+        } else {
+          (open_range, None, None)
+        }
+        let norm : NormalizedCstError = {
+          message: msg,
+          range: prim_range,
+          primary_label: "expected '\{close_d}' to close '\{open_d}'",
+          secondary_range: sec_range,
+          secondary_label: sec_label,
+          help: Some("add a matching '\{close_d}' to close this '\{open_d}'"),
+        }
+        return {
+          norm,
+          priority: 4,
+          raw_end,
+          is_missing_sep: false,
+          is_unclosed: true,
+        }
+      }
+    }
+  }
+
+  let mut range = err.range
+  let was_non_empty = !range.is_empty()
+  if !was_non_empty {
+    if token_starting_at(root, range.start()) is Some(tok) &&
+      is_single_line_short_token(tok) {
+      range = tok.text_range()
+    }
+  }
+  let enc = enclosing_container_kind(root, range.start())
+  let tok_text = match token_starting_at(root, range.start()) {
+    Some(tok) => tok.text()
+    None => ""
+  }
+
+  if msg == "unexpected ',' in struct body" ||
+    (tok_text == "," && (enc == Some(StructItem) || enc == Some(FieldDecl))) {
+    let norm : NormalizedCstError = {
+      message: "unexpected ',' in struct body",
+      range,
+      primary_label: "unexpected ',' between struct fields",
+      secondary_range: None,
+      secondary_label: None,
+      help: Some("separate struct fields with a newline or ';' instead of ','"),
+    }
+    return {
+      norm,
+      priority: 5,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg == "unexpected ',' in enum body" ||
+    (tok_text == "," && (enc == Some(EnumItem) || enc == Some(SuberrorItem))) {
+    let norm : NormalizedCstError = {
+      message: "unexpected ',' in enum body",
+      range,
+      primary_label: "unexpected ',' between enum variants",
+      secondary_range: None,
+      secondary_label: None,
+      help: Some("separate enum variants with a newline or ';' instead of ','"),
+    }
+    return {
+      norm,
+      priority: 5,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg == "unexpected ',' in trait body" ||
+    msg == "unexpected ',' in impl body" {
+    let kind_word = if msg.contains("trait") { "trait" } else { "impl" }
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: "unexpected ',' between \{kind_word} members",
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(
+        "separate \{kind_word} members with a newline or ';' instead of ','",
+      ),
+    }
+    return {
+      norm,
+      priority: 5,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg == "unexpected or malformed token" {
+    let (refined_msg, label, help) = if tok_text.has_prefix("\"") ||
+      tok_text.has_prefix("'") {
+      (
+        "unterminated string or character literal",
+        "unterminated literal",
+        "close the literal with a matching quote before the end of the line",
+      )
+    } else if !tok_text.is_empty() {
+      (
+        "unexpected token '\{tok_text}'",
+        "unrecognized token",
+        "remove or replace this unrecognized token",
+      )
+    } else {
+      (msg, "malformed token", "remove or replace this invalid token")
+    }
+    let norm : NormalizedCstError = {
+      message: refined_msg,
+      range,
+      primary_label: label,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(help),
+    }
+    return {
+      norm,
+      priority: 4,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg.contains("block separator `///|`") || msg.contains("'///|'") {
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: "block separator `///|` is not allowed inside a single quote block",
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(
+        "omit `///|` inside `@graft.quote! { ... }` or emit multiple declarations separately",
+      ),
+    }
+    return {
+      norm,
+      priority: 4,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if is_missing_sep {
+    let close_d = expected_close_from_sep_msg(msg)
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(
+        "insert ',' between entries or close the list with '\{close_d}'",
+      ),
+    }
+    return {
+      norm,
+      priority: 3,
+      raw_end,
+      is_missing_sep: true,
+      is_unclosed: false,
+    }
+  }
+  if msg.has_prefix("expected ':'") {
+    let help = if msg.contains("field name") ||
+      enc == Some(FieldDecl) ||
+      enc == Some(StructItem) {
+      "annotate the struct field with `name : Type`"
+    } else if msg.contains("named tuple") || enc == Some(NamedTupleType) {
+      "annotate the named tuple field with `name : Type`"
+    } else {
+      "add ':' before the type annotation"
+    }
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(help),
+    }
+    return {
+      norm,
+      priority: 3,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg.has_prefix("expected '=>'") {
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(
+        "separate the arm pattern and result with `=>` (e.g. `pattern => expr`)",
+      ),
+    }
+    return {
+      norm,
+      priority: 3,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg.has_prefix("expected '='") {
+    let help = if msg.contains("named tuple") {
+      "use `field = value` or shorthand punning `field~`"
+    } else if msg.contains("associated type") {
+      "assign the associated type with `type Name = Type`"
+    } else {
+      "initialize the binding with `=` (e.g. `let x = value`)"
+    }
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some(help),
+    }
+    return {
+      norm,
+      priority: 3,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg.has_prefix("expected '{'") {
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some("add a `{ ... }` block body"),
+    }
+    return {
+      norm,
+      priority: 2,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  if msg.contains("cannot be chained") || msg.contains("cannot be mixed") {
+    let norm : NormalizedCstError = {
+      message: msg,
+      range,
+      primary_label: msg,
+      secondary_range: None,
+      secondary_label: None,
+      help: Some("add parentheses to disambiguate pipe operator precedence"),
+    }
+    return {
+      norm,
+      priority: 4,
+      raw_end,
+      is_missing_sep: false,
+      is_unclosed: false,
+    }
+  }
+  let priority : Int32 = if was_non_empty { 3 } else { 1 }
+  let norm : NormalizedCstError = {
+    message: msg,
+    range,
+    primary_label: msg,
+    secondary_range: None,
+    secondary_label: None,
+    help: None,
+  }
+  { norm, priority, raw_end, is_missing_sep: false, is_unclosed: false, }
+}
+
+///|
+fn is_only_trivia_between(
+  root : @coppice.SyntaxNode,
+  from_off : Int32,
+  to_off : Int32,
+) -> Bool {
+  if from_off == to_off {
+    return true
+  }
+  let lo = if from_off < to_off { from_off } else { to_off }
+  let hi = if from_off < to_off { to_off } else { from_off }
+  let mut cur = @coppice.TextSize::from_int(lo)
+  let limit = @coppice.TextSize::from_int(hi)
+  while cur < limit {
+    match token_starting_at(root, cur) {
+      Some(tok) => {
+        if !is_trivia_raw(tok.kind()) {
+          return false
+        }
+        let next = tok.text_range().end()
+        if next <= cur {
+          return false
+        }
+        cur = next
+      }
+      None => return false
+    }
+  }
+  true
+}
+
+///|
+/// Deduplicates cascading same-position/overlapping CST syntax errors and
+/// enriches them with contextual labels, opening-delimiter spans, and fix hints.
+pub fn normalize_cst_errors(
+  root : @coppice.SyntaxNode,
+  errors : Array[CstError],
+) -> Array[NormalizedCstError] {
+  if errors.is_empty() {
+    return []
+  }
+  let ranked : Array[RankedCstError] = Array(capacity=errors.length())
+  for err in errors {
+    ranked.push(enrich_single_cst_error(root, err))
+  }
+  let kept : Array[RankedCstError] = []
+  for item in ranked {
+    if item.is_unclosed {
+      let mut suppressed_by_sep = false
+      for prev in kept {
+        if prev.is_missing_sep &&
+          is_only_trivia_between(root, prev.raw_end, item.raw_end) {
+          suppressed_by_sep = true
+          break
+        }
+      }
+      if suppressed_by_sep {
+        continue
+      }
+    }
+    let s = item.norm.range.start().to_int()
+    let e = item.norm.range.end().to_int()
+    let mut handled = false
+    for i in 0..<kept.length() {
+      let prev = kept[i]
+      let ps = prev.norm.range.start().to_int()
+      let pe = prev.norm.range.end().to_int()
+      if ps == s && pe == e && prev.norm.message == item.norm.message {
+        handled = true
+        break
+      }
+      if ps == s {
+        if item.priority > prev.priority {
+          kept[i] = item
+        }
+        handled = true
+        break
+      }
+      if pe > ps && s >= ps && e <= pe {
+        handled = true
+        break
+      }
+      if e > s && ps >= s && pe <= e && item.priority > prev.priority {
+        kept[i] = item
+        handled = true
+        break
+      }
+    }
+    if !handled {
+      kept.push(item)
+    }
+  }
+  kept.map(fn(r) { r.norm })
+}
+
+///|
+/// Convenience method returning deduplicated, enriched CST errors for this parse result.
+pub fn CstParseResult::normalized_errors(
+  self : CstParseResult,
+) -> Array[NormalizedCstError] {
+  normalize_cst_errors(self.root, self.errors)
+}

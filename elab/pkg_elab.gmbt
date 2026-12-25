@@ -1,0 +1,3175 @@
+///|
+/// Unified frontend pipeline: `cst -> declaration macros -> sema -> elab`.
+/// Compiles a multi-file `.gmbt` package into per-file `CoreDecl` lists,
+/// populated `@sema.Env`, `@sema.MatchTypeEnv`, `@sema.PkgImplIndex`, and
+/// `@graft.monomorph` templates ready for `graft/lower`.
+
+///|
+/// Elaborated per-file output preserving 1:1 `.gmbt` -> `_gmbt_*.mbt` correspondence.
+#derive(Eq, Debug)
+pub(all) struct ElabFileResult {
+  path : String
+  src : String
+  decls : Array[CoreDecl]
+  is_test_file : Bool
+  macro_decl_indices : Array[Int32]
+}
+
+///|
+pub extend ElabFileResult with Eq::{equal, not_equal}
+
+///|
+pub extend ElabFileResult with Debug::{to_repr}
+
+///|
+/// Package-wide output of `elaborate_gmbt_package`, ready to hand straight into `graft/lower`.
+pub(all) struct ElabPackageResult {
+  pkg_name : String
+  files : Array[ElabFileResult]
+  sema_env : @sema.Env
+  match_env : @sema.MatchTypeEnv
+  impl_index : @sema.PkgImplIndex
+  mono_templates : Array[CoreDecl]
+  diagnostics : Array[Diagnostic]
+  pkg_aliases : Map[String, String]
+  info_tree : InfoTree
+  macro_highlights : Array[MacroHighlight]
+  macro_hovers : Array[MacroHoverTip]
+  macro_warnings : Array[MacroWarning]
+  macro_spans : Array[MacroSpanMapping]
+  macro_symbol_refs : Array[MacroSymbolRef]
+  embedded_languages : Array[EmbeddedLangRegion]
+  pkg_items : Array[@iface.IfaceItemMeta]
+  deps_gmbti : Array[@iface.GmbtiFile]
+  abi_deps : Array[String]
+  erased_types : Array[@sema.ErasedTypeEntry]
+  phantom_type_params : Map[String, Array[String]]
+  macro_meta : Array[(String, String, String)]
+}
+
+///|
+/// Returns flattened `InfoEntry` records collected during package elaboration.
+pub fn ElabPackageResult::info_entries(
+  self : ElabPackageResult,
+) -> Array[InfoEntry] {
+  self.info_tree.flatten()
+}
+
+///|
+/// Returns flattened ranged `RangedInfoEntry` records collected during package elaboration.
+pub fn ElabPackageResult::ranged_info_entries(
+  self : ElabPackageResult,
+) -> Array[RangedInfoEntry] {
+  self.info_tree.flatten_ranged()
+}
+
+///|
+/// Structured input configuration for unified package elaboration (`elaborate_pkg`),
+/// replacing long positional/keyword parameter lists across `cli` and `lsp`.
+pub(all) struct ElabPkgInput {
+  pkg_name : String
+  files : Array[(String, String)]
+  sibling_mbt : Array[(String, String)]
+  imports : Array[@sema.PkgImport]
+  deps_mbti : Array[@syn.MbtiFile]
+  deps_gmbti : Array[@iface.GmbtiFile]
+  imported_mono : Array[CoreDecl]
+  imported_match_env : @sema.MatchTypeEnv?
+  imported_pkg_aliases : Array[String]
+  macro_expander : MacroExpander?
+  mbt_compat : @manifest.MbtCompatMode
+  max_match_ty_steps : Int32?
+  tolerant : Bool
+  active_target : String
+}
+
+///|
+/// Constructs an `ElabPkgInput` with sensible defaults for optional package metadata.
+pub fn ElabPkgInput::new(
+  pkg_name~ : String,
+  files~ : Array[(String, String)],
+  sibling_mbt~ : Array[(String, String)] = [],
+  imports~ : Array[@sema.PkgImport] = [],
+  deps_mbti~ : Array[@syn.MbtiFile] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  imported_mono~ : Array[CoreDecl] = [],
+  imported_match_env? : @sema.MatchTypeEnv,
+  imported_pkg_aliases~ : Array[String] = [],
+  macro_expander? : MacroExpander,
+  mbt_compat~ : @manifest.MbtCompatMode = Off,
+  max_match_ty_steps? : Int32,
+  tolerant~ : Bool = true,
+  active_target~ : String = "native",
+) -> ElabPkgInput {
+  {
+    pkg_name,
+    files,
+    sibling_mbt,
+    imports,
+    deps_mbti,
+    deps_gmbti,
+    imported_mono,
+    imported_match_env,
+    imported_pkg_aliases,
+    macro_expander,
+    mbt_compat,
+    max_match_ty_steps,
+    tolerant,
+    active_target,
+  }
+}
+
+///|
+/// Compiles a multi-file `.gmbt` package through the frontend pipeline
+/// (`cst -> declaration macros -> sema -> elab`) from a structured `ElabPkgInput`.
+pub fn elaborate_pkg(
+  input : ElabPkgInput,
+) -> ElabPackageResult raise ElabError {
+  elaborate_gmbt_package(
+    pkg_name=input.pkg_name,
+    files=input.files,
+    sibling_mbt=input.sibling_mbt,
+    imports=input.imports,
+    deps_mbti=input.deps_mbti,
+    deps_gmbti=input.deps_gmbti,
+    imported_mono=input.imported_mono,
+    imported_match_env?=input.imported_match_env,
+    imported_pkg_aliases=input.imported_pkg_aliases,
+    macro_expander?=input.macro_expander,
+    mbt_compat=input.mbt_compat,
+    max_match_ty_steps?=input.max_match_ty_steps,
+    tolerant=input.tolerant,
+    active_target=input.active_target,
+  )
+}
+
+///|
+priv struct FileItemEntry {
+  item_id : Int32
+  node : @coppice.SyntaxNode
+  line_index : @coppice.LineIndex
+  scope : MacroScopeSetId
+  span_override : @syn.Span?
+  quote_scope_by_offset : Map[Int32, Int32]
+}
+
+///|
+fn with_syn_decl_span(sd : @syn.Decl, sp : @syn.Span) -> @syn.Decl {
+  match sd {
+    Struct(d) => Struct({ ..d, span: sp, })
+    Enum(d) => Enum({ ..d, span: sp, })
+    Func(d) => Func({ ..d, span: sp, })
+    Value(d) => Value({ ..d, span: sp, })
+    Trait(d) => Trait({ ..d, span: sp, })
+    TypeAlias(d) => TypeAlias({ ..d, span: sp, })
+    Impl(d) => Impl({ ..d, span: sp, })
+    Other => Other
+  }
+}
+
+///|
+fn syn_type_expr_matches_sema_ty(
+  syn_ty : @syn.TypeExpr,
+  sema_ty : @sema.Ty,
+) -> Bool {
+  match (syn_ty, sema_ty) {
+    (Name(pkg=spkg, name=sname, args=sargs), Named(def~, args=targs)) => {
+      let name_ok = sname == def.name || sname.has_suffix("." + def.name)
+      let pkg_ok = match spkg {
+        Some(p) => def.pkg.is_empty() || def.pkg == p || def.pkg.has_suffix("/" + p)
+        None => true
+      }
+      if !name_ok || !pkg_ok || sargs.length() != targs.length() {
+        return false
+      }
+      for i in 0..<sargs.length() {
+        if !syn_type_expr_matches_sema_ty(sargs[i], targs[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Name(pkg=None, name=sname, args=[]), Prim(p)) =>
+      sname == p.to_string()
+    (Name(pkg=None, name=sname, args=[]), Param(pname)) =>
+      sname == pname
+    (Option(si), Option(ti)) => syn_type_expr_matches_sema_ty(si, ti)
+    (Tuple(ses), Tuple(tes)) => {
+      if ses.length() != tes.length() {
+        return false
+      }
+      for i in 0..<ses.length() {
+        if !syn_type_expr_matches_sema_ty(ses[i], tes[i]) {
+          return false
+        }
+      }
+      true
+    }
+    (Arrow(params=sps, ret=sret, ..), Arrow(params=tps, ret=tret, ..)) => {
+      if sps.length() != tps.length() ||
+        !syn_type_expr_matches_sema_ty(sret, tret) {
+        return false
+      }
+      for i in 0..<sps.length() {
+        if !syn_type_expr_matches_sema_ty(sps[i], tps[i]) {
+          return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Removes the `@syn.Decl` matching `target` (by declaration kind, optional
+/// owner, name, and span/self_ty for impls) from `decls` (in place) when
+/// `DeclOut::Replace(Quote)` replaces a declaration before `rebuild_sema_env()`.
+fn remove_replaced_syn_decl(
+  decls : Array[@syn.Decl],
+  target : PkgDeclEntry,
+  target_span~ : @syn.Span? = None,
+) -> Unit {
+  let kept : Array[@syn.Decl] = []
+  let mut removed = false
+  for d in decls {
+    let matches = match (target, d) {
+      (Struct(ts), Struct(s)) => !ts.name.is_empty() && s.name == ts.name
+      (TupleStruct(ts), Struct(s)) => !ts.name.is_empty() && s.name == ts.name
+      (Enum(te), Enum(e)) => !te.name.is_empty() && e.name == te.name
+      (Fn(tf), Func(f)) =>
+        !tf.name.is_empty() && f.name == tf.name && f.owner == tf.owner
+      (ExternFunc(tef), Func(f)) =>
+        !tef.name.is_empty() && f.name == tef.name && f.owner is None
+      (Const(tc), Value(v)) => !tc.name.is_empty() && v.name == tc.name
+      (Let(tl), Value(v)) => !tl.name.is_empty() && v.name == tl.name
+      (Trait(ttr), Trait(tr)) => !ttr.name.is_empty() && tr.name == ttr.name
+      (TypeAlias(tta), TypeAlias(ta)) =>
+        !tta.name.is_empty() && ta.name == tta.name
+      (TypeAlias(tta), Struct(s)) =>
+        !tta.name.is_empty() && s.name == tta.name && s.kind is Abstract
+      (Impl(tim), Impl(im)) => {
+        let trait_matches = im.trait_name == tim.trait_ref.name ||
+          im.trait_name.has_suffix("." + tim.trait_ref.name)
+        let method_matches = match im.method_name {
+          Some(m) => m == tim.method_name
+          None => tim.method_name.is_empty()
+        }
+        let target_matches = match target_span {
+          Some(tsp) if tsp.is_valid() && im.span.is_valid() => im.span == tsp
+          _ => syn_type_expr_matches_sema_ty(im.self_ty, tim.self_ty)
+        }
+        trait_matches && method_matches && target_matches
+      }
+      _ => false
+    }
+    if matches && !removed {
+      removed = true
+    } else {
+      kept.push(d)
+    }
+  }
+  if removed {
+    decls.clear()
+    for d in kept {
+      decls.push(d)
+    }
+  }
+}
+
+///|
+/// Mutable package-elaboration state threaded cleanly across pipeline stages
+/// (parsing, declaration macros, env/type/trait registration, signature collection,
+/// body lowering, monomorphization discovery, and erased/compat auditing).
+priv struct PkgElabState {
+  pkg_name : String
+  imports : Array[@sema.PkgImport]
+  deps_mbti : Array[@syn.MbtiFile]
+  deps_gmbti : Array[@iface.GmbtiFile]
+  imported_mono : Array[CoreDecl]
+  imported_pkg_aliases : Array[String]
+  macro_expander : MacroExpander?
+  mbt_compat : @manifest.MbtCompatMode
+  tolerant : Bool
+  active_target : String
+  root_scope : MacroScopeSetId
+  parsed_files : Array[(String, String, @cst.CstParseResult)]
+  sibling_parsed : Array[(String, @cst.CstParseResult)]
+  file_items : Map[String, Array[FileItemEntry]]
+  syn_sources : Array[@syn.SourceFile]
+  gmbt_syn_offset : Int32
+  seen_top_symbols : Map[String, Bool]
+  diagnostics : Array[Diagnostic]
+  info_tree : InfoTree
+  macro_highlights : Array[MacroHighlight]
+  macro_hovers : Array[MacroHoverTip]
+  macro_warnings : Array[MacroWarning]
+  macro_spans : Array[MacroSpanMapping]
+  macro_symbol_refs : Array[MacroSymbolRef]
+  embedded_languages : Array[EmbeddedLangRegion]
+  abi_deps : Array[String]
+  macro_meta_table : Map[String, String]
+  own_macro_meta : Map[(String, String), String]
+  replaced_const_decls : Array[PkgDeclEntry]
+  pkg_aliases : Map[String, String]
+  rev_pkg_aliases : Map[String, String]
+  mut sema_env : @sema.Env
+  mut alias_table : IdeAliasTable
+  mut pkg_decls : Array[PkgDeclEntry]
+  mut exported_items : Array[@iface.IfaceItemMeta]
+  match_env : @sema.MatchTypeEnv
+  match_type_names : Map[String, @sema.TypeId]
+  plain_aliases : Map[@sema.TypeId, (Array[String], @sema.Ty)]
+  impl_index : @sema.PkgImplIndex
+  fn_sigs : Map[String, CstFnSig]
+  field_transform_mappers : Map[@sema.TypeId, @sema.Ty]
+  hkt_traits : Map[@sema.TraitId, Int32]
+  assoc_traits : Map[@sema.TraitId, Array[String]]
+  assoc_trait_vis : Map[@sema.TraitId, @syn.Visibility]
+  assoc_impl_rules : Array[CstAssocImplRule]
+  subset_defs : Array[(@sema.TypeId, @sema.SubsetOp)]
+  monomorph_trait_methods : Map[@sema.TraitId, Array[String]]
+  pkg_bindings : Array[(String, @sema.Ty)]
+  gmbti_using_by_name : Map[(String, String), Array[(String, @sema.Ty)]]
+  erased_types : Array[@sema.ErasedTypeEntry]
+  phantom_type_params : Map[String, Array[String]]
+  plain_type_aliases : Map[String, Array[CoreDecl]]
+  fn_deferred_distinct : Map[String, Array[(@sema.Ty, @sema.Ty, @syn.Span)]]
+  macro_scopes : @sema.MacroScopeTable
+  shared_next_file_item_id : Ref[Int32]
+  shared_next_mark : Ref[Int32]
+  shared_next_session_id : Ref[Int64]
+  shared_next_site_id : Ref[Int32]
+  shared_next_local : Ref[Int32]
+  shared_next_scope : Ref[Int32]
+  shared_next_block : Ref[Int32]
+  shared_next_synth_mt : Ref[Int32]
+  shared_next_hole : Ref[Int32]
+  shared_body_gen : Ref[Int32]
+  shared_first_eval_err : Ref[ElabError?]
+}
+
+///|
+/// Pass 1 & 1a: Parses all `.gmbt` and sibling `.mbt` files via lossless `@cst.parse_cst`,
+/// records `G0101` CST parse diagnostics, and builds the initial `@sema.Env` and
+/// stratified `PkgDeclIndex`.
+fn PkgElabState::init(
+  pkg_name : String,
+  files : Array[(String, String)],
+  sibling_mbt : Array[(String, String)],
+  imports : Array[@sema.PkgImport],
+  deps_mbti : Array[@syn.MbtiFile],
+  deps_gmbti : Array[@iface.GmbtiFile],
+  imported_mono : Array[CoreDecl],
+  imported_match_env : @sema.MatchTypeEnv?,
+  imported_pkg_aliases : Array[String],
+  macro_expander : MacroExpander?,
+  mbt_compat : @manifest.MbtCompatMode,
+  max_match_ty_steps : Int32?,
+  tolerant : Bool,
+  active_target~ : String = "native",
+) -> PkgElabState raise ElabError {
+  let parsed_files : Array[(String, String, @cst.CstParseResult)] = []
+  let file_items : Map[String, Array[FileItemEntry]] = Map([])
+  let diagnostics : Array[Diagnostic] = []
+  let syn_sources : Array[@syn.SourceFile] = []
+  let sibling_parsed : Array[(String, @cst.CstParseResult)] = []
+  let seen_top_symbols : Map[String, Bool] = Map([])
+  let root_scope = @sema.MacroScopeSetId::empty()
+  let shared_next_file_item_id : Ref[Int32] = { val: 1, }
+
+  for pair in sibling_mbt {
+    let (spath, ssrc) = pair
+    let sres = @cst.parse_cst(ssrc)
+    sibling_parsed.push((spath, sres))
+    given sctx : CstSourceCtx = { file: spath, line_index: sres.line_index, }
+    let sdecls : Array[@syn.Decl] = []
+    for item in cst_child_nodes(sres.root) {
+      if @sema.cfg_excluded_for_target(cst_extract_syn_attrs(item), active_target) {
+        continue
+      }
+      if top_level_symbol_key(item) is Some(sym) {
+        seen_top_symbols[sym] = true
+      }
+      if cst_extract_syn_decl(item) is Some(sd) {
+        sdecls.push(sd)
+      }
+    }
+    if !sdecls.is_empty() {
+      syn_sources.push({ path: spath, decls: sdecls, })
+    }
+  }
+
+  let gmbt_syn_offset = syn_sources.length()
+  for pair in files {
+    let (path, src) = pair
+    let res = @cst.parse_cst(src)
+    given sctx : CstSourceCtx = { file: path, line_index: res.line_index, }
+    for err in res.normalized_errors() {
+      let slc = res.line_index.line_col(err.range.start())
+      let elc = res.line_index.line_col(err.range.end())
+      let sp : @syn.Span = @syn.Span::new(
+        path,
+        slc.line + 1,
+        slc.col + 1,
+        end_line=elc.line + 1,
+        end_col=elc.col + 1,
+      )
+      let sec_labels : Array[DiagLabel] = match (
+        err.secondary_range,
+        err.secondary_label,
+      ) {
+        (Some(sr), Some(smsg)) => {
+          let sslc = res.line_index.line_col(sr.start())
+          let selc = res.line_index.line_col(sr.end())
+          [
+            {
+              span: @syn.Span::new(
+                path,
+                sslc.line + 1,
+                sslc.col + 1,
+                end_line=selc.line + 1,
+                end_col=selc.col + 1,
+              ),
+              message: smsg,
+            },
+          ]
+        }
+        _ => []
+      }
+      diagnostics.push(
+        Diagnostic::error(
+          span=sp,
+          code="G0101",
+          message=err.message,
+          primary_label=err.primary_label,
+          secondary_labels=sec_labels,
+          help?=err.help,
+        ),
+      )
+    }
+    let syn_decls : Array[@syn.Decl] = []
+    let items_for_file : Array[FileItemEntry] = []
+    for item in cst_child_nodes(res.root) {
+      if @sema.cfg_excluded_for_target(cst_extract_syn_attrs(item), active_target) {
+        continue
+      }
+      if top_level_symbol_key(item) is Some(sym) {
+        seen_top_symbols[sym] = true
+      }
+      let iid = shared_next_file_item_id.val
+      shared_next_file_item_id.val = iid + 1
+      items_for_file.push(
+        {
+          item_id: iid,
+          node: item,
+          line_index: res.line_index,
+          scope: root_scope,
+          span_override: None,
+          quote_scope_by_offset: Map([]),
+        },
+      )
+      if cst_extract_syn_decl(item) is Some(sd) {
+        syn_decls.push(sd)
+      }
+    }
+    file_items[path] = items_for_file
+    syn_sources.push({ path, decls: syn_decls, })
+    parsed_files.push((path, src, res))
+  }
+
+  let pkg_aliases : Map[String, String] = Map([])
+  let rev_pkg_aliases : Map[String, String] = Map([])
+  for imp in imports {
+    if !imp.alias_.is_empty() && !imp.package_name.is_empty() {
+      pkg_aliases[imp.alias_] = imp.package_name
+      rev_pkg_aliases[imp.package_name] = imp.alias_
+    }
+  }
+
+  let replaced_const_decls : Array[PkgDeclEntry] = []
+  let sema_env = rebuild_pkg_sema_env(
+    pkg_name,
+    imports,
+    filter_erased_impl_syn_sources(
+      pkg_name,
+      pkg_aliases,
+      syn_sources,
+      file_items,
+      deps_gmbti,
+    ),
+    deps_mbti,
+    None,
+    tolerant,
+    diagnostics,
+    active_target~,
+  )
+  let init_decl_idx = build_pkg_decl_index(
+    pkg_name,
+    imports,
+    sibling_parsed,
+    parsed_files,
+    file_items,
+    replaced_const_decls,
+    deps_gmbti,
+  )
+  let match_env = @sema.MatchTypeEnv::new()
+  if max_match_ty_steps is Some(steps) {
+    match_env.set_max_steps(steps)
+  }
+  if imported_match_env is Some(imp_me) {
+    match_env.merge_from(imp_me)
+  }
+
+  {
+    pkg_name,
+    imports,
+    deps_mbti,
+    deps_gmbti,
+    imported_mono,
+    imported_pkg_aliases,
+    macro_expander,
+    mbt_compat,
+    tolerant,
+    active_target,
+    root_scope,
+    parsed_files,
+    sibling_parsed,
+    file_items,
+    syn_sources,
+    gmbt_syn_offset,
+    seen_top_symbols,
+    diagnostics,
+    info_tree: InfoTree::new(),
+    macro_highlights: [],
+    macro_hovers: [],
+    macro_warnings: [],
+    macro_spans: [],
+    macro_symbol_refs: [],
+    embedded_languages: [],
+    abi_deps: [],
+    macro_meta_table: seed_deps_gmbti_macro_meta(deps_gmbti),
+    own_macro_meta: Map([]),
+    replaced_const_decls,
+    pkg_aliases,
+    rev_pkg_aliases,
+    sema_env,
+    alias_table: init_decl_idx.alias_table,
+    pkg_decls: init_decl_idx.pkg_decls,
+    exported_items: init_decl_idx.exported_items,
+    match_env,
+    match_type_names: Map([]),
+    plain_aliases: Map([]),
+    impl_index: @sema.PkgImplIndex::new(pkg=pkg_name),
+    fn_sigs: Map([]),
+    field_transform_mappers: Map([]),
+    hkt_traits: Map([]),
+    assoc_traits: Map([]),
+    assoc_trait_vis: Map([]),
+    assoc_impl_rules: [],
+    subset_defs: [],
+    monomorph_trait_methods: Map([]),
+    pkg_bindings: [],
+    gmbti_using_by_name: Map([]),
+    erased_types: [],
+    phantom_type_params: Map([]),
+    plain_type_aliases: Map([]),
+    fn_deferred_distinct: Map([]),
+    macro_scopes: @sema.MacroScopeTable::new(),
+    shared_next_file_item_id,
+    shared_next_mark: { val: 1, },
+    shared_next_session_id: { val: 1L, },
+    shared_next_site_id: { val: 1, },
+    shared_next_local: { val: 1, },
+    shared_next_scope: { val: 1, },
+    shared_next_block: { val: 1, },
+    shared_next_synth_mt: { val: 1, },
+    shared_next_hole: { val: 1, },
+    shared_body_gen: { val: 1, },
+    shared_first_eval_err: { val: None, },
+  }
+}
+
+///|
+fn PkgElabState::rebuild_sema_env(self : PkgElabState) -> Unit raise ElabError {
+  self.sema_env = rebuild_pkg_sema_env(
+    self.pkg_name,
+    self.imports,
+    filter_erased_impl_syn_sources(
+      self.pkg_name,
+      self.pkg_aliases,
+      self.syn_sources,
+      self.file_items,
+      self.deps_gmbti,
+    ),
+    self.deps_mbti,
+    Some(self.sema_env),
+    self.tolerant,
+    self.diagnostics,
+    active_target=self.active_target,
+  )
+}
+
+///|
+fn PkgElabState::refresh_decl_index(self : PkgElabState) -> Unit {
+  let idx = build_pkg_decl_index(
+    self.pkg_name,
+    self.imports,
+    self.sibling_parsed,
+    self.parsed_files,
+    self.file_items,
+    self.replaced_const_decls,
+    self.deps_gmbti,
+  )
+  self.alias_table = idx.alias_table
+  self.pkg_decls = idx.pkg_decls
+  self.exported_items = idx.exported_items
+}
+
+///|
+fn PkgElabState::parse_and_register_decl_quote(
+  self : PkgElabState,
+  assembled : AssembledQuote,
+  fi : Int32,
+  path : String,
+  line_index : @coppice.LineIndex,
+  vmap_opt : @cst.VirtualTextMap?,
+  sp : @syn.Span,
+  macro_tag : String,
+  out_items : Array[FileItemEntry],
+  added_syn_flag : Ref[Bool],
+) -> Unit {
+  if assembled.rendered_code.trim().is_empty() {
+    return
+  }
+  let emitted_cst = @cst.parse_decls_tokens(assembled.tokens)
+  let vmap_lookup = fn(_sid : Int32) -> @cst.VirtualTextMap? {
+    let _ = _sid
+    vmap_opt
+  }
+  if source_contains_forbidden_import(emitted_cst.root) {
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=sp,
+        code="G0702",
+        message="macro staging error: macros are forbidden from emitting 'import' declarations",
+        primary_label=@graft_macros.fmt_str!(
+          "forbidden `import` emitted by `{:s}`",
+          macro_tag,
+        ),
+        help="declare package imports in `moon.pkg` / `graft.pkg` instead of emitting them from a macro",
+      ),
+    )
+    return
+  }
+  if !emitted_cst.errors.is_empty() {
+    for err in emitted_cst.normalized_errors() {
+      let (err_sp, sec_labels) = map_quote_diag_span(
+        assembled,
+        err.range,
+        sp,
+        fn(fid, s, e) {
+          if fid >= 0 {
+            Some(offsets_to_syn_span(path, line_index, s, e, sp))
+          } else {
+            match assembled.decode_virtual_part(fid) {
+              Some((vsid, pidx)) => {
+                let (fs, fe) = resolve_host_span_offsets(
+                  HostSpan::virtual_part(vsid, pidx, s, e),
+                  vmap_lookup,
+                  0,
+                  0,
+                )
+                Some(offsets_to_syn_span(path, line_index, fs, fe, sp))
+              }
+              None => None
+            }
+          }
+        },
+        macro_tag~,
+      )
+      let help_txt = err.help.unwrap_or(
+        "check the declaration syntax emitted by this `decl_elab` macro",
+      )
+      self.diagnostics.push(
+        Diagnostic::error(
+          span=err_sp,
+          code="G0701",
+          message=@graft_macros.fmt_str!(
+            "decl_elab `{:s}` output parse error: {:s}",
+            macro_tag,
+            err.message,
+          ),
+          primary_label=err.primary_label,
+          secondary_labels=sec_labels,
+          help=help_txt,
+        ),
+      )
+    }
+    return
+  }
+  let mark = self.shared_next_mark.val
+  self.shared_next_mark.val = mark + 1
+  let m_scope = self.macro_scopes.add_mark(self.root_scope, mark)
+  given emit_sctx : CstSourceCtx = {
+    file: path,
+    line_index: emitted_cst.line_index,
+  }
+  let quote_scope_by_offset = build_quote_scope_by_offset(assembled)
+  for eitem in cst_child_nodes(emitted_cst.root) {
+    if @sema.cfg_excluded_for_target(
+      cst_extract_syn_attrs(eitem),
+      self.active_target,
+    ) {
+      continue
+    }
+    if top_level_symbol_key(eitem) is Some(sym) {
+      if self.seen_top_symbols.contains(sym) {
+        self.diagnostics.push(
+          Diagnostic::error(
+            span=sp,
+            code="G0706",
+            message=@graft_macros.fmt_str!(
+              "decl_elab `{:s}` emitted duplicate top-level symbol `{:s}`",
+              macro_tag,
+              sym,
+            ),
+            primary_label="duplicate top-level symbol collision",
+            help="ensure each `decl_elab` generates unique top-level symbol names within the package",
+          ),
+        )
+        continue
+      }
+      self.seen_top_symbols[sym] = true
+    }
+    let iid = self.shared_next_file_item_id.val
+    self.shared_next_file_item_id.val = iid + 1
+    out_items.push(
+      {
+        item_id: iid,
+        node: eitem,
+        line_index: emitted_cst.line_index,
+        scope: m_scope,
+        span_override: Some(sp),
+        quote_scope_by_offset,
+      },
+    )
+    if cst_extract_syn_decl(eitem) is Some(sd) {
+      self.syn_sources[self.gmbt_syn_offset + fi].decls.push(
+        with_syn_decl_span(sd, sp),
+      )
+      added_syn_flag.val = true
+    }
+  }
+}
+
+///|
+const MAX_DECL_MACRO_WAVES : Int32 = 16
+
+///|
+/// Pass 1b: Unified bounded fixed-point multi-wave declaration macro expansion
+/// (up to 16 waves) covering `#@pkg.name` attribute macros, `const X = @pkg.name!...`
+/// / `@pkg.name$|...` macros, AND top-level `[attrs] [vis] @pkg.name! ...` item macros,
+/// with inter-wave `rebuild_sema_env()` + `refresh_decl_index()`, `postpone_on_type`,
+/// `postpone_on_meta`, `put_meta`/`get_meta`, and in-place `DeclOut::Replace(Quote)`.
+fn PkgElabState::expand_decl_macros_fixed_point(
+  self : PkgElabState,
+  expander : MacroExpander,
+  added_syn_flag : Ref[Bool],
+  reported_g0713 : Map[String, Bool],
+) -> Unit raise ElabError {
+  let expanded_sites : Map[String, Bool] = Map([])
+  let mut final_postponed : Array[(String, String, @syn.Span, String)] = []
+  let mut final_postponed_meta : Array[
+    (String, String, String, String, @syn.Span, String),
+  ] = []
+  let mut hit_wave_limit = false
+  for wave in 0..<MAX_DECL_MACRO_WAVES {
+    let mut made_progress = false
+    let mut wave_emitted_any = false
+    let mut wave_replaced_any = false
+    let wave_meta_writes : Map[(String, String), String] = Map([])
+    let postponed_this_wave : Array[(String, String, @syn.Span, String)] = []
+    let postponed_meta_this_wave : Array[
+      (String, String, String, String, @syn.Span, String),
+    ] = []
+    for fi, entry in self.parsed_files {
+      let (path, _, _) = entry
+      let items_snapshot = self.file_items.get(path).unwrap_or([]).copy()
+      let wave_out : Array[FileItemEntry] = []
+      let replaced_item_ids : Map[Int32, Bool] = Map([])
+      for fitem in items_snapshot {
+        let item = fitem.node
+        let ik = @cst.GKind::from_raw(item.kind())
+        let is_fn_item = ik == FnItem
+        // 0. Top-level `[attrs] [vis] @alias.name! [header...] { ... }` ItemMacroItem.
+        if ik == ItemMacroItem {
+          if replaced_item_ids.contains(fitem.item_id) {
+            continue
+          }
+          let im_key = @graft_macros.fmt_str!("item_macro:{}", fitem.item_id)
+          if expanded_sites.contains(im_key) {
+            continue
+          }
+          guard cst_parse_item_macro_parts(item, self.alias_table, file_id=fi) is Some(
+            imp
+          ) else {
+            expanded_sites[im_key] = true
+            continue
+          }
+          let sp = fitem.span_override.unwrap_or_else(
+            fn() { cst_node_span(path, fitem.line_index, item) },
+          )
+          let resolved_alias = match lookup_macro_snapshot(
+            expander.snapshots,
+            imp.alias_,
+            imp.name,
+            DeclElab,
+          ) {
+            Found(alias_=ra, ..) => ra
+            Ambiguous(name=mn, aliases=als) => {
+              expanded_sites[im_key] = true
+              replaced_item_ids[fitem.item_id] = true
+              emit_ambiguous_macro_diag(mn, als, sp, self.diagnostics)
+              continue
+            }
+            UnknownAlias | NotFound => {
+              expanded_sites[im_key] = true
+              replaced_item_ids[fitem.item_id] = true
+              emit_unknown_macro_call_diag(
+                imp.alias_,
+                imp.name,
+                Some(expander),
+                DeclElab,
+                "@\{imp.alias_}.\{imp.name}!",
+                sp,
+                self.diagnostics,
+              )
+              continue
+            }
+          }
+          let site_val = build_decl_site_item_macro_vm(
+            resolved_alias,
+            imp.name,
+            imp.vis,
+            imp.attrs,
+            imp.delim,
+            imp.body,
+            imp.raw_body,
+            imp.site_span,
+          )
+          let run_res = run_decl_elab_invocation(
+            expander,
+            resolved_alias,
+            imp.name,
+            site_val,
+            self.pkg_name,
+            path,
+            fitem.line_index,
+            self.sema_env,
+            self.alias_table,
+            self.rev_pkg_aliases,
+            self.pkg_decls,
+            self.abi_deps,
+            self.macro_meta_table,
+            self.own_macro_meta,
+            self.shared_next_session_id,
+            self.shared_next_mark,
+            None,
+            imp.body_start,
+            imp.body_end,
+            sp,
+            self.diagnostics,
+            self.macro_highlights,
+            self.macro_hovers,
+            self.macro_warnings,
+            self.macro_spans,
+            self.macro_symbol_refs,
+            self.embedded_languages,
+            wave_meta_writes~,
+          )
+          if run_res.postponed_type is Some((tname, psp, reason)) {
+            postponed_this_wave.push(
+              ("@\{resolved_alias}.\{imp.name}!", tname, psp, reason),
+            )
+            continue
+          }
+          if run_res.postponed_meta is Some((mpkg, mns, mkey, psp, reason)) {
+            postponed_meta_this_wave.push(
+              (
+                "@\{resolved_alias}.\{imp.name}!",
+                mpkg,
+                mns,
+                mkey,
+                psp,
+                reason,
+              ),
+            )
+            continue
+          }
+          expanded_sites[im_key] = true
+          made_progress = true
+          replaced_item_ids[fitem.item_id] = true
+          wave_replaced_any = true
+          if fitem.span_override is None {
+            let (end_line, end_col) = cst_node_end_line_col(
+              fitem.line_index,
+              item,
+            )
+            let summary = if !run_res.detail.is_empty() {
+              run_res.detail
+            } else {
+              match run_res.assembled {
+                Some(a) => summarize_macro_output(a.rendered_code)
+                None => ""
+              }
+            }
+            self.info_tree.record_range(
+              span=sp,
+              end_line~,
+              end_col~,
+              kind=MacroExpanded(
+                alias_=resolved_alias,
+                name=imp.name,
+                kind="item_macro",
+                summary~,
+              ),
+            )
+          }
+          if run_res.assembled is Some(assembled) {
+            let macro_tag = "@\{resolved_alias}.\{imp.name}!"
+            let before_out = wave_out.length()
+            self.parse_and_register_decl_quote(
+              assembled,
+              fi,
+              path,
+              fitem.line_index,
+              None,
+              sp,
+              macro_tag,
+              wave_out,
+              added_syn_flag,
+            )
+            if wave_out.length() > before_out {
+              wave_emitted_any = true
+            }
+          }
+          continue
+        }
+        let target_decl_opt = extract_cst_item_decl(
+          self.pkg_name,
+          item,
+          self.alias_table,
+          file_id=fi,
+        )
+        // 1. Attribute `#@pkg.name` decl_elab macros on `fitem`.
+        let mut attr_idx : Int32 = 0
+        for ch in item.children() {
+          if @cst.GKind::from_raw(ch.kind()) != Attr {
+            continue
+          }
+          let cur_attr_idx = attr_idx
+          attr_idx += 1
+          if replaced_item_ids.contains(fitem.item_id) {
+            continue
+          }
+          let site_key = @graft_macros.fmt_str!(
+            "attr:{}:{}",
+            fitem.item_id,
+            cur_attr_idx,
+          )
+          if expanded_sites.contains(site_key) {
+            continue
+          }
+          let attr_text = ch.text()
+          let attr_raw = attr_text.trim().to_owned()
+          guard parse_graft_macro_attr(attr_raw) is Some(
+            #(alias_~, name~, raw_args~)
+          ) else {
+            continue
+          }
+          let sp = fitem.span_override.unwrap_or_else(
+            fn() { cst_node_span(path, fitem.line_index, item) },
+          )
+          let resolved_alias = match lookup_macro_snapshot(
+            expander.snapshots,
+            alias_,
+            name,
+            DeclElab,
+          ) {
+            Found(alias_=ra, ..) => ra
+            Ambiguous(name=mn, aliases=als) => {
+              expanded_sites[site_key] = true
+              emit_ambiguous_macro_diag(mn, als, sp, self.diagnostics)
+              continue
+            }
+            UnknownAlias | NotFound => {
+              expanded_sites[site_key] = true
+              if !expander.is_valid_macro_attr(
+                alias_,
+                name,
+                allow_decl=false,
+                allow_body=is_fn_item,
+              ) {
+                let attr_sp = fitem.span_override.unwrap_or_else(
+                  fn() { cst_node_span(path, fitem.line_index, ch) },
+                )
+                let rkey = @graft_macros.fmt_str!(
+                  "{:s}:{}:{}:{:s}",
+                  path,
+                  attr_sp.line,
+                  attr_sp.col,
+                  attr_raw,
+                )
+                if !reported_g0713.contains(rkey) {
+                  reported_g0713[rkey] = true
+                  emit_unknown_macro_attr_diag(
+                    alias_,
+                    name,
+                    Some(expander),
+                    allow_decl=true,
+                    allow_body=is_fn_item,
+                    attr_sp,
+                    self.diagnostics,
+                  )
+                }
+              }
+              continue
+            }
+          }
+          guard target_decl_opt is Some(target_decl) else {
+            expanded_sites[site_key] = true
+            continue
+          }
+          let (attr_base_off, attr_end_off, attr_span) : (
+            Int32,
+            Int32,
+            HostSpan,
+          ) = if fitem.span_override is None {
+            let astart = ch.text_range().start().to_int()
+            let base = match attr_text.find("(") {
+              Some(lp) => {
+                let mut ws = lp + 1
+                while ws < attr_text.length() &&
+                  cst_is_macro_ws_cu(attr_text.code_unit_at(ws).to_int()) {
+                  ws += 1
+                }
+                astart + ws
+              }
+              None => astart
+            }
+            let aend = base + raw_args.length()
+            (base, aend, HostSpan::file(fi, base, aend))
+          } else {
+            (0, 0, HostSpan::empty())
+          }
+          let args_stx = raw_text_to_host_syntax(raw_args, AttrArgs, attr_span)
+          let opaque_tys : Array[@sema.Ty] = []
+          let site_val = build_decl_site_attr_vm(
+            resolved_alias,
+            name,
+            target_decl,
+            args_stx,
+            attr_span,
+            opaque_tys~,
+          )
+          let run_res = run_decl_elab_invocation(
+            expander,
+            resolved_alias,
+            name,
+            site_val,
+            self.pkg_name,
+            path,
+            fitem.line_index,
+            self.sema_env,
+            self.alias_table,
+            self.rev_pkg_aliases,
+            self.pkg_decls,
+            self.abi_deps,
+            self.macro_meta_table,
+            self.own_macro_meta,
+            self.shared_next_session_id,
+            self.shared_next_mark,
+            None,
+            attr_base_off,
+            attr_end_off,
+            sp,
+            self.diagnostics,
+            self.macro_highlights,
+            self.macro_hovers,
+            self.macro_warnings,
+            self.macro_spans,
+            self.macro_symbol_refs,
+            self.embedded_languages,
+            opaque_tys~,
+            wave_meta_writes~,
+          )
+          if run_res.postponed_type is Some((tname, psp, reason)) {
+            postponed_this_wave.push(
+              ("#@\{resolved_alias}.\{name}", tname, psp, reason),
+            )
+            continue
+          }
+          if run_res.postponed_meta is Some((mpkg, mns, mkey, psp, reason)) {
+            postponed_meta_this_wave.push(
+              ("#@\{resolved_alias}.\{name}", mpkg, mns, mkey, psp, reason),
+            )
+            continue
+          }
+          expanded_sites[site_key] = true
+          made_progress = true
+          if fitem.span_override is None {
+            let (end_line, end_col) = cst_node_end_line_col(
+              fitem.line_index,
+              item,
+            )
+            let summary = if !run_res.detail.is_empty() {
+              run_res.detail
+            } else {
+              match run_res.assembled {
+                Some(a) => summarize_macro_output(a.rendered_code)
+                None => ""
+              }
+            }
+            self.info_tree.record_range(
+              span=sp,
+              end_line~,
+              end_col~,
+              kind=MacroExpanded(
+                alias_=resolved_alias,
+                name~,
+                kind="attr",
+                summary~,
+              ),
+            )
+          }
+          if run_res.replace {
+            replaced_item_ids[fitem.item_id] = true
+            wave_replaced_any = true
+            if top_level_symbol_key(item) is Some(sym) {
+              self.seen_top_symbols.remove(sym)
+            }
+            remove_replaced_syn_decl(
+              self.syn_sources[self.gmbt_syn_offset + fi].decls,
+              target_decl,
+              target_span=Some(sp),
+            )
+          }
+          if run_res.assembled is Some(assembled) {
+            let macro_tag = "#@\{resolved_alias}.\{name}"
+            let before_out = wave_out.length()
+            self.parse_and_register_decl_quote(
+              assembled,
+              fi,
+              path,
+              fitem.line_index,
+              None,
+              sp,
+              macro_tag,
+              wave_out,
+              added_syn_flag,
+            )
+            if wave_out.length() > before_out {
+              wave_emitted_any = true
+            }
+          }
+        }
+        // 2. `const X = @pkg.name!...` / `@pkg.name$|...` decl_elab macros on `fitem`.
+        if replaced_item_ids.contains(fitem.item_id) {
+          continue
+        }
+        let const_key = @graft_macros.fmt_str!("const:{}", fitem.item_id)
+        if expanded_sites.contains(const_key) {
+          continue
+        }
+        guard cst_parse_const_macro_rhs(item) is Some(cmr) else { continue }
+        let sp = fitem.span_override.unwrap_or_else(
+          fn() { cst_node_span(path, fitem.line_index, item) },
+        )
+        let (macro_alias, macro_name) = match cmr.rhs {
+          Tagged(tp) => (tp.alias_, tp.name)
+          Call(mp) => (mp.alias_, mp.name)
+        }
+        let resolved_alias = match lookup_macro_snapshot(
+          expander.snapshots,
+          macro_alias,
+          macro_name,
+          DeclElab,
+        ) {
+          Found(alias_=ra, ..) => ra
+          Ambiguous(name=mn, aliases=als) => {
+            expanded_sites[const_key] = true
+            emit_ambiguous_macro_diag(mn, als, sp, self.diagnostics)
+            replaced_item_ids[fitem.item_id] = true
+            continue
+          }
+          UnknownAlias | NotFound => continue
+        }
+        let site_id = self.shared_next_site_id.val
+        self.shared_next_site_id.val = site_id + 1
+        let orig_const_entry = extract_cst_item_decl(
+          self.pkg_name,
+          item,
+          self.alias_table,
+          file_id=fi,
+          site_id~,
+        )
+        let (site_val, vmap_opt, body_start, body_end) : (
+          @vm.Value,
+          @cst.VirtualTextMap?,
+          Int32,
+          Int32,
+        ) = match cmr.rhs {
+          Tagged(tp) => {
+            let vmap = tp.vmap
+            let parts : Array[HostTextPart] = []
+            for pi, ptxt in tp.parts {
+              let pspan = HostSpan::virtual_part(site_id, pi, 0, ptxt.length())
+              parts.push({ text: ptxt, span: pspan, site_id, part_idx: pi, })
+            }
+            let splices : Array[HostSyntax] = []
+            for sr in tp.splice_ranges {
+              let sspan = HostSpan::file(fi, sr.1, sr.2)
+              splices.push(raw_text_to_host_syntax(sr.0, Expr, sspan))
+            }
+            let site_span = HostSpan::file(fi, tp.body_start, tp.body_end)
+            (
+              build_decl_site_const_tag_vm(
+                resolved_alias,
+                macro_name,
+                cmr.const_name,
+                cmr.is_pub,
+                tp.delim,
+                parts,
+                splices,
+                site_span,
+              ),
+              Some(vmap),
+              tp.body_start,
+              tp.body_end,
+            )
+          }
+          Call(mp) => {
+            let bstart = mp.body_base_off_untrimmed
+            let bend = bstart + mp.inner_untrimmed.length()
+            let site_span = HostSpan::file(fi, bstart, bend)
+            let arg_syntaxes = extract_macro_call_arg_syntaxes(mp, file_id=fi)
+            (
+              build_decl_site_const_expr_vm(
+                resolved_alias,
+                macro_name,
+                cmr.const_name,
+                cmr.is_pub,
+                mp.delim_name,
+                arg_syntaxes,
+                mp.inner_untrimmed,
+                site_span,
+              ),
+              None,
+              bstart,
+              bend,
+            )
+          }
+        }
+        let run_res = run_decl_elab_invocation(
+          expander,
+          resolved_alias,
+          macro_name,
+          site_val,
+          self.pkg_name,
+          path,
+          fitem.line_index,
+          self.sema_env,
+          self.alias_table,
+          self.rev_pkg_aliases,
+          self.pkg_decls,
+          self.abi_deps,
+          self.macro_meta_table,
+          self.own_macro_meta,
+          self.shared_next_session_id,
+          self.shared_next_mark,
+          vmap_opt,
+          body_start,
+          body_end,
+          sp,
+          self.diagnostics,
+          self.macro_highlights,
+          self.macro_hovers,
+          self.macro_warnings,
+          self.macro_spans,
+          self.macro_symbol_refs,
+          self.embedded_languages,
+          wave_meta_writes~,
+        )
+        if run_res.postponed_type is Some((tname, psp, reason)) {
+          postponed_this_wave.push(
+            ("@\{resolved_alias}.\{macro_name}", tname, psp, reason),
+          )
+          continue
+        }
+        if run_res.postponed_meta is Some((mpkg, mns, mkey, psp, reason)) {
+          postponed_meta_this_wave.push(
+            ("@\{resolved_alias}.\{macro_name}", mpkg, mns, mkey, psp, reason),
+          )
+          continue
+        }
+        expanded_sites[const_key] = true
+        made_progress = true
+        if fitem.span_override is None {
+          let (end_line, end_col) = cst_node_end_line_col(
+            fitem.line_index,
+            item,
+          )
+          let summary = if !run_res.detail.is_empty() {
+            run_res.detail
+          } else {
+            match run_res.assembled {
+              Some(a) => summarize_macro_output(a.rendered_code)
+              None => ""
+            }
+          }
+          self.info_tree.record_range(
+            span=sp,
+            end_line~,
+            end_col~,
+            kind=MacroExpanded(
+              alias_=resolved_alias,
+              name=macro_name,
+              kind="const_decl",
+              summary~,
+            ),
+          )
+        }
+        if orig_const_entry is Some(ce) {
+          self.replaced_const_decls.push(
+            merge_const_decl_extra_meta(ce, run_res.const_meta),
+          )
+          remove_replaced_syn_decl(
+            self.syn_sources[self.gmbt_syn_offset + fi].decls,
+            ce,
+          )
+        }
+        replaced_item_ids[fitem.item_id] = true
+        wave_replaced_any = true
+        self.seen_top_symbols.remove(cmr.const_name)
+        if run_res.assembled is Some(assembled) {
+          let macro_tag = "@\{resolved_alias}.\{macro_name}"
+          let before_out = wave_out.length()
+          self.parse_and_register_decl_quote(
+            assembled,
+            fi,
+            path,
+            fitem.line_index,
+            vmap_opt,
+            sp,
+            macro_tag,
+            wave_out,
+            added_syn_flag,
+          )
+          if wave_out.length() > before_out {
+            wave_emitted_any = true
+          }
+        }
+      }
+      if !replaced_item_ids.is_empty() || !wave_out.is_empty() {
+        if self.file_items.get(path) is Some(cur_list) {
+          let updated : Array[FileItemEntry] = []
+          for fi_entry in cur_list {
+            if !replaced_item_ids.contains(fi_entry.item_id) {
+              updated.push(fi_entry)
+            }
+          }
+          for ei in wave_out {
+            updated.push(ei)
+          }
+          self.file_items[path] = updated
+        }
+      }
+    }
+    if !wave_meta_writes.is_empty() {
+      for k, value in wave_meta_writes {
+        let (ns, key) = k
+        match self.own_macro_meta.get((ns, key)) {
+          Some(prev) if prev != value =>
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=@syn.Span::empty(),
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "conflicting `put_meta` write for `({:s}, {:s})`: existing value `{:s}` differs from `{:s}`",
+                  ns,
+                  key,
+                  prev,
+                  value,
+                ),
+                primary_label="conflicting macro metadata write",
+                help="each `(namespace, key)` metadata slot is write-once (or idempotent with the same value) across decl_elab waves",
+              ),
+            )
+          None => {
+            self.macro_meta_table[meta_table_key(self.pkg_name, ns, key)] = value
+            self.own_macro_meta[(ns, key)] = value
+            made_progress = true
+          }
+          _ => ()
+        }
+      }
+    }
+    if added_syn_flag.val || wave_replaced_any {
+      self.rebuild_sema_env()
+      added_syn_flag.val = false
+    }
+    if wave_emitted_any || wave_replaced_any {
+      self.refresh_decl_index()
+    }
+    final_postponed = postponed_this_wave
+    final_postponed_meta = postponed_meta_this_wave
+    if !made_progress {
+      break
+    }
+    if wave + 1 == MAX_DECL_MACRO_WAVES {
+      hit_wave_limit = true
+    }
+  }
+  // Report unresolved/cyclic postponed types if the fixed point stalled.
+  for p in final_postponed {
+    let (macro_tag, tname, psp, reason) = p
+    let suffix = if reason.is_empty() { "" } else { ": \{reason}" }
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=psp,
+        code="G0703",
+        message=@graft_macros.fmt_str!(
+          "decl_elab `{:s}` postponed on unresolved or cyclic type `{:s}`{:s}",
+          macro_tag,
+          tname,
+          suffix,
+        ),
+        primary_label="unresolved type dependency in `decl_elab`",
+        help="ensure the referenced type is declared in this package or an imported dependency without a cyclic macro dependency",
+      ),
+    )
+  }
+  // Report unresolved/cyclic postponed metadata keys if the fixed point stalled.
+  for pm in final_postponed_meta {
+    let (macro_tag, mpkg, mns, mkey, psp, reason) = pm
+    let meta_ref = if mpkg.is_empty() {
+      "\{mns}::\{mkey}"
+    } else {
+      "@\{mpkg}.\{mns}::\{mkey}"
+    }
+    let suffix = if reason.is_empty() { "" } else { ": \{reason}" }
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=psp,
+        code="G0703",
+        message=@graft_macros.fmt_str!(
+          "decl_elab `{:s}` postponed on unresolved or cyclic metadata `{:s}`{:s}",
+          macro_tag,
+          meta_ref,
+          suffix,
+        ),
+        primary_label="unresolved metadata dependency in `decl_elab`",
+        help="ensure an earlier declaration macro registers this metadata via `ctx.put_meta(...)` or import the dependency package's `.gmbti`",
+      ),
+    )
+  }
+  // If we hit the 16-wave bound, check for any remaining unexpanded `decl_elab` sites.
+  if hit_wave_limit {
+    for entry in self.parsed_files {
+      let (path, _, _) = entry
+      for fitem in self.file_items.get(path).unwrap_or([]) {
+        if @cst.GKind::from_raw(fitem.node.kind()) == ItemMacroItem {
+          let im_key = @graft_macros.fmt_str!("item_macro:{}", fitem.item_id)
+          if !expanded_sites.contains(im_key) &&
+            cst_parse_item_macro_parts(fitem.node, self.alias_table) is Some(imp) &&
+            expander.has_decl_elab(imp.alias_, imp.name) {
+            let sp = fitem.span_override.unwrap_or_else(
+              fn() { cst_node_span(path, fitem.line_index, fitem.node) },
+            )
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "decl_elab wave depth limit ({} waves) exceeded by `@{:s}.{:s}!`",
+                  MAX_DECL_MACRO_WAVES,
+                  imp.alias_,
+                  imp.name,
+                ),
+                primary_label="decl_elab wave limit exceeded",
+                help="limit macro-emitted `decl_elab` chains to at most 16 expansion waves",
+              ),
+            )
+          }
+          continue
+        }
+        let mut attr_idx : Int32 = 0
+        for ch in fitem.node.children() {
+          if @cst.GKind::from_raw(ch.kind()) != Attr {
+            continue
+          }
+          let cur_attr_idx = attr_idx
+          attr_idx += 1
+          let site_key = @graft_macros.fmt_str!(
+            "attr:{}:{}",
+            fitem.item_id,
+            cur_attr_idx,
+          )
+          if expanded_sites.contains(site_key) {
+            continue
+          }
+          let attr_raw = ch.text().trim().to_owned()
+          if parse_graft_macro_attr(attr_raw) is Some(#(alias_~, name~, ..)) &&
+            expander.has_decl_elab(alias_, name) {
+            let sp = fitem.span_override.unwrap_or_else(
+              fn() { cst_node_span(path, fitem.line_index, fitem.node) },
+            )
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "decl_elab wave depth limit ({} waves) exceeded by `#@{:s}.{:s}`",
+                  MAX_DECL_MACRO_WAVES,
+                  alias_,
+                  name,
+                ),
+                primary_label="decl_elab wave limit exceeded",
+                help="limit macro-emitted `decl_elab` chains to at most 16 expansion waves",
+              ),
+            )
+          }
+        }
+        let const_key = @graft_macros.fmt_str!("const:{}", fitem.item_id)
+        if !expanded_sites.contains(const_key) &&
+          cst_parse_const_macro_rhs(fitem.node) is Some(cmr) {
+          let (macro_alias, macro_name) = match cmr.rhs {
+            Tagged(tp) => (tp.alias_, tp.name)
+            Call(mp) => (mp.alias_, mp.name)
+          }
+          if expander.has_decl_elab(macro_alias, macro_name) {
+            let sp = fitem.span_override.unwrap_or_else(
+              fn() { cst_node_span(path, fitem.line_index, fitem.node) },
+            )
+            let macro_label = match cmr.rhs {
+              Tagged(_) => "@\{macro_alias}.\{macro_name}$|..."
+              Call(_) => "@\{macro_alias}.\{macro_name}!(...)"
+            }
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "decl_elab wave depth limit ({} waves) exceeded by `const {:s} = {:s}`",
+                  MAX_DECL_MACRO_WAVES,
+                  cmr.const_name,
+                  macro_label,
+                ),
+                primary_label="decl_elab wave limit exceeded",
+                help="limit macro-emitted `decl_elab` chains to at most 16 expansion waves",
+              ),
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn PkgElabState::validate_single_attr(
+  self : PkgElabState,
+  path : String,
+  fitem : FileItemEntry,
+  attr_node : @coppice.SyntaxNode,
+  allow_decl~ : Bool,
+  allow_body~ : Bool,
+  reported_g0713 : Map[String, Bool],
+) -> Unit {
+  let attr_raw = attr_node.text().trim().to_owned()
+  let sp = fitem.span_override.unwrap_or_else(
+    fn() { cst_node_span(path, fitem.line_index, attr_node) },
+  )
+  let rkey = @graft_macros.fmt_str!(
+    "{:s}:{}:{}:{:s}",
+    path,
+    sp.line,
+    sp.col,
+    attr_raw,
+  )
+  if reported_g0713.contains(rkey) {
+    return
+  }
+  if is_builtin_graft_macro_directive(attr_raw) {
+    return
+  }
+  if @attr.parse_graft_directive(attr_raw) is Some(dir) {
+    if !@attr.is_known_graft_directive(dir) {
+      reported_g0713[rkey] = true
+      emit_unknown_graft_directive_diag(attr_raw, dir, sp, self.diagnostics)
+    }
+    return
+  }
+  if attr_raw.trim().has_prefix("#graft.") {
+    reported_g0713[rkey] = true
+    emit_unknown_graft_directive_diag(attr_raw, "", sp, self.diagnostics)
+    return
+  }
+  if parse_graft_macro_attr(attr_raw) is Some(#(alias_~, name~, ..)) {
+    let is_valid = match self.macro_expander {
+      Some(exp) => exp.is_valid_macro_attr(alias_, name, allow_decl~, allow_body~)
+      None => false
+    }
+    if !is_valid {
+      reported_g0713[rkey] = true
+      emit_unknown_macro_attr_diag(
+        alias_,
+        name,
+        self.macro_expander,
+        allow_decl~,
+        allow_body~,
+        sp,
+        self.diagnostics,
+      )
+    }
+    return
+  }
+  if attr_raw.has_prefix("#@") {
+    reported_g0713[rkey] = true
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=sp,
+        code="G0713",
+        message=@graft_macros.fmt_str!(
+          "malformed macro attribute `{:s}` (expected `#@<alias>.<name>`)",
+          attr_raw,
+        ),
+        primary_label="invalid macro attribute syntax",
+        help="macro attributes must be qualified as `#@<plugin_alias>.<macro_name>`",
+      ),
+    )
+  }
+}
+
+///|
+/// Finalization sweep over all top-level items (including macro-emitted items)
+/// and nested fields/variants/methods/using entries to reject unknown `#graft.*`
+/// directives and unmatched `#@*` macro attributes with `G0713`.
+fn PkgElabState::validate_all_item_attrs(
+  self : PkgElabState,
+  reported_g0713 : Map[String, Bool],
+) -> Unit {
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let item = fitem.node
+      let ik = @cst.GKind::from_raw(item.kind())
+      if ik == ItemMacroItem {
+        if cst_parse_item_macro_parts(item, self.alias_table) is Some(imp) {
+          let sp = fitem.span_override.unwrap_or_else(
+            fn() { cst_node_span(path, fitem.line_index, item) },
+          )
+          emit_unknown_macro_call_diag(
+            imp.alias_,
+            imp.name,
+            self.macro_expander,
+            DeclElab,
+            "@\{imp.alias_}.\{imp.name}!",
+            sp,
+            self.diagnostics,
+          )
+        }
+        continue
+      }
+      let is_fn = ik == FnItem
+      for ch in item.children() {
+        let ck = @cst.GKind::from_raw(ch.kind())
+        if ck == Attr {
+          self.validate_single_attr(
+            path,
+            fitem,
+            ch,
+            allow_decl=true,
+            allow_body=is_fn,
+            reported_g0713,
+          )
+        } else if ck == FieldDecl ||
+          ck == VariantDecl ||
+          ck == TraitMethodDecl ||
+          ck == AssocTypeDecl ||
+          ck == AssocTypeDef {
+          for sub_ch in ch.children() {
+            if @cst.GKind::from_raw(sub_ch.kind()) == Attr {
+              self.validate_single_attr(
+                path,
+                fitem,
+                sub_ch,
+                allow_decl=false,
+                allow_body=false,
+                reported_g0713,
+              )
+            }
+          }
+        } else if ck == FnItem && ik == ImplItem {
+          for sub_ch in ch.children() {
+            if @cst.GKind::from_raw(sub_ch.kind()) == Attr {
+              self.validate_single_attr(
+                path,
+                fitem,
+                sub_ch,
+                allow_decl=false,
+                allow_body=true,
+                reported_g0713,
+              )
+            }
+          }
+        } else if ck == BraceGroup && ik == UsingDeclItem {
+          for bch in ch.children() {
+            let bck = @cst.GKind::from_raw(bch.kind())
+            if bck == Attr {
+              self.validate_single_attr(
+                path,
+                fitem,
+                bch,
+                allow_decl=false,
+                allow_body=false,
+                reported_g0713,
+              )
+            } else if bck == UsingEntry {
+              for uch in bch.children() {
+                if @cst.GKind::from_raw(uch.kind()) == Attr {
+                  self.validate_single_attr(
+                    path,
+                    fitem,
+                    uch,
+                    allow_decl=false,
+                    allow_body=false,
+                    reported_g0713,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Runs Pass 1b (attribute + const declaration macros) and Pass 1c (seals the
+/// immutable `PkgDeclIndex` + `.gmbti` `exported_items`).
+fn PkgElabState::run_decl_macro_expansion(
+  self : PkgElabState,
+) -> Unit raise ElabError {
+  let reported_g0713 : Map[String, Bool] = Map([])
+  if self.macro_expander is Some(expander) {
+    let added_syn_flag : Ref[Bool] = { val: false, }
+    self.expand_decl_macros_fixed_point(expander, added_syn_flag, reported_g0713)
+  }
+  self.validate_all_item_attrs(reported_g0713)
+  // Pass 1c: SEAL immutable `PkgDeclIndex` + `.gmbti` `exported_items`.
+  let sealed_decl_idx = build_pkg_decl_index(
+    self.pkg_name,
+    self.imports,
+    self.sibling_parsed,
+    self.parsed_files,
+    self.file_items,
+    self.replaced_const_decls,
+    self.deps_gmbti,
+  )
+  self.pkg_decls = sealed_decl_idx.pkg_decls
+  self.exported_items = sealed_decl_idx.exported_items
+}
+
+///|
+fn PkgElabState::mk_ctx(
+  self : PkgElabState,
+  path : String,
+  line_index : @coppice.LineIndex,
+  scope_set : MacroScopeSetId,
+  record_info_enabled : Bool,
+  span_override : @syn.Span?,
+  quote_scope_by_offset : Map[Int32, Int32],
+) -> BodyElabCtx {
+  let bgen = self.shared_body_gen.val
+  self.shared_body_gen.val = bgen + 1
+  let body_fuel_limit = match self.macro_expander {
+    Some(exp) => exp.fuel
+    None => 1_000_000
+  }
+  {
+    pkg_name: self.pkg_name,
+    file_path: path,
+    line_index,
+    owner: bgen,
+    body_gen: bgen,
+    open_depth: 0,
+    speculation_depth: 0,
+    checkpoint_stack: [],
+    pkg_aliases: self.pkg_aliases,
+    rev_pkg_aliases: self.rev_pkg_aliases,
+    sema_env: self.sema_env,
+    match_env: self.match_env,
+    impl_index: self.impl_index,
+    match_type_names: self.match_type_names,
+    plain_aliases: self.plain_aliases,
+    fn_sigs: self.fn_sigs,
+    field_transform_mappers: self.field_transform_mappers,
+    hkt_traits: self.hkt_traits,
+    assoc_traits: self.assoc_traits,
+    assoc_trait_vis: self.assoc_trait_vis,
+    assoc_impl_rules: self.assoc_impl_rules,
+    subset_defs: self.subset_defs,
+    monomorph_trait_methods: self.monomorph_trait_methods,
+    pkg_bindings: self.pkg_bindings,
+    pkg_decls: self.pkg_decls,
+    abi_deps: self.abi_deps,
+    macro_meta: self.macro_meta_table,
+    phantom_type_params: self.phantom_type_params,
+    mbt_compat_strict: self.mbt_compat is Strict,
+    local_env: LocalEnv::Empty,
+    cur_scope_id: ScopeId::from_raw(0),
+    cur_block: BlockId::from_raw(0),
+    cur_scope_kind: ScopeKind::Block,
+    cur_level: 0,
+    untouchable_level: 0,
+    scope_stack: [],
+    fn_stack: [],
+    try_depth: 0,
+    active_effect_barriers: EFFECT_NONE,
+    type_param_scopes: [],
+    hkt_param_scopes: [],
+    const_param_scopes: [],
+    type_param_bounds: Map([]),
+    local_where_bounds: [],
+    skolem_tys: Map([]),
+    shadowed_pat_skolems: [],
+    local_eq: [],
+    local_ty_eq: [],
+    local_apart: [],
+    local_bounds: [],
+    local_all: [],
+    deferred_distinct: [],
+    macro_scopes: self.macro_scopes,
+    cur_macro_scope: scope_set,
+    cur_err_ty: None,
+    cur_ret_ty: None,
+    span_override,
+    next_expansion_mark: self.shared_next_mark,
+    next_session_id: self.shared_next_session_id,
+    next_site_id: self.shared_next_site_id,
+    macro_expander: self.macro_expander,
+    body_fuel: @vm.FuelBudget::shared(limit=body_fuel_limit),
+    diagnostics: self.diagnostics,
+    first_eval_err: self.shared_first_eval_err,
+    info_tree: self.info_tree,
+    info_start: self.info_tree.nodes.length(),
+    info_stack: [],
+    macro_highlights: self.macro_highlights,
+    macro_hovers: self.macro_hovers,
+    macro_warnings: self.macro_warnings,
+    macro_spans: self.macro_spans,
+    macro_symbol_refs: self.macro_symbol_refs,
+    embedded_languages: self.embedded_languages,
+    record_info_enabled,
+    next_local: self.shared_next_local,
+    next_scope: self.shared_next_scope,
+    next_block: self.shared_next_block,
+    next_synth_mt: self.shared_next_synth_mt,
+    next_hole: self.shared_next_hole,
+    meta_ctx: MetaCtx::new(owner=bgen),
+    constraints: ConstraintStore::new(),
+    pending_fields: [],
+    lambda_param_bindings: [],
+    holes: Map([]),
+    hole_trail: [],
+    cst_nodes: [],
+    cst_node_scopes: [],
+    cst_node_spans: [],
+    cst_node_detached: [],
+    expr_arena: [],
+    expr_slot_gen: [],
+    expr_consumed_trail: [],
+    expr_inspect_trail: [],
+    local_registry: Map([]),
+    local_registry_trail: [],
+    pat_arena: [],
+    pat_slot_gen: [],
+    quote_expr_slots: [],
+    quote_ty_slots: [],
+    quote_local_slots: [],
+    quote_pat_slots: [],
+    quote_token_metas: [],
+    quote_scope_by_offset,
+    quote_call_scope: @sema.MacroScopeSetId::empty(),
+    site_vmaps: Map([]),
+    pending_body_helpers: [],
+    in_mono_template: false,
+    elab_depth: 0,
+    macro_depth: 0,
+  }
+}
+
+///|
+/// Pass 2a: Wires imported `.gmbti` metadata, validates & registers local
+/// `#graft.erased` types (rejecting misplaced `#graft.erased`/`#graft.phantom`),
+/// and pre-seeds `match_type_names`.
+fn PkgElabState::wire_gmbti_and_erased_types(
+  self : PkgElabState,
+) -> Unit raise ElabError {
+  given wire_state : GmbtiWireState = {
+    sema_env: self.sema_env,
+    match_env: self.match_env,
+    match_type_names: self.match_type_names,
+    plain_aliases: self.plain_aliases,
+    impl_index: self.impl_index,
+    fn_sigs: self.fn_sigs,
+    hkt_traits: self.hkt_traits,
+    assoc_traits: self.assoc_traits,
+    assoc_trait_vis: self.assoc_trait_vis,
+    assoc_impl_rules: self.assoc_impl_rules,
+    subset_defs: self.subset_defs,
+    monomorph_trait_methods: self.monomorph_trait_methods,
+    gmbti_using_by_name: self.gmbti_using_by_name,
+    diagnostics: self.diagnostics,
+    tolerant: self.tolerant,
+  }
+  wire_imported_gmbti_deps(self.deps_gmbti, self.imports, own_pkg=self.pkg_name)
+
+  // Validate and register all local `#graft.erased` declarations into `sema_env`
+  // (and reject misplaced `#graft.erased` / `#graft.phantom` attributes) BEFORE Pass 2b.
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let item = fitem.node
+      let li = fitem.line_index
+      let ik = @cst.GKind::from_raw(item.kind())
+      let sp = match fitem.span_override {
+        Some(ov) => ov
+        None => cst_node_span(path, li, item)
+      }
+      try {
+        validate_erased_attr_on_non_type_item(item, sp)
+        if ik == TypeAliasItem && cst_extract_attrs(item).any(attr_is_erased) {
+          let erased_entry = validate_and_parse_erased_type_item(
+            self.pkg_name,
+            item,
+            sp,
+          )
+          self.sema_env.register_erased_type(erased_entry)
+          self.erased_types.push(erased_entry)
+        } else {
+          validate_phantom_attr_on_bad_item(item, sp)
+        }
+      } catch {
+        e =>
+          if self.tolerant {
+            let d = e.to_diagnostic()
+            if !has_recorded_diag_for_error(self.diagnostics, d.code, d.span) {
+              self.diagnostics.push(d)
+            }
+          } else {
+            raise e
+          }
+      }
+    }
+  }
+
+  // Pre-seed `match_type_names` from all local MatchTypeItem & alias-RHS TypeAliasItem across files.
+  // Skip bodyless `TypeAliasItem` (no `=` RHS) and `#graft.erased` items so bare nominal types
+  // and erased types are never misclassified as `MatchTypeApp`.
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let item = fitem.node
+      let ik = @cst.GKind::from_raw(item.kind())
+      if ik == MatchTypeItem {
+        let tname = extract_match_type_name(item)
+        if !tname.is_empty() {
+          self.match_type_names[tname] = { pkg: self.pkg_name, name: tname, }
+        }
+      } else if ik == TypeAliasItem &&
+        !cst_extract_attrs(item).any(attr_is_erased) {
+        let #(name = tname, has_eq~, ..) = type_alias_item_parts(item)
+        if has_eq && !tname.is_empty() {
+          self.match_type_names[tname] = { pkg: self.pkg_name, name: tname, }
+        }
+      }
+    }
+  }
+  for imp in self.imports {
+    let gmbti_for_imp = self.deps_gmbti
+      .iter()
+      .find_first(fn(g) { g.pkg == imp.package_name })
+    for cid in self.match_env.decl_ids() {
+      if cid.pkg == imp.package_name {
+        let is_public = match gmbti_for_imp {
+          Some(g) =>
+            g.match_types.any(fn(m) { m.name == cid.name }) ||
+            g.re_exports.any(
+              fn(re) {
+                re.entries.any(
+                  fn(e) {
+                    e.kind is Type && e.alias_.unwrap_or(e.name) == cid.name
+                  },
+                )
+              },
+            )
+          None => true
+        }
+        if is_public {
+          let qk = @graft_macros.fmt_str!("@{:s}.{:s}", imp.alias_, cid.name)
+          if !self.match_type_names.contains(qk) {
+            self.match_type_names[qk] = cid
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Registers imported `#graft.monomorph` signatures (preserving their `using_params`)
+/// and same-package `.mbti` function signatures into `self.fn_sigs`.
+fn PkgElabState::seed_imported_fn_sigs(self : PkgElabState) -> Unit {
+  if self.parsed_files.is_empty() {
+    return
+  }
+  let seed_ctx = self.mk_ctx(
+    self.parsed_files[0].0,
+    self.parsed_files[0].2.line_index,
+    self.root_scope,
+    false,
+    None,
+    Map([]),
+  )
+  given cur_seed_ctx : BodyElabCtx = seed_ctx
+  for decl in self.imported_mono {
+    register_imported_mono_sig(
+      decl,
+      self.imported_pkg_aliases,
+      self.gmbti_using_by_name,
+    )
+  }
+  for mbti in self.deps_mbti {
+    if mbti.package_name != self.pkg_name {
+      continue
+    }
+    for d in mbti.decls {
+      if d is Value(vdecl) {
+        if vdecl.ty is Some(vt_syn) {
+          let vty : @sema.Ty = self.sema_env.resolve_type(
+            vt_syn,
+            pkg=self.pkg_name,
+            type_params=[],
+            strict_unresolved=false,
+          ) catch {
+            _ => @sema.Ty::Error
+          }
+          if !(vty is Error) {
+            if !self.pkg_bindings.any(fn(pb) { pb.0 == vdecl.name }) {
+              self.pkg_bindings.push((vdecl.name, vty))
+            }
+            for al in self.imported_pkg_aliases {
+              let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, vdecl.name)
+              if !self.pkg_bindings.any(fn(pb) { pb.0 == qk }) {
+                self.pkg_bindings.push((qk, vty))
+              }
+            }
+          }
+        }
+        continue
+      }
+      guard d is Func(fdecl) else { continue }
+      let tps = fdecl.type_params.map(fn(tp) { tp.name })
+      let owner_ty_opt : @sema.Ty? = match fdecl.owner {
+        Some(ow) => {
+          let tid : @sema.TypeId = { pkg: self.pkg_name, name: ow, }
+          let owner_tp_names : Array[String] = match self.sema_env.lookup_struct(
+            tid,
+          ) {
+            Some(sd) => sd.type_params
+            None =>
+              match self.sema_env.lookup_enum(tid) {
+                Some(ed) => ed.type_params
+                None => []
+              }
+          }
+          let owner_args : Array[@sema.Ty] = []
+          for i in 0..<owner_tp_names.length() {
+            let nm = if i < tps.length() {
+              tps[i]
+            } else {
+              owner_tp_names[i]
+            }
+            owner_args.push(@sema.Ty::Param(nm))
+          }
+          Some(@sema.Ty::Named(def=tid, args=owner_args))
+        }
+        None => None
+      }
+      let param_names : Array[String] = []
+      let param_tys : Array[@sema.Ty] = []
+      let param_kinds : Array[CoreParamKind] = []
+      for p in fdecl.params {
+        param_names.push(p.name.unwrap_or(""))
+        let ckind : CoreParamKind = match p.kind {
+          Positional => Positional
+          Labelled => Labelled
+          Optional => Optional
+          Defaulted =>
+            Defaulted(
+              CoreExpr::Lit(
+                Unit,
+                ty=@sema.Ty::Prim(Unit),
+                span=@syn.Span::empty(),
+              ),
+            )
+        }
+        param_kinds.push(ckind)
+        let raw_pty : @sema.Ty = match p.ty {
+          Some(pt_syn) =>
+            self.sema_env.resolve_type(
+              pt_syn,
+              pkg=self.pkg_name,
+              type_params=tps,
+              strict_unresolved=false,
+            ) catch {
+              _ => @sema.Ty::Error
+            }
+          None => @sema.Ty::Error
+        }
+        let pty = match owner_ty_opt {
+          Some(owner_ty) => cst_subst_self_ty(raw_pty, owner_ty)
+          None => raw_pty
+        }
+        param_tys.push(pty)
+      }
+      let raw_ret_ty : @sema.Ty = match fdecl.ret {
+        Some(rt_syn) =>
+          self.sema_env.resolve_type(
+            rt_syn,
+            pkg=self.pkg_name,
+            type_params=tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => @sema.Ty::Error
+          }
+        None => @sema.Ty::Prim(Unit)
+      }
+      let ret_ty = match owner_ty_opt {
+        Some(owner_ty) => cst_subst_self_ty(raw_ret_ty, owner_ty)
+        None => raw_ret_ty
+      }
+      let sig_err : @sema.ErrTy = match fdecl.err {
+        None => @sema.ErrTy::None
+        Noraise => @sema.ErrTy::Noraise
+        DefaultError => @sema.ErrTy::DefaultError
+        Typed(et) =>
+          @sema.ErrTy::Typed(
+            seed_ctx.sema_env.resolve_type(
+              et,
+              pkg=self.pkg_name,
+              type_params=fdecl.type_params.map(fn(tp) { tp.name }),
+              strict_unresolved=false,
+            ) catch {
+              _ => @sema.Ty::Error
+            },
+          )
+        MaybeError(et) =>
+          @sema.ErrTy::MaybeError(
+            seed_ctx.sema_env.resolve_type(
+              et,
+              pkg=self.pkg_name,
+              type_params=fdecl.type_params.map(fn(tp) { tp.name }),
+              strict_unresolved=false,
+            ) catch {
+              _ => @sema.Ty::Error
+            },
+          )
+      }
+      let sig : CstFnSig = {
+        name: fdecl.name,
+        type_params: fdecl.type_params,
+        hkt_bounds: [],
+        param_names,
+        param_tys,
+        param_kinds,
+        using_params: [],
+        where_bounds: [],
+        ret_ty,
+        err: sig_err,
+        is_async: fdecl.is_async,
+        is_nocancel: false,
+        is_mono: false,
+        has_mono_attr: false,
+        from_gmbti: false,
+        intrinsic: None,
+        monomorph_body: None,
+        monomorph_symbols: [],
+      }
+      match fdecl.owner {
+        Some(ow) => {
+          let mkey = @graft_macros.fmt_str!("{:s}::{:s}", ow, fdecl.name)
+          if !seed_ctx.fn_sigs.contains(mkey) {
+            seed_ctx.fn_sigs[mkey] = sig
+          }
+          for al in self.imported_pkg_aliases {
+            let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, mkey)
+            if !seed_ctx.fn_sigs.contains(qk) {
+              seed_ctx.fn_sigs[qk] = sig
+            }
+          }
+        }
+        None => {
+          if !seed_ctx.fn_sigs.contains(fdecl.name) {
+            seed_ctx.fn_sigs[fdecl.name] = sig
+          }
+          for al in self.imported_pkg_aliases {
+            let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, fdecl.name)
+            if !seed_ctx.fn_sigs.contains(qk) {
+              seed_ctx.fn_sigs[qk] = sig
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Pass 2b: Pre-registers all local AssocTraits, HktTraits, Match Types, and
+/// structural/plain type aliases across all files, then checks for degenerate
+/// Match Type cycles.
+fn PkgElabState::register_local_traits_and_aliases(
+  self : PkgElabState,
+) -> Unit raise ElabError {
+  // First pass over traits so `assoc_traits` & `hkt_traits` are populated BEFORE
+  // Match Types lower `T::Output` projections.
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let (item, li) = (fitem.node, fitem.line_index)
+      if @cst.GKind::from_raw(item.kind()) == TraitItem {
+        given sctx : CstSourceCtx = { file: path, line_index: li, }
+        let #(
+          name = tname,
+          vis = tvis,
+          hkt_arity~,
+          hkt_decl~,
+          assoc_names~,
+          mono_methods~,
+        ) = extract_trait_header_info(self.pkg_name, item)
+        if !tname.is_empty() && !assoc_names.is_empty() {
+          let tid : @sema.TraitId = { pkg: self.pkg_name, name: tname, }
+          self.assoc_traits[tid] = assoc_names
+          self.assoc_trait_vis[tid] = tvis
+        }
+        if !tname.is_empty() && !mono_methods.is_empty() {
+          let tid : @sema.TraitId = { pkg: self.pkg_name, name: tname, }
+          match self.monomorph_trait_methods.get(tid) {
+            Some(arr) =>
+              for mn in mono_methods {
+                if !arr.contains(mn) {
+                  arr.push(mn)
+                }
+              }
+            None => self.monomorph_trait_methods[tid] = mono_methods
+          }
+        }
+        if !tname.is_empty() && hkt_arity != 0 {
+          self.hkt_traits[{ pkg: self.pkg_name, name: tname, }] = hkt_arity
+        }
+        if hkt_decl is Some(hd) {
+          self.impl_index.register_hkt_trait(hd, vis=tvis)
+        }
+      }
+    }
+  }
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    let file_aliases : Array[CoreDecl] = []
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let (item, li, scope_set) = (fitem.node, fitem.line_index, fitem.scope)
+      let ctx = self.mk_ctx(
+        path,
+        li,
+        scope_set,
+        false,
+        fitem.span_override,
+        fitem.quote_scope_by_offset,
+      )
+      let ik = @cst.GKind::from_raw(item.kind())
+      try {
+        match ik {
+          MatchTypeItem => ctx.register_match_type_item(item)
+          TypeAliasItem =>
+            if ctx.register_type_alias_item(item) is Some(alias_decl) {
+              file_aliases.push(alias_decl)
+            }
+          _ => ()
+        }
+      } catch {
+        e => if self.tolerant { ctx.record_error_diagnostic(e) } else { raise e }
+      }
+    }
+    self.plain_type_aliases[path] = file_aliases
+  }
+
+  // Run 0%-false-positive degenerate-cycle lint across all registered Match Types.
+  self.match_env.check_degenerate_cycles() catch {
+    e =>
+      if self.tolerant {
+        self.diagnostics.push(ElabError::SemaFailed(e).to_diagnostic())
+      } else {
+        raise SemaFailed(e)
+      }
+  }
+}
+
+///|
+fn PkgElabState::collect_binding_sig(
+  self : PkgElabState,
+  ctx : BodyElabCtx,
+  path : String,
+  li : @coppice.LineIndex,
+  item : @coppice.SyntaxNode,
+  ik : @cst.GKind,
+) -> Unit raise ElabError {
+  let kw : @cst.GKind = if ik == ConstItem { KwConst } else { KwLet }
+  let sp = cst_node_span(path, li, item)
+  let mut bname = ""
+  let mut ty_node_opt : @coppice.SyntaxNode? = None
+  let mut val_node_opt : @coppice.SyntaxNode? = None
+  let mut saw_kw = false
+  let mut saw_colon = false
+  let mut saw_eq = false
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == kw {
+          saw_kw = true
+        } else if tk == Colon && !saw_eq {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if saw_kw &&
+          !saw_colon &&
+          !saw_eq &&
+          bname.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          bname = tok.text()
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          val_node_opt = Some(sub)
+        } else if saw_colon && ty_node_opt is None {
+          ty_node_opt = Some(sub)
+        }
+    }
+  }
+  if bname.is_empty() {
+    return
+  }
+  let binding_ty : @sema.Ty = match ty_node_opt {
+    Some(tn) => ctx.eval_ty(ctx.lower_ty(tn, owner_hint=bname), sp)
+    None =>
+      match val_node_opt {
+        Some(vn) => {
+          let vk = @cst.GKind::from_raw(vn.kind())
+          if vk == MacroCallNode ||
+            vk == TaggedStrNode ||
+            vk == QuoteBlockNode {
+            .Error
+          } else {
+            given sctx : BodyElabCtx = ctx
+            lower_binding_item_parts(item, kw, sp).final_ty
+          }
+        }
+        None => .Prim(Unit)
+      }
+  }
+  self.pkg_bindings.push((bname, binding_ty))
+}
+
+///|
+fn PkgElabState::collect_impl_metadata(
+  self : PkgElabState,
+  ctx : BodyElabCtx,
+  item : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  let mut saw_for = false
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut trait_node : @coppice.SyntaxNode? = None
+  let mut self_node : @coppice.SyntaxNode? = None
+  let mut where_node : @coppice.SyntaxNode? = None
+  let assoc_def_nodes : Array[@coppice.SyntaxNode] = []
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == KwFor {
+          saw_for = true
+        }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList && trait_node is None {
+          let (t, _, _) = cst_parse_type_param_list(sub)
+          tps = t
+        } else if sk == WhereClause {
+          where_node = Some(sub)
+        } else if sk == AssocTypeDef {
+          assoc_def_nodes.push(sub)
+        } else if !saw_for && trait_node is None && sk == NamedType {
+          trait_node = Some(sub)
+        } else if saw_for &&
+          self_node is None &&
+          (sk == NamedType ||
+            sk == OptionType ||
+            sk == TupleType ||
+            sk == NamedTupleType ||
+            sk == ParenType ||
+            sk == FnType) {
+          self_node = Some(sub)
+        }
+      }
+    }
+  }
+  guard trait_node is Some(tn) && self_node is Some(sn) else { return }
+  let tp_names = tps.map(fn(tp) { tp.name })
+  ctx.push_type_params(tp_names, [])
+  defer ctx.pop_type_params()
+  let (tp_opt, tname, targs) = cst_parse_named_type_parts(tn)
+  let raw_sty = ctx.lower_ty(sn)
+  let sty = expand_plain_aliases_in_ty(ctx, raw_sty)
+  if resolve_erased_impl_target(ctx, sty, ctx.span_of(sn)) is Some(_) {
+    return
+  }
+  if tname == "FieldTransform" && !targs.is_empty() {
+    let mapper = ctx.lower_ty(targs[0])
+    let sdef : @sema.TypeId = match sty {
+      Named(def~, ..) => def
+      _ => {
+        let (_, sname, _) = cst_parse_named_type_parts(sn)
+        { pkg: self.pkg_name, name: sname, }
+      }
+    }
+    self.field_transform_mappers[sdef] = mapper
+  }
+  if assoc_def_nodes.is_empty() {
+    return
+  }
+  let tid : @sema.TraitId = match tp_opt {
+    Some(al) => { pkg: ctx.resolve_pkg_alias(al), name: tname, }
+    None => ctx.resolve_trait_ref(tname)
+  }
+  let sp = ctx.span_of(item)
+  if !tid.pkg.is_empty() && tid.pkg != self.pkg_name {
+    if self.assoc_trait_vis.get(tid) is Some(tvis) && !(tvis is PubOpen) {
+      raise SemaFailed(SealedTraitImpl(trait_id=tid, span=sp))
+    }
+  }
+  let param_bounds : Array[(String, @sema.TraitId)] = []
+  for tp in tps {
+    for c in tp.constraints {
+      param_bounds.push((tp.name, ctx.resolve_trait_ref(c)))
+    }
+  }
+  let where_all : Array[@sema.AllConstraint] = []
+  if where_node is Some(wn) {
+    for wb in ctx.lower_where_clause(wn, owner_hint=tname) {
+      if wb is All(target~, trait_id~) {
+        where_all.push({ target, trait_id, })
+      }
+    }
+  }
+  let defs : Array[(String, @sema.Ty)] = []
+  let assoc_params : Map[String, Array[String]] = Map([])
+  for anode in assoc_def_nodes {
+    let mut aname = ""
+    let mut saw_eq = false
+    let mut rhs_ty : @sema.Ty =.Error
+    let mut gat_params : Array[String] = []
+    for ael in cst_sig_elements(anode) {
+      match ael {
+        Token(atok) => {
+          let atk = @cst.GKind::from_raw(atok.kind())
+          if atk == Eq {
+            saw_eq = true
+          } else if !saw_eq &&
+            aname.is_empty() &&
+            atk != KwType &&
+            (atk == UpperIdent || atk == Ident) {
+            aname = atok.text()
+          }
+        }
+        Node(asub) =>
+          if !saw_eq &&
+            @cst.GKind::from_raw(asub.kind()) == TypeParamList {
+            let (atps, _, _) = cst_parse_type_param_list(asub)
+            gat_params = atps.map(fn(tp) { tp.name })
+          } else if saw_eq {
+            if !gat_params.is_empty() {
+              ctx.push_type_params(gat_params, [])
+              rhs_ty = ctx.lower_ty(asub, owner_hint=aname)
+              ctx.pop_type_params()
+            } else {
+              rhs_ty = ctx.lower_ty(asub, owner_hint=aname)
+            }
+          }
+      }
+    }
+    if !aname.is_empty() {
+      defs.push((aname, rhs_ty))
+      if !gat_params.is_empty() {
+        assoc_params[aname] = gat_params
+      }
+    }
+  }
+  self.assoc_impl_rules.push(
+    {
+      trait_id: tid,
+      type_params: tp_names,
+      self_ty: sty,
+      assoc_defs: defs,
+      assoc_params,
+    },
+  )
+  self.match_env.register_assoc_impl_checked(
+    trait_id=tid,
+    type_params=tp_names,
+    param_bounds~,
+    where_all~,
+    self_ty=sty,
+    assoc_defs=defs,
+    assoc_params~,
+    env=self.sema_env,
+    span=sp,
+  ) catch {
+    e => raise SemaFailed(e)
+  }
+  self.sema_env.register_impl(
+    { pkg: self.pkg_name, type_params: tps, self_ty: sty, trait_id: tid, span: sp, },
+  )
+}
+
+///|
+fn BodyElabCtx::register_helper_fn_sig(
+  self : BodyElabCtx,
+  item : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  self.collect_fn_sig(item)
+}
+
+///|
+fn PkgElabState::collect_extend_metadata(
+  self : PkgElabState,
+  ctx : BodyElabCtx,
+  item : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  let mut saw_with = false
+  let mut self_node : @coppice.SyntaxNode? = None
+  let mut trait_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == KwWith {
+          saw_with = true
+        }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == Visibility || sk == Attr || sk == BraceGroup {
+          continue
+        }
+        if !saw_with && self_node is None {
+          self_node = Some(sub)
+        } else if saw_with && trait_node is None {
+          trait_node = Some(sub)
+        }
+      }
+    }
+  }
+  guard self_node is Some(sn) && trait_node is Some(tn) else { return }
+  let (tp_opt, tname, _) = cst_parse_named_type_parts(tn)
+  if tname.is_empty() {
+    return
+  }
+  let trait_id : @sema.TraitId = match tp_opt {
+    Some(al) => { pkg: ctx.resolve_pkg_alias(al), name: tname, }
+    None => ctx.resolve_trait_ref(tname)
+  }
+  let raw_sty = ctx.lower_ty(sn)
+  let mut sty = expand_plain_aliases_in_ty(ctx, raw_sty)
+  if resolve_erased_impl_target(ctx, sty, ctx.span_of(sn)) is Some(er_name) {
+    raise ErasedImpl(type_name=er_name, span=ctx.span_of(sn))
+  }
+  let tps : Array[@syn.TypeParam] = []
+  if sty is Named(def~, args~) && args.is_empty() {
+    let decl_tps : Array[String] = match self.sema_env.lookup_struct(def) {
+      Some(sd) => sd.type_params
+      None =>
+        match self.sema_env.lookup_enum(def) {
+          Some(ed) => ed.type_params
+          None => []
+        }
+    }
+    if !decl_tps.is_empty() {
+      for tp in decl_tps {
+        tps.push({ name: tp, constraints: [], })
+      }
+      sty = @sema.Ty::Named(
+        def~,
+        args=decl_tps.map(fn(tp) { @sema.Ty::Param(tp) }),
+      )
+    }
+  }
+  let rule : @sema.ImplRule = {
+    pkg: self.pkg_name,
+    type_params: tps,
+    self_ty: sty,
+    trait_id,
+    span: ctx.span_of(item),
+  }
+  let already_has = self.sema_env
+    .impls_for_trait(trait_id)
+    .any(
+      fn(prev) {
+        prev.pkg == self.pkg_name &&
+        @sema.impl_rules_same_head(prev, rule, env=self.sema_env)
+      },
+    )
+  if !already_has {
+    self.sema_env.register_impl(rule)
+  }
+}
+
+///|
+/// Pass 3: Two-phase signature & type pre-registration across all files before
+/// lowering any declaration body:
+/// - Phase 3a: registers all `Struct`, `Enum`, `Suberror`, `FieldTransform`, `Extend`, and `AssocImpl` metadata;
+/// - Phase 3b: collects all `Fn`, `Const`, and `Let` signatures against the complete type table
+///   so mutually recursive functions and macro-emitted function groups resolve regardless of order.
+fn PkgElabState::collect_signatures_and_impls(
+  self : PkgElabState,
+) -> Unit raise ElabError {
+  // Phase 3a: Register nominal types and impl metadata across all files first.
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let (item, li, scope_set) = (fitem.node, fitem.line_index, fitem.scope)
+      let ik = @cst.GKind::from_raw(item.kind())
+      if ik != StructItem &&
+        ik != EnumItem &&
+        ik != SuberrorItem &&
+        ik != ImplItem &&
+        ik != ExtendItem {
+        continue
+      }
+      let ctx = self.mk_ctx(
+        path,
+        li,
+        scope_set,
+        false,
+        fitem.span_override,
+        fitem.quote_scope_by_offset,
+      )
+      try {
+        if ik == StructItem {
+          ctx.register_gmbt_struct_item(item)
+        } else if ik == EnumItem || ik == SuberrorItem {
+          ctx.register_gmbt_enum_item(item)
+        } else if ik == ImplItem {
+          self.collect_impl_metadata(ctx, item)
+        } else if ik == ExtendItem {
+          self.collect_extend_metadata(ctx, item)
+        }
+      } catch {
+        e => if self.tolerant { ctx.record_error_diagnostic(e) } else { raise e }
+      }
+    }
+  }
+  // Phase 3b: Collect all function and top-level binding signatures across all files.
+  for entry in self.parsed_files {
+    let (path, _, _) = entry
+    for fitem in self.file_items.get(path).unwrap_or([]) {
+      let (item, li, scope_set) = (fitem.node, fitem.line_index, fitem.scope)
+      let ik = @cst.GKind::from_raw(item.kind())
+      if ik != FnItem && ik != ConstItem && ik != LetItem {
+        continue
+      }
+      let ctx = self.mk_ctx(
+        path,
+        li,
+        scope_set,
+        false,
+        fitem.span_override,
+        fitem.quote_scope_by_offset,
+      )
+      try {
+        if ik == FnItem {
+          ctx.collect_fn_sig(item)
+        } else {
+          self.collect_binding_sig(ctx, path, li, item, ik)
+        }
+      } catch {
+        e => if self.tolerant { ctx.record_error_diagnostic(e) } else { raise e }
+      }
+    }
+  }
+}
+
+///|
+fn lower_type_alias_rhs_for_info(
+  ctx : BodyElabCtx,
+  item : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  let mut tp_names : Array[String] = []
+  let mut hkts : Array[String] = []
+  let mut const_kinds : Map[String, @sema.ErasedTypeParamKind] = Map([])
+  let mut saw_eq = false
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == Eq {
+          saw_eq = true
+        }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if !saw_eq && sk == TypeParamList {
+          let (tps, parsed_hkts, _) = cst_parse_type_param_list(sub)
+          tp_names = tps.map(fn(tp) { tp.name })
+          hkts = parsed_hkts
+          const_kinds = cst_parse_const_param_kinds(sub)
+        } else if saw_eq {
+          ctx.push_type_params(tp_names, hkts, const_kinds~)
+          defer ctx.pop_type_params()
+          ignore(ctx.lower_ty(sub))
+          break
+        }
+      }
+    }
+  }
+}
+
+///|
+fn PkgElabState::lower_single_file(
+  self : PkgElabState,
+  path : String,
+  src : String,
+  parsed : @cst.CstParseResult,
+  mono_templates : Array[CoreDecl],
+) -> ElabFileResult raise ElabError {
+  let decls : Array[CoreDecl] = []
+  let macro_decl_indices : Array[Int32] = []
+  let leading_doc_lines : Array[String] = []
+  let mut header_start : Int32 = -1
+  let mut header_end : Int32 = -1
+  for el in parsed.root.children_with_tokens() {
+    match el {
+      Node(_) => break
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == DocComment {
+          leading_doc_lines.push(tok.text().trim_end().to_owned())
+          let tr = tok.text_range()
+          if header_start < 0 {
+            header_start = tr.start().to_int()
+          }
+          header_end = tr.end().to_int()
+        }
+    }
+  }
+  if !leading_doc_lines.is_empty() {
+    let hsp = offsets_to_syn_span(
+      path,
+      parsed.line_index,
+      header_start,
+      header_end,
+      @syn.Span::new(path, 1, 1),
+    )
+    decls.push(RawBlock(code=leading_doc_lines.join("\n"), span=hsp))
+  }
+  if self.plain_type_aliases.get(path) is Some(aliases) {
+    for a in aliases {
+      decls.push(a)
+    }
+  }
+  for fitem in self.file_items.get(path).unwrap_or([]) {
+    let (item, li, scope_set) = (fitem.node, fitem.line_index, fitem.scope)
+    let is_macro_item = fitem.span_override is Some(_)
+    let ctx = self.mk_ctx(
+      path,
+      li,
+      scope_set,
+      scope_set == self.root_scope,
+      fitem.span_override,
+      fitem.quote_scope_by_offset,
+    )
+    let ik = @cst.GKind::from_raw(item.kind())
+    let sp = ctx.span_of(item)
+    let before_len = decls.length()
+    try {
+      match ik {
+        MatchTypeItem => ()
+        TypeAliasItem =>
+          if scope_set == self.root_scope &&
+            !cst_extract_attrs(item).any(attr_is_erased) {
+            lower_type_alias_rhs_for_info(ctx, item)
+          }
+        StructItem => decls.push(ctx.lower_struct_item(item))
+        EnumItem | SuberrorItem => decls.push(ctx.lower_enum_item(item))
+        ConstItem => decls.push(ctx.lower_const_item(item))
+        LetItem => decls.push(ctx.lower_let_item(item))
+        FnItem => {
+          let (fdecl, is_mono) = ctx.lower_fn_item(item)
+          if !ctx.deferred_distinct.is_empty() &&
+            fdecl is Func(owner~, name~, ..) {
+            let def_id = match owner {
+              Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+              None => name
+            }
+            self.fn_deferred_distinct[def_id] = ctx.deferred_distinct.copy()
+          }
+          if is_mono {
+            mono_templates.push(fdecl)
+          } else {
+            decls.push(fdecl)
+          }
+          if !ctx.pending_body_helpers.is_empty() {
+            for h_entry in ctx.pending_body_helpers {
+              let (hitem, hli, hscope, hsp, hqmap) = h_entry
+              let hctx = self.mk_ctx(
+                path,
+                hli,
+                hscope,
+                false,
+                Some(hsp),
+                hqmap,
+              )
+              let h_before = decls.length()
+              let hik = @cst.GKind::from_raw(hitem.kind())
+              match hik {
+                FnItem => {
+                  let (hfdecl, his_mono) = hctx.lower_fn_item(hitem)
+                  if his_mono {
+                    mono_templates.push(hfdecl)
+                  } else {
+                    decls.push(hfdecl)
+                  }
+                }
+                StructItem => decls.push(hctx.lower_struct_item(hitem))
+                EnumItem | SuberrorItem =>
+                  decls.push(hctx.lower_enum_item(hitem))
+                ConstItem => decls.push(hctx.lower_const_item(hitem))
+                LetItem => decls.push(hctx.lower_let_item(hitem))
+                TraitItem =>
+                  if hctx.lower_trait_item(hitem) is Some(tdecl) {
+                    decls.push(tdecl)
+                  }
+                ImplItem =>
+                  for d in hctx.lower_impl_item(
+                    hitem,
+                    impl_index=self.impl_index,
+                  ) {
+                    decls.push(d)
+                  }
+                _ => ()
+              }
+              if !is_macro_item {
+                for di in h_before..<decls.length() {
+                  macro_decl_indices.push(di)
+                }
+              }
+            }
+          }
+        }
+        TraitItem =>
+          if ctx.lower_trait_item(item) is Some(tdecl) {
+            decls.push(tdecl)
+          }
+        ImplItem =>
+          for d in ctx.lower_impl_item(item, impl_index=self.impl_index) {
+            decls.push(d)
+          }
+        TestItem => decls.push(ctx.lower_test_item(item))
+        UsingDeclItem => decls.push(ctx.lower_using_decl_item(item))
+        ExternItem | ExtendItem =>
+          decls.push(RawBlock(code=item.text().trim().to_owned(), span=sp))
+        _ => ()
+      }
+    } catch {
+      e => if self.tolerant { ctx.record_error_diagnostic(e) } else { raise e }
+    }
+    if is_macro_item {
+      let after_len = decls.length()
+      for di in before_len..<after_len {
+        macro_decl_indices.push(di)
+      }
+    }
+  }
+  {
+    path,
+    src,
+    decls,
+    is_test_file: is_gmbt_test_path(path),
+    macro_decl_indices,
+  }
+}
+
+///|
+/// Pass 4: Lowers all declaration items per file into `ElabFileResult`s and
+/// package-wide `mono_templates`.
+fn PkgElabState::lower_all_files(
+  self : PkgElabState,
+) -> (Array[ElabFileResult], Array[CoreDecl]) raise ElabError {
+  let file_results : Array[ElabFileResult] = []
+  let mono_templates : Array[CoreDecl] = []
+  for imp_m in self.imported_mono {
+    mono_templates.push(imp_m)
+  }
+  for entry in self.parsed_files {
+    let (path, src, parsed) = entry
+    file_results.push(self.lower_single_file(path, src, parsed, mono_templates))
+  }
+  (file_results, mono_templates)
+}
+
+///|
+/// Pass 5 & 6: Runs monomorphization discovery (`MonoCollector`), package-level
+/// erased/match-type dead-code linting, non-tolerant hole/eval checks, and
+/// `#graft.export_mbt` / `mbt_compat = "strict"` auditing.
+fn PkgElabState::run_post_elab_audits(
+  self : PkgElabState,
+  file_results : Array[ElabFileResult],
+  mono_templates : Array[CoreDecl],
+  wbtest_sources : Array[(String, String)],
+) -> ElabPackageResult raise ElabError {
+  // Pass 5: Wire `MonoCollector` (`check_pub_monomorph_required` + `check_growth_cycles`).
+  given mono_pass_ctx : MonoPassCtx = {
+    match_env: self.match_env,
+    sema_env: self.sema_env,
+    pkg_aliases: self.pkg_aliases,
+    fn_sigs: self.fn_sigs,
+    fn_deferred_distinct: self.fn_deferred_distinct,
+    tolerant: self.tolerant,
+    diagnostics: self.diagnostics,
+  }
+  run_mono_collector_pass(file_results, mono_templates)
+
+  // Phase-1 package-level dead-code reachability lint (`W-UNUSED-ERASED-TYPE`,
+  // `W-UNUSED-MATCH-TYPE`) and unannotated empty `priv` enum/struct hint (`H-ERASED-CANDIDATE`).
+  run_erased_and_match_type_lint(
+    self.pkg_name,
+    self.parsed_files,
+    self.file_items,
+    file_results,
+    mono_templates,
+    self.sema_env,
+    self.match_env,
+    self.fn_sigs,
+    self.diagnostics,
+    wbtest_sources~,
+  )
+
+  let result : ElabPackageResult = {
+    pkg_name: self.pkg_name,
+    files: file_results,
+    sema_env: self.sema_env,
+    match_env: self.match_env,
+    impl_index: self.impl_index,
+    mono_templates,
+    diagnostics: self.diagnostics,
+    pkg_aliases: self.rev_pkg_aliases,
+    info_tree: self.info_tree,
+    macro_highlights: self.macro_highlights,
+    macro_hovers: self.macro_hovers,
+    macro_warnings: self.macro_warnings,
+    macro_spans: self.macro_spans,
+    macro_symbol_refs: self.macro_symbol_refs,
+    embedded_languages: self.embedded_languages,
+    pkg_items: self.exported_items,
+    deps_gmbti: self.deps_gmbti,
+    abi_deps: self.abi_deps,
+    erased_types: self.erased_types,
+    phantom_type_params: self.phantom_type_params,
+    macro_meta: collect_sorted_own_macro_meta(self.own_macro_meta),
+  }
+  if !self.tolerant {
+    for d in result.diagnostics {
+      if d.code == "G0713" {
+        raise Custom(
+          message=format_structured_custom_msg(d.code, d.message, d.help),
+          span=d.span,
+        )
+      }
+      if d.code == "G0213" {
+        let mut found_id = HoleId::from_raw(0)
+        let mut found_ty : @sema.Ty =.Error
+        for entry in result.info_entries() {
+          if entry.span == d.span {
+            if entry.kind is HoleContext(
+              hole_id~,
+              expected_ty~,
+              origin=Underscore,
+              ..
+            ) {
+              found_id = hole_id
+              found_ty = expected_ty
+              break
+            }
+          }
+        }
+        raise UnfilledHole(hole_id=found_id, ty=found_ty, span=d.span)
+      }
+    }
+    if self.shared_first_eval_err.val is Some(eval_err) {
+      raise eval_err
+    }
+    for d in result.diagnostics {
+      if d.severity is Error {
+        raise Custom(
+          message=format_structured_custom_msg(d.code, d.message, d.help),
+          span=d.span,
+        )
+      }
+    }
+  }
+  // Pass 5b: Pre-emit Core IR soundness lint (unsolved Meta, unfilled Hole,
+  // escaped Skolem/Quant, unreduced concrete MatchTypeApp/AssocProj/type-level ops).
+  // `allow_error_ty=true` is retained here because Graft's partial-typing frontend
+  // represents unresolved external MoonBit stdlib/macro API types as `Ty::Error`
+  // for downstream `moonc` type-checking; `verify_core_ir` defaults to `false`.
+  let has_error_diags = result.diagnostics.any(fn(d) { d.severity is Error })
+  if !has_error_diags {
+    let lint_issues = verify_core_ir(
+      result,
+      allow_error_ty=true,
+      check_erased_escape=false,
+    )
+    for issue in lint_issues {
+      let diag = Diagnostic::error(
+        span=issue.span,
+        code="E-CORE-LINT",
+        message=issue.message,
+        primary_label="Core IR soundness violation",
+        help="internal elaboration invariant failed: unsolved meta, escaped skolem, unexpected error type, or unreduced concrete type remained in Core IR",
+      )
+      if self.tolerant {
+        result.diagnostics.push(diag)
+      } else {
+        raise Custom(
+          message=format_structured_custom_msg(
+            diag.code,
+            diag.message,
+            diag.help,
+          ),
+          span=issue.span,
+        )
+      }
+    }
+  }
+  // Pass 6: Enforce `#graft.export_mbt` invariants unconditionally, and all 6
+  // `mbt_compat = "strict"` boundary rules whenever `mbt_compat` is `Strict`.
+  let fn_using_keys : Array[String] = []
+  for k, sig in self.fn_sigs {
+    if !sig.using_params.is_empty() {
+      fn_using_keys.push(k)
+    }
+  }
+  let extra_cst_items : Array[
+    (String, @coppice.SyntaxNode, @coppice.LineIndex, @syn.Span),
+  ] = []
+  for path, items in self.file_items {
+    if is_gmbt_test_path(path) {
+      continue
+    }
+    for fitem in items {
+      if fitem.span_override is Some(ov) {
+        extra_cst_items.push((path, fitem.node, fitem.line_index, ov))
+      }
+    }
+  }
+  let compat_violations = audit_mbt_compat_pkg_with_extra_items(
+    result,
+    deps_gmbti=self.deps_gmbti,
+    strict=self.mbt_compat is Strict,
+    fn_using_keys~,
+    extra_cst_items~,
+  )
+  for v in compat_violations {
+    let compat_lbl = if v.rule.has_prefix("E-EXPORT-MBT") {
+      "invalid `#graft.export_mbt` declaration"
+    } else {
+      "violates mbt_compat = \"strict\""
+    }
+    let diag = Diagnostic::error(
+      span=v.span,
+      code=v.rule,
+      message=v.message,
+      primary_label=compat_lbl,
+      help?=if v.help.is_empty() { None } else { Some(v.help) },
+    )
+    if self.tolerant {
+      result.diagnostics.push(diag)
+    } else {
+      raise Custom(
+        message=format_structured_custom_msg(diag.code, diag.message, diag.help),
+        span=v.span,
+      )
+    }
+  }
+  result
+}
+
+///|
+/// Compiles a multi-file `.gmbt` package through the frontend pipeline
+/// (`cst -> declaration macros -> sema -> elab -> MonoCollector -> compat_audit`).
+pub fn elaborate_gmbt_package(
+  pkg_name~ : String,
+  files~ : Array[(String, String)],
+  sibling_mbt~ : Array[(String, String)] = [],
+  wbtest_sources~ : Array[(String, String)] = [],
+  imports~ : Array[@sema.PkgImport] = [],
+  deps_mbti~ : Array[@syn.MbtiFile] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  imported_mono~ : Array[CoreDecl] = [],
+  imported_match_env? : @sema.MatchTypeEnv,
+  imported_pkg_aliases~ : Array[String] = [],
+  macro_expander? : MacroExpander,
+  mbt_compat~ : @manifest.MbtCompatMode = Off,
+  max_match_ty_steps? : Int32,
+  tolerant~ : Bool = true,
+  active_target~ : String = "native",
+) -> ElabPackageResult raise ElabError {
+  // Pass 1 & 1a: Parse sources and build initial `@sema.Env` & `PkgDeclIndex`.
+  let state = PkgElabState::init(
+    pkg_name,
+    files,
+    sibling_mbt,
+    imports,
+    deps_mbti,
+    deps_gmbti,
+    imported_mono,
+    imported_match_env,
+    imported_pkg_aliases,
+    macro_expander,
+    mbt_compat,
+    max_match_ty_steps,
+    tolerant,
+    active_target~,
+  )
+  // Pass 1b & 1c: Expand declaration macros and seal `PkgDeclIndex`.
+  state.run_decl_macro_expansion()
+  // Pass 2a & 2b: Wire `.gmbti`, register erased types, imported fn sigs, local traits & aliases.
+  state.wire_gmbti_and_erased_types()
+  state.seed_imported_fn_sigs()
+  state.register_local_traits_and_aliases()
+  // Pass 3: Collect function signatures, bindings, structs, and `AssocImpl` metadata.
+  state.collect_signatures_and_impls()
+  // Pass 4: Lower declaration bodies per file into `ElabFileResult` & `mono_templates`.
+  let (file_results, mono_templates) = state.lower_all_files()
+  // Pass 5 & 6: Monomorphization discovery, erased/match-type lint, and compat auditing.
+  state.run_post_elab_audits(file_results, mono_templates, wbtest_sources)
+}

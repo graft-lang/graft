@@ -1,0 +1,627 @@
+///|
+priv struct NameEnv {
+  current_pkg : String
+  pkg_aliases : Map[String, String]
+  sema_env : @sema.Env?
+  canonical_pkg_paths : Bool
+  gmbti_pkg_aliases : Map[String, String]
+  assigned : Map[Int32, String]
+  scopes : Array[Array[String]]
+  type_params : Map[String, Bool]
+  mut next_tmp : Int32
+  mut escaped_erased_type : @sema.TypeId?
+  unreduced_types : Array[String]
+}
+
+///|
+fn NameEnv::new(
+  current_pkg : String,
+  pkg_aliases~ : Map[String, String] = Map([]),
+  sema_env? : @sema.Env,
+  canonical_pkg_paths~ : Bool = false,
+  gmbti_pkg_aliases~ : Map[String, String] = Map([]),
+) -> NameEnv {
+  {
+    current_pkg,
+    pkg_aliases,
+    sema_env,
+    canonical_pkg_paths,
+    gmbti_pkg_aliases,
+    assigned: Map([]),
+    scopes: [[]],
+    type_params: Map([]),
+    next_tmp: 0,
+    escaped_erased_type: None,
+    unreduced_types: [],
+  }
+}
+
+///|
+fn NameEnv::alias_ctx(self : NameEnv) -> AliasCtx {
+  {
+    current_pkg: self.current_pkg,
+    pkg_aliases: self.pkg_aliases,
+    sema_env: self.sema_env,
+    canonical_pkg_paths: self.canonical_pkg_paths,
+    gmbti_pkg_aliases: self.gmbti_pkg_aliases,
+  }
+}
+
+///|
+fn NameEnv::push(self : NameEnv) -> Unit {
+  self.scopes.push([])
+}
+
+///|
+fn NameEnv::pop(self : NameEnv) -> Unit {
+  if self.scopes.length() > 1 {
+    ignore(self.scopes.pop())
+  }
+}
+
+///|
+fn NameEnv::is_in_use(self : NameEnv, candidate : String) -> Bool {
+  for frame in self.scopes {
+    if frame.contains(candidate) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn NameEnv::fresh_tmp(self : NameEnv, prefix : String) -> String {
+  let mut candidate = @graft_macros.fmt_str!("{:s}_{}", prefix, self.next_tmp)
+  self.next_tmp += 1
+  while self.is_in_use(candidate) {
+    candidate = @graft_macros.fmt_str!("{:s}_{}", prefix, self.next_tmp)
+    self.next_tmp += 1
+  }
+  self.scopes[self.scopes.length() - 1].push(candidate)
+  candidate
+}
+
+///|
+fn NameEnv::bind(self : NameEnv, id : @elab.LocalId) -> String {
+  let hint = id.hint()
+  if hint == "_" {
+    return "_"
+  }
+  if self.assigned.get(id.id()) is Some(existing) &&
+    self.scopes[self.scopes.length() - 1].contains(existing) {
+    return existing
+  }
+  let base = if hint.is_empty() {
+    "v"
+  } else if hint == "self" { "self" } else { @quote.sanitize_ident(hint) }
+  let mut candidate = base
+  let mut suffix = 1
+  while self.is_in_use(candidate) {
+    candidate = @graft_macros.fmt_str!("{:s}_{}", base, suffix)
+    suffix += 1
+  }
+  self.assigned[id.id()] = candidate
+  self.scopes[self.scopes.length() - 1].push(candidate)
+  candidate
+}
+
+///|
+fn NameEnv::lookup(self : NameEnv, id : @elab.LocalId) -> String {
+  match self.assigned.get(id.id()) {
+    Some(name) => name
+    None => {
+      let hint = id.hint()
+      if hint == "_" {
+        "_"
+      } else if hint == "self" { "self" } else { @quote.sanitize_ident(hint) }
+    }
+  }
+}
+
+///|
+fn NameEnv::was_renamed(self : NameEnv, id : @elab.LocalId) -> Bool {
+  match self.assigned.get(id.id()) {
+    Some(assigned) => assigned != id.hint()
+    None => false
+  }
+}
+
+///|
+fn can_pun_local(env : NameEnv, label : String, expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Local(id, ..) => !env.was_renamed(id) && env.lookup(id) == label
+    _ => false
+  }
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum BinOpClass {
+  Pipe
+  Logic
+  Compare
+  Range
+  Bitwise
+  Arith
+  Other
+}
+
+///|
+fn classify_bin_op(op : StringView) -> BinOpClass {
+  match op {
+    "|>" | "<|" => .Pipe
+    "||" | "&&" => .Logic
+    "==" | "!=" | "<" | "<=" | ">" | ">=" => .Compare
+    "..<" | "..=" | "..<=" => .Range
+    "&" | "|" | "^" | "<<" | ">>" => .Bitwise
+    "+" | "-" | "*" | "/" | "%" => .Arith
+    _ => .Other
+  }
+}
+
+///|
+/// Returns true when MoonBit's `W0028` / `W0051` warns on unparenthesized `parent(..., child)`.
+fn needs_w0028_paren(parent : StringView, child : StringView) -> Bool {
+  let p_cls = classify_bin_op(parent)
+  let c_cls = classify_bin_op(child)
+  if p_cls.is_range() || c_cls.is_range() {
+    return true
+  }
+  if parent == child {
+    return p_cls.is_compare()
+  }
+  if (parent == "||" && child == "&&") || (parent == "&&" && child == "||") {
+    return true
+  }
+  if p_cls.is_compare() && c_cls.is_compare() {
+    return true
+  }
+  if p_cls.is_pipe() != c_cls.is_pipe() {
+    return true
+  }
+  (p_cls.is_bitwise() &&
+    (c_cls.is_bitwise() || c_cls.is_arith() || c_cls.is_compare())) ||
+  (p_cls.is_arith() && c_cls.is_bitwise()) ||
+  (p_cls.is_compare() && c_cls.is_bitwise())
+}
+
+///|
+/// Official MoonBit binary operator precedence (lowest to highest):
+/// `|>` / `<|` (1) < `||` (2) < `&&` (3) < comparisons (4) < `|` (5) < `^` (6) < `&` (7)
+/// < `<<` / `>>` (8) < `+` / `-` (9) < `*` / `/` / `%` (10).
+fn bin_prec(op : StringView) -> Int32 {
+  match op {
+    "|>" | "<|" => 1
+    "||" => 2
+    "&&" => 3
+    "=="
+    | "!="
+    | "<"
+    | "<="
+    | ">"
+    | ">="
+    | "..<"
+    | "..="
+    | "..<="
+    | ">=.."
+    | ">.." => 4
+    "|" => 5
+    "^" => 6
+    "&" => 7
+    "<<" | ">>" => 8
+    "+" | "-" => 9
+    "*" | "/" | "%" => 10
+    _ => 0
+  }
+}
+
+///|
+fn ensure_suffix(raw : String, suffix : String) -> String {
+  if raw.has_suffix(suffix) || raw.has_suffix(suffix.to_lower()) {
+    raw
+  } else {
+    @graft_macros.fmt_str!("{:s}{:s}", raw, suffix)
+  }
+}
+
+///|
+fn render_lit(lit : @elab.Literal) -> String {
+  match lit {
+    Unit => "()"
+    Bool(true) => "true"
+    Bool(false) => "false"
+    Byte(s) =>
+      if s.has_prefix("b'") || s.has_prefix("b\"") {
+        s
+      } else {
+        @graft_macros.fmt_str!("b'{:s}'", s)
+      }
+    Int(s) => s
+    Int64(s) => ensure_suffix(s, "L")
+    UInt(s) => ensure_suffix(s, "U")
+    UInt64(s) => ensure_suffix(s, "UL")
+    Float(s) =>
+      if s.has_suffix("F") || s.has_suffix("f") {
+        s
+      } else if s.contains(".") {
+        @graft_macros.fmt_str!("{:s}F", s)
+      } else {
+        @graft_macros.fmt_str!("{:s}.0F", s)
+      }
+    Double(s) => s
+    Char(s) =>
+      if s.has_prefix("'") { s } else { @graft_macros.fmt_str!("'{:s}'", s) }
+    String(s) => @quote.escape_string(s)
+    Bytes(s) =>
+      if s.has_prefix("b\"") && s.has_suffix("\"") {
+        s
+      } else {
+        @graft_macros.fmt_str!("b{:s}", @quote.escape_string(s))
+      }
+  }
+}
+
+///|
+fn is_omittable_err(err : @sema.ErrTy) using (
+  in_scope_tps : Map[String, Bool],
+  mode : EmitMode,
+) -> Bool {
+  match err {
+    Typed(et) | MaybeError(et) => is_omittable_ty_in(et)
+    _ => false
+  }
+}
+
+///|
+fn is_omittable_ty_in(ty : @sema.Ty) using (
+  in_scope_tps : Map[String, Bool],
+  mode : EmitMode,
+) -> Bool {
+  match ty {
+    Error | Meta(_) | Param("_") | Quant(_) => true
+    MatchTypeApp(args~, ..) =>
+      if mode.is_gmbti() {
+        args.any(fn(a) { is_omittable_ty_in(a) })
+      } else {
+        true
+      }
+    LabelSplitOnceApp(a, b) =>
+      if mode.is_gmbti() {
+        is_omittable_ty_in(a) || is_omittable_ty_in(b)
+      } else {
+        true
+      }
+    FromStructApp(inner) =>
+      if mode.is_gmbti() { is_omittable_ty_in(inner) } else { true }
+    AssocProj(base~, args~, ..) =>
+      if mode.is_gmbti() {
+        is_omittable_ty_in(base) || args.any(fn(a) { is_omittable_ty_in(a) })
+      } else {
+        true
+      }
+    CompileError(_) => !mode.is_gmbti()
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | TraitObj(_) => false
+    Param(name) => !in_scope_tps.contains(name)
+    Skolem(name~, ..) => !in_scope_tps.contains(name)
+    Option(inner) => is_omittable_ty_in(inner)
+    Named(args~, ..) => args.any(fn(a) { is_omittable_ty_in(a) })
+    Tuple(items) => items.any(fn(it) { is_omittable_ty_in(it) })
+    NamedTuple(fields) => fields.any(fn(f) { is_omittable_ty_in(f.1) })
+    TupleSpine(segs) =>
+      if mode.is_gmbti() {
+        segs.any(
+          fn(seg) {
+            match seg {
+              Elem(t) | Splice(t) => is_omittable_ty_in(t)
+              Mapped(r, f) => is_omittable_ty_in(r) || is_omittable_ty_in(f)
+            }
+          },
+        )
+      } else {
+        match @sema.normalize_tuple_spine(segs) {
+          TupleSpine(rem) =>
+            if rem.is_empty() {
+              false
+            } else if rem.length() == 1 && rem[0] is Elem(t) {
+              is_omittable_ty_in(t)
+            } else {
+              true
+            }
+          other => is_omittable_ty_in(other)
+        }
+      }
+    RowSpine(segs) =>
+      if mode.is_gmbti() {
+        segs.any(
+          fn(seg) {
+            match seg {
+              Field(k, t) => is_omittable_ty_in(k) || is_omittable_ty_in(t)
+              Splice(t) => is_omittable_ty_in(t)
+              Mapped(r, f) => is_omittable_ty_in(r) || is_omittable_ty_in(f)
+            }
+          },
+        )
+      } else {
+        let norm : @sema.Ty = @sema.normalize_row_spine(segs) catch {
+          _ => .RowSpine(segs)
+        }
+        match norm {
+          RowSpine(rem) =>
+            if rem.is_empty() {
+              false
+            } else if rem.length() == 1 && rem[0] is Field(_, t) {
+              is_omittable_ty_in(t)
+            } else {
+              true
+            }
+          other => is_omittable_ty_in(other)
+        }
+      }
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(fn(p) { is_omittable_ty_in(p) }) ||
+        using_tys.any(fn(u) { is_omittable_ty_in(u) }) ||
+        is_omittable_ty_in(ret) ||
+        is_omittable_err(err)
+    FnFromTuple(args~, ret~, err~, ..) =>
+      is_omittable_ty_in(args) ||
+        is_omittable_ty_in(ret) ||
+        is_omittable_err(err)
+  }
+}
+
+///|
+fn is_nameable_pkg(pkg : String, type_name : String) using (
+  env : NameEnv,
+) -> Bool {
+  if pkg.is_empty() ||
+    !pkg.contains("/") ||
+    pkg == env.current_pkg ||
+    pkg == "moonbitlang/core/builtin" ||
+    (pkg == "moonbitlang/core/json" && type_name == "Json") {
+    return true
+  }
+  if env.pkg_aliases.get(pkg) is Some(al) && !al.is_empty() {
+    return true
+  }
+  for _, al in env.pkg_aliases {
+    if al == pkg {
+      return true
+    }
+  }
+  if pkg == last_pkg_segment(env.current_pkg) {
+    return true
+  }
+  if env.sema_env is Some(senv) {
+    if senv.resolve_pkg_alias_opt(env.current_pkg, pkg) is Some(_) {
+      return true
+    }
+    let seg = last_pkg_segment(pkg)
+    if !seg.is_empty() &&
+      senv.resolve_pkg_alias_opt(env.current_pkg, seg) == Some(pkg) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn err_has_unnameable_pkg(err : @sema.ErrTy) using (env : NameEnv) -> Bool {
+  match err {
+    Typed(et) | MaybeError(et) => ty_has_unnameable_pkg(et)
+    _ => false
+  }
+}
+
+///|
+fn ty_has_unnameable_pkg(ty : @sema.Ty) using (env : NameEnv) -> Bool {
+  if env.pkg_aliases.is_empty() && env.sema_env is None {
+    return false
+  }
+  match ty {
+    Named(def~, args~) =>
+      !is_nameable_pkg(def.pkg, def.name) ||
+        args.any(fn(a) { ty_has_unnameable_pkg(a) })
+    TraitObj(def~) => !is_nameable_pkg(def.pkg, def.name)
+    Option(inner) => ty_has_unnameable_pkg(inner)
+    Tuple(items) => items.any(fn(it) { ty_has_unnameable_pkg(it) })
+    NamedTuple(fields) => fields.any(fn(f) { ty_has_unnameable_pkg(f.1) })
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(fn(p) { ty_has_unnameable_pkg(p) }) ||
+        using_tys.any(fn(u) { ty_has_unnameable_pkg(u) }) ||
+        ty_has_unnameable_pkg(ret) ||
+        err_has_unnameable_pkg(err)
+    FnFromTuple(args~, ret~, err~, ..) =>
+      ty_has_unnameable_pkg(args) ||
+        ty_has_unnameable_pkg(ret) ||
+        err_has_unnameable_pkg(err)
+    TupleSpine(segs) =>
+      match @sema.normalize_tuple_spine(segs) {
+        TupleSpine(rem) =>
+          rem.any(
+            fn(seg) {
+              match seg {
+                Elem(t) | Splice(t) => ty_has_unnameable_pkg(t)
+                Mapped(r, f) =>
+                  ty_has_unnameable_pkg(r) || ty_has_unnameable_pkg(f)
+              }
+            },
+          )
+        other => ty_has_unnameable_pkg(other)
+      }
+    RowSpine(segs) => {
+      let norm : @sema.Ty = @sema.normalize_row_spine(segs) catch {
+        _ => .RowSpine(segs)
+      }
+      match norm {
+        RowSpine(rem) =>
+          rem.any(
+            fn(seg) {
+              match seg {
+                Field(k, t) =>
+                  ty_has_unnameable_pkg(k) || ty_has_unnameable_pkg(t)
+                Splice(t) => ty_has_unnameable_pkg(t)
+                Mapped(r, f) =>
+                  ty_has_unnameable_pkg(r) || ty_has_unnameable_pkg(f)
+              }
+            },
+          )
+        other => ty_has_unnameable_pkg(other)
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn is_omittable_ty_env(ty : @sema.Ty) using (
+  env : NameEnv,
+  mode : EmitMode,
+) -> Bool {
+  is_omittable_ty(ty, env.type_params, mode~) ||
+  (!mode.is_gmbti() && ty_has_unnameable_pkg(ty))
+}
+
+///|
+/// Returns true if `ty` contains an error-recovery sentinel, unsolved metavariable,
+/// HKT hole (`_`), unbound type parameter / skolem / quantifier, or unreduced type-level
+/// application and must never be printed verbatim in lowered MoonBit annotations.
+fn is_omittable_ty(
+  ty : @sema.Ty,
+  in_scope_tps : Map[String, Bool],
+  mode~ : EmitMode =.Pretty,
+) -> Bool {
+  given in_scope_tps : Map[String, Bool] = in_scope_tps
+  given mode : EmitMode = mode
+  is_omittable_ty_in(ty)
+}
+
+///|
+/// Renders a `CorePat` to pure MoonBit pattern syntax with 0/1/N positional erasure
+/// and out-of-order/partial `NamedTuple` field permutation.
+pub fn lower_pat(
+  pat : @elab.CorePat,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+) -> String {
+  given env : NameEnv = NameEnv::new(current_pkg, pkg_aliases~)
+  render_pat_env(pat)
+}
+
+///|
+/// Lowers a semantic `@sema.Ty` to pure MoonBit type syntax with direct
+/// positional tuple erasure (`()`/`#()` -> `Unit`, 1-ary -> `T`, N-ary -> `(T0, ..., Tn-1)`,
+/// `Label` -> `Unit`, `ConstBool` -> `Bool`, `ConstInt` -> `Int64`,
+/// `FnFromTuple` -> `[async] (A0, ..., An-1) -> ret [raise ...]`).
+pub fn lower_ty(
+  ty : @sema.Ty,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+) -> String {
+  render_ty_safe_with_aliases(ty, current_pkg, pkg_aliases, .None)
+}
+
+///|
+fn normalize_spine_for_lower(ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    TupleSpine(segs) => @sema.normalize_tuple_spine(segs)
+    RowSpine(segs) =>
+      @sema.normalize_row_spine(segs) catch {
+        _ => .RowSpine(segs)
+      }
+    LabelEqApp(a, b) => @sema.eval_label_eq(a, b)
+    LabelLtApp(a, b) => @sema.eval_label_lt(a, b)
+    LabelConcatApp(a, b) => @sema.eval_label_concat(a, b)
+    LabelStripPrefixApp(s, p) => @sema.eval_label_strip_prefix(s, p)
+    LabelSplitOnceApp(s, d) => @sema.eval_label_split_once(s, d)
+    _ => ty
+  }
+}
+
+///|
+fn expr_uses_local(expr : @elab.CoreExpr, target : Int32) -> Bool {
+  given target : Int32 = target
+  count_local_uses(expr) > 0
+}
+
+///|
+fn is_unit_erased_ty(ty : @sema.Ty) -> Bool {
+  match normalize_spine_for_lower(ty) {
+    Prim(Unit) | Tuple([]) | NamedTuple([]) | Label(_) => true
+    _ => false
+  }
+}
+
+///|
+fn needs_dot_receiver_parens_in(expr : @elab.CoreExpr) using (
+  env : NameEnv,
+) -> Bool {
+  match expr {
+    Lit(Int(_), ..) => true
+    Lit(Double(s), ..) => !s.contains(".")
+    ConstValue(kind=IntVal | Int64Val, ty~, ..) =>
+      normalize_spine_for_lower(ty) is ConstInt(_)
+    Tuple(elems=[e], ..) => needs_dot_receiver_parens_in(e)
+    NamedTuple(fields=[(_, e)], ..) => needs_dot_receiver_parens_in(e)
+    NamedTupleField(record~, arity~, ..) =>
+      arity <= 1 && needs_dot_receiver_parens_in(record)
+    Ascribe(expr=inner, target_ty~, ..) =>
+      (is_omittable_ty(target_ty, env.type_params) ||
+        ty_has_unnameable_pkg(target_ty)) &&
+        needs_dot_receiver_parens_in(inner)
+    _ => false
+  }
+}
+
+///|
+fn needs_dot_receiver_parens(expr : @elab.CoreExpr, env : NameEnv) -> Bool {
+  given env : NameEnv = env
+  needs_dot_receiver_parens_in(expr)
+}
+
+///|
+fn needs_control_head_parens_in(expr : @elab.CoreExpr) using (
+  env : NameEnv,
+) -> Bool {
+  match expr {
+    If(..)
+    | Match(..)
+    | While(..)
+    | For(..)
+    | ForEach(..)
+    | Try(..)
+    | TryBang(..)
+    | Lambda(..)
+    | Record(..)
+    | RecordUpdate(..)
+    | MapLit(..)
+    | Let(..)
+    | LetPat(..)
+    | LetFn(..)
+    | Guard(..)
+    | Defer(..)
+    | Seq(..)
+    | Block(..)
+    | Assign(..) => true
+    Tuple(elems=[e], ..) => needs_control_head_parens_in(e)
+    NamedTuple(fields=[(_, e)], ..) => needs_control_head_parens_in(e)
+    Ascribe(expr=inner, target_ty~, ..) =>
+      (is_omittable_ty(target_ty, env.type_params) ||
+        ty_has_unnameable_pkg(target_ty)) &&
+        needs_control_head_parens_in(inner)
+    _ => false
+  }
+}
+
+///|
+fn needs_control_head_parens(expr : @elab.CoreExpr, env : NameEnv) -> Bool {
+  given env : NameEnv = env
+  needs_control_head_parens_in(expr)
+}

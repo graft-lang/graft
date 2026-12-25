@@ -1,0 +1,1407 @@
+///|
+/// Half-open UTF-16 code-unit text range `[start, end)`.
+/// Matches MoonBit `String` UTF-16 indices and LSP UTF-16 character positions directly.
+#derive(Eq, Compare, Debug)
+pub(all) struct TextRange {
+  start : Int32
+  end : Int32
+}
+
+///|
+pub extend TextRange with Eq::{equal, not_equal}
+
+///|
+pub extend TextRange with Compare::{compare}
+
+///|
+pub extend TextRange with Debug::{to_repr}
+
+///|
+/// Constructs a normalized half-open UTF-16 `TextRange` (`end >= start >= 0`).
+pub fn TextRange::new(start : Int32, end : Int32) -> TextRange {
+  let s = if start < 0 { 0 } else { start }
+  let e = if end < s { s } else { end }
+  { start: s, end: e, }
+}
+
+///|
+/// Returns the length in UTF-16 code units.
+pub fn TextRange::length(self : TextRange) -> Int32 {
+  if self.end > self.start {
+    self.end - self.start
+  } else {
+    0
+  }
+}
+
+///|
+/// Returns whether `offset` lies within `[self.start, self.end)`.
+pub fn TextRange::contains(self : TextRange, offset : Int32) -> Bool {
+  offset >= self.start && offset < self.end
+}
+
+///|
+/// Returns whether `offset` lies within `[self.start, self.end]`.
+pub fn TextRange::contains_inclusive(self : TextRange, offset : Int32) -> Bool {
+  offset >= self.start && offset <= self.end
+}
+
+///|
+/// Precomputed UTF-16 line-start index for O(log L) conversion between UTF-16 offsets
+/// and 1-based `(line, col)` positions (handling LF, CRLF, and bare CR line endings
+/// consistently with `@coppice.LineIndex`).
+#derive(Eq, Debug)
+pub struct LineIndex {
+  line_starts : Array[Int32]
+  line_ends : Array[Int32]
+  total_len : Int32
+}
+
+///|
+pub extend LineIndex with Eq::{equal, not_equal}
+
+///|
+pub extend LineIndex with Debug::{to_repr}
+
+///|
+/// Builds a `LineIndex` over UTF-16 string `source`, recognizing `\n`, `\r\n`, and bare `\r`.
+pub fn LineIndex::new(source : String) -> LineIndex {
+  let starts : Array[Int32] = [0]
+  let ends : Array[Int32] = []
+  let n = source.length()
+  let mut i = 0
+  while i < n {
+    let cu = source.code_unit_at(i)
+    if cu == 0x0a {
+      ends.push(i)
+      starts.push(i + 1)
+      i += 1
+    } else if cu == 0x0d {
+      ends.push(i)
+      if i + 1 < n && source.code_unit_at(i + 1) == 0x0a {
+        starts.push(i + 2)
+        i += 2
+      } else {
+        starts.push(i + 1)
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  ends.push(n)
+  { line_starts: starts, line_ends: ends, total_len: n, }
+}
+
+///|
+/// Returns the number of lines in the indexed document.
+pub fn LineIndex::line_count(self : LineIndex) -> Int32 {
+  self.line_starts.length()
+}
+
+///|
+/// Converts a 1-based `(line, col)` (UTF-16 code-unit column) into a 0-based UTF-16 offset,
+/// clamping `col` to the end of the target line (stripping `\r` and `\n`) so out-of-range
+/// columns never spill onto subsequent lines or overflow `Int32`.
+pub fn LineIndex::line_col_to_offset(
+  self : LineIndex,
+  line : Int32,
+  col : Int32,
+) -> Int32 {
+  let n = self.line_starts.length()
+  if n == 0 {
+    return 0
+  }
+  if line > n {
+    return self.total_len
+  }
+  let idx = if line <= 1 { 0 } else { line - 1 }
+  let base = self.line_starts[idx]
+  let limit = self.line_ends[idx]
+  let delta : Int64 = if col <= 1 { 0L } else { (col - 1).to_int64() }
+  let raw = base.to_int64() + delta
+  let limit64 = limit.to_int64()
+  if raw > limit64 {
+    limit
+  } else {
+    raw.to_int()
+  }
+}
+
+///|
+/// Converts a 0-based UTF-16 offset into a 1-based `(line, col)` pair via O(log L) binary search.
+/// Offsets landing between `\r` and `\n` in a CRLF sequence clamp to the line's trimmed end.
+pub fn LineIndex::offset_to_line_col(self : LineIndex, offset : Int32) -> (
+  Int32,
+  Int32,
+) {
+  let clamped = if offset < 0 {
+    0
+  } else if offset > self.total_len { self.total_len } else { offset }
+  let mut lo = 0
+  let mut hi = self.line_starts.length() - 1
+  let mut best = 0
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    if self.line_starts[mid] <= clamped {
+      best = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  let line_end = self.line_ends[best]
+  let effective = if clamped > line_end { line_end } else { clamped }
+  (best + 1, effective - self.line_starts[best] + 1)
+}
+
+///|
+/// Fidelity classification of a lowered UTF-16 segment mapping.
+#derive(Eq, Debug)
+pub(all) enum SegmentKind {
+  Exact
+  Projected
+  Synthesized(origin~ : TextRange)
+}
+
+///|
+pub extend SegmentKind with Eq::{equal, not_equal}
+
+///|
+pub extend SegmentKind with Debug::{to_repr}
+
+///|
+/// Capability bitmask constants for `SegmentCaps`.
+pub const CAP_VERIFY : UInt32 = 1U
+
+///|
+pub const CAP_COMPLETE : UInt32 = 2U
+
+///|
+pub const CAP_HOVER : UInt32 = 4U
+
+///|
+pub const CAP_NAVIGATE : UInt32 = 8U
+
+///|
+pub const CAP_SEMANTIC : UInt32 = 16U
+
+///|
+/// Per-segment capability bitmask controlling which LSP features may
+/// project through a lowered segment.
+#derive(Eq, Hash, Debug)
+pub(all) struct SegmentCaps {
+  bits : UInt32
+}
+
+///|
+pub extend SegmentCaps with Eq::{equal, not_equal}
+
+///|
+pub extend SegmentCaps with Hash::{hash_combine}
+
+///|
+pub extend SegmentCaps with Debug::{to_repr}
+
+///|
+/// Constructs a `SegmentCaps` mask from explicit per-capability booleans.
+pub fn SegmentCaps::new(
+  verify~ : Bool = true,
+  complete~ : Bool = true,
+  hover~ : Bool = true,
+  navigate~ : Bool = true,
+  semantic~ : Bool = true,
+) -> SegmentCaps {
+  let mut bits : UInt32 = 0U
+  if verify {
+    bits = bits | CAP_VERIFY
+  }
+  if complete {
+    bits = bits | CAP_COMPLETE
+  }
+  if hover {
+    bits = bits | CAP_HOVER
+  }
+  if navigate {
+    bits = bits | CAP_NAVIGATE
+  }
+  if semantic {
+    bits = bits | CAP_SEMANTIC
+  }
+  { bits, }
+}
+
+///|
+/// All 5 capabilities enabled (`VERIFY | COMPLETE | HOVER | NAVIGATE | SEMANTIC`).
+pub fn SegmentCaps::full() -> SegmentCaps {
+  { bits: 0x1FU, }
+}
+
+///|
+/// Diagnostics-only capability (`VERIFY` only; blocks upstream completion, hover, navigation, and semantic tokens).
+pub fn SegmentCaps::verify_only() -> SegmentCaps {
+  { bits: CAP_VERIFY, }
+}
+
+///|
+/// No capabilities enabled.
+pub fn SegmentCaps::none() -> SegmentCaps {
+  { bits: 0U, }
+}
+
+///|
+/// Constructs `SegmentCaps` from a raw bitmask (masked to the 5 defined bits).
+pub fn SegmentCaps::from_bits(bits : UInt32) -> SegmentCaps {
+  { bits: bits & 0x1FU, }
+}
+
+///|
+/// Default capability mask for a `SegmentKind`:
+/// `Exact` / `Projected` -> `full()`, `Synthesized` -> `verify_only()`.
+fn SegmentCaps::from_kind(kind : SegmentKind) -> SegmentCaps {
+  match kind {
+    Exact | Projected => SegmentCaps::full()
+    Synthesized(..) => SegmentCaps::verify_only()
+  }
+}
+
+///|
+/// Returns whether all bits in `mask` are enabled.
+pub fn SegmentCaps::has(self : SegmentCaps, mask : UInt32) -> Bool {
+  (self.bits & mask) == mask
+}
+
+///|
+pub fn SegmentCaps::allows_verify(self : SegmentCaps) -> Bool {
+  (self.bits & CAP_VERIFY) != 0U
+}
+
+///|
+pub fn SegmentCaps::allows_complete(self : SegmentCaps) -> Bool {
+  (self.bits & CAP_COMPLETE) != 0U
+}
+
+///|
+pub fn SegmentCaps::allows_hover(self : SegmentCaps) -> Bool {
+  (self.bits & CAP_HOVER) != 0U
+}
+
+///|
+pub fn SegmentCaps::allows_navigate(self : SegmentCaps) -> Bool {
+  (self.bits & CAP_NAVIGATE) != 0U
+}
+
+///|
+pub fn SegmentCaps::allows_semantic(self : SegmentCaps) -> Bool {
+  (self.bits & CAP_SEMANTIC) != 0U
+}
+
+///|
+pub fn SegmentCaps::union(
+  self : SegmentCaps,
+  other : SegmentCaps,
+) -> SegmentCaps {
+  { bits: (self.bits | other.bits) & 0x1FU, }
+}
+
+///|
+pub fn SegmentCaps::intersect(
+  self : SegmentCaps,
+  other : SegmentCaps,
+) -> SegmentCaps {
+  { bits: self.bits & other.bits, }
+}
+
+///|
+/// Single UTF-16 segment mapping between `.gmbt` source and lowered `_gmbt_*.mbt` output.
+#derive(Eq, Debug)
+pub(all) struct SegmentEntry {
+  src_file : String
+  src_range : TextRange
+  out_range : TextRange
+  kind : SegmentKind
+  caps : SegmentCaps
+}
+
+///|
+pub extend SegmentEntry with Eq::{equal, not_equal}
+
+///|
+pub extend SegmentEntry with Debug::{to_repr}
+
+///|
+/// Constructs a `SegmentEntry` with default `caps` derived from `kind` when omitted.
+pub fn SegmentEntry::new(
+  src_file~ : String,
+  src_range~ : TextRange,
+  out_range~ : TextRange,
+  kind~ : SegmentKind,
+  caps? : SegmentCaps,
+) -> SegmentEntry {
+  {
+    src_file,
+    src_range,
+    out_range,
+    kind,
+    caps: caps.unwrap_or(SegmentCaps::from_kind(kind)),
+  }
+}
+
+///|
+/// Returns whether this segment is a 1:1 character-exact verbatim mapping.
+pub fn SegmentEntry::is_exact(self : SegmentEntry) -> Bool {
+  self.kind is Exact
+}
+
+///|
+/// Result of querying a `SegmentMap` in either direction.
+#derive(Eq, Debug)
+pub(all) struct SegmentHit {
+  src_file : String
+  offset : Int32
+  range : TextRange
+  kind : SegmentKind
+  caps : SegmentCaps
+}
+
+///|
+pub extend SegmentHit with Eq::{equal, not_equal}
+
+///|
+pub extend SegmentHit with Debug::{to_repr}
+
+///|
+/// Returns whether this lookup hit a 1:1 character-exact mapping.
+pub fn SegmentHit::is_exact(self : SegmentHit) -> Bool {
+  self.kind is Exact
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum QueryAxis {
+  Out
+  Src
+}
+
+///|
+priv struct SegQueryCtx {
+  src_file : String
+  axis : QueryAxis
+}
+
+///|
+fn SegQueryCtx::matches_file(self : SegQueryCtx, entry_file : String) -> Bool {
+  self.src_file.is_empty() || src_file_matches(entry_file, self.src_file)
+}
+
+///|
+fn SegQueryCtx::range_length(
+  self : SegQueryCtx,
+  entry : SegmentEntry,
+) -> Int32 {
+  if self.axis.is_out() {
+    entry.out_range.length()
+  } else {
+    entry.src_range.length()
+  }
+}
+
+///|
+#derive(Eq, Debug)
+priv struct IndexedSeg {
+  range : TextRange
+  out_idx : Int32
+  entry : SegmentEntry
+}
+
+///|
+/// Level-stratified disjoint interval index.
+///
+/// Each level maintains strictly increasing `range.start` and non-overlapping
+/// half-open intervals (`level[i].range.end <= level[i + 1].range.start`), so
+/// point queries inspect at most 2 entries per level in O(depth * log N) and
+/// range queries run in O(depth * log N + K), even when enclosing spans reach EOF.
+#derive(Eq, Debug)
+priv struct StratifiedSegIndex {
+  levels : Array[Array[IndexedSeg]]
+}
+
+///|
+fn StratifiedSegIndex::empty() -> StratifiedSegIndex {
+  { levels: [], }
+}
+
+///|
+fn StratifiedSegIndex::build(items : Array[IndexedSeg]) -> StratifiedSegIndex {
+  if items.is_empty() {
+    return StratifiedSegIndex::empty()
+  }
+  let sorted = items.copy()
+  sorted.sort_by(
+    fn(a, b) {
+      let c1 = a.range.start.compare(b.range.start)
+      if c1 != 0 {
+        c1
+      } else {
+        let c2 = b.range.end.compare(a.range.end)
+        if c2 != 0 {
+          c2
+        } else {
+          a.out_idx.compare(b.out_idx)
+        }
+      }
+    },
+  )
+  let levels : Array[Array[IndexedSeg]] = []
+  let last_starts : Array[Int32] = []
+  let last_ends : Array[Int32] = []
+  for item in sorted {
+    let mut placed = false
+    for l in 0..<levels.length() {
+      if last_ends[l] <= item.range.start && last_starts[l] < item.range.start {
+        levels[l].push(item)
+        last_starts[l] = item.range.start
+        last_ends[l] = item.range.end
+        placed = true
+        break
+      }
+    }
+    if !placed {
+      levels.push([item])
+      last_starts.push(item.range.start)
+      last_ends.push(item.range.end)
+    }
+  }
+  { levels, }
+}
+
+///|
+fn upper_bound_indexed_start(
+  level : Array[IndexedSeg],
+  offset : Int32,
+) -> Int32 {
+  let mut lo = 0
+  let mut hi = level.length() - 1
+  let mut ans = -1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    if level[mid].range.start <= offset {
+      ans = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  ans
+}
+
+///|
+fn StratifiedSegIndex::query_best_at(
+  self : StratifiedSegIndex,
+  offset : Int32,
+) using (q : SegQueryCtx) -> #(
+  strict : SegmentEntry?,
+  boundary : SegmentEntry?,
+) {
+  let mut strict : SegmentEntry? = None
+  let mut boundary : SegmentEntry? = None
+  for level in self.levels {
+    let idx = upper_bound_indexed_start(level, offset)
+    if idx < 0 {
+      continue
+    }
+    let item = level[idx]
+    if q.matches_file(item.entry.src_file) {
+      if item.range.contains(offset) ||
+        (item.range.length() == 0 && item.range.start == offset) {
+        strict = Some(pick_better_segment(strict, item.entry))
+      } else if item.range.end == offset {
+        boundary = Some(pick_better_segment(boundary, item.entry))
+      }
+    }
+    // Because starts strictly increase and `prev.end <= cur.start`, `level[idx - 1]`
+    // can only reach `offset` as an end-boundary when `level[idx].range.start == offset`.
+    if idx >= 1 && item.range.start == offset {
+      let prev = level[idx - 1]
+      if prev.range.end == offset && q.matches_file(prev.entry.src_file) {
+        boundary = Some(pick_better_segment(boundary, prev.entry))
+      }
+    }
+  }
+  #(strict~, boundary~)
+}
+
+///|
+fn StratifiedSegIndex::collect_inclusive_at(
+  self : StratifiedSegIndex,
+  offset : Int32,
+  out : Array[IndexedSeg],
+) using (q : SegQueryCtx) -> Unit {
+  for level in self.levels {
+    let idx = upper_bound_indexed_start(level, offset)
+    if idx < 0 {
+      continue
+    }
+    let item = level[idx]
+    if item.range.contains_inclusive(offset) &&
+      q.matches_file(item.entry.src_file) {
+      out.push(item)
+    }
+    if idx >= 1 && item.range.start == offset {
+      let prev = level[idx - 1]
+      if prev.range.end == offset && q.matches_file(prev.entry.src_file) {
+        out.push(prev)
+      }
+    }
+  }
+}
+
+///|
+fn StratifiedSegIndex::collect_overlapping(
+  self : StratifiedSegIndex,
+  query : TextRange,
+  out : Array[IndexedSeg],
+) using (q : SegQueryCtx) -> Unit {
+  for level in self.levels {
+    if level.is_empty() {
+      continue
+    }
+    let hi = upper_bound_indexed_start(level, query.end)
+    if hi < 0 {
+      continue
+    }
+    let lo0 = upper_bound_indexed_start(level, query.start)
+    let start_idx = if lo0 < 0 { 0 } else { lo0 }
+    for i in start_idx..<=hi {
+      let item = level[i]
+      if text_ranges_overlap(item.range, query) &&
+        q.matches_file(item.entry.src_file) {
+        out.push(item)
+      }
+    }
+  }
+}
+
+///|
+/// O(log N) bidirectional UTF-16 segment source map for LSP and diagnostic remapping.
+///
+/// Separates leaf-level `Exact` segments from nested `Projected` / `Synthesized` intervals
+/// using level-stratified disjoint indices so lookups stay strictly O(depth * log N) even
+/// when file-wide enclosing spans reach EOF.
+#derive(Eq, Debug)
+struct SegmentMap {
+  by_out : Array[SegmentEntry]
+  exact_out : StratifiedSegIndex
+  non_exact_out : StratifiedSegIndex
+  exact_src : StratifiedSegIndex
+  proj_src : StratifiedSegIndex
+  synth_origin_src : StratifiedSegIndex
+}
+
+///|
+pub extend SegmentMap with Eq::{equal, not_equal}
+
+///|
+pub extend SegmentMap with Debug::{to_repr}
+
+///|
+/// Builds an O(log N)-indexed `SegmentMap` from arbitrary unordered `SegmentEntry` records.
+pub fn SegmentMap::new(entries : Array[SegmentEntry]) -> SegmentMap {
+  let by_out = entries.copy()
+  by_out.sort_by(
+    fn(a, b) {
+      let c1 = a.out_range.start.compare(b.out_range.start)
+      if c1 != 0 {
+        c1
+      } else {
+        a.out_range.end.compare(b.out_range.end)
+      }
+    },
+  )
+  let exact_out_items : Array[IndexedSeg] = []
+  let non_exact_out_items : Array[IndexedSeg] = []
+  let exact_src_items : Array[IndexedSeg] = []
+  let proj_src_items : Array[IndexedSeg] = []
+  let synth_origin_items : Array[IndexedSeg] = []
+  for out_idx in 0..<by_out.length() {
+    let entry = by_out[out_idx]
+    match entry.kind {
+      Exact => {
+        exact_out_items.push({ range: entry.out_range, out_idx, entry, })
+        exact_src_items.push({ range: entry.src_range, out_idx, entry, })
+      }
+      Projected => {
+        non_exact_out_items.push({ range: entry.out_range, out_idx, entry, })
+        proj_src_items.push({ range: entry.src_range, out_idx, entry, })
+      }
+      Synthesized(origin~) => {
+        non_exact_out_items.push({ range: entry.out_range, out_idx, entry, })
+        synth_origin_items.push({ range: origin, out_idx, entry, })
+      }
+    }
+  }
+  {
+    by_out,
+    exact_out: StratifiedSegIndex::build(exact_out_items),
+    non_exact_out: StratifiedSegIndex::build(non_exact_out_items),
+    exact_src: StratifiedSegIndex::build(exact_src_items),
+    proj_src: StratifiedSegIndex::build(proj_src_items),
+    synth_origin_src: StratifiedSegIndex::build(synth_origin_items),
+  }
+}
+
+///|
+/// Creates an empty `SegmentMap`.
+pub fn SegmentMap::empty() -> SegmentMap {
+  {
+    by_out: [],
+    exact_out: StratifiedSegIndex::empty(),
+    non_exact_out: StratifiedSegIndex::empty(),
+    exact_src: StratifiedSegIndex::empty(),
+    proj_src: StratifiedSegIndex::empty(),
+    synth_origin_src: StratifiedSegIndex::empty(),
+  }
+}
+
+///|
+/// Returns whether the segment map contains no entries.
+pub fn SegmentMap::is_empty(self : SegmentMap) -> Bool {
+  self.by_out.is_empty()
+}
+
+///|
+/// Returns the total number of indexed segments.
+pub fn SegmentMap::length(self : SegmentMap) -> Int32 {
+  self.by_out.length()
+}
+
+///|
+/// Returns a copy of all segments sorted by output range.
+pub fn SegmentMap::entries(self : SegmentMap) -> Array[SegmentEntry] {
+  self.by_out.copy()
+}
+
+///|
+/// Returns a zero-copy read-only view of all segments sorted by output range.
+pub fn SegmentMap::entries_view(self : SegmentMap) -> ArrayView[SegmentEntry] {
+  self.by_out[:]
+}
+
+///|
+/// Fidelity kind of an emit-time tracked UTF-16 output span.
+#derive(Eq, Debug)
+pub(all) enum EmitSpanKind {
+  Exact
+  Projected
+  Synthesized
+}
+
+///|
+pub extend EmitSpanKind with Eq::{equal, not_equal}
+
+///|
+pub extend EmitSpanKind with Debug::{to_repr}
+
+///|
+/// Emit-time tracked UTF-16 span tying a rendered output `TextRange` directly to
+/// its originating `.gmbt` `Span` without lossy line/col round-trips.
+#derive(Eq, Debug)
+pub(all) struct OutputSpan {
+  src : @syn.Span
+  src_end_line : Int32
+  src_end_col : Int32
+  src_utf16_len : Int32
+  out_range : TextRange
+  kind : EmitSpanKind
+  caps : SegmentCaps
+}
+
+///|
+pub extend OutputSpan with Eq::{equal, not_equal}
+
+///|
+pub extend OutputSpan with Debug::{to_repr}
+
+///|
+fn pick_better_segment(cur_best : SegmentEntry?, cand : SegmentEntry) using (
+  q : SegQueryCtx,
+) -> SegmentEntry {
+  match cur_best {
+    None => cand
+    Some(prev) => {
+      let prev_len = q.range_length(prev)
+      let cand_len = q.range_length(cand)
+      if cand_len != prev_len {
+        return if cand_len < prev_len { cand } else { prev }
+      }
+      if cand.is_exact() != prev.is_exact() {
+        return if cand.is_exact() { cand } else { prev }
+      }
+      match (cand.kind, prev.kind) {
+        (Projected, Synthesized(..)) => cand
+        _ => prev
+      }
+    }
+  }
+}
+
+///|
+fn choose_source_to_output_entry(
+  hits : #(strict : SegmentEntry?, boundary : SegmentEntry?),
+) -> SegmentEntry? {
+  let #(strict~, boundary~) = hits
+  match (strict, boundary) {
+    (Some(s), Some(b)) =>
+      if (!s.is_exact() || b.is_exact()) &&
+        b.src_range.start >= s.src_range.start &&
+        b.src_range.end <= s.src_range.end &&
+        b.src_range.length() < s.src_range.length() {
+        .Some(b)
+      } else {
+        .Some(s)
+      }
+    (Some(s), None) => .Some(s)
+    (None, Some(b)) => .Some(b)
+    (None, None) => .None
+  }
+}
+
+///|
+fn segment_hit_to_output(e : SegmentEntry, src_offset : Int32) -> SegmentHit {
+  let out_off = match e.kind {
+    Exact => {
+      let delta = src_offset - e.src_range.start
+      let raw = e.out_range.start + delta
+      if raw > e.out_range.end {
+        e.out_range.end
+      } else {
+        raw
+      }
+    }
+    Projected =>
+      if src_offset == e.src_range.end && e.src_range.length() > 0 {
+        e.out_range.end
+      } else {
+        e.out_range.start
+      }
+    Synthesized(..) => e.out_range.start
+  }
+  {
+    src_file: e.src_file,
+    offset: out_off,
+    range: e.out_range,
+    kind: e.kind,
+    caps: e.caps,
+  }
+}
+
+///|
+fn segment_hit_to_source(e : SegmentEntry, out_offset : Int32) -> SegmentHit {
+  match e.kind {
+    Exact => {
+      let delta = out_offset - e.out_range.start
+      let raw = e.src_range.start + delta
+      let clamped = if raw > e.src_range.end { e.src_range.end } else { raw }
+      {
+        src_file: e.src_file,
+        offset: clamped,
+        range: e.src_range,
+        kind: e.kind,
+        caps: e.caps,
+      }
+    }
+    Projected => {
+      let src_off = if out_offset == e.out_range.end &&
+        e.out_range.length() > 0 {
+        e.src_range.end
+      } else {
+        e.src_range.start
+      }
+      {
+        src_file: e.src_file,
+        offset: src_off,
+        range: e.src_range,
+        kind: e.kind,
+        caps: e.caps,
+      }
+    }
+    Synthesized(origin~) =>
+      {
+        src_file: e.src_file,
+        offset: origin.start,
+        range: origin,
+        kind: e.kind,
+        caps: e.caps,
+      }
+  }
+}
+
+///|
+/// Maps a 0-based UTF-16 `src_offset` in `.gmbt` to its corresponding output location via O(log N) search.
+/// Tighter-enclosing spans win by length across `Exact` and `Projected` strata so a `VERIFY_ONLY` /
+/// macro / hole `Projected` sub-span inside a coarser `Exact` span is never shadowed; equal-length
+/// ties prefer `Exact` over `Projected`. Tracks strict-containment and end-boundary hits separately so
+/// nested sub-spans (such as `p.|` for dot completion) resolve accurately. Ignores `Synthesized`
+/// segments so editor cursors never jump onto generated boilerplate.
+pub fn SegmentMap::to_output(
+  self : SegmentMap,
+  src_offset : Int32,
+  src_file~ : String = "",
+) -> SegmentHit? {
+  given q : SegQueryCtx = { src_file, axis:.Src, }
+  let exact_hits = self.exact_src.query_best_at(src_offset)
+  let proj_hits = self.proj_src.query_best_at(src_offset)
+  let strict_best : SegmentEntry? = match (
+    exact_hits.strict,
+    proj_hits.strict,
+  ) {
+    (Some(ex), Some(pr)) => Some(pick_better_segment(Some(ex), pr))
+    (Some(ex), None) => Some(ex)
+    (None, Some(pr)) => Some(pr)
+    (None, None) => None
+  }
+  let boundary_best : SegmentEntry? = match (
+    exact_hits.boundary,
+    proj_hits.boundary,
+  ) {
+    (Some(be), Some(bp)) => Some(pick_better_segment(Some(be), bp))
+    (Some(be), None) => Some(be)
+    (None, bp) => bp
+  }
+  choose_source_to_output_entry(
+    #(strict = strict_best, boundary = boundary_best),
+  ).map(fn(e) { segment_hit_to_output(e, src_offset) })
+}
+
+///|
+/// Maps a 0-based UTF-16 `out_offset` in `_gmbt_*.mbt` back to `.gmbt` via O(log N) search.
+/// Prefers strict-containment hits over end-boundary hits and tighter-enclosing spans over coarser
+/// enclosing spans across `Exact` and non-`Exact` strata (preserving `Exact` > `Projected` >
+/// `Synthesized` tie-breaking when lengths are equal).
+/// For `Projected` segments, maps the exclusive end offset `out_range.end` symmetrically
+/// to `src_range.end` while mapping interior offsets to `src_range.start`.
+pub fn SegmentMap::to_source(
+  self : SegmentMap,
+  out_offset : Int32,
+) -> SegmentHit? {
+  given q : SegQueryCtx = { src_file: "", axis:.Out, }
+  let #(
+    strict = strict_exact,
+    boundary = boundary_exact,
+  ) = self.exact_out.query_best_at(out_offset)
+  let #(
+    strict = strict_non,
+    boundary = boundary_non,
+  ) = self.non_exact_out.query_best_at(out_offset)
+  let strict_best : SegmentEntry? = match (strict_exact, strict_non) {
+    (Some(ex), Some(ne)) => Some(pick_better_segment(Some(ex), ne))
+    (Some(ex), None) => Some(ex)
+    (None, Some(ne)) => Some(ne)
+    (None, None) => None
+  }
+  let boundary_best : SegmentEntry? = match (boundary_exact, boundary_non) {
+    (Some(be), Some(bn)) => Some(pick_better_segment(Some(be), bn))
+    (Some(be), None) => Some(be)
+    (None, bn) => bn
+  }
+  let chosen : SegmentEntry? = match strict_best {
+    Some(e) => .Some(e)
+    None => boundary_best
+  }
+  chosen.map(fn(e) { segment_hit_to_source(e, out_offset) })
+}
+
+///|
+/// Capability-gated forward lookup (`src_offset` -> output).
+/// Resolves the tightest-enclosing segment FIRST and returns `None` if its
+/// `caps` lacks `cap_bit` — NEVER falling back to a coarser enclosing segment
+/// (tightest-enclosing isolation invariant).
+pub fn SegmentMap::to_output_for_cap(
+  self : SegmentMap,
+  src_offset : Int32,
+  cap_bit : UInt32,
+  src_file~ : String = "",
+) -> SegmentHit? {
+  match self.to_output(src_offset, src_file~) {
+    Some(hit) if hit.caps.has(cap_bit) => .Some(hit)
+    _ => .None
+  }
+}
+
+///|
+/// Capability-gated reverse lookup (`out_offset` -> source).
+/// Resolves the tightest-enclosing output segment FIRST and returns `None` if
+/// its `caps` lacks `cap_bit`.
+pub fn SegmentMap::to_source_for_cap(
+  self : SegmentMap,
+  out_offset : Int32,
+  cap_bit : UInt32,
+) -> SegmentHit? {
+  match self.to_source(out_offset) {
+    Some(hit) if hit.caps.has(cap_bit) => .Some(hit)
+    _ => .None
+  }
+}
+
+///|
+/// Capability-gated reverse range lookup (`out_range` -> `(src_file, src_range, kind, caps)`).
+/// Checks `cap_bit` across the start offset, end offset, AND every intermediate segment
+/// overlapping `out_range` (respecting tightest-enclosing segment isolation), and verifies
+/// `walk_exact_chain` segments preserve `cap_bit`.
+pub fn SegmentMap::map_out_range_to_source_for_cap(
+  self : SegmentMap,
+  out_range : TextRange,
+  cap_bit : UInt32,
+) -> (String, TextRange, SegmentKind, SegmentCaps)? {
+  guard self.to_source_for_cap(out_range.start, cap_bit) is Some(
+    start_hit
+  ) else {
+    return None
+  }
+  let mut acc_caps = start_hit.caps
+  if out_range.end > out_range.start {
+    guard self.to_source_for_cap(out_range.end - 1, cap_bit) is Some(
+      end_hit
+    ) else {
+      return None
+    }
+    acc_caps = acc_caps.intersect(end_hit.caps)
+    given q : SegQueryCtx = { src_file: "", axis:.Out, }
+    let overlapping : Array[IndexedSeg] = []
+    self.exact_out.collect_overlapping(out_range, overlapping)
+    self.non_exact_out.collect_overlapping(out_range, overlapping)
+    let probes : Array[Int32] = []
+    for item in overlapping {
+      if item.range.start >= out_range.start &&
+        item.range.start < out_range.end {
+        probes.push(item.range.start)
+      }
+      if item.range.end > out_range.start && item.range.end < out_range.end {
+        probes.push(item.range.end)
+      }
+    }
+    probes.sort()
+    let mut prev_pt : Int32 = -1
+    for pt in probes {
+      if pt == prev_pt {
+        continue
+      }
+      prev_pt = pt
+      match self.to_source(pt) {
+        Some(hit) if hit.caps.has(cap_bit) =>
+          acc_caps = acc_caps.intersect(hit.caps)
+        _ => return None
+      }
+    }
+  }
+  match self.map_out_range_to_source(out_range) {
+    Some((file, range, Exact)) => {
+      if out_range.end > out_range.start &&
+        self.walk_exact_chain(
+          out_range,
+          start_hit,
+          cap_bit~,
+        ) is None {
+        return None
+      }
+      Some((file, range, Exact, acc_caps))
+    }
+    Some((file, range, kind)) => Some((file, range, kind, acc_caps))
+    None => None
+  }
+}
+
+///|
+/// Returns whether `src_offset` is covered by an `Exact` 1:1 segment.
+pub fn SegmentMap::is_exact_at_source(
+  self : SegmentMap,
+  src_offset : Int32,
+  src_file~ : String = "",
+) -> Bool {
+  match self.to_output(src_offset, src_file~) {
+    Some(hit) => hit.is_exact()
+    None => false
+  }
+}
+
+///|
+/// Returns whether `out_offset` is covered by an `Exact` 1:1 segment.
+pub fn SegmentMap::is_exact_at_output(
+  self : SegmentMap,
+  out_offset : Int32,
+) -> Bool {
+  match self.to_source(out_offset) {
+    Some(hit) => hit.is_exact()
+    None => false
+  }
+}
+
+///|
+fn strip_dot_slash_slice(p : String) -> #(start : Int32, len : Int32) {
+  let total = p.length()
+  let mut start = 0
+  while start + 1 < total &&
+    p.code_unit_at(start) == 0x2e &&
+    p.code_unit_at(start + 1) == 0x2f {
+    start += 2
+  }
+  #(start~, len = total - start)
+}
+
+///|
+fn code_unit_slice_eq(
+  a : String,
+  a_start : Int32,
+  b : String,
+  b_start : Int32,
+  len : Int32,
+) -> Bool {
+  for i in 0..<len {
+    if a.code_unit_at(a_start + i) != b.code_unit_at(b_start + i) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn src_file_matches(entry_file : String, query_file : String) -> Bool {
+  if query_file.is_empty() ||
+    entry_file.is_empty() ||
+    entry_file == query_file {
+    return true
+  }
+  let #(start = ef_start, len = ef_len) = strip_dot_slash_slice(entry_file)
+  let #(start = qf_start, len = qf_len) = strip_dot_slash_slice(query_file)
+  if ef_len == qf_len &&
+    code_unit_slice_eq(entry_file, ef_start, query_file, qf_start, ef_len) {
+    return true
+  }
+  let ef_abs = ef_len > 0 && entry_file.code_unit_at(ef_start) == 0x2f
+  let qf_abs = qf_len > 0 && query_file.code_unit_at(qf_start) == 0x2f
+  if !ef_abs &&
+    qf_len > ef_len &&
+    query_file.code_unit_at(qf_start + qf_len - ef_len - 1) == 0x2f &&
+    code_unit_slice_eq(
+      query_file,
+      qf_start + qf_len - ef_len,
+      entry_file,
+      ef_start,
+      ef_len,
+    ) {
+    return true
+  }
+  if !qf_abs &&
+    ef_len > qf_len &&
+    entry_file.code_unit_at(ef_start + ef_len - qf_len - 1) == 0x2f &&
+    code_unit_slice_eq(
+      entry_file,
+      ef_start + ef_len - qf_len,
+      query_file,
+      qf_start,
+      qf_len,
+    ) {
+    return true
+  }
+  false
+}
+
+///|
+fn text_ranges_overlap(a : TextRange, b : TextRange) -> Bool {
+  if a.start < a.end && b.start < b.end {
+    a.start < b.end && b.start < a.end
+  } else if a.start == a.end && b.start < b.end {
+    b.contains(a.start)
+  } else if b.start == b.end && a.start < a.end {
+    a.contains(b.start)
+  } else {
+    a.start == b.start
+  }
+}
+
+///|
+/// Projects a `.gmbt` source `TextRange` onto all matching output segments in output order,
+/// including `Exact`, `Projected`, and `Synthesized(origin~)` helpers triggered inside `src_range`,
+/// in O(depth * log N + K log K) time via the source-stratified indices.
+pub fn SegmentMap::output_segments_for_source_range(
+  self : SegmentMap,
+  src_range : TextRange,
+  src_file~ : String = "",
+) -> Array[SegmentEntry] {
+  given q : SegQueryCtx = { src_file, axis:.Src, }
+  let matched : Array[IndexedSeg] = []
+  self.exact_src.collect_overlapping(src_range, matched)
+  self.proj_src.collect_overlapping(src_range, matched)
+  self.synth_origin_src.collect_overlapping(src_range, matched)
+  matched.sort_by(fn(a, b) { a.out_idx.compare(b.out_idx) })
+  matched.map(fn(m) { m.entry })
+}
+
+///|
+/// Returns all segments (`Exact`, `Projected`, and `Synthesized(origin~)`) whose effective
+/// source range contains `src_offset` inclusively (`start <= src_offset <= end`), ordered
+/// by output position, in O(depth * log N + K log K) time.
+pub fn SegmentMap::segments_at_source(
+  self : SegmentMap,
+  src_offset : Int32,
+  src_file~ : String = "",
+) -> Array[SegmentEntry] {
+  given q : SegQueryCtx = { src_file, axis:.Src, }
+  let matched : Array[IndexedSeg] = []
+  self.exact_src.collect_inclusive_at(src_offset, matched)
+  self.proj_src.collect_inclusive_at(src_offset, matched)
+  self.synth_origin_src.collect_inclusive_at(src_offset, matched)
+  matched.sort_by(fn(a, b) { a.out_idx.compare(b.out_idx) })
+  matched.map(fn(m) { m.entry })
+}
+
+///|
+/// Returns the `Projected` segment with the largest `src_range.start` in `[min_start, max_start]`
+/// matching `src_file`, in O(depth * log N) time.
+pub fn SegmentMap::nearest_projected_before(
+  self : SegmentMap,
+  min_start : Int32,
+  max_start : Int32,
+  src_file~ : String = "",
+) -> SegmentEntry? {
+  if max_start < min_start {
+    return.None
+  }
+  let q : SegQueryCtx = { src_file, axis:.Src, }
+  let mut best : IndexedSeg? = None
+  for level in self.proj_src.levels {
+    let hi = upper_bound_indexed_start(level, max_start)
+    let mut i = hi
+    while i >= 0 && level[i].range.start >= min_start {
+      let item = level[i]
+      if q.matches_file(item.entry.src_file) {
+        best = match best {
+          None => Some(item)
+          Some(prev) =>
+            if item.range.start > prev.range.start ||
+              (item.range.start == prev.range.start &&
+                item.out_idx < prev.out_idx) {
+              Some(item)
+            } else {
+              Some(prev)
+            }
+        }
+        break
+      }
+      i -= 1
+    }
+  }
+  best.map(fn(b) { b.entry })
+}
+
+///|
+/// Returns whether `src_offset` lies inclusively within any non-empty `Synthesized(origin~)`
+/// range matching `src_file`, in O(depth * log N) time.
+pub fn SegmentMap::has_synthesized_origin_at(
+  self : SegmentMap,
+  src_offset : Int32,
+  src_file~ : String = "",
+) -> Bool {
+  let q : SegQueryCtx = { src_file, axis:.Src, }
+  for level in self.synth_origin_src.levels {
+    let idx = upper_bound_indexed_start(level, src_offset)
+    if idx < 0 {
+      continue
+    }
+    let item = level[idx]
+    if item.range.length() > 0 &&
+      item.range.contains_inclusive(src_offset) &&
+      q.matches_file(item.entry.src_file) {
+      return true
+    }
+    if idx >= 1 && item.range.start == src_offset {
+      let prev = level[idx - 1]
+      if prev.range.length() > 0 &&
+        prev.range.end == src_offset &&
+        q.matches_file(prev.entry.src_file) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn segment_hit_effective_range(hit : SegmentHit) -> TextRange {
+  match hit.kind {
+    Exact => TextRange::new(hit.offset, hit.offset + 1)
+    Projected => hit.range
+    Synthesized(origin~) => origin
+  }
+}
+
+///|
+fn union_text_ranges(a : TextRange, b : TextRange) -> TextRange {
+  let lo = if a.start < b.start { a.start } else { b.start }
+  let hi = if a.end > b.end { a.end } else { b.end }
+  TextRange::new(lo, hi)
+}
+
+///|
+/// Walks a contiguous chain of `N >= 1` `Exact` segments covering `out_range`
+/// in output coordinates and returns the exact source range when intact.
+fn SegmentMap::walk_exact_chain(
+  self : SegmentMap,
+  out_range : TextRange,
+  start_hit : SegmentHit,
+  cap_bit? : UInt32,
+) -> TextRange? {
+  given q : SegQueryCtx = { src_file: "", axis:.Out, }
+  let mut cur_out = out_range.start
+  let mut mapped_src_start = start_hit.offset
+  let mut expected_src : Int32? = None
+  while cur_out < out_range.end {
+    let #(strict = strict_exact, ..) = self.exact_out.query_best_at(cur_out)
+    match strict_exact {
+      Some(seg) if seg.out_range.contains(cur_out) &&
+        src_file_matches(seg.src_file, start_hit.src_file) => {
+        if cap_bit is Some(cb) && !seg.caps.has(cb) {
+          break
+        }
+        let src_at_cur = seg.src_range.start + (cur_out - seg.out_range.start)
+        match expected_src {
+          None => mapped_src_start = src_at_cur
+          Some(exp) => if src_at_cur != exp { break }
+        }
+        if out_range.end <= seg.out_range.end {
+          let mapped_src_end = seg.src_range.start +
+            (out_range.end - seg.out_range.start)
+          if mapped_src_end >= mapped_src_start &&
+            mapped_src_end - mapped_src_start == out_range.length() {
+            return.Some(TextRange::new(mapped_src_start, mapped_src_end))
+          }
+          break
+        }
+        cur_out = seg.out_range.end
+        expected_src = Some(seg.src_range.end)
+      }
+      _ => break
+    }
+  }
+  return.None
+}
+
+///|
+/// Maps an output UTF-16 `TextRange` back to its originating `(src_file, src_range, kind)`.
+/// Walks chains of N >= 1 contiguous `Exact` segments so multi-segment verbatim spans stay `Exact`.
+/// Preserves `out_range.end` across `Projected`/`Synthesized` start hits and handles reordered
+/// spans (e.g. `#(b~, a~)` where `end_hit.offset < start_hit.offset`) without collapsing ranges.
+pub fn SegmentMap::map_out_range_to_source(
+  self : SegmentMap,
+  out_range : TextRange,
+) -> (String, TextRange, SegmentKind)? {
+  guard self.to_source(out_range.start) is Some(start_hit) else { return.None }
+  match start_hit.kind {
+    Synthesized(origin~) => {
+      if out_range.end > out_range.start {
+        if self.to_source(out_range.end - 1) is Some(end_hit) &&
+          src_file_matches(end_hit.src_file, start_hit.src_file) {
+          let end_range = segment_hit_effective_range(end_hit)
+          let hull = union_text_ranges(origin, end_range)
+          if hull != origin {
+            let kind : SegmentKind = match end_hit.kind {
+              Synthesized(_) => .Synthesized(origin=hull)
+              _ => .Projected
+            }
+            return.Some((start_hit.src_file, hull, kind))
+          }
+        }
+      }
+      return.Some((start_hit.src_file, origin, start_hit.kind))
+    }
+    Projected => {
+      if out_range.end > out_range.start {
+        if self.to_source(out_range.end - 1) is Some(end_hit) &&
+          src_file_matches(end_hit.src_file, start_hit.src_file) {
+          let end_range = segment_hit_effective_range(end_hit)
+          let hull = union_text_ranges(start_hit.range, end_range)
+          return.Some((start_hit.src_file, hull, SegmentKind::Projected))
+        }
+      }
+      return.Some((start_hit.src_file, start_hit.range, start_hit.kind))
+    }
+    Exact => {
+      if out_range.end <= out_range.start {
+        return.Some(
+          (
+            start_hit.src_file,
+            TextRange::new(start_hit.offset, start_hit.offset),
+            SegmentKind::Exact,
+          ),
+        )
+      }
+      if self.walk_exact_chain(out_range, start_hit) is Some(exact_range) {
+        return.Some((start_hit.src_file, exact_range, SegmentKind::Exact))
+      }
+      let end_probe = out_range.end - 1
+      match self.to_source(end_probe) {
+        Some(end_hit) if src_file_matches(
+          end_hit.src_file,
+          start_hit.src_file,
+        ) =>
+          match end_hit.kind {
+            Exact => {
+              let end_off = end_hit.offset + 1
+              if end_off >= start_hit.offset {
+                .Some(
+                  (
+                    start_hit.src_file,
+                    TextRange::new(start_hit.offset, end_off),
+                    SegmentKind::Projected,
+                  ),
+                )
+              } else {
+                // Reordered Exact spans (e.g. `#(b~, a~)`): span the hull covering both.
+                let hull = union_text_ranges(
+                  TextRange::new(start_hit.offset, start_hit.range.end),
+                  TextRange::new(end_hit.offset, end_off),
+                )
+                return.Some((start_hit.src_file, hull, SegmentKind::Projected))
+              }
+            }
+            Projected => {
+              let encloses_start = end_hit.range.start <=
+                start_hit.range.start &&
+                end_hit.range.end >= start_hit.range.end
+              if encloses_start {
+                .Some(
+                  (
+                    start_hit.src_file,
+                    TextRange::new(start_hit.offset, start_hit.range.end),
+                    SegmentKind::Projected,
+                  ),
+                )
+              } else {
+                let hull = union_text_ranges(
+                  TextRange::new(start_hit.offset, start_hit.range.end),
+                  end_hit.range,
+                )
+                return.Some((start_hit.src_file, hull, SegmentKind::Projected))
+              }
+            }
+            Synthesized(_) =>
+              .Some(
+                (
+                  start_hit.src_file,
+                  TextRange::new(start_hit.offset, start_hit.range.end),
+                  SegmentKind::Projected,
+                ),
+              )
+          }
+        _ =>
+          .Some(
+            (
+              start_hit.src_file,
+              TextRange::new(start_hit.offset, start_hit.range.end),
+              SegmentKind::Projected,
+            ),
+          )
+      }
+    }
+  }
+}

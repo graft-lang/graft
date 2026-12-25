@@ -1,0 +1,1004 @@
+///|
+/// Real end-to-end stdio proxy integration and concurrency test scenarios
+/// driving `run_lsp_session` against a real `moon lsp --stdio` subprocess.
+
+///|
+async fn e2e_expect_err_code(
+  method_name : String,
+  params : Json?,
+  ctx : String,
+  expected : Int32,
+) using (c : E2eClient) -> Unit {
+  assert_eq(e2e_err_code(c.req(method_name, params), ctx), expected)
+}
+
+///|
+async test "lsp e2e: protocol lifecycle, UTF-16/UTF-8 capabilities, pre-init and post-shutdown errors" {
+  let ws = e2e_init_ws("graft_lsp_e2e_life_", "acme/e2elife")
+  defer (@fs.remove(ws, recursive=true, allow_missing=true) catch {
+    _ => ()
+  })
+  let root_uri = @lsp.path_to_uri(ws)
+  let hover_p = e2e_td_pos(@lsp.path_to_uri(join_path(ws, "lib.gmbt")), 0, 0)
+
+  let code_u16 = e2e_with_session(
+    ws,
+    async fn(c) {
+      given client : E2eClient = c
+      e2e_expect_err_code(
+        "textDocument/hover",
+        Some(hover_p),
+        "pre-init",
+        -32002,
+      )
+      let caps = c.init(root_uri, ["utf-16"])
+      assert_eq(e2e_str(caps, "positionEncoding"), "utf-16")
+      assert_true(e2e_bool(caps, "documentHighlightProvider"))
+      assert_true(
+        e2e_bool(e2e_get_obj(caps, "renameProvider"), "prepareProvider"),
+      )
+      let sem = e2e_get_obj(caps, "semanticTokensProvider")
+      assert_true(
+        e2e_bool(sem, "range") && e2e_bool(e2e_get_obj(sem, "full"), "delta"),
+      )
+      let types : Array[String] = []
+      for t in e2e_get_arr(e2e_get_obj(sem, "legend"), "tokenTypes") {
+        guard t is String(s) else { fail("tokenType must be string") }
+        types.push(s)
+      }
+      assert_true(
+        types.contains("function_call") &&
+          types.contains("keyword") &&
+          types.contains("macro"),
+      )
+      let mut saw_gmbt = false
+      for sel in e2e_get_arr(sem, "documentSelector") {
+        let so = e2e_obj(sel, "selector")
+        if so.get("language") is Some(String("gmbt")) {
+          saw_gmbt = true
+          assert_true(
+            !(so.get("scheme") is Some(Null)) &&
+              !(so.get("pattern") is Some(Null)),
+          )
+        }
+      }
+      assert_true(saw_gmbt)
+      // Duplicate `initialize` while Running -> `-32600` InvalidRequest
+      e2e_expect_err_code(
+        "initialize",
+        Some(
+          Json::object(
+            {
+              "processId": Json::null(),
+              "rootUri": Json::string(root_uri),
+              "capabilities": Json::object(Map([])),
+            },
+          ),
+        ),
+        "dup-init",
+        -32600,
+      )
+      let shut = e2e_obj(c.req("shutdown", None), "shutdown")
+      assert_true(shut.get("error") is None && shut.get("result") is Some(Null))
+      e2e_expect_err_code(
+        "textDocument/hover",
+        Some(hover_p),
+        "post-shutdown",
+        -32600,
+      )
+      c.notify("exit", None)
+    },
+  )
+  assert_eq(code_u16, 0)
+
+  let enc_cases : Array[#(offered : Array[String], expected : String)] = [
+    #(offered = ["utf-8", "utf-16"], expected = "utf-8"),
+  ]
+  for tc in enc_cases {
+    let code_enc = e2e_with_session(
+      ws,
+      async fn(c) {
+        let caps = c.init(root_uri, tc.offered)
+        assert_eq(e2e_str(caps, "positionEncoding"), tc.expected)
+        c.shutdown_and_exit()
+      },
+    )
+    assert_eq(code_enc, 0)
+  }
+
+  // `exit` without prior `shutdown` MUST return exit code 1
+  let code_unclean = e2e_with_session(
+    ws,
+    async fn(c) {
+      ignore(c.init(root_uri, ["utf-16"]))
+      c.notify("exit", None)
+    },
+  )
+  assert_eq(code_unclean, 1)
+}
+
+///|
+async test "lsp e2e: full .gmbt live editing loop against real moon lsp with zero-leak gate" {
+  let ws = e2e_init_ws("graft_lsp_e2e_live_", "acme/e2elive")
+  defer (@fs.remove(ws, recursive=true, allow_missing=true) catch {
+    _ => ()
+  })
+  @fs.write_text(
+    join_path(ws, "graft.pkg"),
+    "mbt_compat = \"off\"\nuses {\n  \"acme/e2elive\",\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let helper_src = "///|\npub fn helper_boost(base : Int) -> Int {\n  base + 7\n}\n"
+  let lib_v0 =
+    #|///|
+    #|pub type Pick[T] = match T {
+    #|  Int => String
+    #|  _ => Int
+    #|}
+    #|
+    #|///|
+    #|pub fn with_offset(x : Int) using (bias : Int) -> Int {
+    #|  x + bias
+    #|}
+    #|
+    #|///|
+    #|pub fn demo(base : Int) -> Int {
+    #|  given bias : Int = 3
+    #|  let pt = #(x = base, y = 4)
+    #|  let _emo = "😀😀"; let old_emo = helper_boost(pt.x) + with_offset(pt.y)
+    #|  old_emo
+    #|}
+    #|
+  let (helper_path, lib_path) = (
+    join_path(ws, "helper.gmbt"),
+    join_path(ws, "lib.gmbt"),
+  )
+  @fs.write_text(helper_path, helper_src, create_mode=CreateOrTruncate)
+  @fs.write_text(lib_path, lib_v0, create_mode=CreateOrTruncate)
+  ignore(sync_pkg_dir_unified(ws, quiet=true))
+  let gen_lib = join_path(ws, "_gmbt_lib.mbt")
+  @fs.remove(gen_lib, allow_missing=true)
+  let root_uri = @lsp.path_to_uri(ws)
+  let lib_uri = @lsp.path_to_uri(lib_path)
+  let helper_uri = @lsp.path_to_uri(helper_path)
+
+  let exit_code = e2e_with_session(
+    ws,
+    async fn(c) {
+      let caps = c.init(root_uri, ["utf-16"])
+      let type_count = e2e_get_arr(
+        e2e_get_obj(e2e_get_obj(caps, "semanticTokensProvider"), "legend"),
+        "tokenTypes",
+      ).length()
+
+      // didOpen(version: 0) + incremental UTF-16 didChange AFTER `"😀😀"` emoji
+      c.did_open(lib_uri, lib_v0, version=0)
+      let (od_l, od_c) = e2e_lc(lib_v0, e2e_find_off(lib_v0, "old_emo ="))
+      let (or_l, or_c) = e2e_lc(lib_v0, e2e_find_off(lib_v0, "  old_emo\n") + 2)
+      c.did_change(
+        lib_uri,
+        1,
+        [
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(od_l, od_c, od_l, od_c + 7),
+              "text": Json::string("after_emo"),
+            },
+          ),
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(or_l, or_c, or_l, or_c + 7),
+              "text": Json::string("after_emo"),
+            },
+          ),
+        ],
+      )
+      let lib_v1 = lib_v0.replace_all(old="old_emo", new="after_emo")
+      let max_line = e2e_lines(lib_v1)
+
+      // Hover on emoji line (`after_emo`) & NamedTuple field (`pt.x`)
+      let (ae_l, ae_c) = e2e_lc(lib_v1, e2e_find_off(lib_v1, "after_emo ="))
+      let h_emo = c.req(
+        "textDocument/hover",
+        Some(e2e_td_pos(lib_uri, ae_l, ae_c + 2)),
+      )
+      assert_true(e2e_hover_text(h_emo).contains("Int"))
+      if e2e_res_obj(h_emo, "hover_emo").get("range") is Some(hr) {
+        assert_eq(
+          e2e_valid_range(hr, max_line, "hover.range"),
+          (ae_l, ae_c, ae_l, ae_c + 9),
+        )
+      }
+      let (px_l, px_c) = e2e_lc(lib_v1, e2e_find_off(lib_v1, "pt.x") + 3)
+      assert_true(
+        e2e_hover_text(
+          c.req("textDocument/hover", Some(e2e_td_pos(lib_uri, px_l, px_c))),
+        ).contains("Int"),
+      )
+
+      // Definition: same-file (`with_offset`) & unopened sibling (`helper_boost`)
+      let (wc_l, wc_c) = e2e_lc(
+        lib_v1,
+        e2e_find_off(lib_v1, "with_offset(pt.y)") + 2,
+      )
+      let (wo_l, _) = e2e_lc(lib_v1, e2e_find_off(lib_v1, "pub fn with_offset"))
+      assert_true(
+        e2e_def_targets(
+          c.req(
+            "textDocument/definition",
+            Some(e2e_td_pos(lib_uri, wc_l, wc_c)),
+          ),
+        ).any(fn(t) { t.0 == lib_uri && t.1 == wo_l }),
+      )
+      let (hc_l, hc_c) = e2e_lc(
+        lib_v1,
+        e2e_find_off(lib_v1, "helper_boost(pt.x)") + 2,
+      )
+      let (hb_l, _) = e2e_lc(
+        helper_src,
+        e2e_find_off(helper_src, "pub fn helper_boost"),
+      )
+      assert_true(
+        e2e_def_targets(
+          c.req(
+            "textDocument/definition",
+            Some(e2e_td_pos(lib_uri, hc_l, hc_c)),
+          ),
+        ).any(fn(t) { t.0 == helper_uri && t.1 == hb_l }),
+      )
+
+      // Completion: NamedTuple dot (`pt.`) & plain MoonBit (`helper_`)
+      let comp_nt_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "position": @lsp.lsp_pos_json(px_l, px_c),
+          "context": Json::object(
+            {
+              "triggerKind": Json::number(2.0),
+              "triggerCharacter": Json::string("."),
+            },
+          ),
+        },
+      )
+      let nt_labels = e2e_comp_labels(
+        c.req("textDocument/completion", Some(comp_nt_p)),
+      )
+      assert_true(nt_labels.contains("x") && nt_labels.contains("y"))
+      let plain_labels = e2e_comp_labels(
+        c.req(
+          "textDocument/completion",
+          Some(e2e_td_pos(lib_uri, hc_l, hc_c + 4)),
+        ),
+      )
+      assert_true(plain_labels.contains("helper_boost"))
+
+      // Semantic tokens: full, range (NO -32603), full/delta
+      let sf = e2e_res_obj(
+        c.req("textDocument/semanticTokens/full", Some(e2e_td(lib_uri))),
+        "sem/full",
+      )
+      let sf_data = e2e_get_arr(sf, "data")
+      assert_true(!sf_data.is_empty())
+      e2e_assert_sem_tokens(sf_data, type_count)
+      let prev_id = e2e_str(sf, "resultId")
+      let sr_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "range": @lsp.lsp_range_json(0, 0, ae_l, 80),
+        },
+      )
+      let sr_data = e2e_get_arr(
+        e2e_res_obj(
+          c.req("textDocument/semanticTokens/range", Some(sr_p)),
+          "sem/range",
+        ),
+        "data",
+      )
+      assert_true(!sr_data.is_empty())
+      e2e_assert_sem_tokens(sr_data, type_count)
+      let sd_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "previousResultId": Json::string(prev_id),
+        },
+      )
+      let sd = e2e_res_obj(
+        c.req("textDocument/semanticTokens/full/delta", Some(sd_p)),
+        "sem/delta",
+      )
+      assert_eq(e2e_get_arr(sd, "edits").length(), 0)
+
+      // documentSymbol, foldingRange, selectionRange, documentHighlight
+      let sym_names : Array[String] = []
+      e2e_assert_symbols(
+        e2e_res_arr(
+          c.req("textDocument/documentSymbol", Some(e2e_td(lib_uri))),
+          "docSym",
+        ),
+        max_line,
+        sym_names,
+      )
+      assert_true(
+        sym_names.contains("Pick") &&
+          sym_names.contains("with_offset") &&
+          sym_names.contains("demo"),
+      )
+      let folds = e2e_res_arr(
+        c.req("textDocument/foldingRange", Some(e2e_td(lib_uri))),
+        "folding",
+      )
+      assert_true(!folds.is_empty())
+      for f in folds {
+        let fo = e2e_obj(f, "Fold")
+        assert_true(
+          e2e_int(fo, "startLine") >= 0 &&
+            e2e_int(fo, "startLine") < e2e_int(fo, "endLine") &&
+            e2e_int(fo, "endLine") < max_line,
+        )
+      }
+      let sel_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "positions": Json::array([@lsp.lsp_pos_json(px_l, px_c)]),
+        },
+      )
+      let sels = e2e_res_arr(
+        c.req("textDocument/selectionRange", Some(sel_p)),
+        "selRange",
+      )
+      assert_eq(sels.length(), 1)
+      let mut cur_sr = e2e_obj(sels[0], "SelRange")
+      let mut inner = e2e_valid_range(
+        cur_sr.get("range").unwrap_or(Json::null()),
+        max_line,
+        "sel.range",
+      )
+      let mut depth : Int32 = 1
+      while cur_sr.get("parent") is Some(Object(po)) {
+        let outer = e2e_valid_range(
+          po.get("range").unwrap_or(Json::null()),
+          max_line,
+          "sel.parent",
+        )
+        e2e_contains_range(outer, inner)
+        inner = outer
+        cur_sr = po
+        depth += 1
+      }
+      assert_true(depth >= 2)
+      let hls = e2e_res_arr(
+        c.req(
+          "textDocument/documentHighlight",
+          Some(e2e_td_pos(lib_uri, ae_l, ae_c + 2)),
+        ),
+        "highlight",
+      )
+      assert_true(hls.length() >= 2)
+      for hl in hls {
+        ignore(
+          e2e_valid_range(
+            e2e_obj(hl, "HL").get("range").unwrap_or(Json::null()),
+            max_line,
+            "hl",
+          ),
+        )
+      }
+
+      // formatting & onTypeFormatting (must return [])
+      let fmt_opts = Json::object(
+        { "tabSize": Json::number(2.0), "insertSpaces": Json::boolean(true) },
+      )
+      let fmt_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "options": fmt_opts,
+        },
+      )
+      ignore(
+        e2e_res_arr(
+          c.req("textDocument/formatting", Some(fmt_p)),
+          "formatting",
+        ),
+      )
+      let otf_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "position": @lsp.lsp_pos_json(ae_l, ae_c),
+          "ch": Json::string("\n"),
+          "options": fmt_opts,
+        },
+      )
+      assert_eq(
+        e2e_res_arr(
+          c.req("textDocument/onTypeFormatting", Some(otf_p)),
+          "otf",
+        ).length(),
+        0,
+      )
+
+      // prepareRename, rename, inlayHint
+      let prep = e2e_res_obj(
+        c.req(
+          "textDocument/prepareRename",
+          Some(e2e_td_pos(lib_uri, ae_l, ae_c + 2)),
+        ),
+        "prepRename",
+      )
+      assert_eq(
+        e2e_valid_range(
+          prep.get("range").unwrap_or(Json::object(prep)),
+          max_line,
+          "prep",
+        ),
+        (ae_l, ae_c, ae_l, ae_c + 9),
+      )
+      let ren_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "position": @lsp.lsp_pos_json(ae_l, ae_c + 2),
+          "newName": Json::string("final_sum"),
+        },
+      )
+      let ren = e2e_res_obj(c.req("textDocument/rename", Some(ren_p)), "rename")
+      let mut ren_edits : Int32 = 0
+      if ren.get("changes") is Some(Object(cm)) {
+        for u, ej in cm {
+          assert_eq(u, lib_uri)
+          for ed in e2e_arr(ej, "edits") {
+            let eo = e2e_obj(ed, "TextEdit")
+            assert_eq(e2e_str(eo, "newText"), "final_sum")
+            ignore(
+              e2e_valid_range(
+                eo.get("range").unwrap_or(Json::null()),
+                max_line,
+                "ren",
+              ),
+            )
+            ren_edits += 1
+          }
+        }
+      } else if ren.get("documentChanges") is Some(Array(dcs)) {
+        for dc in dcs {
+          let dco = e2e_obj(dc, "TDEdit")
+          assert_eq(e2e_str(e2e_get_obj(dco, "textDocument"), "uri"), lib_uri)
+          for ed in e2e_get_arr(dco, "edits") {
+            assert_eq(e2e_str(e2e_obj(ed, "TextEdit"), "newText"), "final_sum")
+            ren_edits += 1
+          }
+        }
+      }
+      assert_true(ren_edits >= 2)
+      let ih_p = Json::object(
+        {
+          "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+          "range": @lsp.lsp_range_json(0, 0, max_line - 1, 0),
+        },
+      )
+      for h in e2e_res_arr(
+        c.req("textDocument/inlayHint", Some(ih_p)),
+        "inlayHint",
+      ) {
+        let pos = e2e_get_obj(e2e_obj(h, "Hint"), "position")
+        assert_true(
+          e2e_int(pos, "line") >= 0 &&
+            e2e_int(pos, "line") <= max_line &&
+            e2e_int(pos, "character") >= 0,
+        )
+      }
+
+      // Custom Graft inspect RPCs (`editors/vscode/wire/wire.gmbt` JSON contracts)
+      let (demo_l, _) = e2e_lc(lib_v1, e2e_find_off(lib_v1, "pub fn demo"))
+      let vm_p = Json::object(
+        {
+          "uri": Json::string(lib_uri),
+          "scope": Json::string("item"),
+          "style": Json::string("pretty"),
+          "position": @lsp.lsp_pos_json(demo_l, 7),
+        },
+      )
+      let vm = e2e_res_obj(
+        c.req("graft/viewGeneratedMbt", Some(vm_p)),
+        "viewGeneratedMbt",
+      )
+      assert_eq(e2e_str(vm, "uri"), lib_uri)
+      assert_true(e2e_str(vm, "outUri").has_suffix("_gmbt_lib.mbt"))
+      assert_eq(e2e_str(vm, "scope"), "item")
+      assert_eq(e2e_str(vm, "style"), "pretty")
+      assert_eq(e2e_str(vm, "itemName"), "demo")
+      assert_true(
+        e2e_int(vm, "mappingCount") > 0 &&
+          e2e_int(vm, "synthesizedCount") >= 0 &&
+          e2e_str(vm, "code").contains("pub fn demo"),
+      )
+      ignore(e2e_get_arr(vm, "generatedRanges"))
+      ignore(e2e_get_arr(vm, "blockMappings"))
+      ignore(e2e_get_arr(vm, "infoNotes"))
+
+      let uri_p = Json::object({ "uri": Json::string(lib_uri) })
+      let st = e2e_res_obj(
+        c.req("graft/viewSyntaxTree", Some(uri_p)),
+        "viewSyntaxTree",
+      )
+      assert_eq(e2e_str(st, "uri"), lib_uri)
+      assert_eq(e2e_str(st, "kind"), "Root")
+      assert_eq(e2e_int(st, "errorCount"), 0)
+      assert_true(!e2e_str(st, "tree").is_empty())
+      ignore(
+        e2e_valid_range(
+          st.get("range").unwrap_or(Json::null()),
+          max_line,
+          "st.range",
+        ),
+      )
+
+      let cb = e2e_res_obj(
+        c.req("graft/inspectCambium", Some(uri_p)),
+        "inspectCambium",
+      )
+      assert_eq(e2e_str(cb, "uri"), lib_uri)
+      assert_eq(e2e_str(cb, "pkgDir"), ws)
+      assert_true(
+        e2e_int(cb, "revision") > 0 &&
+          e2e_int(e2e_get_obj(cb, "stats"), "recomputations") >= 0,
+      )
+      assert_true(!e2e_str(e2e_get_obj(cb, "item_tree"), "query").is_empty())
+      assert_true(!e2e_str(e2e_get_obj(cb, "pkg_skeleton"), "query").is_empty())
+
+      // 9b. signatureHelp, references, codeAction, workspace/symbol (checked by zero-leak gate)
+      let (ws_l, ws_c) = e2e_lc(
+        lib_v1,
+        e2e_find_off(lib_v1, "with_offset(pt.y)") + 12,
+      )
+      let sig_resp = c.req(
+        "textDocument/signatureHelp",
+        Some(e2e_td_pos(lib_uri, ws_l, ws_c)),
+      )
+      let sig_obj = e2e_obj(sig_resp, "signatureHelp")
+      assert_true(sig_obj.get("error") is None)
+      if sig_obj.get("result") is Some(Object(sres)) {
+        let sigs = e2e_get_arr(sres, "signatures")
+        assert_true(!sigs.is_empty())
+        let lbl = e2e_str(e2e_obj(sigs[0], "sig"), "label")
+        assert_true(
+          lbl.contains("x : Int") &&
+            lbl.contains("using (bias") &&
+            lbl.contains("-> Int"),
+        )
+      }
+      let refs = e2e_res_arr(
+        c.req(
+          "textDocument/references",
+          Some(
+            Json::object(
+              {
+                "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+                "position": @lsp.lsp_pos_json(ae_l, ae_c + 2),
+                "context": Json::object(
+                  { "includeDeclaration": Json::boolean(true) },
+                ),
+              },
+            ),
+          ),
+        ),
+        "references",
+      )
+      assert_true(refs.length() >= 2)
+      for r in refs {
+        let ro = e2e_obj(r, "ref Location")
+        assert_eq(e2e_str(ro, "uri"), lib_uri)
+        ignore(
+          e2e_valid_range(
+            ro.get("range").unwrap_or(Json::null()),
+            max_line,
+            "ref.range",
+          ),
+        )
+      }
+      let ca_arr = e2e_res_arr(
+        c.req(
+          "textDocument/codeAction",
+          Some(
+            Json::object(
+              {
+                "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+                "range": @lsp.lsp_range_json(demo_l, 0, demo_l, 12),
+                "context": Json::object({ "diagnostics": Json::array([]) }),
+              },
+            ),
+          ),
+        ),
+        "codeAction",
+      )
+      for ca in ca_arr {
+        ignore(e2e_str(e2e_obj(ca, "CodeAction"), "title"))
+      }
+      let ws_syms = e2e_res_arr(
+        c.req(
+          "workspace/symbol",
+          Some(Json::object({ "query": Json::string("demo") })),
+        ),
+        "workspace/symbol",
+      )
+      assert_true(
+        ws_syms.any(
+          fn(it) {
+            it is Object(o) &&
+            o.get("name") is Some(String(n)) &&
+            n.contains("demo") &&
+            o.get("location") is Some(Object(lo)) &&
+            lo.get("uri") is Some(String(u)) &&
+            u == lib_uri
+          },
+        ),
+      )
+
+      // didSave writes `_gmbt_lib.mbt`; didClose emits empty `publishDiagnostics`.
+      //     and reopening with `didOpen(version: 0)` preserves monotonic `moon_version`
+      let lib_v2 = lib_v1.replace_all(old="y = 4", new="y = 9")
+      c.notify(
+        "textDocument/didSave",
+        Some(
+          Json::object(
+            {
+              "textDocument": Json::object({ "uri": Json::string(lib_uri) }),
+              "text": Json::string(lib_v2),
+            },
+          ),
+        ),
+      )
+      assert_true(
+        e2e_hover_text(
+          c.req(
+            "textDocument/hover",
+            Some(e2e_td_pos(lib_uri, ae_l, ae_c + 2)),
+          ),
+        ).contains("Int"),
+      )
+      assert_true(
+        @fs.exists(gen_lib) &&
+          @fs.read_text(gen_lib).contains("with_offset(9, bias)"),
+      )
+
+      let diag_mark = c.notifications.length()
+      c.notify("textDocument/didClose", Some(e2e_td(lib_uri)))
+      assert_eq(c.wait_diags_since(diag_mark, lib_uri).length(), 0)
+      // Reopen with version: 0 after didClose -> monotonic moon_version + live hover
+      c.did_open(lib_uri, lib_v1, version=0)
+      assert_true(
+        e2e_hover_text(
+          c.req(
+            "textDocument/hover",
+            Some(e2e_td_pos(lib_uri, ae_l, ae_c + 2)),
+          ),
+        ).contains("Int"),
+      )
+      let close_mark2 = c.notifications.length()
+      c.notify("textDocument/didClose", Some(e2e_td(lib_uri)))
+      assert_eq(c.wait_diags_since(close_mark2, lib_uri).length(), 0)
+      c.shutdown_and_exit()
+    },
+  )
+  assert_eq(exit_code, 0)
+}
+
+///|
+async test "lsp e2e: UTF-8 client incremental emoji edit and CRLF hover alignment" {
+  let ws = e2e_init_ws("graft_lsp_e2e_utf8_", "acme/e2eu8")
+  defer (@fs.remove(ws, recursive=true, allow_missing=true) catch {
+    _ => ()
+  })
+  let crlf_v0 = "///|\r\npub fn crlf_demo() -> Int {\r\n  let _e = \"😀😀\"; let score = 41\r\n  score + 1\r\n}\r\n"
+  let plain_v0 = "///|\npub fn plain_demo() -> Int {\n  let _e = \"😀😀\"; let plain_old = 10\n  plain_old + 5\n}\n"
+  let (crlf_path, plain_path) = (
+    join_path(ws, "crlf.gmbt"),
+    join_path(ws, "plain.mbt"),
+  )
+  @fs.write_text(crlf_path, crlf_v0, create_mode=CreateOrTruncate)
+  @fs.write_text(plain_path, plain_v0, create_mode=CreateOrTruncate)
+  let (root_uri, crlf_uri, plain_uri) = (
+    @lsp.path_to_uri(ws),
+    @lsp.path_to_uri(crlf_path),
+    @lsp.path_to_uri(plain_path),
+  )
+
+  let exit_code = e2e_with_session(
+    ws,
+    async fn(c) {
+      assert_eq(
+        e2e_str(c.init(root_uri, ["utf-8", "utf-16"]), "positionEncoding"),
+        "utf-8",
+      )
+      c.did_open(crlf_uri, crlf_v0, version=0)
+      let (sd_l, sd_c) = e2e_lc(
+        crlf_v0,
+        e2e_find_off(crlf_v0, "score = 41"),
+        utf8=true,
+      )
+      let (su_l, su_c) = e2e_lc(
+        crlf_v0,
+        e2e_find_off(crlf_v0, "score + 1"),
+        utf8=true,
+      )
+      c.did_change(
+        crlf_uri,
+        1,
+        [
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(sd_l, sd_c, sd_l, sd_c + 5),
+              "text": Json::string("total"),
+            },
+          ),
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(su_l, su_c, su_l, su_c + 5),
+              "text": Json::string("total"),
+            },
+          ),
+        ],
+      )
+      let crlf_v1 = crlf_v0.replace_all(old="score", new="total")
+      let (tl, tc) = e2e_lc(
+        crlf_v1,
+        e2e_find_off(crlf_v1, "total = 41"),
+        utf8=true,
+      )
+      let hover = c.req(
+        "textDocument/hover",
+        Some(e2e_td_pos(crlf_uri, tl, tc + 2)),
+      )
+      assert_true(e2e_hover_text(hover).contains("Int"))
+      if e2e_res_obj(hover, "hover u8").get("range") is Some(hr) {
+        assert_eq(e2e_read_range(hr, "hover u8 range"), (tl, tc, tl, tc + 5))
+      }
+
+      // Plain `.mbt` UTF-8 incremental `didChange` after `"😀😀"` (exercises `apply_and_convert_plain_did_change`)
+      c.did_open(plain_uri, plain_v0, version=0, language_id="moonbit")
+      let (pd_l, pd_c) = e2e_lc(
+        plain_v0,
+        e2e_find_off(plain_v0, "plain_old = 10"),
+        utf8=true,
+      )
+      let (pu_l, pu_c) = e2e_lc(
+        plain_v0,
+        e2e_find_off(plain_v0, "plain_old + 5"),
+        utf8=true,
+      )
+      c.did_change(
+        plain_uri,
+        1,
+        [
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(pd_l, pd_c, pd_l, pd_c + 9),
+              "text": Json::string("plain_new"),
+            },
+          ),
+          Json::object(
+            {
+              "range": @lsp.lsp_range_json(pu_l, pu_c, pu_l, pu_c + 9),
+              "text": Json::string("plain_new"),
+            },
+          ),
+        ],
+      )
+      let plain_v1 = plain_v0.replace_all(old="plain_old", new="plain_new")
+      let (pl, pc) = e2e_lc(
+        plain_v1,
+        e2e_find_off(plain_v1, "plain_new = 10"),
+        utf8=true,
+      )
+      let plain_hover = c.req(
+        "textDocument/hover",
+        Some(e2e_td_pos(plain_uri, pl, pc + 2)),
+      )
+      assert_true(e2e_hover_text(plain_hover).contains("Int"))
+      if e2e_res_obj(plain_hover, "plain hover u8").get("range") is Some(hr) {
+        assert_eq(
+          e2e_read_range(hr, "plain hover u8 range"),
+          (pl, pc, pl, pc + 9),
+        )
+      }
+      c.shutdown_and_exit()
+    },
+  )
+  assert_eq(exit_code, 0)
+}
+
+///|
+async test "lsp e2e: debounce burst freshness, $/cancelRequest, malformed frame -32700, and client response passthrough" {
+  let ws = e2e_init_ws("graft_lsp_e2e_conc_", "acme/e2econc")
+  defer (@fs.remove(ws, recursive=true, allow_missing=true) catch {
+    _ => ()
+  })
+  let init_src = "///|\npub fn burst_fn() -> Unit {\n  let target_val = 0\n  ignore(target_val)\n}\n"
+  let burst_path = join_path(ws, "burst.gmbt")
+  @fs.write_text(burst_path, init_src, create_mode=CreateOrTruncate)
+  let (root_uri, burst_uri) = (
+    @lsp.path_to_uri(ws),
+    @lsp.path_to_uri(burst_path),
+  )
+
+  let exit_code = e2e_with_session(
+    ws,
+    async fn(c) {
+      ignore(c.init(root_uri, ["utf-16"]))
+      c.did_open(burst_uri, init_src, version=0)
+
+      // Burst of 15 rapid didChange edits (v1..v14 Int, v15 String) + immediate hover
+      let mut final_src = init_src
+      for step in 1..<=15 {
+        let rhs = if step < 15 { "\{step}" } else { "\"final_ok\"" }
+        final_src = "///|\npub fn burst_fn() -> Unit {\n  let target_val = \{rhs}\n  ignore(target_val)\n}\n"
+        c.did_change(
+          burst_uri,
+          step,
+          [Json::object({ "text": Json::string(final_src) })],
+        )
+      }
+      let (tv_l, tv_c) = e2e_lc(
+        final_src,
+        e2e_find_off(final_src, "target_val =") + 2,
+      )
+      let hover_p = e2e_td_pos(burst_uri, tv_l, tv_c)
+      assert_true(
+        e2e_hover_text(c.req("textDocument/hover", Some(hover_p))).contains(
+          "String",
+        ),
+      )
+
+      // $/cancelRequest mid-flight -> server stays healthy for subsequent requests
+      c.send_req(9001, "textDocument/hover", Some(hover_p))
+      c.notify(
+        "$/cancelRequest",
+        Some(Json::object({ "id": Json::number(9001.0) })),
+      )
+      c.send_req(9002, "textDocument/hover", Some(hover_p))
+      assert_true(e2e_hover_text(c.wait_resp(9002)).contains("String"))
+      if c.responses_by_id.get("n:9001") is Some(r9001) {
+        if e2e_obj(r9001, "r9001").get("error") is Some(Object(eo)) {
+          assert_eq(e2e_int(eo, "code"), -32800)
+        }
+        c.responses_by_id.remove("n:9001")
+      }
+
+      // Malformed JSON-RPC frame -> -32700 Parse Error AND server stays alive
+      let bad_body = "{not valid jsn"
+      ignore(
+        c.outgoing.try_put(
+          @utf8.encode(
+            "Content-Length: \{bad_body.length()}\r\n\r\n\{bad_body}",
+          ),
+        ) catch {
+          _ => false
+        },
+      )
+      assert_eq(e2e_err_code(c.wait_err(), "malformed frame"), -32700)
+      assert_true(
+        e2e_hover_text(c.req("textDocument/hover", Some(hover_p))).contains(
+          "String",
+        ),
+      )
+
+      // Client response `{ id, result }` to server-to-client request must NOT be corrupted
+      ignore(
+        c.outgoing.try_put(
+          @lsp.encode_frame(
+            @lsp.make_response_ok(Json::number(77777.0), Json::null()),
+          ),
+        ) catch {
+          _ => false
+        },
+      )
+      assert_true(
+        e2e_hover_text(c.req("textDocument/hover", Some(hover_p))).contains(
+          "String",
+        ),
+      )
+      assert_true(c.responses_by_id.get("n:77777") is None)
+
+      // Live broken `.gmbt` (`p.`) zero-drift recovery + diagnostic clear on fix
+      let broken_src = "///|\npub fn recover_fn(p : #(x : Int)) -> Int {\n  p.\n}\n"
+      let fixed_src = "///|\npub fn recover_fn(p : #(x : Int)) -> Int {\n  p.x\n}\n"
+      let rec_path = join_path(ws, "recover.gmbt")
+      @fs.write_text(rec_path, broken_src, create_mode=CreateOrTruncate)
+      let rec_uri = @lsp.path_to_uri(rec_path)
+      let err_mark = c.notifications.length()
+      c.did_open(rec_uri, broken_src, version=0)
+      let (dot_l, dot_c) = e2e_lc(
+        broken_src,
+        e2e_find_off(broken_src, "p.") + 2,
+      )
+      let rec_labels = e2e_comp_labels(
+        c.req(
+          "textDocument/completion",
+          Some(
+            Json::object(
+              {
+                "textDocument": Json::object({ "uri": Json::string(rec_uri) }),
+                "position": @lsp.lsp_pos_json(dot_l, dot_c),
+                "context": Json::object(
+                  {
+                    "triggerKind": Json::number(2.0),
+                    "triggerCharacter": Json::string("."),
+                  },
+                ),
+              },
+            ),
+          ),
+        ),
+      )
+      assert_true(rec_labels.contains("x"))
+      let broken_diags = c.wait_diags_pred_since(
+        err_mark,
+        rec_uri,
+        fn(ds) { !ds.is_empty() },
+      )
+      assert_true(!broken_diags.is_empty())
+
+      let clear_mark = c.notifications.length()
+      c.did_change(
+        rec_uri,
+        1,
+        [Json::object({ "text": Json::string(fixed_src) })],
+      )
+      let (fx_l, fx_c) = e2e_lc(fixed_src, e2e_find_off(fixed_src, "p.x") + 2)
+      assert_true(
+        e2e_hover_text(
+          c.req("textDocument/hover", Some(e2e_td_pos(rec_uri, fx_l, fx_c))),
+        ).contains("Int"),
+      )
+      let cleared_diags = c.wait_diags_pred_since(
+        clear_mark,
+        rec_uri,
+        fn(ds) { ds.is_empty() },
+      )
+      assert_eq(cleared_diags.length(), 0)
+
+      c.shutdown_and_exit()
+    },
+  )
+  assert_eq(exit_code, 0)
+}
+
+///|
+fn e2e_comp_items(resp : Json) -> Array[Map[String, Json]] raise {
+  let obj = e2e_obj(resp, "completion")
+  guard obj.get("error") is None else {
+    fail("comp error: \{resp.stringify()}")
+  }
+  let raw : Array[Json] = match obj.get("result") {
+    Some(Array(a)) => a
+    Some(Object(ro)) =>
+      match ro.get("items") {
+        Some(Array(a)) => a
+        _ => []
+      }
+    _ => []
+  }
+  let out : Array[Map[String, Json]] = []
+  for it in raw {
+    out.push(e2e_obj(it, "CompletionItem"))
+  }
+  out
+}
+
+///|
+fn e2e_assert_no_prelude_junk(
+  labels : Array[String],
+  ctx : String,
+) -> Unit raise {
+  for junk in [
+    "println",
+    "abort",
+    "Array",
+    "Option",
+    "StringBuilder",
+    "FixedArray",
+  ] {
+    if labels.contains(junk) {
+      let joined = labels.join(", ")
+      fail("MoonBit prelude junk `\{junk}` leaked into \{ctx}: \{joined}")
+    }
+  }
+}

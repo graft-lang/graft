@@ -1,0 +1,636 @@
+///|
+/// Maximum re-execution attempts allowed for a single postponed elaboration constraint.
+const MAX_POSTPONE_ATTEMPTS : Int32 = 8
+
+///|
+/// Wake condition governing when a postponed elaboration constraint is re-scheduled.
+#derive(Eq, Debug)
+pub(all) enum WakeCond {
+  WaitAll(Array[MetaId])
+  WaitAny(Array[MetaId])
+}
+
+///|
+pub extend WakeCond with Eq::{equal, not_equal}
+
+///|
+pub extend WakeCond with Debug::{to_repr}
+
+///|
+/// Outcome returned by a postponed constraint task invocation.
+#derive(Eq, Debug)
+pub(all) enum PostponeOutcome {
+  Done
+  Retry(WakeCond)
+}
+
+///|
+pub extend PostponeOutcome with Eq::{equal, not_equal}
+
+///|
+pub extend PostponeOutcome with Debug::{to_repr}
+
+///|
+priv enum ConstraintState {
+  Ready
+  Waiting(Array[MetaId])
+  Solved
+  Failed(ElabError)
+}
+
+///|
+priv struct ConstraintEntry {
+  id : ConstraintId
+  span : @syn.Span
+  reason : String
+  mut cond : WakeCond
+  saved_replay : ReplayContext
+  mut state : ConstraintState
+  mut attempts : Int32
+  run : (BodyElabCtx) -> PostponeOutcome raise ElabError
+}
+
+///|
+/// Transactional checkpoint into `ConstraintStore`.
+priv struct ConstraintCheckpoint {
+  entry_count : Int32
+  snapshots : Array[#(
+    cond : WakeCond,
+    state : ConstraintState,
+    attempts : Int32,
+  )]
+  meta_epoch : Int32
+  assignment_cursor : Int32
+}
+
+///|
+/// Watcher-indexed, epoch-synchronized constraint store.
+priv struct ConstraintStore {
+  entries : Array[ConstraintEntry]
+  ready : Array[ConstraintId]
+  watchers : Map[Int32, Array[ConstraintId]]
+  mut meta_epoch : Int32
+  mut assignment_cursor : Int32
+}
+
+///|
+fn ConstraintStore::new() -> ConstraintStore {
+  {
+    entries: [],
+    ready: [],
+    watchers: Map([]),
+    meta_epoch: 0,
+    assignment_cursor: 0,
+  }
+}
+
+///|
+fn canonicalize_metas(ids : Array[MetaId]) -> Array[MetaId] {
+  let out : Array[MetaId] = []
+  for id in ids {
+    if !out.contains(id) {
+      out.push(id)
+    }
+  }
+  out.sort()
+  out
+}
+
+///|
+fn WakeCond::waiting_metas(self : WakeCond) -> Array[MetaId] {
+  match self {
+    WaitAll(ids) => canonicalize_metas(ids)
+    WaitAny(ids) => canonicalize_metas(ids)
+  }
+}
+
+///|
+fn wake_cond_is_ready(cond : WakeCond) using (meta : MetaCtx) -> Bool {
+  match cond {
+    WaitAll(ids) =>
+      !ids.is_empty() && ids.iter().all(fn(id) { meta.is_solved(id) })
+    WaitAny(ids) => ids.iter().any(fn(id) { meta.is_solved(id) })
+  }
+}
+
+///|
+fn wake_cond_unsolved_blockers(cond : WakeCond) using (
+  meta : MetaCtx,
+) -> Array[MetaId] {
+  let raw = match cond {
+    WaitAll(ids) => ids
+    WaitAny(ids) => ids
+  }
+  let out : Array[MetaId] = []
+  for id in raw {
+    if !meta.is_solved(id) && !out.contains(id) {
+      out.push(id)
+    }
+  }
+  out.sort()
+  out
+}
+
+///|
+fn ConstraintStore::watch(
+  self : ConstraintStore,
+  meta : MetaId,
+  cid : ConstraintId,
+) -> Unit {
+  let key = meta.raw()
+  match self.watchers.get(key) {
+    Some(list) => if !list.contains(cid) { list.push(cid) }
+    None => self.watchers[key] = [cid]
+  }
+}
+
+///|
+fn ConstraintStore::unwatch(
+  self : ConstraintStore,
+  meta : MetaId,
+  cid : ConstraintId,
+) -> Unit {
+  let key = meta.raw()
+  if self.watchers.get(key) is Some(list) {
+    self.watchers[key] = list.filter(fn(x) { x != cid })
+  }
+}
+
+///|
+fn set_constraint_state(
+  entry : ConstraintEntry,
+  state : ConstraintState,
+) -> Unit {
+  entry.state = state
+}
+
+///|
+fn ConstraintStore::set_waiting(
+  self : ConstraintStore,
+  cid : ConstraintId,
+  blockers : Array[MetaId],
+) -> Unit {
+  let entry = self.entries[cid.raw()]
+  let prev = match entry.state {
+    Waiting(old) => old
+    _ => []
+  }
+  let canon = canonicalize_metas(blockers)
+  for old_b in prev {
+    if !canon.contains(old_b) {
+      self.unwatch(old_b, cid)
+    }
+  }
+  set_constraint_state(entry, .Waiting(canon))
+  for b in canon {
+    self.watch(b, cid)
+  }
+}
+
+///|
+fn ConstraintStore::enqueue_ready(
+  self : ConstraintStore,
+  cid : ConstraintId,
+) -> Unit {
+  let entry = self.entries[cid.raw()]
+  set_constraint_state(entry, .Ready)
+  if !self.ready.contains(cid) {
+    self.ready.push(cid)
+  }
+}
+
+///|
+fn schedule_constraint_entry(
+  store : ConstraintStore,
+  cid : ConstraintId,
+  cond : WakeCond,
+) using (meta : MetaCtx) -> Unit {
+  if wake_cond_is_ready(cond) {
+    store.enqueue_ready(cid)
+  } else {
+    let blockers = wake_cond_unsolved_blockers(cond)
+    if blockers.is_empty() {
+      store.enqueue_ready(cid)
+    } else {
+      store.set_waiting(cid, blockers)
+    }
+  }
+}
+
+///|
+fn ConstraintStore::checkpoint(self : ConstraintStore) -> ConstraintCheckpoint {
+  let snapshots : Array[#(
+    cond : WakeCond,
+    state : ConstraintState,
+    attempts : Int32,
+  )] = self.entries.map(
+    fn(e) { #(cond = e.cond, state = e.state, attempts = e.attempts) },
+  )
+  {
+    entry_count: self.entries.length(),
+    snapshots,
+    meta_epoch: self.meta_epoch,
+    assignment_cursor: self.assignment_cursor,
+  }
+}
+
+///|
+fn ConstraintStore::rollback(
+  self : ConstraintStore,
+  cp : ConstraintCheckpoint,
+) -> Unit {
+  while self.entries.length() > cp.entry_count {
+    ignore(self.entries.pop())
+  }
+  self.ready.clear()
+  self.watchers.clear()
+  self.meta_epoch = cp.meta_epoch
+  self.assignment_cursor = cp.assignment_cursor
+  for i in 0..<cp.snapshots.length() {
+    let #(cond~, state~, attempts~) : #(
+      cond : WakeCond,
+      state : ConstraintState,
+      attempts : Int32,
+    ) = cp.snapshots[i]
+    let entry = self.entries[i]
+    entry.cond = cond
+    entry.state = state
+    entry.attempts = attempts
+    match state {
+      Ready => self.ready.push(entry.id)
+      Waiting(blockers) =>
+        for b in blockers {
+          self.watch(b, entry.id)
+        }
+      Solved | Failed(_) => ()
+    }
+  }
+}
+
+///|
+fn submit_constraint(
+  store : ConstraintStore,
+  span : @syn.Span,
+  reason : String,
+  cond : WakeCond,
+  saved_replay : ReplayContext,
+  run : (BodyElabCtx) -> PostponeOutcome raise ElabError,
+) using (meta : MetaCtx) -> ConstraintId {
+  let cid = ConstraintId::from_raw(store.entries.length())
+  let entry : ConstraintEntry = {
+    id: cid,
+    span,
+    reason,
+    cond,
+    saved_replay,
+    state: Ready,
+    attempts: 0,
+    run,
+  }
+  store.entries.push(entry)
+  schedule_constraint_entry(store, cid, cond)
+  cid
+}
+
+///|
+fn wake_assigned_constraints(store : ConstraintStore) using (
+  meta : MetaCtx,
+) -> Unit {
+  let cur_epoch = meta.transaction_epoch()
+  let cur_len = meta.assigned_len()
+  if store.meta_epoch != cur_epoch || store.assignment_cursor > cur_len {
+    store.meta_epoch = cur_epoch
+    store.assignment_cursor = 0
+    store.watchers.clear()
+    store.ready.clear()
+    for entry in store.entries {
+      match entry.state {
+        Solved | Failed(_) => ()
+        Ready | Waiting(_) =>
+          schedule_constraint_entry(store, entry.id, entry.cond)
+      }
+    }
+  }
+  let newly_assigned = meta.assigned_since(store.assignment_cursor)
+  store.assignment_cursor = cur_len
+  for mid in newly_assigned {
+    let key = mid.raw()
+    if store.watchers.get(key) is Some(list) {
+      let cids = list.copy()
+      store.watchers[key] = []
+      for cid in cids {
+        let entry = store.entries[cid.raw()]
+        if entry.state is Waiting(_) {
+          schedule_constraint_entry(store, cid, entry.cond)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ConstraintStore::has_pending(self : ConstraintStore) -> Bool {
+  for e in self.entries {
+    if e.state is Ready || e.state is Waiting(_) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn ConstraintStore::first_failure(self : ConstraintStore) -> ElabError? {
+  for e in self.entries {
+    if e.state is Failed(err) {
+      return Some(err)
+    }
+  }
+  None
+}
+
+///|
+fn ConstraintStore::blocked_tasks(
+  self : ConstraintStore,
+) -> Array[BlockedTask] {
+  let out : Array[BlockedTask] = []
+  for e in self.entries {
+    match e.state {
+      Waiting(blockers) =>
+        out.push(
+          {
+            span: e.span,
+            reason: e.reason,
+            waiting_on: blockers,
+            stuck_reasons: [],
+          },
+        )
+      Ready =>
+        out.push(
+          {
+            span: e.span,
+            reason: e.reason,
+            waiting_on: e.cond.waiting_metas(),
+            stuck_reasons: [],
+          },
+        )
+      Solved | Failed(_) => ()
+    }
+  }
+  out
+}
+
+///|
+/// Allocates a typed placeholder hole filled later by a postponed elaboration task.
+pub fn BodyElabCtx::fresh_hole(
+  self : BodyElabCtx,
+  ty : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> (HoleId, CoreExpr) {
+  let id = self.fresh_hole_id()
+  (id, .Hole(id~, ty~, span~))
+}
+
+///|
+/// Fills an allocated placeholder hole with an elaborated expression (tracked on undo trail).
+pub fn BodyElabCtx::fill_hole(
+  self : BodyElabCtx,
+  id : HoleId,
+  expr : CoreExpr,
+) -> Unit {
+  let prev = self.holes.get(id)
+  self.hole_trail.push((id, prev))
+  self.holes[id] = expr
+  self.record_info(expr.span(), HoleSolved(id, self.meta_ctx.zonk(expr.ty())))
+}
+
+///|
+/// Schedules a deferred elaboration task woken by the watcher-indexed `ConstraintStore`.
+/// Captures a complete `ReplayContext` restoring lexical scopes, function/try context,
+/// macro scope, and branch-local refinements.
+pub fn BodyElabCtx::postpone(
+  self : BodyElabCtx,
+  cond~ : WakeCond,
+  span~ : @syn.Span = @syn.Span::empty(),
+  reason~ : String = "waiting on metavariable resolution",
+  task : (BodyElabCtx) -> PostponeOutcome raise ElabError,
+) -> Unit {
+  given cur_meta : MetaCtx = self.meta_ctx
+  let _ = submit_constraint(
+    self.constraints,
+    span,
+    reason,
+    cond,
+    self.snapshot_replay_ctx(),
+    task,
+  )
+}
+
+///|
+fn run_constraint_in_replay_ctx(
+  ctx : BodyElabCtx,
+  entry : ConstraintEntry,
+  prev_replay : ReplayContext,
+) -> PostponeOutcome raise ElabError {
+  ctx.restore_replay_ctx(entry.saved_replay)
+  defer ctx.restore_replay_ctx(prev_replay)
+  (entry.run)(ctx)
+}
+
+///|
+/// Drains ready constraints via watcher wake-ups until fixpoint without raising `StuckMeta`
+/// for still-waiting tasks. Returns the number of rounds executed.
+fn BodyElabCtx::drain_ready_postponed(
+  self : BodyElabCtx,
+  max_rounds~ : Int32 = 64,
+) -> Int32 raise ElabError {
+  given cur_meta : MetaCtx = self.meta_ctx
+  let mut round = 0
+  while round < max_rounds {
+    wake_assigned_constraints(self.constraints)
+    if self.constraints.ready.is_empty() {
+      break
+    }
+    let before_solves = self.meta_ctx.solve_count()
+    let before_holes = self.holes.length()
+    let mut completed_any = false
+    let mut re_enqueued_ready = false
+    let batch = self.constraints.ready.copy()
+    self.constraints.ready.clear()
+    for cid in batch {
+      let entry = self.constraints.entries[cid.raw()]
+      if !(entry.state is Ready) {
+        continue
+      }
+      entry.attempts += 1
+      if entry.attempts > MAX_POSTPONE_ATTEMPTS {
+        let err = ElabError::StuckMeta(
+          metas=self.meta_ctx.unsolved_metas(),
+          tasks=[
+            {
+              span: entry.span,
+              reason: entry.reason,
+              waiting_on: entry.cond.waiting_metas(),
+              stuck_reasons: [],
+            },
+          ],
+          message=@graft_macros.fmt_str!(
+            "type inference did not converge within the retry limit ({})",
+            MAX_POSTPONE_ATTEMPTS,
+          ),
+        )
+        set_constraint_state(entry, .Failed(err))
+        raise err
+      }
+      let prev_cond = entry.cond
+      let prev_replay = self.snapshot_replay_ctx()
+      let task_cp = self.checkpoint()
+      let outcome = run_constraint_in_replay_ctx(
+        self,
+        entry,
+        prev_replay,
+      ) catch {
+        err => {
+          let zerr = err.zonk(self.meta_ctx)
+          self.rollback(task_cp)
+          set_constraint_state(entry, .Failed(zerr))
+          raise zerr
+        }
+      }
+      match outcome {
+        Done => {
+          self.commit(task_cp)
+          set_constraint_state(entry, .Solved)
+          completed_any = true
+        }
+        Retry(next_cond) => {
+          self.rollback(task_cp)
+          entry.cond = next_cond
+          let blockers = wake_cond_unsolved_blockers(next_cond)
+          if wake_cond_is_ready(next_cond) {
+            if next_cond == prev_cond && !blockers.is_empty() {
+              self.constraints.set_waiting(cid, blockers)
+            } else {
+              self.constraints.enqueue_ready(cid)
+              re_enqueued_ready = true
+            }
+          } else if blockers.is_empty() {
+            self.constraints.enqueue_ready(cid)
+            re_enqueued_ready = true
+          } else {
+            self.constraints.set_waiting(cid, blockers)
+          }
+        }
+      }
+      wake_assigned_constraints(self.constraints)
+    }
+    let made_real_progress = completed_any ||
+      re_enqueued_ready ||
+      self.meta_ctx.solve_count() > before_solves ||
+      self.holes.length() > before_holes
+    if !made_real_progress {
+      break
+    }
+    round += 1
+  }
+  if self.constraints.first_failure() is Some(err) {
+    raise err
+  }
+  round
+}
+
+///|
+/// Drains ready constraints via watcher wake-ups until fixpoint, persisting definitive failures
+/// and rejecting remaining waiting constraints as `StuckMeta`.
+pub fn BodyElabCtx::solve_postponed(
+  self : BodyElabCtx,
+  max_rounds~ : Int32 = 64,
+) -> Unit raise ElabError {
+  let round = self.drain_ready_postponed(max_rounds~)
+  if self.constraints.has_pending() {
+    let blocked = self.constraints.blocked_tasks()
+    let msg = if round >= max_rounds {
+      "type inference exceeded the maximum resolution round limit (\{max_rounds})"
+    } else {
+      "deferred type constraints remain blocked on unsolved types"
+    }
+    raise StuckMeta(
+      metas=self.meta_ctx.unsolved_metas(),
+      tasks=blocked,
+      message=msg,
+    )
+  }
+}
+
+///|
+fn BodyElabCtx::collect_protected_local_metas(
+  self : BodyElabCtx,
+  min_level : Int32,
+) -> Array[MetaId] {
+  let protected_metas : Array[MetaId] = []
+  let add_from_ty = fn(ty : @sema.Ty) -> Unit {
+    for mid in self.meta_ctx.collect_unsolved_metas(ty) {
+      let raw = mid.raw()
+      if raw >= 0 &&
+        raw < self.meta_ctx.origins.length() &&
+        self.meta_ctx.origins[raw].local_infer &&
+        self.meta_ctx.levels[raw] >= min_level &&
+        !protected_metas.contains(mid) {
+        protected_metas.push(mid)
+      }
+    }
+  }
+  for lb in self.local_bounds {
+    add_from_ty(lb.0)
+  }
+  for ac in self.local_all {
+    add_from_ty(ac.target)
+  }
+  for wb in self.local_where_bounds {
+    match wb {
+      All(target~, ..) | AllDistinct(target~) => add_from_ty(target)
+      ConstEq(lhs~, rhs~) => {
+        add_from_ty(lhs)
+        add_from_ty(rhs)
+      }
+      AssocBound(proj~, ..) => add_from_ty(proj)
+      AssocEq(proj~, rhs~) => {
+        add_from_ty(proj)
+        add_from_ty(rhs)
+      }
+    }
+  }
+  protected_metas
+}
+
+///|
+/// Closes a body elaboration unit: drains postponed constraints, defaults numeric metas,
+/// checks affine `ExprId` hole-drop invariant (`G0209`), rejects unsolved local metas
+/// reachable from non-local Graft metas/constraints before recovery erasure, and verifies
+/// no stuck constraints remain.
+pub fn BodyElabCtx::close_decl(
+  self : BodyElabCtx,
+  min_level~ : Int32 = 0,
+  erase_local~ : Bool = true,
+) -> Unit raise ElabError {
+  let _ = self.drain_ready_postponed()
+  while self.meta_ctx.default_numeric_metas(min_level~) > 0 {
+    let _ = self.drain_ready_postponed()
+  }
+  self.solve_postponed()
+  while self.meta_ctx.default_numeric_metas(min_level~) > 0 {
+    self.solve_postponed()
+  }
+  self.check_unconsumed_hole_exprs()
+  if !self.has_errors() {
+    let protected_metas = self.collect_protected_local_metas(min_level)
+    if !protected_metas.is_empty() {
+      let mid = protected_metas[0]
+      let (sp, hint) = self.meta_ctx.origin(mid).unwrap_or((@syn.Span::empty(), ""))
+      raise UnsolvedMetaError(meta_id=mid, hint~, span=sp)
+    }
+  }
+  if erase_local {
+    let _ = self.meta_ctx.erase_unsolved_local_metas(min_level~)
+  }
+  self.info_tree.zonk_since(self.info_start, self.meta_ctx)
+}

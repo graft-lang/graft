@@ -1,0 +1,853 @@
+///|
+/// Pipe (`|>` / `<|`) lowering following official MoonBit pipe semantics
+/// plus Graft's direct expression-macro pipe rule, with strict ANF order, mutable
+/// receiver hoisting, safe β-reduction, and synthetic `LocalId` allocation.
+
+///|
+fn cst_arg_list_has_pipe_hole(arg_list : @coppice.SyntaxNode) -> Bool {
+  for ch in cst_child_nodes(arg_list) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == Arg {
+      let achs = cst_child_nodes(ch)
+      if achs.length() == 1 && achs[0].text().trim() == "_" {
+        return true
+      }
+    } else if ch.text().trim() == "_" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_literal_is_interp(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.children_with_tokens() {
+    if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == InterpStringLit {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_type_app_has_path_head(node : @coppice.SyntaxNode) -> Bool {
+  let chs = cst_child_nodes(node)
+  !chs.is_empty() && @cst.GKind::from_raw(chs[0].kind()) == PathExpr
+}
+
+///|
+/// Returns `true` if `node` contains a `ReturnExpr`, `DeferStmt`, or unenclosed
+/// `BreakExpr`/`ContinueExpr` inside the same function frame (does NOT cross nested
+/// `LambdaExpr` or `FnItem` boundaries, and ignores `BreakExpr`/`ContinueExpr` inside nested loops).
+fn cst_body_has_return_or_defer(node : @coppice.SyntaxNode) -> Bool {
+  let stack : Array[(@coppice.SyntaxNode, Bool)] = [(node, false)]
+  while !stack.is_empty() {
+    let (cur, in_loop) = stack.pop().unwrap()
+    let k = @cst.GKind::from_raw(cur.kind())
+    if k == ReturnExpr || k == DeferStmt {
+      return true
+    }
+    if !in_loop && (k == BreakExpr || k == ContinueExpr) {
+      return true
+    }
+    if k == LambdaExpr || k == TrailingBlock || k == FnItem {
+      continue
+    }
+    let next_in_loop = in_loop || k == WhileExpr || k == ForExpr
+    for ch in cst_child_nodes(cur) {
+      stack.push((ch, next_in_loop))
+    }
+  }
+  false
+}
+
+///|
+fn pipe_lhs_needs_hoist(lhs_core : CoreExpr) using (ctx : BodyElabCtx) -> Bool {
+  match lhs_core {
+    Lit(_, ..) => false
+    Local(lid, ..) => ctx.is_local_mutable(lid)
+    _ => true
+  }
+}
+
+///|
+fn cst_parse_method_call_parts(
+  node : @coppice.SyntaxNode,
+  chs : Array[@coppice.SyntaxNode],
+) using (ctx : BodyElabCtx) -> #(
+  mname : String,
+  cascade : Bool,
+  arg_list : @coppice.SyntaxNode?,
+  explicit_targs : Array[@sema.Ty],
+  trailing_block : @coppice.SyntaxNode?,
+) raise ElabError {
+  let mut mname = ""
+  let mut cascade = false
+  let mut saw_dot = false
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == Dot {
+        saw_dot = true
+      } else if tk == DotDot {
+        saw_dot = true
+        cascade = true
+      } else if saw_dot && mname.is_empty() {
+        mname = tok.text()
+      }
+    }
+  }
+  let mut arg_list : @coppice.SyntaxNode? = None
+  let explicit_targs : Array[@sema.Ty] = []
+  let mut trailing_block : @coppice.SyntaxNode? = None
+  for i in 1..<chs.length() {
+    let ck = @cst.GKind::from_raw(chs[i].kind())
+    if ck == ArgList {
+      arg_list = Some(chs[i])
+    } else if ck == BracketGroup {
+      for tnode in cst_child_nodes(chs[i]) {
+        explicit_targs.push(ctx.lower_ty(tnode))
+      }
+    } else if ck == TrailingBlock {
+      trailing_block = Some(chs[i])
+    }
+  }
+  #(mname~, cascade~, arg_list~, explicit_targs~, trailing_block~)
+}
+
+///|
+fn cst_parse_pipe_lambda_head(lam_node : @coppice.SyntaxNode) using (
+  ctx : BodyElabCtx,
+) -> #(
+  is_async : Bool,
+  is_arrow : Bool,
+  has_error_type : Bool,
+  has_using_clause : Bool,
+  single_param : #(
+    name : String,
+    ty : @sema.Ty?,
+    param_node : @coppice.SyntaxNode,
+  )?,
+  ret_ty : @sema.Ty?,
+  multi_params : Bool,
+  non_positional : Bool,
+  body_node : @coppice.SyntaxNode?,
+) raise ElabError {
+  let mut is_async = false
+  let mut is_arrow = false
+  let mut has_error_type = false
+  for el in cst_sig_elements(lam_node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwAsync {
+        is_async = true
+      } else if tk == FatArrow {
+        is_arrow = true
+      }
+    }
+  }
+  let mut single_param : #(
+    name : String,
+    ty : @sema.Ty?,
+    param_node : @coppice.SyntaxNode,
+  )? = None
+  let mut ret_ty : @sema.Ty? = None
+  let mut multi_params = false
+  let mut non_positional = false
+  let mut has_using_clause = false
+  let mut body_node : @coppice.SyntaxNode? = None
+  let mut saw_param_list = false
+  for ch in cst_child_nodes(lam_node) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == ParamList {
+      saw_param_list = true
+      let pnodes = cst_child_nodes(ch).filter(
+        fn(p) { @cst.GKind::from_raw(p.kind()) == Param },
+      )
+      if pnodes.length() == 1 {
+        let (pname, pty_opt, pkind) = ctx.lower_param_spec(pnodes[0])
+        if !(pkind is Positional) {
+          non_positional = true
+        }
+        single_param = Some(#(name = pname, ty = pty_opt, param_node = pnodes[0]))
+      } else {
+        multi_params = true
+      }
+    } else if ck == UsingClause {
+      has_using_clause = true
+    } else if ck == ErrorType {
+      has_error_type = true
+    } else if ck == ReturnType {
+      for rc in cst_child_nodes(ch) {
+        if @cst.GKind::from_raw(rc.kind()) == ErrorType {
+          has_error_type = true
+        } else {
+          ret_ty = Some(ctx.lower_ty(rc))
+        }
+      }
+    } else {
+      body_node = Some(ch)
+    }
+  }
+  if !saw_param_list {
+    for el in cst_sig_elements(lam_node) {
+      if el is Token(tok) {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == FatArrow {
+          break
+        }
+        if tk == Ident || tk == KwUnderscore {
+          single_param = Some(#(name = tok.text(), ty = None, param_node = lam_node))
+          break
+        }
+      }
+    }
+  }
+  #(
+    is_async~,
+    is_arrow~,
+    has_error_type~,
+    has_using_clause~,
+    single_param~,
+    ret_ty~,
+    multi_params~,
+    non_positional~,
+    body_node~,
+  )
+}
+
+///|
+fn lower_pipe_lambda_rhs(
+  lhs_core : CoreExpr,
+  lam_node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  require_brace~ : Bool = false,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let #(
+    is_async~,
+    is_arrow~,
+    has_error_type~,
+    has_using_clause~,
+    single_param~,
+    ret_ty~,
+    multi_params~,
+    non_positional~,
+    body_node~,
+  ) = cst_parse_pipe_lambda_head(lam_node)
+  if require_brace && is_arrow {
+    let has_block = match body_node {
+      Some(bn) => @cst.GKind::from_raw(bn.kind()) == BlockExpr
+      None => false
+    }
+    if !has_block {
+      raise InvalidPipe(
+        reason="arrow function on `|>` right-hand side must wrap its body in `{ ... }`",
+        span=sp,
+      )
+    }
+  }
+  // Check explicit parameter type annotation against `lhs_core.ty()`.
+  if single_param is Some(#(name = _, ty = Some(ann_ty), param_node = _)) {
+    let ev_ann = ctx.eval_ty_quiet(ann_ty, sp)
+    let ev_lhs = ctx.eval_ty_quiet(lhs_core.ty(), sp)
+    if !ctx.try_unify_local(ev_ann, ev_lhs, span=sp) {
+      raise TypeMismatch(expected=ev_ann, actual=ev_lhs, span=sp)
+    }
+  }
+  // ONLY inline β-reduce when non-`async`, no `ErrorType`, no `UsingClause`, and body has no nonlocal jumps/defer.
+  if !is_async &&
+    !has_error_type &&
+    !has_using_clause &&
+    !multi_params &&
+    !non_positional &&
+    single_param is Some(#(name = pname, ty = pty_opt, param_node = pnode)) &&
+    body_node is Some(bn) &&
+    !cst_body_has_return_or_defer(bn) {
+    let bind_ty = match pty_opt {
+      Some(t) if t != Error => t
+      _ => lhs_core.ty()
+    }
+    ctx.push_scope()
+    defer ctx.pop_scope()
+    let pscope = ctx.scope_for_param(pnode)
+    let pid = ctx.bind_local(
+      pname,
+      bind_ty,
+      scope_set=pscope,
+      span=ctx.span_of(pnode),
+    )
+    let body_exp : @sema.Ty? = match ret_ty {
+      Some(rt) => Some(rt)
+      None => expected
+    }
+    let body = ctx.lower_expr(bn, body_exp)
+    let result_ty = match ret_ty {
+      Some(rt) => {
+        ctx.unify(rt, body.ty(), span=sp)
+        if expected is Some(exp) {
+          ctx.unify(exp, rt, span=sp)
+        }
+        rt
+      }
+      None => body.ty()
+    }
+    return CoreExpr::Let(
+      binder=pid,
+      mutable=false,
+      ty=bind_ty,
+      val=lhs_core,
+      body~,
+      result_ty~,
+      span=sp,
+    )
+  }
+  let lam_core = ctx.lower_expr(lam_node, None)
+  let pipe_args : Array[(String?, CoreExpr)] = [(None, lhs_core)]
+  inject_context_arrow_using_args(lam_core.ty(), pipe_args, [], lam_node, sp)
+  let rty = check_unary_pipe_call_ty(lam_core.ty(), lhs_core.ty(), expected, "|>", sp)
+  CoreExpr::Call(callee=lam_core, args=pipe_args, ty=rty, span=sp)
+}
+
+///|
+fn check_unary_pipe_call_ty(
+  callee_ty : @sema.Ty,
+  arg_ty : @sema.Ty,
+  expected : @sema.Ty?,
+  callee_name : String,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> @sema.Ty raise ElabError {
+  let zcallee = expand_alias_head(ctx.meta_ctx.zonk(callee_ty), sp)
+  match zcallee {
+    Arrow(params~, ret~, ..) => {
+      if params.length() != 1 {
+        raise SemaFailed(
+          @sema.SemaError::ArityMismatch(
+            name=callee_name,
+            expected=params.length(),
+            actual=1,
+            span=sp,
+          ),
+        )
+      }
+      ctx.unify(params[0], arg_ty, span=sp)
+      let rty = ctx.meta_ctx.zonk(ret)
+      if expected is Some(exp) && !(exp is Error) && !(rty is Error) {
+        ctx.unify(exp, rty, span=sp)
+      }
+      ctx.meta_ctx.zonk(rty)
+    }
+    FnFromTuple(args~, ret~, ..) => {
+      ctx.unify(args, Tuple([arg_ty]), span=sp)
+      let rty = ctx.meta_ctx.zonk(ret)
+      if expected is Some(exp) && !(exp is Error) && !(rty is Error) {
+        ctx.unify(exp, rty, span=sp)
+      }
+      ctx.meta_ctx.zonk(rty)
+    }
+    Meta(_) => {
+      let r = match expected {
+        Some(exp) if !(exp is Error) => exp
+        _ => ctx.fresh_meta(span=sp, hint="pipe_ret")
+      }
+      ctx.unify(
+        zcallee,
+        Arrow(
+          params=[arg_ty],
+          using_tys=[],
+          ret=r,
+          err=None,
+          is_async=false,
+          is_nocancel=false,
+        ),
+        span=sp,
+      )
+      ctx.meta_ctx.zonk(r)
+    }
+    Error => expected.unwrap_or(Error)
+    other => {
+      let r = match expected {
+        Some(exp) if !(exp is Error) => exp
+        _ => ctx.fresh_meta(span=sp, hint="pipe_ret")
+      }
+      ctx.unify(
+        other,
+        Arrow(
+          params=[arg_ty],
+          using_tys=[],
+          ret=r,
+          err=None,
+          is_async=false,
+          is_nocancel=false,
+        ),
+        span=sp,
+      )
+      ctx.meta_ctx.zonk(r)
+    }
+  }
+}
+
+///|
+/// Pipe (`|>` / `<|`) lowering following official MoonBit pipe semantics
+/// plus Graft's direct expression-macro pipe rule.
+fn lower_pipe_expr(
+  lhs_node : @coppice.SyntaxNode,
+  op : String,
+  rhs_node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  if op == "<|" {
+    let lhs_kind = @cst.GKind::from_raw(lhs_node.kind())
+    if lhs_kind == MacroCallNode {
+      raise InvalidPipe(
+        reason="E-PIPE-BACKWARD-MACRO-FORBIDDEN: backward pipe '<|' cannot target a macro invocation; use 'x |> @pkg.macro!(...)' instead",
+        span=sp,
+      )
+    }
+    // `f(a) <| x` appends `x` as the LAST argument, evaluating `lhs` BEFORE `rhs`.
+    if lhs_kind == CallExpr {
+      let lchs = cst_child_nodes(lhs_node)
+      if lchs.length() >= 2 {
+        let callee_node = lchs[0]
+        let mut arg_list_opt : @coppice.SyntaxNode? = None
+        let mut trailing_block_opt : @coppice.SyntaxNode? = None
+        for ci in 1..<lchs.length() {
+          let ck = @cst.GKind::from_raw(lchs[ci].kind())
+          if ck == ArgList && arg_list_opt is None {
+            arg_list_opt = Some(lchs[ci])
+          } else if ck == TrailingBlock && trailing_block_opt is None {
+            trailing_block_opt = Some(lchs[ci])
+          }
+        }
+        let #(
+          args = existing_args,
+          using_overrides~,
+        ) = match arg_list_opt {
+          Some(al) => cst_extract_call_args_with_using(al, [])
+          None => #(args = [], using_overrides = [])
+        }
+        let all_args : Array[(String?, CoreExpr)] = existing_args.copy()
+        if trailing_block_opt is Some(tb) {
+          all_args.push((None, lower_trailing_block(tb, None, ctx.span_of(tb))))
+        }
+        let arg_core = ctx.lower_expr(rhs_node, None)
+        all_args.push((None, arg_core))
+        return lower_call_with_args(
+          callee_node,
+          all_args,
+          expected,
+          sp,
+          using_overrides,
+        )
+      }
+    }
+    if lhs_kind == MethodCallExpr {
+      // `obj.m(a) <| x` -> evaluates `obj` and `a` before `x`, appends `x` as last arg.
+      let mchs = cst_child_nodes(lhs_node)
+      if !mchs.is_empty() {
+        let #(
+          mname~,
+          cascade~,
+          arg_list = arg_list_opt,
+          explicit_targs~,
+          trailing_block~,
+        ) = cst_parse_method_call_parts(lhs_node, mchs)
+        return lower_method_call(
+          mchs[0],
+          mname,
+          cascade,
+          explicit_targs,
+          arg_list_opt,
+          expected,
+          sp,
+          Some(rhs_node),
+          trailing_block~,
+        )
+      }
+    }
+    if lhs_kind == PathExpr || lhs_kind == TypeAppExpr {
+      let arg_core = ctx.lower_expr(rhs_node, None)
+      return lower_call_with_args(
+        lhs_node,
+        [(None, arg_core)],
+        expected,
+        sp,
+        [],
+      )
+    }
+    // General expression `get_fn() <| x`: evaluate `lhs` STRICTLY BEFORE `rhs`.
+    let fn_core = ctx.lower_expr(lhs_node, None)
+    let expected_arg : @sema.Ty? = match
+      expand_alias_head(ctx.meta_ctx.zonk(fn_core.ty()), sp) {
+      Arrow(params=[p0], ..) => Some(p0)
+      _ => None
+    }
+    if pipe_lhs_needs_hoist(fn_core) {
+      let fid = ctx.fresh_synthetic_local("__pipe_fn")
+      let fref : CoreExpr =.Local(fid, ty=fn_core.ty(), span=fn_core.span())
+      let arg_core = ctx.lower_expr(rhs_node, expected_arg)
+      let call_args : Array[(String?, CoreExpr)] = [(None, arg_core)]
+      inject_context_arrow_using_args(fn_core.ty(), call_args, [], lhs_node, sp)
+      let rty = check_unary_pipe_call_ty(
+        fn_core.ty(),
+        arg_core.ty(),
+        expected,
+        "<|",
+        sp,
+      )
+      let call : CoreExpr =.Call(
+        callee=fref,
+        args=call_args,
+        ty=rty,
+        span=sp,
+      )
+      return CoreExpr::Let(
+        binder=fid,
+        mutable=false,
+        ty=fn_core.ty(),
+        val=fn_core,
+        body=call,
+        result_ty=call.ty(),
+        span=sp,
+      )
+    }
+    let arg_core = ctx.lower_expr(rhs_node, expected_arg)
+    let call_args : Array[(String?, CoreExpr)] = [(None, arg_core)]
+    inject_context_arrow_using_args(fn_core.ty(), call_args, [], lhs_node, sp)
+    let rty = check_unary_pipe_call_ty(
+      fn_core.ty(),
+      arg_core.ty(),
+      expected,
+      "<|",
+      sp,
+    )
+    return CoreExpr::Call(
+      callee=fn_core,
+      args=call_args,
+      ty=rty,
+      span=sp,
+    )
+  }
+  let rhs_kind = @cst.GKind::from_raw(rhs_node.kind())
+  // Direct expression macro RHS: `lhs |> @pkg.macro!(tt...)` / `lhs |> @pkg.macro![tt...]`
+  if rhs_kind == MacroCallNode {
+    let rchs = cst_child_nodes(rhs_node)
+    if rchs.length() >= 2 &&
+      @cst.GKind::from_raw(rchs[1].kind()) == BraceGroup {
+      raise InvalidPipe(
+        reason="E-PIPE-BRACE-MACRO-FORBIDDEN: pipe '|>' cannot target a brace-delimited macro; use '(...)' or '[...]' delimiters instead",
+        span=sp,
+      )
+    }
+    let lhs_sp = ctx.span_of(lhs_node)
+    let lhs_kind = @cst.GKind::from_raw(lhs_node.kind())
+    // Reject `InterpStringLit` from the pure-literal bypass so interpolated
+    // expressions inside `"hi \{x}" |> @pkg.m!()` are hoisted at caller `M_call`.
+    let is_pure_literal = lhs_kind == LiteralExpr &&
+      !cst_literal_is_interp(lhs_node)
+    if ctx.macro_expander is Some(_) && !is_pure_literal {
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      ctx.push_scope()
+      defer ctx.pop_scope()
+      let pipe_name = @graft_macros.fmt_str!(
+        "__pipe_lhs_{}",
+        ctx.next_local.val,
+      )
+      let pipe_id = ctx.bind_local(pipe_name, lhs_core.ty())
+      let m_core = ctx.lower_macro_call_node(
+        rhs_node,
+        expected,
+        sp,
+        piped_lhs=(pipe_name, lhs_core.ty(), lhs_sp),
+      )
+      return CoreExpr::Let(
+        binder=pipe_id,
+        mutable=false,
+        ty=lhs_core.ty(),
+        val=lhs_core,
+        body=m_core,
+        result_ty=m_core.ty(),
+        span=sp,
+      )
+    }
+    let lhs_raw = lhs_node.text().trim().to_owned()
+    let lhs_wrapped = @graft_macros.fmt_str!("({:s})", lhs_raw)
+    let lhs_ty : @sema.Ty = if ctx.macro_expander is None {
+      ctx.lower_expr(lhs_node, None).ty() catch {
+        _ => .Error
+      }
+    } else {
+      .Error
+    }
+    return ctx.lower_macro_call_node(
+      rhs_node,
+      expected,
+      sp,
+      piped_lhs=(lhs_wrapped, lhs_ty, lhs_sp),
+      piped_lhs_node=lhs_node,
+    )
+  }
+  // Official MoonBit pipe RHS forms.
+  match rhs_kind {
+    LambdaExpr => {
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      lower_pipe_lambda_rhs(
+        lhs_core,
+        rhs_node,
+        expected,
+        sp,
+        require_brace=true,
+      )
+    }
+    ParenExpr => {
+      let pchs = cst_child_nodes(rhs_node)
+      if pchs.length() == 1 &&
+        @cst.GKind::from_raw(pchs[0].kind()) == LambdaExpr {
+        let lhs_core = ctx.lower_expr(lhs_node, None)
+        return lower_pipe_lambda_rhs(lhs_core, pchs[0], expected, sp)
+      }
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      let needs_let = pipe_lhs_needs_hoist(lhs_core)
+      if needs_let {
+        // Allocate synthetic `LocalId` directly (never `bind_local("__pipe_v")`).
+        let pid = ctx.fresh_synthetic_local("__pipe_v")
+        let arg0 : CoreExpr =.Local(pid, ty=lhs_core.ty(), span=lhs_core.span())
+        let fn_core = ctx.lower_expr(rhs_node, None)
+        let call_args : Array[(String?, CoreExpr)] = [(None, arg0)]
+        inject_context_arrow_using_args(fn_core.ty(), call_args, [], rhs_node, sp)
+        let rty = check_unary_pipe_call_ty(
+          fn_core.ty(),
+          arg0.ty(),
+          expected,
+          "|>",
+          sp,
+        )
+        let call : CoreExpr =.Call(
+          callee=fn_core,
+          args=call_args,
+          ty=rty,
+          span=sp,
+        )
+        CoreExpr::Let(
+          binder=pid,
+          mutable=false,
+          ty=lhs_core.ty(),
+          val=lhs_core,
+          body=call,
+          result_ty=call.ty(),
+          span=sp,
+        )
+      } else {
+        let fn_core = ctx.lower_expr(rhs_node, None)
+        let call_args : Array[(String?, CoreExpr)] = [(None, lhs_core)]
+        inject_context_arrow_using_args(fn_core.ty(), call_args, [], rhs_node, sp)
+        let rty = check_unary_pipe_call_ty(
+          fn_core.ty(),
+          lhs_core.ty(),
+          expected,
+          "|>",
+          sp,
+        )
+        CoreExpr::Call(callee=fn_core, args=call_args, ty=rty, span=sp)
+      }
+    }
+    CallExpr => {
+      let rchs = cst_child_nodes(rhs_node)
+      if rchs.length() < 2 {
+        raise InvalidPipe(reason="malformed call on pipe '|>' RHS", span=sp)
+      }
+      let callee_node = rchs[0]
+      let mut arg_list_opt : @coppice.SyntaxNode? = None
+      let mut trailing_block_opt : @coppice.SyntaxNode? = None
+      for ci in 1..<rchs.length() {
+        let ck = @cst.GKind::from_raw(rchs[ci].kind())
+        if ck == ArgList && arg_list_opt is None {
+          arg_list_opt = Some(rchs[ci])
+        } else if ck == TrailingBlock && trailing_block_opt is None {
+          trailing_block_opt = Some(rchs[ci])
+        }
+      }
+      let callee_kind = @cst.GKind::from_raw(callee_node.kind())
+      let callee_ok = callee_kind == PathExpr ||
+        (callee_kind == TypeAppExpr && cst_type_app_has_path_head(callee_node))
+      if !callee_ok {
+        raise InvalidPipe(
+          reason="unsupported expression after pipe operator '|>'; chained calls and method receivers are not allowed on pipe RHS in MoonBit",
+          span=sp,
+        )
+      }
+      if arg_list_opt is Some(al) && cst_arg_list_has_pipe_hole(al) {
+        raise InvalidPipe(
+          reason="pipe placeholder '_' is not supported in MoonBit; use 'x |> y => { f(a, y) }' instead",
+          span=sp,
+        )
+      }
+      let #(
+        base = base_callee_node,
+        targs = explicit_targs,
+      ) = split_type_app_callee(callee_node)
+      let callee_txt = base_callee_node.text().trim().to_owned()
+      let bare_callee = cst_bare_callee_name(callee_txt)
+      let lower_pipe_rhs_args = fn(
+        first_arg : CoreExpr,
+      ) -> #(
+        args : Array[(String?, CoreExpr)],
+        using_overrides : Array[(String?, CoreExpr)],
+      ) raise ElabError {
+        let prepended : Array[(String?, CoreExpr)] = [(None, first_arg)]
+        let is_shadowed_local = !callee_txt.contains("::") &&
+          !callee_txt.has_prefix("@") &&
+          @cst.GKind::from_raw(base_callee_node.kind()) == PathExpr &&
+          ctx.lookup_local_for_node(callee_txt, base_callee_node) is Some(_)
+        let lookup_name = if is_shadowed_local {
+          ""
+        } else if ctx.fn_sigs.contains(callee_txt) {
+          callee_txt
+        } else if callee_txt == bare_callee && ctx.fn_sigs.contains(bare_callee) {
+          bare_callee
+        } else {
+          callee_txt
+        }
+        if !is_shadowed_local && ctx.fn_sigs.get(lookup_name) is Some(sig) {
+          let bindings : Map[String, @sema.Ty] = Map([])
+          for i, tp in sig.type_params {
+            if i < explicit_targs.length() {
+              bindings[tp.name] = explicit_targs[i]
+            }
+          }
+          if expected is Some(exp_ty) && !(exp_ty is Error) {
+            match_sig_ty_in(sig.ret_ty, exp_ty, bindings, sp)
+          }
+          return lower_call_args_two_phase_opt(
+            arg_list_opt,
+            sig.param_tys,
+            bindings,
+            sp,
+            sig_param_names=sig.param_names,
+            sig_is_pos=sig.param_kinds.map(fn(pk) { pk is Positional }),
+            sig_param_kinds=sig.param_kinds,
+            callee_tps=sig.type_params.map(fn(tp) { tp.name }),
+            trailing_block=trailing_block_opt,
+            prepended_pos_args=prepended,
+            callee_label=callee_txt,
+            sig_known=true,
+          )
+        }
+        if !callee_txt.contains("::") && !callee_txt.has_prefix("@") {
+          if ctx.lookup_local_for_node(callee_txt, base_callee_node)
+            is Some((_, lty)) {
+            if expand_alias_head(lty, sp) is Arrow(params=lparams, ..) {
+              return lower_call_args_two_phase_opt(
+                arg_list_opt,
+                lparams,
+                Map([]),
+                sp,
+                trailing_block=trailing_block_opt,
+                prepended_pos_args=prepended,
+                callee_label=callee_txt,
+                sig_known=true,
+              )
+            }
+          }
+        }
+        if resolve_sema_callable_sig(callee_txt) is Some(sc) {
+          let bindings : Map[String, @sema.Ty] = Map([])
+          for i, tp in sc.tps {
+            if i < explicit_targs.length() {
+              bindings[tp] = explicit_targs[i]
+            }
+          }
+          if expected is Some(exp_ty) && !(exp_ty is Error) {
+            match_sig_ty_in(sc.ret_ty, exp_ty, bindings, sp)
+          }
+          return lower_call_args_two_phase_opt(
+            arg_list_opt,
+            sc.param_tys,
+            bindings,
+            sp,
+            sig_param_names=sc.param_names,
+            sig_is_pos=sc.param_is_pos,
+            sig_param_kinds=sc.param_kinds,
+            callee_tps=sc.tps,
+            trailing_block=trailing_block_opt,
+            prepended_pos_args=prepended,
+            callee_label=callee_txt,
+            sig_known=true,
+          )
+        }
+        lower_call_args_two_phase_opt(
+          arg_list_opt,
+          [],
+          Map([]),
+          sp,
+          trailing_block=trailing_block_opt,
+          prepended_pos_args=prepended,
+          callee_label=callee_txt,
+          sig_known=false,
+        )
+      }
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      let has_extra_args = (match arg_list_opt {
+        Some(al) => !cst_child_nodes(al).is_empty()
+        None => false
+      }) ||
+        trailing_block_opt is Some(_)
+      let needs_let = has_extra_args && pipe_lhs_needs_hoist(lhs_core)
+      if needs_let {
+        let pid = ctx.fresh_synthetic_local("__pipe_v")
+        let arg0 : CoreExpr =.Local(pid, ty=lhs_core.ty(), span=lhs_core.span())
+        let #(args = all_args, using_overrides~) = lower_pipe_rhs_args(arg0)
+        let call = lower_call_with_args(
+          callee_node,
+          all_args,
+          expected,
+          sp,
+          using_overrides,
+        )
+        CoreExpr::Let(
+          binder=pid,
+          mutable=false,
+          ty=lhs_core.ty(),
+          val=lhs_core,
+          body=call,
+          result_ty=call.ty(),
+          span=sp,
+        )
+      } else {
+        let #(args = all_args, using_overrides~) = lower_pipe_rhs_args(lhs_core)
+        lower_call_with_args(
+          callee_node,
+          all_args,
+          expected,
+          sp,
+          using_overrides,
+        )
+      }
+    }
+    PathExpr => {
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      lower_call_with_args(rhs_node, [(None, lhs_core)], expected, sp, [])
+    }
+    TypeAppExpr => {
+      if !cst_type_app_has_path_head(rhs_node) {
+        raise InvalidPipe(
+          reason="unsupported expression after pipe operator '|>'; generic type application on pipe RHS must have a function path head",
+          span=sp,
+        )
+      }
+      let lhs_core = ctx.lower_expr(lhs_node, None)
+      lower_call_with_args(rhs_node, [(None, lhs_core)], expected, sp, [])
+    }
+    MethodCallExpr =>
+      raise InvalidPipe(
+        reason="unsupported expression after pipe operator '|>'; method calls and trailing postfix chains are not allowed on pipe RHS in MoonBit",
+        span=sp,
+      )
+    _ =>
+      raise InvalidPipe(
+        reason="unsupported expression after pipe operator '|>'; expected function, call, arrow lambda, or expression macro",
+        span=sp,
+      )
+  }
+}

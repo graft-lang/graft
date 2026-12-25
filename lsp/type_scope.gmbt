@@ -1,0 +1,855 @@
+///|
+/// Lexical type scoping (`MatchTyArm` binders, `TypeParamList` / HKT / const params),
+/// visibility-aware Cambium-cached same-package `.gmbt` lookup, and compact CST
+/// item header formatting.
+
+///|
+priv struct LocalTypeBinding {
+  name : String
+  kind_label : String
+  signature : String
+  def_tok : @coppice.SyntaxToken
+  is_hkt : Bool
+  is_pattern_binder : Bool
+}
+
+///|
+priv struct BinderScanCtx {
+  root : @coppice.SyntaxNode
+  arm_node : @coppice.SyntaxNode
+  arrow_end : @coppice.TextSize?
+  out : Array[LocalTypeBinding]
+}
+
+///|
+fn is_prim_type_name(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int64"
+    | "Int32"
+    | "Int16"
+    | "UInt"
+    | "UInt64"
+    | "UInt32"
+    | "UInt16"
+    | "Byte"
+    | "Char"
+    | "Bool"
+    | "Float"
+    | "Double"
+    | "String"
+    | "Bytes"
+    | "Unit"
+    | "BigInt"
+    | "Error"
+    | "Self"
+    | "Any"
+    | "Label"
+    | "Tuple"
+    | "NamedTuple" => true
+    _ => false
+  }
+}
+
+///|
+fn is_priv_item_node(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.children_with_tokens() {
+    match el {
+      Node(ch) if @cst.GKind::from_raw(ch.kind()) == Visibility =>
+        return ch.text().trim().has_prefix("priv")
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() || tk == DocComment || tk == BlockSep {
+          continue
+        }
+        if tk == KwPriv {
+          return true
+        }
+        return false
+      }
+      Node(ch) if @cst.GKind::from_raw(ch.kind()) == Attr => continue
+      _ => return false
+    }
+  }
+  false
+}
+
+///|
+/// Walks CST tokens on an arm's RHS (`>= arrow_end`), skipping trivia, strings,
+/// comments, and qualified paths (`@pkg.Tail`, `Foo::Tail`).
+fn cst_rhs_has_unqualified_ident(
+  arm_node : @coppice.SyntaxNode,
+  arrow_end : @coppice.TextSize?,
+  ident : String,
+) -> Bool {
+  guard arrow_end is Some(ae) else { return false }
+  for el in arm_node.descendants_with_tokens() {
+    if el is Token(tok) &&
+      tok.text_range().start() >= ae &&
+      @cst.GKind::from_raw(tok.kind()) == UpperIdent &&
+      tok.text() == ident &&
+      !is_qualified_type_token(tok) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_local_nominal_type_decl(
+  root : @coppice.SyntaxNode,
+  name : String,
+) -> Bool {
+  for child in root.children() {
+    match @cst.GKind::from_raw(child.kind()) {
+      StructItem | EnumItem | TypeAliasItem | TraitItem =>
+        for el in child.children_with_tokens() {
+          if el is Token(t) && @cst.GKind::from_raw(t.kind()) == UpperIdent {
+            if t.text() == name {
+              return true
+            }
+            break
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn collect_match_ty_pat_binders(
+  ctx : BinderScanCtx,
+  node : @coppice.SyntaxNode,
+  is_top : Bool,
+  exp_bound : String?,
+  inf_bound : String?,
+) -> Unit {
+  match @cst.GKind::from_raw(node.kind()) {
+    MatchTyPat => {
+      let mut saw_colon = false
+      let mut primary : @coppice.SyntaxNode? = None
+      let buf = StringBuilder()
+      for el in node.children_with_tokens() {
+        match el {
+          Token(t) =>
+            if @cst.GKind::from_raw(t.kind()) == Colon {
+              saw_colon = true
+            } else if saw_colon {
+              buf.write_string(t.text())
+            }
+          Node(sub) =>
+            if saw_colon {
+              buf.write_string(sub.text())
+            } else if primary is None {
+              primary = Some(sub)
+            }
+        }
+      }
+      let bt = trim_cst_text(buf.to_string())
+      let next_exp = if !bt.is_empty() { Some(bt) } else { exp_bound }
+      if primary is Some(pnode) {
+        collect_match_ty_pat_binders(ctx, pnode, is_top, next_exp, inf_bound)
+      }
+    }
+    ParenType =>
+      for ch in node.children() {
+        collect_match_ty_pat_binders(ctx, ch, is_top, exp_bound, inf_bound)
+      }
+    OptionType | FnType | UsingClause | Param =>
+      for ch in node.children() {
+        collect_match_ty_pat_binders(ctx, ch, false, None, None)
+      }
+    TupleType | NamedTupleType => {
+      let splice_bound = if @cst.GKind::from_raw(node.kind()) == TupleType {
+        "Tuple"
+      } else {
+        "NamedTuple"
+      }
+      for ch in node.children() {
+        let ck = @cst.GKind::from_raw(ch.kind())
+        if ck == SpliceType {
+          for sch in ch.children() {
+            collect_match_ty_pat_binders(
+              ctx,
+              sch,
+              false,
+              None,
+              Some(splice_bound),
+            )
+          }
+        } else if ck == FieldDecl {
+          let mut saw_colon = false
+          for el in ch.children_with_tokens() {
+            match el {
+              Token(t) => {
+                let tk = @cst.GKind::from_raw(t.kind())
+                if tk == Colon {
+                  saw_colon = true
+                } else if !saw_colon && tk == UpperIdent {
+                  ctx.out.push(
+                    {
+                      name: t.text(),
+                      kind_label: "pattern binder",
+                      signature: "\{t.text()} : Label",
+                      def_tok: t,
+                      is_hkt: false,
+                      is_pattern_binder: true,
+                    },
+                  )
+                }
+              }
+              Node(sub) =>
+                if saw_colon {
+                  collect_match_ty_pat_binders(ctx, sub, false, None, None)
+                }
+            }
+          }
+        } else {
+          collect_match_ty_pat_binders(ctx, ch, false, None, None)
+        }
+      }
+    }
+    NamedType => {
+      let mut has_at = false
+      let mut bracket : @coppice.SyntaxNode? = None
+      let mut id_tok : @coppice.SyntaxToken? = None
+      for el in node.children_with_tokens() {
+        match el {
+          Token(t) => {
+            let tk = @cst.GKind::from_raw(t.kind())
+            if tk == At {
+              has_at = true
+            } else if tk == UpperIdent && id_tok is None {
+              id_tok = Some(t)
+            }
+          }
+          Node(sub) if @cst.GKind::from_raw(sub.kind()) == BracketGroup =>
+            bracket = Some(sub)
+          _ => ()
+        }
+      }
+      if has_at || bracket is Some(_) {
+        if bracket is Some(bn) {
+          for arg in bn.children() {
+            collect_match_ty_pat_binders(ctx, arg, false, None, None)
+          }
+        }
+        return
+      }
+      guard id_tok is Some(tok) else { return }
+      let name = tok.text()
+      if is_prim_type_name(name) {
+        return
+      }
+      if exp_bound is None &&
+        inf_bound is None &&
+        (has_local_nominal_type_decl(ctx.root, name) ||
+          (is_top &&
+            !cst_rhs_has_unqualified_ident(ctx.arm_node, ctx.arrow_end, name))) {
+        return
+      }
+      let bound = match exp_bound {
+        Some(b) => Some(b)
+        None => inf_bound
+      }
+      ctx.out.push(
+        {
+          name,
+          kind_label: "pattern binder",
+          signature: match bound {
+            Some(b) => "\{name} : \{b}"
+            None => name
+          },
+          def_tok: tok,
+          is_hkt: false,
+          is_pattern_binder: true,
+        },
+      )
+    }
+    _ => ()
+  }
+}
+
+///|
+fn collect_type_param_bindings(
+  type_param_list : @coppice.SyntaxNode,
+) -> Array[LocalTypeBinding] {
+  let out : Array[LocalTypeBinding] = []
+  for child in type_param_list.children() {
+    if @cst.GKind::from_raw(child.kind()) != TypeParam {
+      continue
+    }
+    let mut is_const = false
+    let mut saw_colon = false
+    let mut is_hkt = false
+    let mut name_tok : @coppice.SyntaxToken? = None
+    for el in child.children_with_tokens() {
+      match el {
+        Token(t) => {
+          let tk = @cst.GKind::from_raw(t.kind())
+          if tk == KwConst && name_tok is None {
+            is_const = true
+          } else if tk == Colon {
+            saw_colon = true
+          } else if !saw_colon &&
+            name_tok is None &&
+            (tk == UpperIdent || tk == Ident) {
+            name_tok = Some(t)
+          }
+        }
+        Node(sub) if !saw_colon &&
+          @cst.GKind::from_raw(sub.kind()) == BracketGroup => is_hkt = true
+        _ => ()
+      }
+    }
+    if name_tok is Some(nt) {
+      let sig = trim_cst_text(child.text())
+      let kind_label = if is_const {
+        "const generic"
+      } else if is_hkt {
+        "higher-kinded type parameter"
+      } else {
+        "type parameter"
+      }
+      out.push(
+        {
+          name: nt.text(),
+          kind_label,
+          signature: if sig.is_empty() { nt.text() } else { sig },
+          def_tok: nt,
+          is_hkt,
+          is_pattern_binder: false,
+        },
+      )
+    }
+  }
+  out
+}
+
+///|
+fn resolve_local_type_binding(
+  root : @coppice.SyntaxNode,
+  tok : @coppice.SyntaxToken,
+) -> LocalTypeBinding? {
+  if @cst.GKind::from_raw(tok.kind()) != UpperIdent ||
+    is_qualified_type_token(tok) {
+    return None
+  }
+  match @cst.GKind::from_raw(tok.parent().kind()) {
+    MatchTypeItem | TypeAliasItem | StructItem | EnumItem | TraitItem =>
+      return None
+    _ => ()
+  }
+  let tok_range = tok.text_range()
+  let tok_start = tok_range.start()
+  let applied = has_same_line_lbracket_after(tok)
+  for anc in tok.ancestors() {
+    let ak = @cst.GKind::from_raw(anc.kind())
+    if ak == MatchTyArm || ak == InlineMatchArm {
+      let mut pat_node : @coppice.SyntaxNode? = None
+      let mut arrow_end : @coppice.TextSize? = None
+      for el in anc.children_with_tokens() {
+        match el {
+          Token(t) if arrow_end is None &&
+            @cst.GKind::from_raw(t.kind()) == FatArrow =>
+            arrow_end = Some(t.text_range().end())
+          Node(sub) if pat_node is None &&
+            @cst.GKind::from_raw(sub.kind()) == MatchTyPat =>
+            pat_node = Some(sub)
+          _ => ()
+        }
+      }
+      if pat_node is Some(pnode) {
+        let binders : Array[LocalTypeBinding] = []
+        collect_match_ty_pat_binders(
+          { root, arm_node: anc, arrow_end, out: binders, },
+          pnode,
+          true,
+          None,
+          None,
+        )
+        if tok_start < pnode.text_range().end() {
+          for b in binders {
+            if b.def_tok.text_range() == tok_range {
+              return Some(b)
+            }
+          }
+        } else if arrow_end is Some(ae) && tok_start >= ae && !applied {
+          for b in binders {
+            if b.name == tok.text() {
+              return Some(b)
+            }
+          }
+        }
+      }
+    }
+  }
+  for anc in tok.ancestors() {
+    match @cst.GKind::from_raw(anc.kind()) {
+      MatchTypeItem
+      | TypeAliasItem
+      | FnItem
+      | StructItem
+      | EnumItem
+      | TraitItem
+      | ImplItem =>
+        for ch in anc.children() {
+          if @cst.GKind::from_raw(ch.kind()) == TypeParamList {
+            let params = collect_type_param_bindings(ch)
+            let cr = ch.text_range()
+            if tok_start >= cr.start() && tok_start < cr.end() {
+              for p in params {
+                if p.def_tok.text_range() == tok_range {
+                  return Some(p)
+                }
+              }
+            }
+            for p in params {
+              if p.name == tok.text() && (p.is_hkt || !applied) {
+                return Some(p)
+              }
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn format_local_type_binding_hover(b : LocalTypeBinding) -> String {
+  if b.kind_label == "const generic" {
+    let sig = if b.signature.has_prefix("const ") {
+      b.signature
+    } else {
+      "const \{b.signature}"
+    }
+    markdown_fence("gmbt", sig)
+  } else {
+    markdown_fence("gmbt", "\{b.signature}  // \{b.kind_label}")
+  }
+}
+
+///|
+fn find_type_decl_in_cst(
+  root : @coppice.SyntaxNode,
+  item_kind : @cst.GKind,
+  target_name : String,
+  include_priv : Bool,
+) -> (@coppice.SyntaxNode, @coppice.SyntaxToken)? {
+  for child in root.children() {
+    if @cst.GKind::from_raw(child.kind()) == item_kind {
+      if !include_priv && is_priv_item_node(child) {
+        continue
+      }
+      let mut saw_type = false
+      for el in child.children_with_tokens() {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwType {
+            saw_type = true
+          } else if saw_type && tk == UpperIdent {
+            if tok.text() == target_name {
+              return Some((child, tok))
+            }
+            break
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+fn uri_dir_prefix(uri : String) -> String {
+  let #(dir~, base = _) = split_path_dir_base(uri)
+  dir
+}
+
+///|
+type PkgTypeDecl = #(
+  uri : String,
+  line_index : @coppice.LineIndex,
+  node : @coppice.SyntaxNode,
+  def_tok : @coppice.SyntaxToken,
+)
+
+///|
+/// Searches current doc and Cambium-cached same-package siblings (`db.cst_of`),
+/// passing `include_priv` (`true` only for the current file).
+fn[T] search_pkg_csts(
+  parsed : @cst.CstParseResult,
+  hint : String,
+  probe : (String, @cst.CstParseResult, Bool) -> T?,
+) using (db : LspDb, st : DocState) -> T? {
+  if probe(st.uri, parsed, true) is Some(hit) {
+    return Some(hit)
+  }
+  let dir = uri_dir_prefix(st.uri)
+  if dir.is_empty() {
+    return None
+  }
+  for sib_uri, sib_st in db.docs_by_uri {
+    if sib_uri != st.uri &&
+      uri_dir_prefix(sib_uri) == dir &&
+      sib_st.text.contains(hint) &&
+      probe(sib_uri, db.cst_of(sib_uri), false) is Some(hit) {
+      return Some(hit)
+    }
+  }
+  for sib_uri, entry in db.bg_doc_texts {
+    if sib_uri != st.uri &&
+      !db.docs_by_uri.contains(sib_uri) &&
+      uri_dir_prefix(sib_uri) == dir &&
+      entry.0.contains(hint) &&
+      probe(sib_uri, db.cst_of(sib_uri), false) is Some(hit) {
+      return Some(hit)
+    }
+  }
+  None
+}
+
+///|
+fn find_match_type_item_in_pkg(
+  parsed : @cst.CstParseResult,
+  target_name : String,
+) using (db : LspDb, st : DocState) -> PkgTypeDecl? {
+  search_pkg_csts(
+    parsed,
+    target_name,
+    fn(doc_uri, doc_cst, include_priv) {
+      match find_type_decl_in_cst(
+        doc_cst.root,
+        MatchTypeItem,
+        target_name,
+        include_priv,
+      ) {
+        Some((node, def_tok)) =>
+          Some(
+            #(uri = doc_uri, line_index = doc_cst.line_index, node~, def_tok~),
+          )
+        None => None
+      }
+    },
+  )
+}
+
+///|
+fn find_type_alias_item_in_pkg(
+  parsed : @cst.CstParseResult,
+  target_name : String,
+) using (db : LspDb, st : DocState) -> PkgTypeDecl? {
+  search_pkg_csts(
+    parsed,
+    target_name,
+    fn(doc_uri, doc_cst, include_priv) {
+      match find_type_decl_in_cst(
+        doc_cst.root,
+        TypeAliasItem,
+        target_name,
+        include_priv,
+      ) {
+        Some((node, def_tok)) =>
+          Some(
+            #(uri = doc_uri, line_index = doc_cst.line_index, node~, def_tok~),
+          )
+        None => None
+      }
+    },
+  )
+}
+
+///|
+fn find_nominal_type_decl_in_cst(
+  root : @coppice.SyntaxNode,
+  target_name : String,
+  include_priv : Bool,
+) -> (@coppice.SyntaxNode, @coppice.SyntaxToken)? {
+  for child in root.children() {
+    let kw = match @cst.GKind::from_raw(child.kind()) {
+      StructItem => @cst.GKind::KwStruct
+      EnumItem => @cst.GKind::KwEnum
+      _ => continue
+    }
+    if !include_priv && is_priv_item_node(child) {
+      continue
+    }
+    let mut saw_kw = false
+    for el in child.children_with_tokens() {
+      if el is Token(tok) {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == kw {
+          saw_kw = true
+        } else if saw_kw && tk == UpperIdent {
+          if tok.text() == target_name {
+            return Some((child, tok))
+          }
+          break
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+fn find_nominal_type_item_in_pkg(
+  parsed : @cst.CstParseResult,
+  target_name : String,
+) using (db : LspDb, st : DocState) -> PkgTypeDecl? {
+  search_pkg_csts(
+    parsed,
+    target_name,
+    fn(doc_uri, doc_cst, include_priv) {
+      match find_nominal_type_decl_in_cst(
+        doc_cst.root,
+        target_name,
+        include_priv,
+      ) {
+        Some((node, def_tok)) =>
+          Some(
+            #(uri = doc_uri, line_index = doc_cst.line_index, node~, def_tok~),
+          )
+        None => None
+      }
+    },
+  )
+}
+
+///|
+fn collapse_header_whitespace(raw : String) -> String {
+  let toks = @cst.lex_cst(raw)
+  let buf = StringBuilder()
+  let mut pending_space = false
+  let mut prev_kind : @cst.GKind? = None
+  for pair in toks {
+    let (tk, txt) = pair
+    if tk == Newline {
+      if prev_kind is Some(pk) &&
+        pk != LParen &&
+        pk != LBracket &&
+        pk != At &&
+        pk != Hash {
+        pending_space = true
+      }
+      continue
+    }
+    if tk == Whitespace {
+      if prev_kind is Some(pk) && pk != LParen && pk != LBracket {
+        pending_space = true
+      }
+      continue
+    }
+    if pending_space && tk != RParen && tk != RBracket && tk != Comma {
+      buf.write_char(' ')
+    }
+    pending_space = false
+    buf.write_string(txt)
+    prev_kind = Some(tk)
+  }
+  trim_cst_text(buf.to_string())
+}
+
+///|
+fn format_truncated_block_body(raw : String, max_lines : Int32) -> String {
+  let lines : Array[String] = []
+  for part in raw.split("\n") {
+    let line = part.trim_end().to_owned()
+    if !line.trim().is_empty() {
+      lines.push(line)
+    }
+  }
+  if lines.is_empty() {
+    return ""
+  }
+  if lines.length() <= max_lines && raw.length() <= 600 {
+    return lines.join("\n")
+  }
+  let keep = if max_lines > 2 { max_lines - 2 } else { 1 }
+  let kept : Array[String] = []
+  let mut total_len : Int32 = 0
+  for i in 0..<lines.length() {
+    if kept.length() >= keep || (total_len > 480 && !kept.is_empty()) {
+      break
+    }
+    kept.push(lines[i])
+    total_len += lines[i].length() + 1
+  }
+  let last = lines[lines.length() - 1].trim().to_owned()
+  let last_has_close = last.contains("}")
+  let keep_last_verbatim = last == "}" || last.has_prefix("}")
+  let rem = lines.length() - kept.length() -
+    (if keep_last_verbatim { 1 } else { 0 })
+  if rem > 0 {
+    kept.push("  // +\{rem} more lines")
+  }
+  if keep_last_verbatim {
+    kept.push(lines[lines.length() - 1])
+  } else if last_has_close {
+    kept.push("}")
+  }
+  kept.join("\n")
+}
+
+///|
+fn format_match_type_hover(node : @coppice.SyntaxNode) -> String {
+  format_local_cst_item_header(node, MatchTypeItem)
+}
+
+///|
+fn format_iface_erased_type_sig(et : @iface.IfaceErasedType) -> String {
+  let vis = if et.is_pub { "pub" } else { "priv" }
+  if et.params.is_empty() {
+    return "\{vis} erased type \{et.name}"
+  }
+  let parts : Array[String] = []
+  for p in et.params {
+    let s = match p.kind {
+      Any => p.name
+      Label => "\{p.name} : Label"
+      Tuple => "\{p.name} : Tuple"
+      NamedTuple => "\{p.name} : NamedTuple"
+      ConstInt => "const \{p.name} : Int"
+      ConstBool => "const \{p.name} : Bool"
+    }
+    parts.push(s)
+  }
+  let params_s = parts.join(", ")
+  "\{vis} erased type \{et.name}[\{params_s}]"
+}
+
+///|
+fn format_dep_erased_type_hover(
+  pkg_name : String,
+  et : @iface.IfaceErasedType,
+) -> String {
+  let sig = format_iface_erased_type_sig(et)
+  if pkg_name.is_empty() {
+    "\{markdown_fence("gmbt", sig)}\n\n*Erased type* (`#graft.erased`)"
+  } else {
+    "\{markdown_fence("gmbt", sig)}\n\n*Erased type* from `\{pkg_name}` (`#graft.erased`)"
+  }
+}
+
+///|
+fn format_local_cst_item_header(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+) -> String {
+  let keep_body = kind == MatchTypeItem || kind == TypeAliasItem
+  let include_decl_body = kind == StructItem ||
+    kind == EnumItem ||
+    kind == TraitItem
+  let attr_lines : Array[String] = []
+  let sig_buf = StringBuilder()
+  let mut started = false
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DocComment ||
+          tk == BlockSep ||
+          (!started && (tk == Whitespace || tk == Newline)) {
+          continue
+        }
+        if !keep_body && !include_decl_body && tk == LBrace {
+          break
+        }
+        started = true
+        sig_buf.write_string(tok.text())
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if !keep_body && !include_decl_body && sk == BlockExpr {
+          break
+        }
+        if sk == Attr && !started {
+          attr_lines.push(trim_cst_text(sub.text()))
+          continue
+        }
+        started = true
+        sig_buf.write_string(sub.text())
+      }
+    }
+  }
+  let raw_sig = shorten_pkg_paths(trim_cst_text(sig_buf.to_string()))
+  let body = if keep_body {
+    format_truncated_block_body(raw_sig, 12)
+  } else if include_decl_body {
+    format_truncated_block_body(raw_sig, 6)
+  } else {
+    collapse_header_whitespace(raw_sig)
+  }
+  let code = if attr_lines.is_empty() {
+    body
+  } else if body.is_empty() {
+    attr_lines.join("\n")
+  } else {
+    "\{attr_lines.join("\n")}\n\{body}"
+  }
+  let docs = @cst.extract_doc_comments(node)
+  if code.is_empty() {
+    docs.join("\n")
+  } else if docs.is_empty() {
+    markdown_fence("gmbt", code)
+  } else {
+    "\{markdown_fence("gmbt", code)}\n\n\{docs.join("\n")}"
+  }
+}
+
+///|
+fn find_local_cst_item_hover(
+  root : @coppice.SyntaxNode,
+  name : String,
+  include_priv : Bool,
+) -> String? {
+  if name.is_empty() {
+    return None
+  }
+  let nodes_by_range : Map[@coppice.TextRange, @coppice.SyntaxNode] = Map([])
+  for child in root.children() {
+    nodes_by_range[child.text_range()] = child
+  }
+  for sym in @cst.outline_symbols(root) {
+    match sym.kind {
+      MatchTypeItem
+      | TypeAliasItem
+      | FnItem
+      | StructItem
+      | EnumItem
+      | TraitItem => ()
+      _ => continue
+    }
+    if sym.name == name && nodes_by_range.get(sym.range) is Some(node) {
+      if !include_priv && is_priv_item_node(node) {
+        continue
+      }
+      let rendered = format_local_cst_item_header(node, sym.kind)
+      if !rendered.is_empty() {
+        return Some(rendered)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn find_pkg_cst_item_hover(
+  db : LspDb,
+  st : DocState,
+  parsed : @cst.CstParseResult,
+  name : String,
+) -> String? {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  search_pkg_csts(
+    parsed,
+    name,
+    fn(_, doc_cst, include_priv) {
+      find_local_cst_item_hover(doc_cst.root, name, include_priv)
+    },
+  )
+}

@@ -1,0 +1,673 @@
+///|
+/// Unified LSP in-memory scope elaboration and fault-tolerant lowering
+/// across main, whitebox-test (`_wbtest.gmbt`), and blackbox-test (`_test.gmbt`)
+/// scopes with epoch-fenced dependency/main caching and zero-drift diagnostics.
+
+///|
+/// Ambient LSP diagnostic projection context threaded via `using`/`given`
+/// across dependency loading, elaboration, and fault-tolerant lowering.
+priv struct LspDiagCtx {
+  target_path : String
+  uri_for_diags : String
+  encoding : @lsp.PositionEncoding
+  doc_src : String?
+  focus_snap : OpenBufferSnap?
+  remapper : @lsp.RecoveryRemapper?
+  db : @lsp.LspDb
+  state_mu_opt : @async.Mutex?
+  graft_diags : Array[Json]
+}
+
+///|
+async fn push_remapped_elab_diags(
+  diags : Array[@elab.Diagnostic],
+  filter_target~ : Bool = true,
+) using (dctx : LspDiagCtx) -> Unit noraise {
+  if diags.is_empty() {
+    return
+  }
+  let remapped = remap_diags_for_snap(
+    diags,
+    dctx.focus_snap,
+    dctx.target_path,
+    remapper?=dctx.remapper,
+  )
+  if dctx.state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  for d in remapped {
+    if filter_target &&
+      !d.span.file.is_empty() &&
+      !lsp_path_matches(d.span.file, dctx.target_path) {
+      continue
+    }
+    dctx.graft_diags.push(
+      @lsp.elab_diagnostic_to_lsp(
+        d,
+        dctx.uri_for_diags,
+        encoding=dctx.encoding,
+        src_text?=dctx.doc_src,
+        db=dctx.db,
+      ),
+    )
+  }
+  if dctx.state_mu_opt is Some(mu) {
+    mu.release()
+  }
+}
+
+///|
+/// Collects elaboration diagnostics, runs fault-tolerant lowering (`tolerant=true`)
+/// even when some items failed elaboration, and appends structured lowering
+/// diagnostics (`LowerError::to_diagnostic`, zero string scraping) in `encoding`.
+async fn finish_unified_lsp_elab(
+  elab : @elab.ElabPackageResult,
+  mono_decls : Array[@elab.CoreDecl],
+  style : @emit.EmitStyle,
+) using (dctx : LspDiagCtx) -> @lower.LowerPackageResult? noraise {
+  push_remapped_elab_diags(elab.diagnostics)
+  let combined_mono = @lower.mono_templates_map(mono_decls)
+  let allow_incomplete_syntax = has_elab_errors(elab.diagnostics)
+  let lowered_opt = Some(
+    @lower.lower_gmbt_package(
+      elab,
+      extra_mono_fns=combined_mono,
+      header=@emit.default_generated_header,
+      style~,
+      validate=!allow_incomplete_syntax,
+      tolerant=true,
+    ),
+  ) catch {
+    e => {
+      push_remapped_elab_diags([e.to_diagnostic()], filter_target=false)
+      None
+    }
+  }
+  if lowered_opt is Some(lowered) {
+    let lower_diags : Array[@elab.Diagnostic] = []
+    for lf in lowered.files {
+      for d in lf.diagnostics {
+        lower_diags.push(d)
+      }
+    }
+    push_remapped_elab_diags(lower_diags)
+  }
+  lowered_opt
+}
+
+///|
+async fn load_lsp_dep_scope(
+  imports : Array[@sema.PkgImport],
+  pkg_deps : PkgDeps,
+  abs_dir : String,
+  active_target : String,
+  local_dep_cache : Map[String, @elab.ElabPackageResult],
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  dep_edges? : Array[(String, String)],
+) using (dctx : LspDiagCtx) -> (
+  Array[@elab.CoreDecl],
+  @sema.MatchTypeEnv,
+  Array[String],
+)? noraise {
+  Some(
+    load_imported_gmbt_deps(
+      imports,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+      active_target~,
+      local_dep_cache,
+      Map([(abs_dir, true)]),
+      consumer_dir=abs_dir,
+      dep_edges?,
+    ),
+  ) catch {
+    e => {
+      let (rep, sugs, _) = error_to_report(e)
+      if dctx.state_mu_opt is Some(mu) {
+        mu.acquire()
+      }
+      dctx.graft_diags.push(
+        report_to_lsp_diagnostic(
+          rep,
+          dctx.uri_for_diags,
+          encoding=dctx.encoding,
+          src_text?=dctx.doc_src,
+          db=dctx.db,
+        ),
+      )
+      if dctx.state_mu_opt is Some(mu) {
+        mu.release()
+      }
+      for s in sugs {
+        suggestions.push(s)
+      }
+      None
+    }
+  }
+}
+
+///|
+async fn elaborate_lsp_scope(
+  pkg_name : String,
+  scope : #(
+    files : Array[(String, String)],
+    sib_mbt : Array[(String, String)],
+    wbtest_sources : Array[(String, String)],
+    imports : Array[@sema.PkgImport],
+    mbti : Array[@syn.MbtiFile],
+    gmbti : Array[@iface.GmbtiFile],
+    mono : Array[@elab.CoreDecl],
+    match_env : @sema.MatchTypeEnv,
+    aliases : Array[String],
+  ),
+  macro_expander : @elab.MacroExpander?,
+  active_target~ : String = "native",
+  max_match_ty_steps? : Int32,
+) using (dctx : LspDiagCtx) -> @elab.ElabPackageResult? noraise {
+  Some(
+    @elab.elaborate_gmbt_package(
+      pkg_name~,
+      files=scope.files,
+      sibling_mbt=scope.sib_mbt,
+      wbtest_sources=scope.wbtest_sources,
+      imports=scope.imports,
+      deps_mbti=scope.mbti,
+      deps_gmbti=scope.gmbti,
+      imported_mono=scope.mono,
+      imported_match_env=scope.match_env,
+      imported_pkg_aliases=scope.aliases,
+      macro_expander?,
+      active_target~,
+      max_match_ty_steps?,
+      tolerant=true,
+    ),
+  ) catch {
+    e => {
+      push_remapped_elab_diags([e.to_diagnostic()], filter_target=false)
+      None
+    }
+  }
+}
+
+///|
+fn merge_alias_lists(
+  base : Array[String],
+  extra : Array[String],
+) -> Array[String] {
+  let out = base.copy()
+  for a in extra {
+    if !out.contains(a) {
+      out.push(a)
+    }
+  }
+  out
+}
+
+///|
+priv struct UnifiedLspOut {
+  files : Array[(String, String)]
+  sib_mbt : Array[(String, String)]
+  gmbti : Array[@iface.GmbtiFile]
+  elab : @elab.ElabPackageResult?
+  lowered : @lower.LowerPackageResult?
+  imports : Array[@sema.PkgImport]
+  graft_diags : Array[Json]
+  suggestions : Array[@lsp.DiagnosticSuggestion]
+}
+
+///|
+/// Compiles a `.gmbt` target (main, `_test.gmbt`, or `_wbtest.gmbt`) in-memory
+/// through the unified pipeline for LSP analysis or background indexing, patching
+/// open buffers across all modes (including `BgIndex`) with epoch-fenced caching
+/// and zero-drift recovery.
+async fn compile_unified_for_lsp_target(
+  pkg_dir : String,
+  target_path : String,
+  focus_pair : (String, OpenBufferSnap)?,
+  pkg_deps : PkgDeps,
+  db : @lsp.LspDb,
+  cache : LspUnifiedCache,
+  uri_for_diags : String,
+  active_target~ : String = "native",
+  encoding~ : @lsp.PositionEncoding = Utf16,
+  doc_src? : String,
+  state_mu_opt? : @async.Mutex,
+  snaps_out~ : Map[String, OpenBufferSnap] = Map([]),
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  macro_snaps? : Map[String, @vm.ModuleSnapshot],
+  max_match_ty_steps? : Int32,
+  remapper? : @lsp.RecoveryRemapper,
+) -> UnifiedLspOut noraise {
+  let abs_dir = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  let resolved_pkg = pkg_deps.pkg_name
+  let graft_diags : Array[Json] = []
+  for gerr in pkg_deps.gmbti_errors {
+    let (gpath, gmsg) = gerr
+    graft_diags.push(
+      Json::object(
+        {
+          "range": Json::object(
+            {
+              "start": Json::object(
+                { "line": Json::number(0.0), "character": Json::number(0.0) },
+              ),
+              "end": Json::object(
+                { "line": Json::number(0.0), "character": Json::number(1.0) },
+              ),
+            },
+          ),
+          "severity": Json::number(1.0),
+          "source": Json::string("graft"),
+          "message": Json::string(
+            "failed to load dependency .gmbti '\{gpath}': \{gmsg}",
+          ),
+        },
+      ),
+    )
+  }
+  let suggestions : Array[@lsp.DiagnosticSuggestion] = []
+  let focus_snap : OpenBufferSnap? = match focus_pair {
+    Some((_, fs)) => Some(fs)
+    None => None
+  }
+  let eff_remapper : @lsp.RecoveryRemapper? = match remapper {
+    Some(rm) => Some(rm)
+    None => make_snap_remapper(focus_snap)
+  }
+  given dctx : LspDiagCtx = {
+    target_path,
+    uri_for_diags,
+    encoding,
+    doc_src,
+    focus_snap,
+    remapper: eff_remapper,
+    db,
+    state_mu_opt,
+    graft_diags,
+  }
+  let is_wbtest = target_path.has_suffix("_wbtest.gmbt")
+  let is_bbtest = target_path.has_suffix("_test.gmbt") && !is_wbtest
+  let (main_all, _) = scan_sources(
+    pkg_dir,
+    include_tests=false,
+    active_target~,
+  ) catch {
+    _ => ([], false)
+  }
+  let raw_main_gmbt : Array[(String, String)] = []
+  let main_mbt : Array[(String, String)] = []
+  for pair in main_all {
+    if pair.0.has_suffix(".gmbt") {
+      raw_main_gmbt.push(pair)
+    } else if pair.0.has_suffix(".mbt") {
+      main_mbt.push(pair)
+    }
+  }
+  let (patched_main_gmbt, replaced_main) = patch_open_buffers_mapped(
+    db,
+    raw_main_gmbt,
+    focus_pair,
+    snaps_out,
+    state_mu_opt,
+  )
+  if !is_bbtest && !is_wbtest && !replaced_main {
+    if focus_pair is Some((fpath, fsnap)) {
+      patched_main_gmbt.push((fpath, fsnap.recovered_text))
+      snaps_out[fpath] = fsnap
+    }
+  }
+  let main_wbtest_sources : Array[(String, String)] = if !is_bbtest &&
+    !is_wbtest {
+    let raw_wb = scan_test_sources_with_suffix(
+      pkg_dir,
+      "_wbtest.gmbt",
+      active_target~,
+    ) catch {
+      _ => []
+    }
+    if raw_wb.is_empty() {
+      []
+    } else {
+      let (patched_wb, _) = patch_open_buffers_mapped(
+        db,
+        raw_wb,
+        None,
+        Map([]),
+        state_mu_opt,
+      )
+      patched_wb
+    }
+  } else {
+    []
+  }
+  let eff_macro_snaps = match macro_snaps {
+    Some(snaps) => snaps
+    None =>
+      load_manifest_macro_snapshots(
+        pkg_dir,
+        pkg_deps,
+        include_locations=true,
+        scope=use_scope_for_path(target_path),
+      ) catch {
+        _ => Map([])
+      }
+  }
+  let macro_expander = macro_expander_from_snapshots(eff_macro_snaps)
+  if state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  let (start_epoch, local_dep_cache) = cache.snapshot_deps()
+  if state_mu_opt is Some(mu) {
+    mu.release()
+  }
+  let dep_edges : Array[(String, String)] = []
+  guard load_lsp_dep_scope(
+    pkg_deps.imports,
+    pkg_deps,
+    abs_dir,
+    active_target,
+    local_dep_cache,
+    suggestions,
+    dep_edges~,
+  ) is Some((dep_mono, dep_match_env, dep_aliases)) else {
+    return {
+      files: patched_main_gmbt,
+      sib_mbt: main_mbt,
+      gmbti: pkg_deps.deps_gmbti,
+      elab: None,
+      lowered: None,
+      imports: pkg_deps.imports,
+      graft_diags,
+      suggestions,
+    }
+  }
+  let mut scope = #(
+    files = patched_main_gmbt,
+    sib_mbt = main_mbt,
+    wbtest_sources = main_wbtest_sources,
+    imports = pkg_deps.imports,
+    mbti = pkg_deps.deps_mbti,
+    gmbti = pkg_deps.deps_gmbti,
+    mono = dep_mono,
+    match_env = dep_match_env,
+    aliases = dep_aliases,
+  )
+  if is_bbtest {
+    let pkg_mono_decls = dep_mono.copy()
+    let mut pkg_match_env = dep_match_env
+    let mut own_gmbti : @iface.GmbtiFile? = None
+    if !patched_main_gmbt.is_empty() {
+      let main_key = patched_main_gmbt.copy()
+      for p in main_mbt {
+        main_key.push(p)
+      }
+      if state_mu_opt is Some(mu) {
+        mu.acquire()
+      }
+      let cached_main : @elab.ElabPackageResult? = match cache.pkg_main_cache.get(
+        abs_dir,
+      ) {
+        Some((prev_key, prev_elab)) =>
+          if prev_key == main_key { Some(prev_elab) } else { None }
+        None => None
+      }
+      if state_mu_opt is Some(mu) {
+        mu.release()
+      }
+      let main_elab_opt : @elab.ElabPackageResult? = match cached_main {
+        Some(el) => Some(el)
+        None => {
+          let el_res = Some(
+            @elab.elaborate_pkg(
+              @elab.ElabPkgInput::new(
+                pkg_name=resolved_pkg,
+                files=patched_main_gmbt,
+                imports=pkg_deps.imports,
+                deps_mbti=pkg_deps.deps_mbti,
+                deps_gmbti=pkg_deps.deps_gmbti,
+                imported_mono=dep_mono,
+                imported_match_env=dep_match_env,
+                imported_pkg_aliases=dep_aliases,
+                sibling_mbt=main_mbt,
+                macro_expander?,
+                active_target~,
+                max_match_ty_steps?,
+                tolerant=true,
+              ),
+            ),
+          ) catch {
+            _ => None
+          }
+          if el_res is Some(el) && !has_elab_errors(el.diagnostics) {
+            if state_mu_opt is Some(mu) {
+              mu.acquire()
+            }
+            cache.commit_main_if_epoch(start_epoch, abs_dir, main_key, el)
+            if state_mu_opt is Some(mu) {
+              mu.release()
+            }
+          }
+          el_res
+        }
+      }
+      if main_elab_opt is Some(main_elab) {
+        for d in main_elab.mono_templates {
+          pkg_mono_decls.push(d)
+        }
+        pkg_match_env = merge_match_envs(
+          Some(pkg_match_env),
+          main_elab.match_env,
+        )
+        let emitted_gmbti = @lower.emit_pkg_gmbti(main_elab)
+        if !emitted_gmbti.is_empty() {
+          own_gmbti = Some(emitted_gmbti)
+        }
+      }
+    }
+    let raw_bb = scan_test_sources_with_suffix(
+      pkg_dir,
+      "_test.gmbt",
+      active_target~,
+    ) catch {
+      _ => []
+    }
+    let bb_mbt = scan_test_sources_with_suffix(
+      pkg_dir,
+      "_test.mbt",
+      active_target~,
+    ) catch {
+      _ => []
+    }
+    let (bb_files, replaced_bb) = patch_open_buffers_mapped(
+      db,
+      raw_bb,
+      focus_pair,
+      snaps_out,
+      state_mu_opt,
+    )
+    if !replaced_bb {
+      if focus_pair is Some((fpath, fsnap)) {
+        bb_files.push((fpath, fsnap.recovered_text))
+        snaps_out[fpath] = fsnap
+      }
+    }
+    let (bb_imports, bb_mbti, bb_gmbti) = augment_deps_for_test_scope(
+      pkg_dir,
+      pkg_deps,
+      "test",
+      active_target~,
+      extra_gmbti?=own_gmbti,
+    )
+    guard load_lsp_dep_scope(
+      bb_imports,
+      pkg_deps,
+      abs_dir,
+      active_target,
+      local_dep_cache,
+      suggestions,
+      dep_edges~,
+    ) is Some((bb_dep_mono, bb_dep_match, bb_dep_aliases)) else {
+      return {
+        files: bb_files,
+        sib_mbt: bb_mbt,
+        gmbti: bb_gmbti,
+        elab: None,
+        lowered: None,
+        imports: bb_imports,
+        graft_diags,
+        suggestions,
+      }
+    }
+    let bb_mono = pkg_mono_decls.copy()
+    for d in bb_dep_mono {
+      bb_mono.push(d)
+    }
+    let bb_aliases = merge_alias_lists(dep_aliases, bb_dep_aliases)
+    let self_alias = last_segment(resolved_pkg)
+    if !self_alias.is_empty() && !bb_aliases.contains(self_alias) {
+      bb_aliases.push(self_alias)
+    }
+    scope = #(
+      files = bb_files,
+      sib_mbt = bb_mbt,
+      wbtest_sources = [],
+      imports = bb_imports,
+      mbti = bb_mbti,
+      gmbti = bb_gmbti,
+      mono = bb_mono,
+      match_env = merge_match_envs(Some(pkg_match_env), bb_dep_match),
+      aliases = bb_aliases,
+    )
+  } else if is_wbtest {
+    let raw_wb = scan_test_sources_with_suffix(
+      pkg_dir,
+      "_wbtest.gmbt",
+      active_target~,
+    ) catch {
+      _ => []
+    }
+    let wb_mbt = scan_test_sources_with_suffix(
+      pkg_dir,
+      "_wbtest.mbt",
+      active_target~,
+    ) catch {
+      _ => []
+    }
+    let (patched_wb, replaced_wb) = patch_open_buffers_mapped(
+      db,
+      raw_wb,
+      focus_pair,
+      snaps_out,
+      state_mu_opt,
+    )
+    let wb_files = patched_main_gmbt.copy()
+    for p in patched_wb {
+      wb_files.push(p)
+    }
+    if !replaced_wb {
+      if focus_pair is Some((fpath, fsnap)) {
+        wb_files.push((fpath, fsnap.recovered_text))
+        snaps_out[fpath] = fsnap
+      }
+    }
+    let sib_mbt = main_mbt.copy()
+    for p in wb_mbt {
+      sib_mbt.push(p)
+    }
+    let (wb_imports, wb_mbti, wb_gmbti) = augment_deps_for_test_scope(
+      pkg_dir,
+      pkg_deps,
+      "wbtest",
+      active_target~,
+    )
+    guard load_lsp_dep_scope(
+      wb_imports,
+      pkg_deps,
+      abs_dir,
+      active_target,
+      local_dep_cache,
+      suggestions,
+      dep_edges~,
+    ) is Some((wb_dep_mono, wb_dep_match, wb_dep_aliases)) else {
+      return {
+        files: wb_files,
+        sib_mbt,
+        gmbti: wb_gmbti,
+        elab: None,
+        lowered: None,
+        imports: wb_imports,
+        graft_diags,
+        suggestions,
+      }
+    }
+    let wb_mono = dep_mono.copy()
+    for d in wb_dep_mono {
+      wb_mono.push(d)
+    }
+    scope = #(
+      files = wb_files,
+      sib_mbt~,
+      wbtest_sources = [],
+      imports = wb_imports,
+      mbti = wb_mbti,
+      gmbti = wb_gmbti,
+      mono = wb_mono,
+      match_env = merge_match_envs(Some(dep_match_env), wb_dep_match),
+      aliases = merge_alias_lists(dep_aliases, wb_dep_aliases),
+    )
+  }
+  if state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  cache.commit_deps_if_epoch(start_epoch, local_dep_cache, dep_edges~)
+  if state_mu_opt is Some(mu) {
+    mu.release()
+  }
+  guard elaborate_lsp_scope(
+    resolved_pkg,
+    scope,
+    macro_expander,
+    active_target~,
+    max_match_ty_steps?,
+  ) is Some(
+    elab
+  ) else {
+    return {
+      files: scope.files,
+      sib_mbt: scope.sib_mbt,
+      gmbti: scope.gmbti,
+      elab: None,
+      lowered: None,
+      imports: scope.imports,
+      graft_diags,
+      suggestions,
+    }
+  }
+  if !is_bbtest && !is_wbtest && !has_elab_errors(elab.diagnostics) {
+    let main_key = patched_main_gmbt.copy()
+    for p in main_mbt {
+      main_key.push(p)
+    }
+    if state_mu_opt is Some(mu) {
+      mu.acquire()
+    }
+    cache.commit_main_if_epoch(start_epoch, abs_dir, main_key, elab)
+    if state_mu_opt is Some(mu) {
+      mu.release()
+    }
+  }
+  let lowered_opt = finish_unified_lsp_elab(elab, scope.mono, style)
+  {
+    files: scope.files,
+    sib_mbt: scope.sib_mbt,
+    gmbti: scope.gmbti,
+    elab: Some(elab),
+    lowered: lowered_opt,
+    imports: scope.imports,
+    graft_diags,
+    suggestions,
+  }
+}

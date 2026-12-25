@@ -1,0 +1,257 @@
+///|
+/// Whitebox tests verifying macro arena, hygiene, and context-parameter contracts:
+/// - `PatHandle` / `pat_arena` ABA-safe checkpoint rollback
+/// - `ArenaExpr` parent-child links, `record_inspected_children`, rollback invalidation
+/// - Ancestor/descendant `G0707` exclusivity on `consume_arena_expr` & `discard_arena_expr`
+/// - `HoleId`-deduped `G0709` at deepest unconsumed inspected span
+/// - `MethodCall` effect-check fix (returning a raising closure does not taint call site)
+/// - `local_registry` + `bind_pre_elab_local_slot` + `PreElabLocal` / `PreElabPat` hygiene
+/// - `syn_span_to_host` round-trip
+
+///|
+test "PatHandle arena ABA rollback and ArenaExpr parent-child inspect rollback" {
+  let env = @sema.Env::build(pkg_name="acme/t1")
+  let src = "let x = 1\nlet y = 2\n"
+  let parsed = @cst.parse_cst(src)
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/t1",
+    file_path="t1.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("t1.gmbt", 1, 1, end_line=1, end_col=10)
+
+  // syn_span_to_host converts 1-based line/col to UTF-16 byte offsets
+  let hsp = ctx.syn_span_to_host(sp)
+  assert_eq(hsp.start, 0)
+  assert_eq(hsp.end, 9)
+
+  // Allocate root ArenaExpr outside checkpoint
+  let root_e : CoreExpr =.Lit(Int("1"), ty=Prim(Int32), span=sp)
+  let root_h = ctx.alloc_arena_expr(root_e, sp)
+  assert_true(ctx.resolve_arena_expr_live(root_h) is Some(_))
+
+  let cp = ctx.checkpoint()
+  // Allocate child ArenaExpr and PatHandle inside checkpoint
+  let child_e : CoreExpr =.Lit(Int("2"), ty=Prim(Int32), span=sp)
+  let child_h = ctx.alloc_arena_expr(child_e, sp, parent=root_h.index)
+  ctx.record_inspected_children(root_h.index, [child_h])
+  let pat_h = ctx.alloc_arena_pat(CorePat::Wildcard, "_", sp)
+  assert_true(ctx.resolve_arena_pat(pat_h) is Some(_))
+  assert_true(ctx.expr_arena[root_h.index].inspected_children is Some(_))
+  assert_eq(ctx.expr_arena[root_h.index].child_indices.length(), 1)
+
+  // Roll back checkpoint: child_h & pat_h become ABA-stale, inspected_children & child_indices cleared!
+  ctx.rollback(cp)
+  assert_true(ctx.resolve_arena_expr_live(child_h) is None)
+  assert_true(ctx.resolve_arena_pat(pat_h) is None)
+  assert_true(ctx.expr_arena[root_h.index].inspected_children is None)
+  assert_eq(ctx.expr_arena[root_h.index].child_indices.length(), 0)
+
+  // Re-allocating reuses slot index with incremented slot_gen (ABA protection!)
+  let pat_h2 = ctx.alloc_arena_pat(CorePat::Wildcard, "_", sp)
+  assert_eq(pat_h2.index, pat_h.index)
+  assert_true(pat_h2.slot_gen > pat_h.slot_gen)
+  assert_true(ctx.resolve_arena_pat(pat_h) is None)
+  assert_true(ctx.resolve_arena_pat(pat_h2) is Some(_))
+}
+
+///|
+test "ancestor/descendant G0707 exclusivity and HoleId-deduped G0709" {
+  let env = @sema.Env::build(pkg_name="acme/t1_g0707")
+  let ctx = BodyElabCtx::new(env, pkg_name="acme/t1_g0707", file_path="a.gmbt")
+  let sp_root = @syn.Span::new("a.gmbt", 1, 1, end_line=1, end_col=20)
+  let sp_child = @syn.Span::new("a.gmbt", 1, 5, end_line=1, end_col=10)
+  let hid = ctx.fresh_hole_id()
+  let hole_e : CoreExpr =.Hole(id=hid, ty=Prim(Int32), span=sp_child)
+  let parent_e : CoreExpr =.Tuple(
+    elems=[hole_e],
+    ty=Tuple([Prim(Int32)]),
+    span=sp_root,
+  )
+
+  // Case 1: Consuming child then attempting to consume parent -> G0707!
+  let root_h = ctx.alloc_arena_expr(parent_e, sp_root)
+  let child_h = ctx.alloc_arena_expr(hole_e, sp_child, parent=root_h.index)
+  let _ = ctx.consume_arena_expr(child_h, sp_child)
+  assert_eq(ctx.diagnostics.length(), 0)
+  let _ = ctx.consume_arena_expr(root_h, sp_root)
+  assert_true(ctx.diagnostics.any(fn(d) { d.code == "G0707" }))
+
+  // And because `hid` WAS consumed via `child_h`, `check_unconsumed_hole_exprs` emits 0 `G0709`!
+  ctx.diagnostics.clear()
+  ctx.check_unconsumed_hole_exprs()
+  assert_eq(ctx.diagnostics.length(), 0)
+
+  // Case 2: Neither parent nor child consumed -> SINGLE deduplicated G0709 at deepest span (`sp_child`)!
+  let ctx2 = BodyElabCtx::new(env, pkg_name="acme/t1_g0709", file_path="a.gmbt")
+  let hid2 = ctx2.fresh_hole_id()
+  let hole_e2 : CoreExpr =.Hole(id=hid2, ty=Prim(Int32), span=sp_child)
+  let parent_e2 : CoreExpr =.Tuple(
+    elems=[hole_e2],
+    ty=Tuple([Prim(Int32)]),
+    span=sp_root,
+  )
+  let r2 = ctx2.alloc_arena_expr(parent_e2, sp_root)
+  let _c2 = ctx2.alloc_arena_expr(hole_e2, sp_child, parent=r2.index)
+  ctx2.check_unconsumed_hole_exprs()
+  let g0709s = ctx2.diagnostics.filter(fn(d) { d.code == "G0709" })
+  assert_eq(g0709s.length(), 1)
+  assert_eq(g0709s[0].span, sp_child)
+}
+
+///|
+test "MethodCall returning raising closure does not falsely set EFFECT_RAISE" {
+  let sp = @syn.Span::empty()
+  let raising_fn_ty : @sema.Ty =.Arrow(
+    params=[],
+    using_tys=[],
+    ret=Prim(Unit),
+    err=DefaultError,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let mc : CoreExpr =.MethodCall(
+    receiver=Lit(Int("1"), ty=Prim(Int32), span=sp),
+    name="get_callback",
+    args=[],
+    cascade=false,
+    ty=raising_fn_ty,
+    span=sp,
+  )
+  assert_eq(compute_core_expr_effects(mc), EFFECT_NONE)
+}
+
+///|
+test "PreElabLocal and PreElabPat preserve LocalId and Flatt hygiene scope_set" {
+  let env = @sema.Env::build(pkg_name="acme/t1_hyg")
+  let ctx = BodyElabCtx::new(env, pkg_name="acme/t1_hyg", file_path="h.gmbt")
+  let sp = @syn.Span::new("h.gmbt", 1, 1, end_line=1, end_col=5)
+  let orig_scope = ctx.fresh_macro_scope()
+  ctx.cur_macro_scope = orig_scope
+  let orig_id = ctx.bind_local("x", Prim(Int32), span=sp)
+  assert_true(ctx.local_registry.contains(orig_id.id()))
+
+  // Switch to a different macro scope and re-bind via PreElabLocal slot 0
+  let macro_scope = ctx.fresh_macro_scope()
+  ctx.cur_macro_scope = macro_scope
+  ctx.quote_local_slots = [orig_id]
+  let rebound = ctx.bind_pre_elab_local_slot(0, Prim(Int32), span=sp)
+  assert_eq(rebound, Some(orig_id))
+
+  // Lookup in `orig_scope` resolves `orig_id`; lookup in unrelated `macro_scope` does not capture!
+  ctx.cur_macro_scope = orig_scope
+  assert_eq(ctx.lookup_local("x").map(fn(p) { p.0 }), Some(orig_id))
+
+  // Pattern round-trip via PreElabPat slot 0 restores original LocalId
+  let pat_h = ctx.alloc_arena_pat(
+    CorePat::Bind(orig_id, ty=Prim(Int32)),
+    "x",
+    sp,
+  )
+  ctx.quote_pat_slots = [pat_h]
+  let p_parsed = @cst.parse_expr_tokens(
+    [
+      (.LBrace, "{"),
+      (.Newline, "\n"),
+      (.KwLet, "let"),
+      (.Whitespace, " "),
+      (.PreElabPat, "0"),
+      (.Whitespace, " "),
+      (.Eq, "="),
+      (.Whitespace, " "),
+      (.IntLit, "42"),
+      (.Newline, "\n"),
+      (.PreElabLocal, "0"),
+      (.Newline, "\n"),
+      (.RBrace, "}"),
+    ],
+  )
+  assert_eq(p_parsed.errors, [])
+  let chs = cst_child_nodes(p_parsed.root)
+  assert_true(!chs.is_empty())
+  let lowered = ctx.lower_expr(chs[0], None)
+  let mut matched_same_lid = false
+  if lowered is Block(stmts=[], last=LetPat(pat=Bind(bid, ..), body=Local(rid, ..), ..), ..) {
+    matched_same_lid = bid == orig_id && rid == orig_id
+  } else if lowered is LetPat(pat=Bind(bid, ..), body=Local(rid, ..), ..) {
+    matched_same_lid = bid == orig_id && rid == orig_id
+  }
+  assert_true(matched_same_lid)
+}
+
+///|
+test "bind_synthetic_using_params is anonymous with empty scope_set and shadows cleanly across macro/user boundaries" {
+  let env = @sema.Env::build(pkg_name="acme/t23_hyg")
+  given ctx : BodyElabCtx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/t23_hyg",
+    file_path="hyg.gmbt",
+  )
+  let sp = @syn.Span::new("hyg.gmbt", 1, 1, end_line=1, end_col=5)
+  let composer_ty : @sema.Ty =.Named(
+    def={ pkg: "acme/t23_hyg", name: "Composer", },
+    args=[],
+  )
+  let theme_ty : @sema.Ty =.Named(
+    def={ pkg: "acme/t23_hyg", name: "Theme", },
+    args=[],
+  )
+  let root_scope = @sema.MacroScopeSetId::empty()
+  let macro_scope = ctx.fresh_macro_scope()
+
+  ctx.push_scope(kind=Function)
+  // User binds `_u0 : Int` and outer `given` witnesses in user scope `{}`.
+  let user_u0 = ctx.bind_local("_u0", Prim(Int32), span=sp)
+  let outer_theme = ctx.bind_local("theme", theme_ty, is_given=true, span=sp)
+
+  // Step 1: Macro emits `provide_theme(dark) { $user_body }` under `macro_scope = {S1}`.
+  // `bind_synthetic_using_params` MUST bind anonymously with `scope_set = {}` so:
+  // - user's `_u0` is NEVER shadowed (`lookup_local("_u0") == Some((user_u0, Int32))`),
+  // - unelaborated user CST at `root_scope = {}` sees the synthetic Theme witness (`{} <= {}`).
+  ctx.push_scope(kind=Block)
+  ctx.cur_macro_scope = macro_scope
+  let branch_params = bind_synthetic_using_params([composer_ty, theme_ty], sp)
+  let branch_theme = branch_params[1].id
+  assert_eq(branch_params[0].id.hint(), "_u0")
+  assert_eq(branch_params[1].id.hint(), "_u1")
+  assert_eq(ctx.lookup_local("_u0"), Some((user_u0, Prim(Int32))))
+  assert_eq(ctx.lookup_local(""), None)
+
+  // Unelaborated user CST (`root_scope = {}`) inside macro-emitted context function sees `branch_theme`!
+  ctx.cur_macro_scope = root_scope
+  assert_eq(ctx.lookup_local("_u0"), Some((user_u0, Prim(Int32))))
+  let user_resolved = ctx.lookup_given(theme_ty, span=sp)
+  assert_true(user_resolved is Local(id, ..) && id == branch_theme)
+  assert_true(branch_theme != outer_theme)
+
+  // Step 2: Inner reconstructed `provide_theme` re-binds its pre-elaborated synthetic params
+  // via `bind_pre_elab_local_slot` inside `macro_scope = {S1}`.
+  // Because `bind_pre_elab_local_slot` preserves BOTH `name == ""` AND `scope_set == {}`,
+  // inner `provide_theme`'s Theme witness MUST shadow outer `branch_theme` at `macro_scope = {S1}`!
+  // First allocate pre-elaborated synthetic params from Pass 1 in a temporary scope:
+  ctx.push_scope(kind=Block)
+  ctx.cur_macro_scope = root_scope
+  let pre_pt_params = bind_synthetic_using_params([composer_ty, theme_ty], sp)
+  let pt_theme = pre_pt_params[1].id
+  ctx.pop_scope()
+
+  // Now re-bind `pt_theme` via `bind_pre_elab_local_slot` in an inner block under `macro_scope = {S1}`:
+  ctx.push_scope(kind=Block)
+  ctx.cur_macro_scope = macro_scope
+  ctx.quote_local_slots = [pre_pt_params[0].id, pt_theme]
+  let rebound_c = ctx.bind_pre_elab_local_slot(0, composer_ty, is_given=true, span=sp)
+  let rebound_t = ctx.bind_pre_elab_local_slot(1, theme_ty, is_given=true, span=sp)
+  assert_eq(rebound_c, Some(pre_pt_params[0].id))
+  assert_eq(rebound_t, Some(pt_theme))
+  // Still anonymous (does NOT shadow user `_u0`)!
+  assert_eq(ctx.lookup_local("_u0"), Some((user_u0, Prim(Int32))))
+  // At `macro_scope = {S1}`, inner `pt_theme` (`{}`) MUST beat outer `branch_theme` (`{}`) by `frame_depth`!
+  let macro_resolved = ctx.lookup_given(theme_ty, span=sp)
+  assert_true(macro_resolved is Local(id, ..) && id == pt_theme)
+  assert_true(pt_theme != branch_theme)
+
+  ctx.pop_scope()
+  ctx.pop_scope()
+  ctx.pop_scope()
+}

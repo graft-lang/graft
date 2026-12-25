@@ -1,0 +1,338 @@
+///|
+/// A single generated output file produced by `FileBuilder::split`.
+#derive(Eq, Debug)
+pub(all) struct Chunk {
+  path : String
+  content : String
+}
+
+///|
+pub extend Chunk with Eq::{equal, not_equal}
+
+///|
+pub extend Chunk with Debug::{to_repr}
+
+///|
+/// Collects independent top-level `///|` blocks and renders them into a single
+/// file or multiple block-aligned chunks (`<stem>_01.mbt`, ...) with batch AST
+/// validation and cold-path per-block pinpoint error reporting.
+struct FileBuilder {
+  blocks : Array[String]
+}
+
+///|
+type RenderCfg = #(header : String, style : EmitStyle)
+
+///|
+type TrackedRender = #(content : String, offsets : Array[(Int32, Int32)])
+
+///|
+type ValidateCtx = #(path : String)
+
+///|
+/// Creates an empty `FileBuilder`.
+pub fn FileBuilder::new() -> FileBuilder {
+  { blocks: [], }
+}
+
+///|
+/// Appends a top-level block string (without needing a leading `///|`).
+pub fn FileBuilder::add_block(self : FileBuilder, block : String) -> Unit {
+  let trimmed = block.trim().to_owned()
+  if !trimmed.is_empty() {
+    self.blocks.push(trimmed)
+  }
+}
+
+///|
+/// Invokes `body` with a fresh `Emitter` and appends its output as a block.
+pub fn FileBuilder::add_emitted(
+  self : FileBuilder,
+  body : (Emitter) -> Unit raise?,
+) -> Unit raise? {
+  let em = Emitter::new()
+  body(em)
+  self.add_block(em.to_string())
+}
+
+///|
+/// Returns the number of collected top-level blocks.
+pub fn FileBuilder::block_count(self : FileBuilder) -> Int32 {
+  self.blocks.length()
+}
+
+///|
+fn count_lines(s : String) -> Int32 {
+  let n = s.length()
+  if n == 0 {
+    return 0
+  }
+  let mut count : Int32 = 1
+  let mut i : Int32 = 0
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if cu == 0x0a {
+      count += 1
+      i += 1
+    } else if cu == 0x0d {
+      count += 1
+      if i + 1 < n && s.code_unit_at(i + 1) == 0x0a {
+        i += 2
+      } else {
+        i += 1
+      }
+    } else {
+      i += 1
+    }
+  }
+  count
+}
+
+///|
+fn format_chunk_index(index : Int32, width : Int32) -> String {
+  let s = index.to_string()
+  if s.length() >= width {
+    return s
+  }
+  let sb = StringBuilder()
+  for _ in s.length()..<width {
+    sb.write_char('0')
+  }
+  sb.write_string(s)
+  sb.to_string()
+}
+
+///|
+fn has_block_sep_prefix(blk : String) -> Bool {
+  if !blk.has_prefix("///|") {
+    return false
+  }
+  let n = blk.length()
+  let mut i : Int32 = 4
+  while i < n {
+    let cu = blk.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 {
+      i += 1
+    } else {
+      return cu == 0x0a || cu == 0x0d
+    }
+  }
+  true
+}
+
+///|
+fn render_blocks_tracked(blocks : ArrayView[String]) using (
+  cfg : RenderCfg,
+) -> TrackedRender {
+  let #(header~, style~) = cfg
+  let sb = StringBuilder()
+  let offsets : Array[(Int32, Int32)] = []
+  let mut pos : Int32 = 0
+  if !header.is_empty() {
+    sb.write_string(header)
+    pos += header.length()
+    if !header.has_suffix("\n") {
+      sb.write_char('\n')
+      pos += 1
+    }
+    if !blocks.is_empty() && !(style is Compact) {
+      sb.write_char('\n')
+      pos += 1
+    }
+  }
+  for i, blk in blocks {
+    if i > 0 && !(style is Compact) {
+      sb.write_char('\n')
+      pos += 1
+    }
+    if !has_block_sep_prefix(blk) {
+      sb.write_string("///|\n")
+      pos += 5
+    }
+    let start = pos
+    sb.write_string(blk)
+    pos += blk.length()
+    offsets.push((start, pos))
+    sb.write_char('\n')
+    pos += 1
+  }
+  #(content = sb.to_string(), offsets = offsets)
+}
+
+///|
+fn render_blocks(blocks : ArrayView[String]) using (cfg : RenderCfg) -> String {
+  let #(content~, ..) = render_blocks_tracked(blocks)
+  content
+}
+
+///|
+fn parse_block_error(source : String, path : String) -> String? {
+  let (_, reports) = @parser.parse_string(source, name=path)
+  if reports.is_empty() {
+    return None
+  }
+  let msgs = reports.map(
+    fn(r) {
+      let col = r.loc.start.cnum - r.loc.start.bol + 1
+      let c = if col < 1 { 1 } else { col }
+      @graft_macros.fmt_str!("{}:{}: {:s}", r.loc.start.lnum, c, r.msg)
+    },
+  )
+  Some(msgs.join("; "))
+}
+
+///|
+/// Validates a full rendered chunk once; only on parse failure does it re-parse
+/// individual blocks to pinpoint the exact failing `block_index` and source.
+fn validate_chunk_blocks(content : String, blocks : ArrayView[String]) using (
+  vctx : ValidateCtx,
+) -> Unit raise @quote.QuoteError {
+  let #(path~) = vctx
+  guard parse_block_error(content, path) is Some(whole_msg) else { return }
+  for i, blk in blocks {
+    if parse_block_error(blk, path) is Some(blk_msg) {
+      raise @quote.QuoteError::ParseFailed(
+        path~,
+        msg=blk_msg,
+        block_index=Some(i),
+        source=blk,
+      )
+    }
+  }
+  raise @quote.QuoteError::ParseFailed(
+    path~,
+    msg=whole_msg,
+    block_index=None,
+    source=content,
+  )
+}
+
+///|
+/// Validates every collected block individually in order, returning
+/// `(block_index, formatted_parse_errors)` pairs for every syntactically
+/// invalid block.
+pub fn FileBuilder::validate_blocks(
+  self : FileBuilder,
+  path~ : String = "<generated>",
+) -> Array[(Int32, String)] {
+  let failures : Array[(Int32, String)] = []
+  for i, blk in self.blocks {
+    if parse_block_error(blk, path) is Some(msg) {
+      failures.push((i, msg))
+    }
+  }
+  failures
+}
+
+///|
+/// Renders all collected blocks into a single file string paired with exact
+/// UTF-16 `(start, end)` offsets of every trimmed block in the emitted file.
+/// Runs a single whole-file `@parser.parse_string` check when `validate` is true
+/// and pinpoints the failing block index on error.
+pub fn FileBuilder::render_tracked(
+  self : FileBuilder,
+  header~ : String = "",
+  style~ : EmitStyle =.Pretty(max_width=80),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+) -> (String, Array[(Int32, Int32)]) raise @quote.QuoteError {
+  given cfg : RenderCfg = #(header = header, style = style)
+  let #(content~, offsets~) = render_blocks_tracked(self.blocks[:])
+  if validate {
+    given vctx : ValidateCtx = #(path = path)
+    validate_chunk_blocks(content, self.blocks[:])
+  }
+  (content, offsets)
+}
+
+///|
+/// Renders all collected blocks into a single file string.
+/// Runs a single whole-file `@parser.parse_string` check when `validate` is true
+/// and pinpoints the failing block index on error.
+pub fn FileBuilder::render(
+  self : FileBuilder,
+  header~ : String = "",
+  style~ : EmitStyle =.Pretty(max_width=80),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+) -> String raise @quote.QuoteError {
+  self.render_tracked(header~, style~, path~, validate~).0
+}
+
+///|
+/// Splits collected blocks into `<stem>.mbt` (when fitting within `max_lines`)
+/// or `<stem>_01.mbt`, `<stem>_02.mbt`, ... partitioned strictly on `///|`
+/// block boundaries. Validates each emitted chunk once when `validate` is true.
+pub fn FileBuilder::split(
+  self : FileBuilder,
+  stem~ : String,
+  max_lines~ : Int32 = 1500,
+  header~ : String = "",
+  style~ : EmitStyle =.Pretty(max_width=80),
+  validate~ : Bool = true,
+) -> Array[Chunk] raise @quote.QuoteError {
+  given cfg : RenderCfg = #(header = header, style = style)
+  let whole = render_blocks(self.blocks[:])
+  if max_lines <= 0 || count_lines(whole) <= max_lines {
+    let path = @graft_macros.fmt_str!("{:s}.mbt", stem)
+    if validate {
+      given vctx : ValidateCtx = #(path = path)
+      validate_chunk_blocks(whole, self.blocks[:])
+    }
+    return [{ path, content: whole, }]
+  }
+  let header_lines = if header.is_empty() {
+    0
+  } else {
+    let base_hdr = count_lines(header) -
+      (if header.has_suffix("\n") { 1 } else { 0 })
+    base_hdr + (if style is Compact { 0 } else { 1 })
+  }
+  let groups : Array[Array[String]] = []
+  let mut current : Array[String] = []
+  let mut cur_lines = header_lines
+  for blk in self.blocks {
+    let sep_lines = if !current.is_empty() && !(style is Compact) {
+      1
+    } else {
+      0
+    }
+    let prefix_lines = if has_block_sep_prefix(blk) { 0 } else { 1 }
+    let blk_lines = sep_lines + prefix_lines + count_lines(blk)
+    if !current.is_empty() && cur_lines + blk_lines > max_lines {
+      groups.push(current)
+      current = []
+      cur_lines = header_lines
+      let fresh_lines = prefix_lines + count_lines(blk)
+      current.push(blk)
+      cur_lines += fresh_lines
+    } else {
+      current.push(blk)
+      cur_lines += blk_lines
+    }
+  }
+  if !current.is_empty() {
+    groups.push(current)
+  }
+  if groups.length() <= 1 {
+    let path = @graft_macros.fmt_str!("{:s}.mbt", stem)
+    if validate {
+      given vctx : ValidateCtx = #(path = path)
+      validate_chunk_blocks(whole, self.blocks[:])
+    }
+    return [{ path, content: whole, }]
+  }
+  let width = if groups.length() >= 100 { 3 } else { 2 }
+  let chunks : Array[Chunk] = []
+  for i, group in groups {
+    let suffix = format_chunk_index(i + 1, width)
+    let path = @graft_macros.fmt_str!("{:s}_{:s}.mbt", stem, suffix)
+    let content = render_blocks(group[:])
+    if validate {
+      given vctx : ValidateCtx = #(path = path)
+      validate_chunk_blocks(content, group[:])
+    }
+    chunks.push({ path, content, })
+  }
+  chunks
+}

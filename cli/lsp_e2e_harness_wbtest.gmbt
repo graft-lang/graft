@@ -1,0 +1,931 @@
+///|
+/// End-to-end stdio proxy integration, leak-check, and concurrency
+/// test suite driving `run_lsp_session` over `@io.memory_pipe()` against a real
+/// `moon lsp --stdio` subprocess in isolated per-test temp workspaces.
+
+///|
+#@graft_macros.enum_meta
+priv enum E2eIncoming {
+  Frame(Json)
+  Eof
+  Err(String)
+}
+
+///|
+priv struct E2eClient {
+  outgoing : @async.Queue[Bytes]
+  incoming : @async.Queue[E2eIncoming]
+  mut next_id : Int32
+  notifications : Array[Json]
+  responses_by_id : Map[String, Json]
+  view_mbt_ids : Map[String, Bool]
+}
+
+///|
+fn E2eClient::new(
+  outgoing : @async.Queue[Bytes],
+  incoming : @async.Queue[E2eIncoming],
+) -> E2eClient {
+  {
+    outgoing,
+    incoming,
+    next_id: 1,
+    notifications: [],
+    responses_by_id: Map([]),
+    view_mbt_ids: Map([]),
+  }
+}
+
+///|
+fn e2e_is_id_cu(cu : Int32) -> Bool {
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+fn e2e_has_synth_dict_ident(s : String) -> Bool {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if e2e_is_id_cu(s.code_unit_at(i).to_int()) {
+      let start = i
+      while i < n && e2e_is_id_cu(s.code_unit_at(i).to_int()) {
+        i += 1
+      }
+      if i - start > 5 &&
+        s.code_unit_at(i - 5) == '_' &&
+        s.code_unit_at(i - 4) == 'D' &&
+        s.code_unit_at(i - 3) == 'i' &&
+        s.code_unit_at(i - 2) == 'c' &&
+        s.code_unit_at(i - 1) == 't' {
+        return true
+      }
+    } else {
+      i += 1
+    }
+  }
+  false
+}
+
+///|
+fn e2e_check_str(val : String, path : String, check_dict : Bool) -> Unit raise {
+  for pat in ["_gmbt_", "#doc(hidden)", "__monomorph_", "__graft_", "_dict_"] {
+    if val.contains(pat) {
+      fail(
+        @graft_macros.fmt_str!(
+          "zero-leak violation at {:s}: leaked `{:s}` in {:s}",
+          path,
+          pat,
+          val,
+        ),
+      )
+    }
+  }
+  if check_dict && e2e_has_synth_dict_ident(val) {
+    fail(
+      @graft_macros.fmt_str!(
+        "zero-leak violation at {:s}: leaked synthesized `*_Dict` in {:s}",
+        path,
+        val,
+      ),
+    )
+  }
+}
+
+///|
+fn e2e_audit(
+  j : Json,
+  path : String,
+  allow_view_mbt : Bool,
+  check_dict : Bool,
+) -> Unit raise {
+  match j {
+    String(s) => e2e_check_str(s, path, check_dict)
+    Array(items) =>
+      for i in 0..<items.length() {
+        e2e_audit(items[i], "\{path}[\{i}]", allow_view_mbt, check_dict)
+      }
+    Object(obj) =>
+      for k, v in obj {
+        if allow_view_mbt && (k == "outUri" || k == "code") {
+          continue
+        }
+        e2e_check_str(k, "\{path}.<key:\{k}>", false)
+        let sym = k == "label" ||
+          k == "name" ||
+          k == "newText" ||
+          k == "insertText" ||
+          k == "filterText" ||
+          k == "detail" ||
+          k == "value" ||
+          k == "message"
+        e2e_audit(v, "\{path}.\{k}", allow_view_mbt, check_dict || sym)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn e2e_obj(j : Json, ctx : String) -> Map[String, Json] raise {
+  guard j is Object(m) else { fail("expected object at \{ctx}") }
+  m
+}
+
+///|
+fn e2e_arr(j : Json, ctx : String) -> Array[Json] raise {
+  guard j is Array(a) else { fail("expected array at \{ctx}") }
+  a
+}
+
+///|
+fn e2e_get_obj(m : Map[String, Json], k : String) -> Map[String, Json] raise {
+  e2e_obj(m.get(k).unwrap_or(Json::null()), k)
+}
+
+///|
+fn e2e_get_arr(m : Map[String, Json], k : String) -> Array[Json] raise {
+  e2e_arr(m.get(k).unwrap_or(Json::null()), k)
+}
+
+///|
+fn e2e_str(m : Map[String, Json], k : String) -> String raise {
+  guard m.get(k) is Some(String(s)) else { fail("expected string `\{k}`") }
+  s
+}
+
+///|
+fn e2e_int(m : Map[String, Json], k : String) -> Int32 raise {
+  guard m.get(k) is Some(Number(n, ..)) else { fail("expected int `\{k}`") }
+  n.to_int()
+}
+
+///|
+fn e2e_bool(m : Map[String, Json], k : String) -> Bool raise {
+  match m.get(k) {
+    Some(True) => true
+    Some(False) => false
+    _ => fail("expected bool `\{k}`")
+  }
+}
+
+///|
+fn e2e_res_obj(resp : Json, ctx : String) -> Map[String, Json] raise {
+  let o = e2e_obj(resp, ctx)
+  guard o.get("error") is None else {
+    fail("LSP error at \{ctx}: \{resp.stringify()}")
+  }
+  e2e_obj(
+    o.get("result").unwrap_or(Json::null()),
+    "\{ctx}.result (resp=\{resp.stringify()})",
+  )
+}
+
+///|
+fn e2e_res_arr(resp : Json, ctx : String) -> Array[Json] raise {
+  let o = e2e_obj(resp, ctx)
+  guard o.get("error") is None else {
+    fail("LSP error at \{ctx}: \{resp.stringify()}")
+  }
+  e2e_arr(
+    o.get("result").unwrap_or(Json::null()),
+    "\{ctx}.result (resp=\{resp.stringify()})",
+  )
+}
+
+///|
+fn e2e_err_code(resp : Json, ctx : String) -> Int32 raise {
+  e2e_int(e2e_get_obj(e2e_obj(resp, ctx), "error"), "code")
+}
+
+///|
+fn e2e_pos_le(l1 : Int32, c1 : Int32, l2 : Int32, c2 : Int32) -> Bool {
+  l1 < l2 || (l1 == l2 && c1 <= c2)
+}
+
+///|
+fn e2e_read_range(j : Json, ctx : String) -> (
+  Int32,
+  Int32,
+  Int32,
+  Int32,
+) raise {
+  let o = e2e_obj(j, ctx)
+  let (s, e) = (e2e_get_obj(o, "start"), e2e_get_obj(o, "end"))
+  (
+    e2e_int(s, "line"),
+    e2e_int(s, "character"),
+    e2e_int(e, "line"),
+    e2e_int(e, "character"),
+  )
+}
+
+///|
+fn e2e_valid_range(j : Json, max_line : Int32, ctx : String) -> (
+  Int32,
+  Int32,
+  Int32,
+  Int32,
+) raise {
+  let (sl, sc, el, ec) = e2e_read_range(j, ctx)
+  assert_true(sl >= 0 && sc >= 0 && el >= 0 && ec >= 0 && el <= max_line)
+  assert_true(e2e_pos_le(sl, sc, el, ec))
+  (sl, sc, el, ec)
+}
+
+///|
+fn e2e_contains_range(
+  outer : (Int32, Int32, Int32, Int32),
+  inner : (Int32, Int32, Int32, Int32),
+) -> Unit raise {
+  assert_true(e2e_pos_le(outer.0, outer.1, inner.0, inner.1))
+  assert_true(e2e_pos_le(inner.2, inner.3, outer.2, outer.3))
+}
+
+///|
+fn e2e_assert_sem_tokens(data : Array[Json], type_count : Int32) -> Unit raise {
+  assert_eq(data.length() % 5, 0)
+  let mut pl = 0
+  let mut ps = 0
+  let mut pe = 0
+  let mut i = 0
+  while i < data.length() {
+    guard (data[i], data[i + 1], data[i + 2], data[i + 3], data[i + 4]) is (
+      Number(dl_d, ..),
+      Number(ds_d, ..),
+      Number(len_d, ..),
+      Number(tt_d, ..),
+      Number(tm_d, ..),
+    ) else {
+      fail("semanticTokens entries must be numbers")
+    }
+    let (dl, ds, len, tt, tm) = (
+      dl_d.to_int(),
+      ds_d.to_int(),
+      len_d.to_int(),
+      tt_d.to_int(),
+      tm_d.to_int(),
+    )
+    assert_true(
+      dl >= 0 && ds >= 0 && len > 0 && tt >= 0 && tt < type_count && tm >= 0,
+    )
+    let (line, start) = if dl > 0 { (pl + dl, ds) } else { (pl, ps + ds) }
+    if i > 0 && line == pl {
+      assert_true(start >= pe)
+    }
+    pl = line
+    ps = start
+    pe = start + len
+    i += 5
+  }
+}
+
+///|
+fn e2e_find_off(src : String, needle : String) -> Int32 raise {
+  let (n, m) = (src.length(), needle.length())
+  if m == 0 || m > n {
+    fail("needle `\{needle}` not found")
+  }
+  let first = needle.code_unit_at(0)
+  for i in 0..<=(n - m) {
+    if src.code_unit_at(i) == first {
+      let mut ok = true
+      for j in 1..<m {
+        if src.code_unit_at(i + j) != needle.code_unit_at(j) {
+          ok = false
+          break
+        }
+      }
+      if ok {
+        return i
+      }
+    }
+  }
+  fail("needle `\{needle}` not found")
+}
+
+///|
+fn e2e_lc(src : String, off : Int32, utf8~ : Bool = false) -> (Int32, Int32) {
+  let mut line = 0
+  let mut ls = 0
+  for i in 0..<off {
+    if src.code_unit_at(i) == '\n' {
+      line += 1
+      ls = i + 1
+    }
+  }
+  let col = if utf8 {
+    @utf8.encode(src.clamped_view(start=ls, end=off).to_owned()).length()
+  } else {
+    off - ls
+  }
+  (line, col)
+}
+
+///|
+fn e2e_lines(src : String) -> Int32 {
+  let mut c : Int32 = 1
+  for i in 0..<src.length() {
+    if src.code_unit_at(i) == '\n' {
+      c += 1
+    }
+  }
+  c
+}
+
+///|
+fn e2e_td(uri : String) -> Json {
+  Json::object({ "textDocument": Json::object({ "uri": Json::string(uri) }) })
+}
+
+///|
+fn e2e_td_pos(uri : String, line : Int32, col : Int32) -> Json {
+  Json::object(
+    {
+      "textDocument": Json::object({ "uri": Json::string(uri) }),
+      "position": @lsp.lsp_pos_json(line, col),
+    },
+  )
+}
+
+///|
+async fn E2eClient::read_frame(
+  self : E2eClient,
+  timeout_ms~ : Int32 = 45000,
+) -> Json {
+  let item = @async.with_timeout(timeout_ms, () => self.incoming.get())
+  let parsed = match item {
+    Frame(j) => j
+    Eof => fail("unexpected EOF reading LSP frame")
+    Err(msg) => fail(msg)
+  }
+  let allow_vm = match parsed {
+    Object(o) =>
+      match o.get("id") {
+        Some(id_j) =>
+          match @lsp.json_id_key(id_j) {
+            Some(k) => self.view_mbt_ids.contains(k)
+            None => false
+          }
+        None => false
+      }
+    _ => false
+  }
+  e2e_audit(parsed, "$", allow_vm, false)
+  parsed
+}
+
+///|
+async fn E2eClient::pump_one(
+  self : E2eClient,
+  timeout_ms~ : Int32 = 45000,
+) -> Json {
+  let msg = self.read_frame(timeout_ms~)
+  if msg is Object(o) {
+    match (o.get("id"), o.get("method")) {
+      (Some(sid), Some(_)) =>
+        ignore(
+          self.outgoing.try_put(
+            @lsp.encode_frame(@lsp.make_response_ok(sid, Json::null())),
+          ) catch {
+            _ => false
+          },
+        )
+      (Some(rid), None) =>
+        if @lsp.json_id_key(rid) is Some(k) {
+          self.responses_by_id[k] = msg
+        }
+      _ => self.notifications.push(msg)
+    }
+  }
+  msg
+}
+
+///|
+fn E2eClient::send_req(
+  self : E2eClient,
+  id : Int32,
+  method_name : String,
+  params : Json?,
+) -> Unit {
+  let id_j = Json::number(id.to_double())
+  if method_name == "graft/viewGeneratedMbt" {
+    if @lsp.json_id_key(id_j) is Some(k) {
+      self.view_mbt_ids[k] = true
+    }
+  }
+  ignore(
+    self.outgoing.try_put(
+      @lsp.encode_frame(@lsp.make_request(id_j, method_name, params?)),
+    ) catch {
+      _ => false
+    },
+  )
+}
+
+///|
+fn E2eClient::notify(
+  self : E2eClient,
+  method_name : String,
+  params : Json?,
+) -> Unit {
+  ignore(
+    self.outgoing.try_put(
+      @lsp.encode_frame(@lsp.make_notification(method_name, params?)),
+    ) catch {
+      _ => false
+    },
+  )
+}
+
+///|
+async fn E2eClient::wait_resp(
+  self : E2eClient,
+  id : Int32,
+  timeout_ms~ : Int32 = 45000,
+) -> Json {
+  let key = @lsp.json_id_key(Json::number(id.to_double())).unwrap()
+  @async.with_timeout(
+    timeout_ms,
+    () => {
+      while true {
+        if self.responses_by_id.get(key) is Some(cached) {
+          self.responses_by_id.remove(key)
+          return cached
+        }
+        ignore(self.pump_one(timeout_ms~))
+      }
+      Json::null()
+    },
+  )
+}
+
+///|
+async fn E2eClient::req(
+  self : E2eClient,
+  method_name : String,
+  params : Json?,
+) -> Json {
+  let id = self.next_id
+  self.next_id += 1
+  self.send_req(id, method_name, params)
+  self.wait_resp(id)
+}
+
+///|
+async fn E2eClient::init(
+  self : E2eClient,
+  root_uri : String,
+  encodings : Array[String],
+) -> Map[String, Json] {
+  let types = [
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "operator",
+    "decorator",
+  ].map(Json::string)
+  let mods = [
+    "declaration",
+    "definition",
+    "readonly",
+    "static",
+    "deprecated",
+    "async",
+    "modification",
+    "documentation",
+  ].map(Json::string)
+  let params = Json::object(
+    {
+      "processId": Json::null(),
+      "rootUri": Json::string(root_uri),
+      "capabilities": Json::object(
+        {
+          "general": Json::object(
+            { "positionEncodings": Json::array(encodings.map(Json::string)) },
+          ),
+          "textDocument": Json::object(
+            {
+              "semanticTokens": Json::object(
+                {
+                  "dynamicRegistration": Json::boolean(false),
+                  "requests": Json::object(
+                    {
+                      "range": Json::boolean(true),
+                      "full": Json::object({ "delta": Json::boolean(true) }),
+                    },
+                  ),
+                  "tokenTypes": Json::array(types),
+                  "tokenModifiers": Json::array(mods),
+                  "formats": Json::array([Json::string("relative")]),
+                },
+              ),
+            },
+          ),
+        },
+      ),
+    },
+  )
+  let res = e2e_res_obj(self.req("initialize", Some(params)), "initialize")
+  self.notify("initialized", Some(Json::object(Map([]))))
+  e2e_get_obj(res, "capabilities")
+}
+
+///|
+async fn E2eClient::shutdown_and_exit(self : E2eClient) -> Unit {
+  let shut = e2e_obj(self.req("shutdown", None), "shutdown")
+  assert_true(shut.get("error") is None && shut.get("result") is Some(Null))
+  self.notify("exit", None)
+}
+
+///|
+fn E2eClient::did_open(
+  self : E2eClient,
+  uri : String,
+  text : String,
+  version~ : Int32 = 0,
+  language_id~ : String = "gmbt",
+) -> Unit {
+  self.notify(
+    "textDocument/didOpen",
+    Some(
+      Json::object(
+        {
+          "textDocument": Json::object(
+            {
+              "uri": Json::string(uri),
+              "languageId": Json::string(language_id),
+              "version": Json::number(version.to_double()),
+              "text": Json::string(text),
+            },
+          ),
+        },
+      ),
+    ),
+  )
+}
+
+///|
+fn E2eClient::did_change(
+  self : E2eClient,
+  uri : String,
+  version : Int32,
+  changes : Array[Json],
+) -> Unit {
+  self.notify(
+    "textDocument/didChange",
+    Some(
+      Json::object(
+        {
+          "textDocument": Json::object(
+            {
+              "uri": Json::string(uri),
+              "version": Json::number(version.to_double()),
+            },
+          ),
+          "contentChanges": Json::array(changes),
+        },
+      ),
+    ),
+  )
+}
+
+///|
+async fn E2eClient::wait_err(self : E2eClient) -> Json {
+  @async.with_timeout(
+    30000,
+    () => {
+      while true {
+        let msg = self.pump_one(timeout_ms=30000)
+        if msg is Object(o) && o.get("error") is Some(Object(_)) {
+          return msg
+        }
+      }
+      Json::null()
+    },
+  )
+}
+
+///|
+fn e2e_match_diags(msg : Json, uri : String) -> Array[Json]? {
+  guard msg is Object(o) &&
+    o.get("method") is Some(String("textDocument/publishDiagnostics")) &&
+    o.get("params") is Some(Object(p)) &&
+    p.get("uri") is Some(String(u)) &&
+    u == uri &&
+    p.get("diagnostics") is Some(Array(ds)) else {
+    return None
+  }
+  Some(ds)
+}
+
+///|
+async fn E2eClient::wait_diags_since(
+  self : E2eClient,
+  start_idx : Int32,
+  uri : String,
+) -> Array[Json] {
+  self.wait_diags_pred_since(start_idx, uri, fn(_) { true })
+}
+
+///|
+async fn E2eClient::wait_diags_pred_since(
+  self : E2eClient,
+  start_idx : Int32,
+  uri : String,
+  pred : (Array[Json]) -> Bool,
+) -> Array[Json] {
+  for i in start_idx..<self.notifications.length() {
+    if e2e_match_diags(self.notifications[i], uri) is Some(ds) && pred(ds) {
+      return ds
+    }
+  }
+  @async.with_timeout(
+    30000,
+    () => {
+      while true {
+        if e2e_match_diags(self.pump_one(timeout_ms=30000), uri) is Some(ds) &&
+          pred(ds) {
+          return ds
+        }
+      }
+      []
+    },
+  )
+}
+
+///|
+fn e2e_hover_text(resp : Json) -> String raise {
+  let res = e2e_res_obj(resp, "hover")
+  match res.get("contents") {
+    Some(Object(c)) => e2e_str(c, "value")
+    Some(String(s)) => s
+    Some(Array(parts)) => {
+      let buf = StringBuilder()
+      for p in parts {
+        match p {
+          String(s) => buf.write_string(s)
+          Object(po) =>
+            if po.get("value") is Some(String(s)) {
+              buf.write_string(s)
+            }
+          _ => ()
+        }
+      }
+      buf.to_string()
+    }
+    _ => fail("unexpected hover contents: \{resp.stringify()}")
+  }
+}
+
+///|
+fn e2e_def_targets(resp : Json) -> Array[(String, Int32)] raise {
+  let obj = e2e_obj(resp, "definition")
+  guard obj.get("error") is None else { fail("def error: \{resp.stringify()}") }
+  let out : Array[(String, Int32)] = []
+  fn push_loc(item : Json) -> Unit raise {
+    let lo = e2e_obj(item, "location")
+    if lo.get("targetUri") is Some(String(u)) {
+      let r = lo.get("targetSelectionRange").unwrap_or(
+        lo.get("targetRange").unwrap_or(Json::null()),
+      )
+      out.push((u, e2e_read_range(r, "LocationLink").0))
+    } else if lo.get("uri") is Some(String(u)) {
+      out.push(
+        (
+          u,
+          e2e_read_range(lo.get("range").unwrap_or(Json::null()), "Location").0,
+        ),
+      )
+    }
+  }
+  match obj.get("result") {
+    Some(Object(_)) => push_loc(obj.get("result").unwrap())
+    Some(Array(items)) =>
+      for it in items {
+        push_loc(it)
+      }
+    _ => ()
+  }
+  out
+}
+
+///|
+fn e2e_comp_labels(resp : Json) -> Array[String] raise {
+  let obj = e2e_obj(resp, "completion")
+  guard obj.get("error") is None else {
+    fail("comp error: \{resp.stringify()}")
+  }
+  let items : Array[Json] = match obj.get("result") {
+    Some(Array(a)) => a
+    Some(Object(ro)) =>
+      match ro.get("items") {
+        Some(Array(a)) => a
+        _ => []
+      }
+    _ => []
+  }
+  let labels : Array[String] = []
+  for it in items {
+    labels.push(e2e_str(e2e_obj(it, "CompletionItem"), "label"))
+  }
+  labels
+}
+
+///|
+fn e2e_assert_symbols(
+  syms : Array[Json],
+  max_line : Int32,
+  names : Array[String],
+) -> Unit raise {
+  for sym in syms {
+    let so = e2e_obj(sym, "DocumentSymbol")
+    let name = e2e_str(so, "name")
+    assert_true(!name.is_empty())
+    names.push(name)
+    let r = e2e_valid_range(
+      so.get("range").unwrap_or(Json::null()),
+      max_line,
+      "sym.range",
+    )
+    let sr = e2e_valid_range(
+      so.get("selectionRange").unwrap_or(Json::null()),
+      max_line,
+      "sym.sel",
+    )
+    e2e_contains_range(r, sr)
+    if so.get("children") is Some(Array(kids)) {
+      for kid in kids {
+        e2e_contains_range(
+          r,
+          e2e_valid_range(
+            e2e_obj(kid, "child").get("range").unwrap_or(Json::null()),
+            max_line,
+            "child",
+          ),
+        )
+      }
+      e2e_assert_symbols(kids, max_line, names)
+    }
+  }
+}
+
+///|
+async fn e2e_drain_frames(
+  from_server : @io.MemoryPipeRead,
+  incoming : @async.Queue[E2eIncoming],
+) -> Unit {
+  while true {
+    let header_bytes = from_server.read_until(
+      b"\r\n\r\n",
+      include_delimiter=false,
+    ) catch {
+      _ => {
+        incoming.put(Eof) catch {
+          _ => ()
+        }
+        break
+      }
+    }
+    guard header_bytes is Some(hb) else {
+      incoming.put(Eof) catch {
+        _ => ()
+      }
+      break
+    }
+    let hdr = @utf8.decode(hb) catch {
+      e => {
+        incoming.put(Err("invalid UTF-8 in LSP headers: \{e}")) catch {
+          _ => ()
+        }
+        break
+      }
+    }
+    guard @lsp.parse_header_content_length(hdr) is Some(len) else {
+      incoming.put(Err("invalid Content-Length: \{hdr}")) catch {
+        _ => ()
+      }
+      break
+    }
+    let body_bytes = from_server.read_exactly(len) catch {
+      _ => {
+        incoming.put(Err("unexpected EOF reading LSP body")) catch {
+          _ => ()
+        }
+        break
+      }
+    }
+    let body_str = @utf8.decode(body_bytes) catch {
+      e => {
+        incoming.put(Err("invalid UTF-8 in LSP body: \{e}")) catch {
+          _ => ()
+        }
+        break
+      }
+    }
+    let parsed = @json.parse(body_str) catch {
+      e => {
+        incoming.put(Err("invalid JSON in LSP body: \{e}")) catch {
+          _ => ()
+        }
+        break
+      }
+    }
+    incoming.put(Frame(parsed)) catch {
+      _ => break
+    }
+  }
+}
+
+///|
+async fn e2e_with_session(
+  ws_dir : String,
+  body : async (E2eClient) -> Unit,
+) -> Int32 {
+  let (srv_in_r, srv_in_w) = @io.memory_pipe()
+  let (srv_out_r, srv_out_w) = @io.memory_pipe()
+  let outgoing : @async.Queue[Bytes] = @async.Queue(kind=Unbounded)
+  let incoming : @async.Queue[E2eIncoming] = @async.Queue(kind=Unbounded)
+  let mut exit_code = -1
+  let mut in_closed = false
+  @async.with_task_group(
+    group => {
+      let srv = group.spawn(
+        () => {
+          defer srv_out_w.close()
+          run_lsp_session(srv_in_r, srv_out_w, cwd=ws_dir)
+        },
+      )
+      let writer = group.spawn(
+        allow_failure=true,
+        () => {
+          defer srv_in_w.close()
+          while true {
+            let frame = outgoing.get() catch {
+              _ => break
+            }
+            srv_in_w.write(frame) catch {
+              _ => break
+            }
+          }
+        },
+      )
+      group.spawn_bg(
+        no_wait=true,
+        allow_failure=true,
+        () => { e2e_drain_frames(srv_out_r, incoming) },
+      )
+      let client = E2eClient::new(outgoing, incoming)
+      defer {
+        if !in_closed {
+          outgoing.close(clear=true)
+          srv_in_w.close()
+        }
+        srv_out_r.close()
+      }
+      body(client)
+      outgoing.close()
+      ignore(
+        writer.wait() catch {
+          _ => ()
+        },
+      )
+      in_closed = true
+      exit_code = @async.with_timeout(20000, () => srv.wait())
+    },
+  )
+  exit_code
+}
+
+///|
+async fn e2e_init_ws(prefix : String, mod_name : String) -> String {
+  let ws = @fs.realpath(@fs.tmpdir(prefix~))
+  @fs.write_text(
+    join_path(ws, "moon.mod"),
+    @graft_macros.fmt_str!("name = \"{:s}\"\nversion = \"0.1.0\"\n", mod_name),
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(ws, "moon.pkg"),
+    "import {}\n",
+    create_mode=CreateOrTruncate,
+  )
+  ws
+}

@@ -1,0 +1,1589 @@
+///|
+/// Generation-fenced `.gmbt` document synchronization, background emitted-URI
+/// indexing, zero-drift recovery projection helpers, and serialized invalidation.
+
+///|
+type BgMapEntry = #(
+  gmbt_uri : String,
+  out_uri : String,
+  seg_map : @lower.SegmentMap,
+  src_opt : String?,
+  out_text : String,
+)
+
+///|
+fn lsp_path_matches(src_file : String, doc_path : String) -> Bool {
+  @lsp.path_matches(src_file, doc_path)
+}
+
+///|
+fn path_has_basename(path : String, name : String) -> Bool {
+  path == name || path.has_suffix("/" + name)
+}
+
+///|
+fn map_sources_by_path(
+  sources : Array[(String, String)],
+) -> Map[String, String] {
+  let out : Map[String, String] = Map([])
+  for pair in sources {
+    out[pair.0] = pair.1
+  }
+  out
+}
+
+///|
+async fn write_if_changed(path : String, content : String) -> Unit noraise {
+  let exists = @fs.exists(path) catch {
+    _ => false
+  }
+  if exists {
+    let existing = @fs.read_text(path) catch {
+      _ => ""
+    }
+    if existing == content {
+      return
+    }
+  }
+  @async.protect_from_cancel(
+    () => {
+      @fs.write_text(path, content, create_mode=CreateOrTruncate) catch {
+        _ => ()
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+}
+
+///|
+fn format_macro_fingerprint(hashes : Array[(String, UInt64)]) -> String {
+  if hashes.is_empty() {
+    return ""
+  }
+  let sorted = hashes.copy()
+  sorted.sort_by(
+    fn(a, b) {
+      let cmp = a.0.compare(b.0)
+      if cmp != 0 {
+        cmp
+      } else {
+        a.1.compare(b.1)
+      }
+    },
+  )
+  sorted.map(
+    fn(pair) { @graft_macros.fmt_str!("{:s}={}", pair.0, pair.1) },
+  ).join("\n")
+}
+
+///|
+async fn read_pkg_config_inputs(
+  pkg_dir : String,
+  mod_dir : String?,
+  deps_mbti : Array[@syn.MbtiFile],
+  deps_mbti_raw : Map[String, String],
+  deps_gmbti : Array[@iface.GmbtiFile],
+) -> #(cfg : String, deps : String) noraise {
+  ignore(mod_dir)
+  let specs : Array[(String, String)] = [
+    ("moon.pkg", join_path(pkg_dir, "moon.pkg")),
+    ("graft.pkg", join_path(pkg_dir, "graft.pkg")),
+  ]
+  let texts = map_bounded_ordered_noraise(
+    specs,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(spec) noraise {
+      @fs.read_text(spec.1) catch {
+        _ => ""
+      }
+    },
+  )
+  let cfg_buf = StringBuilder()
+  for i in 0..<specs.length() {
+    let fname = specs[i].0
+    let txt = texts[i]
+    if !txt.is_empty() {
+      @graft_macros.sb_fmt!(cfg_buf, "{:s}\n{:s}\n", fname, txt)
+    }
+  }
+  let dep_buf = StringBuilder()
+  for m in deps_mbti {
+    let raw = deps_mbti_raw.get(m.package_name).unwrap_or("")
+    let body = if !raw.is_empty() { raw } else { m.decls.length().to_string() }
+    @graft_macros.sb_fmt!(dep_buf, "mbti:{:s}\n{:s}\n", m.package_name, body)
+  }
+  for g in deps_gmbti {
+    @graft_macros.sb_fmt!(dep_buf, "gmbti:{:s}\n{:s}\n", g.pkg, g.render())
+  }
+  #(cfg = cfg_buf.to_string(), deps = dep_buf.to_string())
+}
+
+///|
+priv enum CutoffDecision {
+  NeedsCompile
+  EarlyCutoff
+  Cancelled
+}
+
+///|
+/// Updates Cambium package inputs, checks early cutoff, and evicts sibling
+/// background maps (plus retryable `bg_index_state`) when `skel_changed`.
+async fn sync_pkg_config_and_check_cutoff(
+  db : @lsp.LspDb,
+  uri : String,
+  snap : CompileTargetSnap,
+  pkg_dir : String,
+  pkg_deps : PkgDeps,
+  macro_hashes : Array[(String, UInt64)],
+  eff_style : @emit.EmitStyle,
+  write_disk : Bool,
+  state_mu_opt : @async.Mutex?,
+  bg_index_state_opt : Map[String, BgIndexState]?,
+  is_fresh? : () -> Bool,
+) -> CutoffDecision noraise {
+  if !compile_still_fresh(is_fresh) {
+    return .Cancelled
+  }
+  let inputs = read_pkg_config_inputs(
+    pkg_dir,
+    pkg_deps.mod_dir,
+    pkg_deps.deps_mbti,
+    pkg_deps.deps_mbti_raw,
+    pkg_deps.deps_gmbti,
+  )
+  let macro_fp = format_macro_fingerprint(macro_hashes)
+  if state_mu_opt is Some(mu) {
+    mu.acquire()
+  }
+  if !compile_still_fresh(is_fresh) {
+    if state_mu_opt is Some(mu) {
+      mu.release()
+    }
+    return .Cancelled
+  }
+  db.set_pkg_config(pkg_dir, inputs.cfg)
+  db.set_dep_mbti(pkg_dir, inputs.deps)
+  db.set_macro_fingerprint(pkg_dir, macro_fp)
+  let (needs_recompile, skel_changed) = db.check_compile_needed(uri, pkg_dir)
+  if state_mu_opt is Some(mu) {
+    mu.release()
+  }
+  if !needs_recompile &&
+    !write_disk &&
+    snap.prev_opened &&
+    snap.prev_style.to_string() == eff_style.to_string() &&
+    snap.cst_errors_empty {
+    return .EarlyCutoff
+  }
+  if skel_changed {
+    let sib_entries = @fs.readdir(pkg_dir, sort=true) catch {
+      _ => []
+    }
+    if state_mu_opt is Some(mu) {
+      mu.acquire()
+    }
+    if !compile_still_fresh(is_fresh) {
+      if state_mu_opt is Some(mu) {
+        mu.release()
+      }
+      return .Cancelled
+    }
+    for name in sib_entries {
+      if name.has_suffix(".gmbt") {
+        let sib_path = join_path(pkg_dir, name)
+        if sib_path != snap.path {
+          let sib_out_uri = @lsp.path_to_uri(
+            @manifest.gmbt_output_path(sib_path),
+          )
+          db.clear_bg_segment_map(sib_out_uri)
+          if bg_index_state_opt is Some(bg_map) {
+            bg_map.remove(@lsp.normalize_uri(sib_out_uri))
+          }
+        }
+      }
+    }
+    if state_mu_opt is Some(mu) {
+      mu.release()
+    }
+  }
+  CutoffDecision::NeedsCompile
+}
+
+///|
+fn push_bg_map_entry(
+  bg_maps : Array[BgMapEntry],
+  src_path : String,
+  out_path : String,
+  seg_map : @lower.SegmentMap,
+  code : String,
+  snaps_by_path : Map[String, OpenBufferSnap],
+  src_by_path : Map[String, String],
+) -> @lower.SegmentMap {
+  let (smap, src_opt) = match snaps_by_path.get(src_path) {
+    Some(snap) => {
+      let mapped = if snap.edits.is_empty() {
+        seg_map
+      } else {
+        seg_map.remap_source_edits(snap.edits, src_file=src_path)
+      }
+      (mapped, Some(snap.orig_text))
+    }
+    None => (seg_map, src_by_path.get(src_path))
+  }
+  bg_maps.push(
+    #(
+      gmbt_uri = @lsp.path_to_uri(src_path),
+      out_uri = @lsp.path_to_uri(out_path),
+      seg_map = smap,
+      src_opt~,
+      out_text = code,
+    ),
+  )
+  smap
+}
+
+///|
+fn make_snap_remapper(
+  focus_snap : OpenBufferSnap?,
+  orig_index? : @coppice.LineIndex,
+) -> @lsp.RecoveryRemapper? {
+  match focus_snap {
+    Some(fs) if !fs.edits.is_empty() =>
+      Some(
+        @lsp.RecoveryRemapper::new(
+          fs.orig_text,
+          fs.recovered_text,
+          fs.edits,
+          orig_index?,
+        ),
+      )
+    _ => None
+  }
+}
+
+///|
+fn remap_info_entries_for_snap(
+  entries : Array[@elab.InfoEntry],
+  focus_snap : OpenBufferSnap?,
+  target_path : String,
+  remapper? : @lsp.RecoveryRemapper,
+) -> Array[@elab.InfoEntry] {
+  match remapper {
+    Some(rm) => rm.remap_info_entries(entries, target_path)
+    None =>
+      match make_snap_remapper(focus_snap) {
+        Some(rm) => rm.remap_info_entries(entries, target_path)
+        None => entries
+      }
+  }
+}
+
+///|
+fn remap_ranged_info_entries_for_snap(
+  entries : Array[@elab.RangedInfoEntry],
+  focus_snap : OpenBufferSnap?,
+  target_path : String,
+  remapper? : @lsp.RecoveryRemapper,
+) -> Array[@elab.RangedInfoEntry] {
+  match remapper {
+    Some(rm) => rm.remap_ranged_info_entries(entries, target_path)
+    None =>
+      match make_snap_remapper(focus_snap) {
+        Some(rm) => rm.remap_ranged_info_entries(entries, target_path)
+        None => entries
+      }
+  }
+}
+
+///|
+/// Projects elaboration/lowering diagnostic spans backward across CST recovery
+/// edits so diagnostics always align with the user's original `.gmbt` source.
+fn remap_diags_for_snap(
+  diags : Array[@elab.Diagnostic],
+  focus_snap : OpenBufferSnap?,
+  target_path : String,
+  remapper? : @lsp.RecoveryRemapper,
+) -> Array[@elab.Diagnostic] {
+  let update = fn(
+    d : @elab.Diagnostic,
+    nl : Int32,
+    nc : Int32,
+    nel : Int32,
+    nec : Int32,
+  ) -> @elab.Diagnostic {
+    { ..d, span: { ..d.span, line: nl, col: nc, end_line: nel, end_col: nec, }, }
+  }
+  match remapper {
+    Some(rm) => rm.remap_diagnostics_with(diags, target_path, update)
+    None =>
+      match make_snap_remapper(focus_snap) {
+        Some(rm) => rm.remap_diagnostics_with(diags, target_path, update)
+        None => diags
+      }
+  }
+}
+
+///|
+/// Collects structured quickfix `DiagnosticSuggestion` entries from elaboration
+/// diagnostics for `target_path` so `textDocument/codeAction` surfaces them.
+fn collect_elab_diag_suggestions(
+  diags : Array[@elab.Diagnostic],
+  target_path : String,
+  default_uri : String,
+  src_text : String?,
+  out : Array[@lsp.DiagnosticSuggestion],
+) -> Unit {
+  for d in diags {
+    if !d.span.file.is_empty() && !lsp_path_matches(d.span.file, target_path) {
+      continue
+    }
+    for s in @lsp.elab_diagnostic_suggestions(d, default_uri, src_text?) {
+      out.push(s)
+    }
+  }
+}
+
+///|
+/// Computes inverse UTF-16 `TextEdit`s transforming `new_text -> old_text` so
+/// backward projection (`SegmentMap::remap_source_edits` and `RecoveryRemapper`)
+/// maps coordinates from `old_text` forward into `new_text` with zero drift.
+fn compute_inverse_text_edits(
+  new_text : String,
+  old_text : String,
+  new_green : @coppice.GreenNode,
+  old_green_opt : @coppice.GreenNode?,
+) -> Array[@coppice.TextEdit] {
+  if new_text == old_text {
+    return []
+  }
+  if old_green_opt is Some(old_green) {
+    let diff = @coppice.diff_trees(new_green, old_green)
+    let ok = try {
+      @coppice.apply_edits(new_text, diff) == old_text
+    } catch {
+      _ => false
+    }
+    if ok && !diff.is_empty() {
+      return diff
+    }
+  }
+  // Minimal common-prefix / common-suffix single edit fallback (`new_text -> old_text`).
+  let new_len = new_text.length()
+  let old_len = old_text.length()
+  let mut prefix : Int32 = 0
+  while prefix < new_len &&
+    prefix < old_len &&
+    new_text.code_unit_at(prefix) == old_text.code_unit_at(prefix) {
+    prefix += 1
+  }
+  let mut suffix : Int32 = 0
+  while suffix < new_len - prefix &&
+    suffix < old_len - prefix &&
+    new_text.code_unit_at(new_len - 1 - suffix) ==
+    old_text.code_unit_at(old_len - 1 - suffix) {
+    suffix += 1
+  }
+  let range = @coppice.TextRange::new(
+    @coppice.TextSize::from_int(prefix),
+    @coppice.TextSize::from_int(new_len - suffix),
+  )
+  let replacement = old_text.clamped_view(
+    start=prefix,
+    end=old_len - suffix,
+  ).to_owned()
+  [@coppice.TextEdit::new(range, replacement)]
+}
+
+///|
+fn remap_lsp_pos_json(
+  pos_j : Json,
+  old_text : String,
+  new_text : String,
+  rm : @lsp.RecoveryRemapper,
+  encoding : @lsp.PositionEncoding,
+) -> Json {
+  guard pos_j is Object(pobj) &&
+    pobj.get("line") is Some(Number(ln_f, ..)) &&
+    pobj.get("character") is Some(Number(ch_f, ..)) else {
+    return pos_j
+  }
+  let old_off = @lsp.client_pos_to_utf16_offset(
+    old_text,
+    rm.recovered_index(),
+    ln_f.to_int(),
+    ch_f.to_int(),
+    encoding,
+  )
+  let new_off = rm.remap_utf16_offset(old_off)
+  let lc = rm.orig_index().line_col(@coppice.TextSize::from_int(new_off))
+  let col_enc = @lsp.col_utf16_to_client(
+    new_text,
+    rm.orig_index(),
+    lc.line,
+    lc.col,
+    encoding,
+  )
+  Json::object(
+    {
+      "line": Json::number(lc.line.to_double()),
+      "character": Json::number(col_enc.to_double()),
+    },
+  )
+}
+
+///|
+/// Maps a UTF-16 `[start, end)` range backward through `rm.edits()` via
+/// `@coppice.map_range_backward`, biasing `end` left so insertions immediately
+/// after a range (e.g. trailing whitespace or comments) do not stretch it.
+fn remap_utf16_range_backward(
+  rm : @lsp.RecoveryRemapper,
+  start : Int32,
+  end : Int32,
+) -> (Int32, Int32) {
+  let clamped_end = if end < start { start } else { end }
+  if rm.is_identity() {
+    return (start, clamped_end)
+  }
+  let range = @coppice.TextRange::new(
+    @coppice.TextSize::from_int(start),
+    @coppice.TextSize::from_int(clamped_end),
+  )
+  let mapped = @coppice.map_range_backward(range, rm.edits()) catch {
+    _ => range
+  }
+  let ns = mapped.start().to_int()
+  let ne = mapped.end().to_int()
+  (ns, if ne < ns { ns } else { ne })
+}
+
+///|
+fn utf16_offset_to_lsp_pos_json(
+  off : Int32,
+  new_text : String,
+  rm : @lsp.RecoveryRemapper,
+  encoding : @lsp.PositionEncoding,
+) -> Json {
+  let lc = rm.orig_index().line_col(@coppice.TextSize::from_int(off))
+  let col_enc = @lsp.col_utf16_to_client(
+    new_text,
+    rm.orig_index(),
+    lc.line,
+    lc.col,
+    encoding,
+  )
+  Json::object(
+    {
+      "line": Json::number(lc.line.to_double()),
+      "character": Json::number(col_enc.to_double()),
+    },
+  )
+}
+
+///|
+fn remap_lsp_range_json(
+  robj : Map[String, Json],
+  old_text : String,
+  new_text : String,
+  rm : @lsp.RecoveryRemapper,
+  encoding : @lsp.PositionEncoding,
+) -> Json {
+  match (robj.get("start"), robj.get("end")) {
+    (Some(Object(sobj)), Some(Object(eobj))) if sobj.get("line") is Some(
+        Number(sln_f, ..),
+      ) &&
+      sobj.get("character") is Some(Number(sch_f, ..)) &&
+      eobj.get("line") is Some(Number(eln_f, ..)) &&
+      eobj.get("character") is Some(Number(ech_f, ..)) => {
+      let old_s = @lsp.client_pos_to_utf16_offset(
+        old_text,
+        rm.recovered_index(),
+        sln_f.to_int(),
+        sch_f.to_int(),
+        encoding,
+      )
+      let old_e = @lsp.client_pos_to_utf16_offset(
+        old_text,
+        rm.recovered_index(),
+        eln_f.to_int(),
+        ech_f.to_int(),
+        encoding,
+      )
+      let (ns, ne) = remap_utf16_range_backward(rm, old_s, old_e)
+      let nstart = utf16_offset_to_lsp_pos_json(ns, new_text, rm, encoding)
+      let nend = utf16_offset_to_lsp_pos_json(ne, new_text, rm, encoding)
+      Json::object({ "start": nstart, "end": nend })
+    }
+    _ => {
+      let nstart = match robj.get("start") {
+        Some(s) => remap_lsp_pos_json(s, old_text, new_text, rm, encoding)
+        None => Json::null()
+      }
+      let nend = match robj.get("end") {
+        Some(e) => remap_lsp_pos_json(e, old_text, new_text, rm, encoding)
+        None => Json::null()
+      }
+      Json::object({ "start": nstart, "end": nend })
+    }
+  }
+}
+
+///|
+fn remap_diag_json_for_cutoff(
+  diag_j : Json,
+  old_text : String,
+  new_text : String,
+  rm : @lsp.RecoveryRemapper,
+  encoding : @lsp.PositionEncoding,
+  diag_uri~ : String = "",
+) -> Json {
+  guard diag_j is Object(obj) else { return diag_j }
+  let norm_diag_uri = if diag_uri.is_empty() {
+    ""
+  } else {
+    @lsp.normalize_uri(diag_uri)
+  }
+  let next : Map[String, Json] = Map([])
+  for k, v in obj {
+    if k == "range" && v is Object(robj) {
+      next[k] = remap_lsp_range_json(robj, old_text, new_text, rm, encoding)
+    } else if k == "relatedInformation" &&
+      !norm_diag_uri.is_empty() &&
+      v is Array(rel_arr) {
+      let remapped_rel : Array[Json] = []
+      for item in rel_arr {
+        match item {
+          Object(ri_obj) => {
+            let next_ri : Map[String, Json] = Map([])
+            for rk, rv in ri_obj {
+              if rk == "location" &&
+                rv is Object(loc_obj) &&
+                loc_obj.get("uri") is Some(String(loc_uri)) &&
+                @lsp.normalize_uri(loc_uri) == norm_diag_uri &&
+                loc_obj.get("range") is Some(Object(lrobj)) {
+                let next_loc : Map[String, Json] = Map([])
+                for lk, lv in loc_obj {
+                  if lk == "range" {
+                    next_loc[lk] = remap_lsp_range_json(
+                      lrobj,
+                      old_text,
+                      new_text,
+                      rm,
+                      encoding,
+                    )
+                  } else {
+                    next_loc[lk] = lv
+                  }
+                }
+                next_ri[rk] = Json::object(next_loc)
+              } else {
+                next_ri[rk] = rv
+              }
+            }
+            remapped_rel.push(Json::object(next_ri))
+          }
+          _ => remapped_rel.push(item)
+        }
+      }
+      next[k] = Json::array(remapped_rel)
+    } else {
+      next[k] = v
+    }
+  }
+  Json::object(next)
+}
+
+///|
+fn remap_suggestion_for_cutoff(
+  s : @lsp.DiagnosticSuggestion,
+  rm : @lsp.RecoveryRemapper,
+) -> @lsp.DiagnosticSuggestion {
+  let old_idx = rm.recovered_index()
+  let new_idx = rm.orig_index()
+  let s_off = old_idx.offset_clamped({ line: s.start_line, col: s.start_col, }).to_int()
+  let e_off = old_idx.offset_clamped({ line: s.end_line, col: s.end_col, }).to_int()
+  let (ns, ne) = remap_utf16_range_backward(rm, s_off, e_off)
+  let slc = new_idx.line_col(@coppice.TextSize::from_int(ns))
+  let elc = new_idx.line_col(@coppice.TextSize::from_int(ne))
+  {
+    ..s,
+    start_line: slc.line,
+    start_col: slc.col,
+    end_line: elc.line,
+    end_col: elc.col,
+  }
+}
+
+///|
+/// Re-synchronizes cached `SegmentMap`, `InfoIndex`, macro span indices,
+/// diagnostics, and `synced_version` on a Cambium `EarlyCutoff` (whitespace or
+/// comment edit) WITHOUT clearing MoonBit diagnostics or recompiling the package.
+fn apply_early_cutoff_resync(
+  db : @lsp.LspDb,
+  uri : String,
+  pkg_dir : String,
+  meta : DocSyncMeta,
+  cst_diags : Array[Json],
+) -> Unit {
+  guard db.get_by_uri(uri) is Some(st) else { return }
+  let cur_parsed = db.cst_of(uri)
+  let cur_green = cur_parsed.root.green()
+  if !meta.last_compiled_text.is_empty() && st.text != meta.last_compiled_text {
+    let old_text = meta.last_compiled_text
+    let inv_edits = compute_inverse_text_edits(
+      st.text,
+      old_text,
+      cur_green,
+      meta.last_compiled_green,
+    )
+    if !inv_edits.is_empty() {
+      let rm = @lsp.RecoveryRemapper::new(
+        st.text,
+        old_text,
+        inv_edits,
+        orig_index=cur_parsed.line_index,
+      )
+      let enc = db.client_encoding()
+      let next_seg = st.segment_map.remap_source_edits(
+        inv_edits,
+        src_file=st.path,
+      )
+      let next_info = rm.remap_info_entries(st.info_tree, st.path)
+      let next_ranged = rm.remap_ranged_info_entries(
+        st.ranged_info_tree,
+        st.path,
+      )
+      let next_hl = st.macro_highlights.map(
+        fn(h) {
+          let (ns, ne) = remap_utf16_range_backward(rm, h.start, h.end)
+          { ..h, start: ns, end: ne, }
+        },
+      )
+      let next_hv = st.macro_hovers.map(
+        fn(h) {
+          let (ns, ne) = remap_utf16_range_backward(rm, h.start, h.end)
+          { ..h, start: ns, end: ne, }
+        },
+      )
+      let next_refs = st.macro_symbol_refs.map(
+        fn(r) {
+          let (ns, ne) = remap_utf16_range_backward(rm, r.start, r.end)
+          { ..r, start: ns, end: ne, }
+        },
+      )
+      let next_emb = st.embedded_regions.map(
+        fn(e) {
+          let (ns, ne) = remap_utf16_range_backward(rm, e.start, e.end)
+          { ..e, start: ns, end: ne, }
+        },
+      )
+      let next_ok_ranges = st.macro_site_ok_ranges().map(
+        fn(r) {
+          let (ns, ne) = remap_utf16_range_backward(
+            rm,
+            r.start().to_int(),
+            r.end().to_int(),
+          )
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(ns),
+            @coppice.TextSize::from_int(ne),
+          )
+        },
+      )
+      let next_graft_diags = meta.last_graft_diags.map(
+        fn(dj) {
+          remap_diag_json_for_cutoff(
+            dj,
+            old_text,
+            st.text,
+            rm,
+            enc,
+            diag_uri=uri,
+          )
+        },
+      )
+      let next_sugs = meta.last_suggestions.map(
+        fn(s) { remap_suggestion_for_cutoff(s, rm) },
+      )
+      db.update_analysis(
+        uri,
+        next_seg,
+        next_info,
+        next_graft_diags,
+        cst_diags~,
+        suggestions=next_sugs,
+        ranged_info_tree=next_ranged,
+        macro_highlights=next_hl,
+        macro_hovers=next_hv,
+        macro_symbol_refs=next_refs,
+        embedded_regions=next_emb,
+        clear_moon_diags=false,
+        synced_version=st.version,
+        macro_site_ok_ranges=next_ok_ranges,
+      )
+      // Re-project cached upstream `moon lsp` diagnostics through the shifted `SegmentMap`.
+      if meta.last_upstream_diag_params is Some(raw_diag_params) {
+        ignore(@lsp.rewrite_publish_diagnostics(db, raw_diag_params))
+      }
+      meta.last_compiled_text = st.text
+      meta.last_compiled_green = Some(cur_green)
+      meta.last_graft_diags = next_graft_diags
+      meta.last_suggestions = next_sugs
+      db.mark_compiled(uri, pkg_dir)
+      return
+    }
+  }
+  db.update_analysis(
+    uri,
+    st.segment_map,
+    st.info_tree,
+    meta.last_graft_diags,
+    cst_diags~,
+    suggestions=meta.last_suggestions,
+    ranged_info_tree=st.ranged_info_tree,
+    macro_highlights=st.macro_highlights,
+    macro_hovers=st.macro_hovers,
+    macro_symbol_refs=st.macro_symbol_refs,
+    embedded_regions=st.embedded_regions,
+    clear_moon_diags=false,
+    synced_version=st.version,
+    macro_site_ok_ranges=st.macro_site_ok_ranges(),
+  )
+  if meta.last_upstream_diag_params is Some(raw_diag_params) {
+    ignore(@lsp.rewrite_publish_diagnostics(db, raw_diag_params))
+  }
+  db.mark_compiled(uri, pkg_dir)
+}
+
+///|
+fn register_bg_maps(db : @lsp.LspDb, maps : Array[BgMapEntry]) -> Unit {
+  for entry in maps {
+    db.register_segment_map(
+      entry.gmbt_uri,
+      entry.out_uri,
+      entry.seg_map,
+      src_text?=entry.src_opt,
+      out_text=entry.out_text,
+    )
+  }
+}
+
+///|
+fn commit_compiled_output_to_db(
+  db : @lsp.LspDb,
+  uri : String,
+  art : CompiledDocOutput,
+  cst_diags : Array[Json],
+) -> Unit {
+  db.set_loaded_macros(uri, art.loaded_macros)
+  db.set_macro_defs(uri, art.macro_defs)
+  db.set_pkg_name(art.pkg_dir, art.pkg_name)
+  if art.has_pkg_ide_meta {
+    db.set_pkg_item_locs(art.pkg_dir, art.pkg_item_locs)
+    db.set_pkg_aliases(art.pkg_dir, art.pkg_aliases)
+    db.set_pkg_enum_variants(art.pkg_dir, art.pkg_enum_variants)
+  }
+  for ut in art.unopened_texts {
+    db.register_unopened_doc_text(ut.0, ut.1)
+  }
+  register_bg_maps(db, art.bg_maps)
+  let sync_ver : Int32? = match db.get_by_uri(uri) {
+    Some(st) if st.version == art.doc_version => Some(art.doc_version)
+    _ => None
+  }
+  let ok_ranges : Array[@coppice.TextRange]? = match sync_ver {
+    Some(_) => Some(art.macro_site_ok_ranges)
+    None => None
+  }
+  db.update_analysis(
+    uri,
+    art.segment_map,
+    art.info_tree,
+    art.graft_diags,
+    out_text?=art.emitted_code,
+    emit_style=art.emit_style,
+    cst_diags~,
+    suggestions=art.suggestions,
+    ranged_info_tree=art.ranged_info_tree,
+    macro_highlights=art.macro_highlights,
+    macro_hovers=art.macro_hovers,
+    macro_symbol_refs=art.macro_symbol_refs,
+    embedded_regions=art.embedded_regions,
+    recovery_edits=art.recovery_edits,
+    clear_moon_diags=art.emitted_code is None,
+    synced_version?=sync_ver,
+    macro_site_ok_ranges?=ok_ranges,
+  )
+  db.mark_compiled(uri, art.pkg_dir)
+}
+
+///|
+/// Drains queued path invalidations serialized under `compile_mu`, protected
+/// from cancellation once popped so invalidation events are never dropped.
+async fn drain_pending_invalidations() using (
+  session : LspSession,
+) -> Unit noraise {
+  @async.protect_from_cancel(
+    () => {
+      session.state_mu.acquire()
+      let paths : Array[String] = []
+      for p in session.pending_invalidations {
+        paths.push(p)
+      }
+      session.pending_invalidations.clear()
+      session.state_mu.release()
+      for p in paths {
+        invalidate_path_locked(p)
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+}
+
+///|
+/// Compiles and prepares upstream/client payloads for a `.gmbt` document under
+/// `compile_mu`, enqueueing committed upstream `moon lsp` frames atomically
+/// before releasing `compile_mu` so protocol state and wire order never desync.
+async fn sync_gmbt_document_locked(
+  uri : String,
+  expected_gen : Int32,
+  write_disk~ : Bool,
+) using (session : LspSession) -> (Json?, Bool) noraise {
+  if !session.is_doc_gen_current(uri, expected_gen) {
+    return (None, false)
+  }
+  session.compile_mu.acquire()
+  defer session.compile_mu.release()
+  drain_pending_invalidations()
+  let emitted_msgs : Array[Json] = []
+  let mut diag_msg : Json? = None
+  let mut up_opt : UpstreamHandle? = None
+  session.state_mu.acquire()
+  let meta = session.doc_meta_for(uri)
+  let prev_opened = meta.moon_opened
+  let req_write_disk = write_disk || meta.pending_write_disk
+  let st_is_dirty = match session.db.get_by_uri(uri) {
+    Some(st) => st.dirty
+    None => false
+  }
+  let still_fresh = session.is_doc_gen_current(uri, expected_gen) &&
+    (req_write_disk || meta.last_synced_gen != expected_gen || st_is_dirty)
+  let cst_diags : Array[Json] = if still_fresh {
+    @lsp.cst_errors_to_diagnostics(
+      session.db.cst_of(uri),
+      encoding=session.db.client_encoding(),
+      uri~,
+    )
+  } else {
+    []
+  }
+  session.state_mu.release()
+  if !still_fresh {
+    return (None, false)
+  }
+  let fresh_check = fn() { session.is_doc_gen_current(uri, expected_gen) }
+  let outcome = compile_package_for_lsp(
+    FocusDoc(uri, req_write_disk),
+    session.db,
+    session.unified_cache,
+    session.style_state,
+    Some(session.state_mu),
+    Some(session.bg_index_state),
+    ide_cache_opt=session.ide_cache,
+    prev_opened~,
+    is_fresh=fresh_check,
+  )
+  let mut wrote_disk = false
+  let mut armed_created_ack = false
+  if outcome is Compiled(art) && !art.has_error_diag {
+    if art.emitted_code is Some(code) {
+      let eff_write_disk = req_write_disk ||
+        !(@fs.exists(art.out_path) catch {
+          _ => false
+        })
+      if eff_write_disk {
+        session.state_mu.acquire()
+        let ok_write = session.is_doc_gen_current(uri, expected_gen)
+        let norm_out_opt : String? = if ok_write && session.upstream is Some(_) {
+          session.db.get_by_uri(uri).map(fn(s) { @lsp.normalize_uri(s.out_uri) })
+        } else {
+          None
+        }
+        session.state_mu.release()
+        if ok_write {
+          let existed = @fs.exists(art.out_path) catch {
+            _ => false
+          }
+          if !existed {
+            // Arm pending_created_acks BEFORE writing to disk so an immediate
+            // file-watch diagnostic from `moon lsp` cannot race ahead of arming.
+            if norm_out_opt is Some(norm_out) {
+              @async.protect_from_cancel(
+                () => {
+                  session.state_mu.acquire()
+                  if session.db.get_by_uri(uri) is Some(_) &&
+                    session.upstream is Some(_) {
+                    session.arm_created_ack_locked(norm_out)
+                    armed_created_ack = true
+                  }
+                  session.state_mu.release()
+                },
+              ) catch {
+                _ => ()
+              }
+            }
+          }
+          write_if_changed(art.out_path, code)
+          wrote_disk = true
+          if !existed {
+            let created_ok = @fs.exists(art.out_path) catch {
+              _ => false
+            }
+            @async.protect_from_cancel(
+              () => {
+                session.state_mu.acquire()
+                if created_ok {
+                  if session.db.get_by_uri(uri) is Some(_) {
+                    session.doc_meta_for(uri).pending_created_notify = true
+                  }
+                } else if norm_out_opt is Some(norm_out) {
+                  session.ack_created_locked(norm_out)
+                }
+                session.state_mu.release()
+              },
+            ) catch {
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  session.state_mu.acquire()
+  let meta2 = session.doc_meta_for(uri)
+  if session.is_doc_gen_current(uri, expected_gen) {
+    if !(outcome is Cancelled) {
+      if session.db.get_by_uri(uri) is Some(st_clean) {
+        st_clean.set_dirty(false)
+      }
+    }
+    match outcome {
+      Compiled(art) => {
+        commit_compiled_output_to_db(session.db, uri, art, cst_diags)
+        if session.db.get_by_uri(uri) is Some(st_now) {
+          let unchanged_emitted = match art.emitted_code {
+            Some(code) => meta2.moon_opened && code == meta2.last_sent_code
+            None => false
+          }
+          if art.emitted_code is Some(code) && code != meta2.last_sent_code {
+            meta2.last_upstream_diag_params = None
+          } else if unchanged_emitted {
+            if meta2.last_upstream_diag_params is Some(raw_diag_params) {
+              ignore(
+                @lsp.rewrite_publish_diagnostics(session.db, raw_diag_params),
+              )
+            }
+          }
+          meta2.last_compiled_text = st_now.text
+          meta2.last_compiled_green = Some(session.db.cst_of(uri).root.green())
+          meta2.last_graft_diags = art.graft_diags
+          meta2.last_suggestions = art.suggestions
+        }
+      }
+      EarlyCutoff(pkg_dir) =>
+        apply_early_cutoff_resync(session.db, uri, pkg_dir, meta2, cst_diags)
+      Failed => {
+        session.db.set_cst_diagnostics(uri, cst_diags)
+        session.db.clear_moon_diagnostics(uri)
+        session.db.clear_macro_sync_state(uri)
+        meta2.last_upstream_diag_params = None
+      }
+      Cancelled => ()
+    }
+    if !(outcome is Cancelled) {
+      up_opt = session.upstream
+      if session.db.get_by_uri(uri) is Some(st_after) {
+        meta2.last_synced_gen = expected_gen
+        if wrote_disk || !req_write_disk {
+          meta2.pending_write_disk = false
+        }
+        if meta2.pending_created_notify && up_opt is Some(_) {
+          meta2.pending_created_notify = false
+          let norm_out = @lsp.normalize_uri(st_after.out_uri)
+          if !armed_created_ack {
+            session.arm_created_ack_locked(norm_out)
+          }
+          emitted_msgs.push(
+            @lsp.make_notification(
+              "workspace/didChangeWatchedFiles",
+              params=Json::object(
+                {
+                  "changes": Json::array(
+                    [
+                      Json::object(
+                        {
+                          "uri": Json::string(st_after.out_uri),
+                          "type": Json::number(1.0),
+                        },
+                      ),
+                    ],
+                  ),
+                },
+              ),
+            ),
+          )
+        }
+        if outcome is Compiled(art) && art.emitted_code is Some(code) {
+          if !meta2.moon_opened {
+            meta2.moon_opened = true
+            let open_ver = meta2.next_moon_version()
+            let sync_ver = meta2.next_moon_version()
+            meta2.last_sent_code = code
+            emitted_msgs.push(
+              make_mbt_did_open(st_after.out_uri, code, open_ver),
+            )
+            // `moon lsp` ignores `didOpen` text when a stale file exists on disk
+            // until a `didChange` arrives; send an immediate `didChange` to lock offsets.
+            emitted_msgs.push(
+              make_mbt_did_change(st_after.out_uri, code, sync_ver),
+            )
+          } else if code != meta2.last_sent_code {
+            let change_ver = meta2.next_moon_version()
+            meta2.last_sent_code = code
+            emitted_msgs.push(
+              make_mbt_did_change(st_after.out_uri, code, change_ver),
+            )
+          }
+        }
+        diag_msg = Some(
+          @lsp.make_notification(
+            "textDocument/publishDiagnostics",
+            params=Json::object(
+              {
+                "uri": Json::string(uri),
+                "diagnostics": Json::array(
+                  @lsp.dedup_lsp_diagnostics(
+                    uri,
+                    session.db.merged_diagnostics(uri),
+                  ),
+                ),
+              },
+            ),
+          ),
+        )
+      }
+    }
+  }
+  session.state_mu.release()
+  // Enqueue committed upstream frames synchronously while still holding
+  // `compile_mu` so `meta2` transitions and upstream wire ordering stay atomic.
+  if up_opt is Some(up) {
+    for msg in emitted_msgs {
+      up.enqueue(msg)
+    }
+  }
+  (diag_msg, wrote_disk)
+}
+
+///|
+/// Compiles and synchronizes a `.gmbt` document to `moon lsp` under `compile_mu`,
+/// then releases `compile_mu` and `state_mu` before publishing client diagnostics.
+/// Returns `true` when the emitted `.mbt` file was written/verified on disk.
+async fn sync_gmbt_document(
+  uri : String,
+  expected_gen : Int32,
+  write_disk~ : Bool,
+) using (session : LspSession) -> Bool noraise {
+  let (diag_msg, wrote_disk) = sync_gmbt_document_locked(
+    uri,
+    expected_gen,
+    write_disk~,
+  )
+  if diag_msg is Some(msg) && session.is_doc_gen_current(uri, expected_gen) {
+    send_client_msg(msg)
+  }
+  wrote_disk
+}
+
+///|
+async fn compile_alt_style_for_lsp(
+  uri : String,
+  req_style : @emit.EmitStyle,
+) using (session : LspSession) -> Unit noraise {
+  session.state_mu.acquire()
+  let gen_opt : Int32? = if session.db.get_by_uri(uri) is Some(_) {
+    Some(session.doc_meta_for(uri).generation)
+  } else {
+    None
+  }
+  session.state_mu.release()
+  guard gen_opt is Some(expected_gen) else { return }
+  session.compile_mu.acquire()
+  defer session.compile_mu.release()
+  let outcome = compile_package_for_lsp(
+    AltStyle(uri, req_style),
+    session.db,
+    session.unified_cache,
+    session.style_state,
+    Some(session.state_mu),
+    None,
+    ide_cache_opt=session.ide_cache,
+    is_fresh=() => session.is_doc_gen_current(uri, expected_gen),
+  )
+  if outcome is Compiled(art) && art.emitted_code is Some(code) {
+    session.state_mu.acquire()
+    if session.is_doc_gen_current(uri, expected_gen) {
+      session.db.set_alt_output(uri, req_style, code, art.segment_map)
+    }
+    session.state_mu.release()
+  }
+}
+
+///|
+fn set_bg_index_state(
+  table : Map[String, BgIndexState],
+  key : String,
+  state : BgIndexState,
+) -> Unit {
+  table[key] = state
+}
+
+///|
+fn reset_stuck_indexing(
+  bg_index_state : Map[String, BgIndexState],
+  active : Array[String],
+) -> Unit {
+  for out_uri in active {
+    if bg_index_state.get(out_uri) is Some(Indexing) {
+      bg_index_state.remove(out_uri)
+    }
+  }
+}
+
+///|
+/// Waits (event-driven via per-URI closed-queue latch) when `uri`'s emitted
+/// `_gmbt_*.mbt` file was just created on disk and upstream `moon lsp` has not
+/// yet published diagnostics for `out_uri`. Re-notifies
+/// `workspace/didChangeWatchedFiles` + `didChange` on bounded intervals if
+/// `moon lsp` missed the initial Created notification during startup.
+async fn wait_created_ack_if_pending(uri : String) using (
+  session : LspSession,
+) -> Unit noraise {
+  session.state_mu.acquire()
+  let norm_out_opt : String? = match session.db.get_by_uri(uri) {
+    Some(st) if session.upstream is Some(_) => {
+      let no = @lsp.normalize_uri(st.out_uri)
+      if session.pending_created_acks.contains(no) {
+        Some(no)
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+  session.state_mu.release()
+  guard norm_out_opt is Some(norm_out) else { return }
+  for attempt in 0..<LSP_CREATED_ACK_MAX_ATTEMPTS {
+    session.state_mu.acquire()
+    let latch_opt : @async.Queue[Unit]? = if session.lifecycle is Running &&
+      session.upstream is Some(_) {
+      session.pending_created_acks.get(norm_out)
+    } else {
+      None
+    }
+    session.state_mu.release()
+    guard latch_opt is Some(latch) else { break }
+    // `latch.get()` returns immediately (QueueClosed) even if `ack_created_locked`
+    // ran between `state_mu.release()` and `latch.get()`, eliminating lost wakeups.
+    let res = @async.with_timeout_opt(
+      LSP_CREATED_ACK_RETRY_MS,
+      () => {
+        ignore(
+          latch.get() catch {
+            _ => ()
+          },
+        )
+      },
+    ) catch {
+      _ => None
+    }
+    if res is Some(_) {
+      break
+    }
+    if attempt + 1 < LSP_CREATED_ACK_MAX_ATTEMPTS {
+      session.state_mu.acquire()
+      if session.lifecycle is Running &&
+        session.pending_created_acks.contains(norm_out) &&
+        session.db.get_by_uri(uri) is Some(st) &&
+        session.upstream is Some(up) {
+        let meta = session.doc_meta_for(uri)
+        up.enqueue(
+          @lsp.make_notification(
+            "workspace/didChangeWatchedFiles",
+            params=Json::object(
+              {
+                "changes": Json::array(
+                  [
+                    Json::object(
+                      {
+                        "uri": Json::string(st.out_uri),
+                        "type": Json::number(1.0),
+                      },
+                    ),
+                  ],
+                ),
+              },
+            ),
+          ),
+        )
+        if meta.moon_opened && !meta.last_sent_code.is_empty() {
+          let ver = meta.next_moon_version()
+          up.enqueue(make_mbt_did_change(st.out_uri, meta.last_sent_code, ver))
+        }
+      }
+      session.state_mu.release()
+    }
+  }
+  session.state_mu.acquire()
+  session.ack_created_locked(norm_out)
+  session.state_mu.release()
+}
+
+///|
+/// Returns `true` when `publishDiagnostics` contains only non-empty `"moon"`
+/// workspace-scan diagnostics (not yet `"moonc"` live IDE indexing results).
+fn is_moon_only_diag_payload(obj : Map[String, Json]) -> Bool {
+  guard obj.get("diagnostics") is Some(Array(diags)) && !diags.is_empty() else {
+    return false
+  }
+  for d in diags {
+    if d is Object(dobj) && dobj.get("source") is Some(String("moon")) {
+      continue
+    }
+    return false
+  }
+  true
+}
+
+///|
+/// Lazily indexes unopened `.gmbt` packages referenced in `moon lsp` payloads
+/// with retryable `BgIndexState`, and wakes any request awaiting `moon lsp`
+/// acknowledgement of a newly created `_gmbt_*.mbt` file.
+async fn ensure_emitted_uris_indexed(payload : Json) using (
+  session : LspSession,
+) -> Unit noraise {
+  if payload is Object(obj) && obj.get("uri") is Some(String(diag_uri)) {
+    if !is_moon_only_diag_payload(obj) {
+      let norm_diag = @lsp.normalize_uri(diag_uri)
+      session.state_mu.acquire()
+      session.ack_created_locked(norm_diag)
+      session.state_mu.release()
+    }
+  }
+  let raw_uris = @lsp.collect_emitted_uris(payload)
+  if raw_uris.is_empty() {
+    return
+  }
+  let to_index : Array[#(
+    out_uri : String,
+    gmbt_path : String,
+    prev_fails : Int32,
+  )] = []
+  let active_indexing : Array[String] = []
+  @async.with_task_group(
+    bg_group => {
+      bg_group.add_defer(
+        () => {
+          @async.protect_from_cancel(
+            () => {
+              session.state_mu.acquire()
+              reset_stuck_indexing(session.bg_index_state, active_indexing)
+              session.state_mu.release()
+            },
+          ) catch {
+            _ => ()
+          }
+        },
+      )
+      session.state_mu.acquire()
+      for raw_out_uri in raw_uris {
+        let out_uri = @lsp.normalize_uri(raw_out_uri)
+        if session.db.has_segment_map_for_out_uri(out_uri) {
+          continue
+        }
+        let prev_fails : Int32 = match session.bg_index_state.get(out_uri) {
+          Some(Indexing) | Some(Indexed) => continue
+          Some(Failed(n)) => if n >= LSP_BG_MAX_RETRIES { continue } else { n }
+          None => 0
+        }
+        let out_path = @lsp.uri_to_path(out_uri)
+        if @lsp.emitted_mbt_path_to_gmbt_path(out_path) is Some(gmbt_path) {
+          set_bg_index_state(session.bg_index_state, out_uri, .Indexing)
+          active_indexing.push(out_uri)
+          to_index.push(#(out_uri~, gmbt_path~, prev_fails~))
+        }
+      }
+      session.state_mu.release()
+      if to_index.is_empty() {
+        return
+      }
+      session.compile_mu.acquire()
+      defer session.compile_mu.release()
+      for item in to_index {
+        session.state_mu.acquire()
+        let already_done = session.db.has_segment_map_for_out_uri(item.out_uri)
+        if already_done {
+          set_bg_index_state(session.bg_index_state, item.out_uri, .Indexed)
+        }
+        session.state_mu.release()
+        if already_done {
+          continue
+        }
+        let outcome = compile_package_for_lsp(
+          BgIndex(item.gmbt_path),
+          session.db,
+          session.unified_cache,
+          session.style_state,
+          Some(session.state_mu),
+          Some(session.bg_index_state),
+          ide_cache_opt=session.ide_cache,
+        )
+        session.state_mu.acquire()
+        match outcome {
+          Compiled(art) if !art.bg_maps.is_empty() => {
+            register_bg_maps(session.db, art.bg_maps)
+            for entry in art.bg_maps {
+              set_bg_index_state(
+                session.bg_index_state,
+                @lsp.normalize_uri(entry.out_uri),
+                .Indexed,
+              )
+            }
+            set_bg_index_state(session.bg_index_state, item.out_uri, .Indexed)
+          }
+          _ =>
+            set_bg_index_state(
+              session.bg_index_state,
+              item.out_uri,
+              .Failed(item.prev_fails + 1),
+            )
+        }
+        session.state_mu.release()
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+}
+
+///|
+/// Cache invalidation assuming `session.compile_mu` is already held.
+async fn invalidate_path_locked(path : String) using (
+  session : LspSession,
+) -> Unit noraise {
+  // Ignore Graft's own generated `_gmbt_*.mbt` files so saving never wipes caches.
+  if @lsp.emitted_mbt_path_to_gmbt_path(path) is Some(_) {
+    return
+  }
+  let dirty_uris = if is_relevant_watch_path(path) {
+    collect_affected_open_uris_for_paths([path])
+  } else {
+    []
+  }
+  let canon_path = session.cached_realpath(path)
+  if path_has_basename(path, "graft.pkg") ||
+    path_has_basename(path, "moon.pkg") ||
+    path_has_basename(path, "moon.mod") ||
+    path_has_basename(path, "moon.work") {
+    invalidate_macro_cache_for_dir("")
+    invalidate_mbti_cache()
+    invalidate_moon_tree_cache()
+    let workspace_wide = path_has_basename(path, "moon.mod") ||
+      path_has_basename(path, "moon.work")
+    session.state_mu.acquire()
+    session.invalidate_pkg_caches("")
+    session.db.clear_all_bg_segment_maps()
+    if workspace_wide {
+      session.db.clear_unopened_doc_texts()
+    } else {
+      session.db.evict_unopened_doc_text(@lsp.path_to_uri(path))
+      if canon_path != path {
+        session.db.evict_unopened_doc_text(@lsp.path_to_uri(canon_path))
+      }
+    }
+    session.bg_index_state.clear()
+    session.realpath_cache.clear()
+    for gmbt_uri in dirty_uris {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) {
+        st.set_dirty(true)
+        session.doc_meta_for(gmbt_uri).last_synced_gen = 0
+      }
+    }
+    session.state_mu.release()
+  } else if path.has_suffix(".mbti") || path.has_suffix(".gmbti") {
+    invalidate_mbti_cache(path=canon_path)
+    if canon_path != path {
+      invalidate_mbti_cache(path~)
+    }
+    let abs_pdir = session.cached_realpath(parent_dir(path))
+    let evicted_dirs = evict_macro_cache_for_dir(abs_pdir)
+    session.state_mu.acquire()
+    session.db.evict_unopened_doc_text(@lsp.path_to_uri(path))
+    if canon_path != path {
+      session.db.evict_unopened_doc_text(@lsp.path_to_uri(canon_path))
+    }
+    session.invalidate_pkg_caches(
+      abs_pdir,
+      evicted_macro_dirs=evicted_dirs,
+      clear_all_unified=true,
+    )
+    for gmbt_uri in dirty_uris {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) {
+        st.set_dirty(true)
+        session.doc_meta_for(gmbt_uri).last_synced_gen = 0
+      }
+    }
+    session.state_mu.release()
+  } else if path.has_suffix(".gmbt") {
+    let out_u = @lsp.normalize_uri(
+      @lsp.path_to_uri(@manifest.gmbt_output_path(path)),
+    )
+    let abs_pdir = session.cached_realpath(parent_dir(path))
+    let evicted_dirs = evict_macro_cache_for_dir(abs_pdir)
+    session.state_mu.acquire()
+    session.db.evict_unopened_doc_text(@lsp.path_to_uri(path))
+    if canon_path != path {
+      session.db.evict_unopened_doc_text(@lsp.path_to_uri(canon_path))
+    }
+    session.invalidate_pkg_caches(
+      abs_pdir,
+      evicted_macro_dirs=evicted_dirs,
+      clear_failed_macros=true,
+      invalidate_unified=!path.has_suffix("_test.gmbt"),
+      preserve_swr=false,
+    )
+    session.db.clear_bg_segment_map(out_u)
+    session.bg_index_state.remove(out_u)
+    for gmbt_uri in dirty_uris {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) {
+        st.set_dirty(true)
+        session.doc_meta_for(gmbt_uri).last_synced_gen = 0
+      }
+    }
+    session.state_mu.release()
+  } else if path.has_suffix(".mbt") {
+    let abs_pdir = session.cached_realpath(parent_dir(path))
+    let evicted_dirs = evict_macro_cache_for_dir(abs_pdir)
+    session.state_mu.acquire()
+    session.db.evict_unopened_doc_text(@lsp.path_to_uri(path))
+    if canon_path != path {
+      session.db.evict_unopened_doc_text(@lsp.path_to_uri(canon_path))
+    }
+    session.invalidate_pkg_caches(
+      abs_pdir,
+      evicted_macro_dirs=evicted_dirs,
+      clear_failed_macros=true,
+    )
+    for gmbt_uri in dirty_uris {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) {
+        st.set_dirty(true)
+        session.doc_meta_for(gmbt_uri).last_synced_gen = 0
+      }
+    }
+    session.state_mu.release()
+  }
+}
+
+///|
+async fn flush_if_dirty(uri : String) using (
+  session : LspSession,
+) -> Unit noraise {
+  session.state_mu.acquire()
+  session.cancel_debounce(uri)
+  let dirty_info : (Int32, Bool)? = match session.db.get_by_uri(uri) {
+    Some(st) => {
+      let meta = session.doc_meta_for(uri)
+      if st.dirty || meta.pending_write_disk {
+        Some((meta.generation, meta.pending_write_disk))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+  session.state_mu.release()
+  if dirty_info is Some((gen, need_disk)) {
+    ignore(sync_gmbt_document(uri, gen, write_disk=need_disk))
+  }
+}
+
+///|
+/// Re-opens all active `.gmbt` emitted outputs and plain `.mbt` documents on a
+/// freshly restarted `moon lsp --stdio` subprocess, then atomically promotes
+/// `target_up` into `session.upstream` so no client traffic precedes `didOpen`.
+async fn reopen_docs_on_upstream_restart(
+  target_up~ : UpstreamHandle? = None,
+) using (session : LspSession) -> Unit noraise {
+  let msgs : Array[Json] = []
+  let mut up_opt : UpstreamHandle? = None
+  session.state_mu.acquire()
+  session.clear_all_created_acks_locked()
+  if session.lifecycle is Running {
+    for pdoc in session.db.open_plain_docs_snapshot() {
+      let lang_id : String = if !pdoc.language_id.is_empty() {
+        pdoc.language_id
+      } else if pdoc.uri.has_suffix(".mbt") { "moonbit" } else { "plaintext" }
+      msgs.push(
+        @lsp.make_notification(
+          "textDocument/didOpen",
+          params=Json::object(
+            {
+              "textDocument": Json::object(
+                {
+                  "uri": Json::string(pdoc.uri),
+                  "languageId": Json::string(lang_id),
+                  "version": Json::number(pdoc.version.to_double()),
+                  "text": Json::string(pdoc.text),
+                },
+              ),
+            },
+          ),
+        ),
+      )
+    }
+    for gmbt_uri, meta in session.doc_meta {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) &&
+        !st.out_text.is_empty() {
+        let open_ver = meta.next_moon_version()
+        let sync_ver = meta.next_moon_version()
+        meta.moon_opened = true
+        meta.last_sent_code = st.out_text
+        msgs.push(make_mbt_did_open(st.out_uri, st.out_text, open_ver))
+        msgs.push(make_mbt_did_change(st.out_uri, st.out_text, sync_ver))
+      } else {
+        meta.moon_opened = false
+        meta.last_sent_code = ""
+      }
+    }
+    up_opt = match target_up {
+      Some(tu) => Some(tu)
+      None => session.upstream
+    }
+  }
+  // Enqueue `didOpen`/`didChange` BEFORE publishing `target_up` into `session.upstream`,
+  // guaranteeing strict FIFO wire order on the new subprocess.
+  if up_opt is Some(up) {
+    for m in msgs {
+      up.enqueue(m)
+    }
+    if target_up is Some(tu) &&
+      session.lifecycle is Running &&
+      session.pending_upstream is Some(pend) &&
+      pend.gen == tu.gen {
+      session.upstream = Some(tu)
+      session.pending_upstream = None
+    }
+  }
+  session.state_mu.release()
+}

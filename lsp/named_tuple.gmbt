@@ -1,0 +1,919 @@
+///|
+/// NamedTuple `#(...)` field extraction (`@cst.extract_named_tuple_{type,expr}_fields`),
+/// splice/shorthand/nested inference, cached per-file alias lookup, and
+/// collision-aware token-based `shorten_pkg_paths`.
+
+///|
+fn is_url_or_email_prefix_token(kind : @cst.GKind) -> Bool {
+  kind == Ident ||
+  kind == UpperIdent ||
+  kind == IntLit ||
+  kind == Minus ||
+  kind == Dot ||
+  kind == Slash ||
+  kind == Colon
+}
+
+///|
+fn match_qualified_pkg_at(
+  toks : Array[(@cst.GKind, String)],
+  at_idx : Int32,
+) -> (Int32, String, String)? {
+  let n = toks.length()
+  if at_idx > 0 && is_url_or_email_prefix_token(toks[at_idx - 1].0) {
+    return None
+  }
+  let mut j = at_idx + 1
+  let mut last_slash : Int32 = -1
+  while j < n {
+    let ntk = toks[j].0
+    if ntk == Slash {
+      last_slash = j
+      j += 1
+    } else if ntk == Ident ||
+      ntk == UpperIdent ||
+      ntk == Minus ||
+      ntk == IntLit ||
+      ntk.is_keyword() {
+      j += 1
+    } else {
+      break
+    }
+  }
+  if last_slash <= at_idx || last_slash + 1 >= j || j >= n || toks[j].0 != Dot {
+    return None
+  }
+  let full_buf = StringBuilder()
+  let mut k = at_idx
+  while k < j {
+    full_buf.write_string(toks[k].1)
+    k += 1
+  }
+  let short_buf = StringBuilder()
+  short_buf.write_char('@')
+  k = last_slash + 1
+  while k < j {
+    short_buf.write_string(toks[k].1)
+    k += 1
+  }
+  Some((j, full_buf.to_string(), short_buf.to_string()))
+}
+
+///|
+/// Shortens `@graft-contrib/sylquel/row.RowQuery` -> `@row.RowQuery` via `@cst.lex_cst`,
+/// preserving strings, interpolations, `#|`/`$|`, URLs/emails, UTF-16 surrogates,
+/// and any basename shared by two distinct package paths in `s`.
+fn shorten_pkg_paths(s : String) -> String {
+  if !s.contains("@") || !s.contains("/") {
+    return s
+  }
+  let toks = @cst.lex_cst(s)
+  let n = toks.length()
+  let full_by_short : Map[String, String] = Map([])
+  let colliding_shorts : Map[String, Bool] = Map([])
+  let mut scan : Int32 = 0
+  while scan < n {
+    if toks[scan].0 == At &&
+      match_qualified_pkg_at(toks, scan) is Some((dot_idx, full, short)) {
+      match full_by_short.get(short) {
+        Some(prev) if prev != full => colliding_shorts[short] = true
+        None => full_by_short[short] = full
+        _ => ()
+      }
+      scan = dot_idx + 1
+      continue
+    }
+    scan += 1
+  }
+  if full_by_short.is_empty() {
+    return s
+  }
+  let buf = StringBuilder()
+  let mut i : Int32 = 0
+  while i < n {
+    if toks[i].0 == At &&
+      match_qualified_pkg_at(toks, i) is Some((dot_idx, _, short)) &&
+      !colliding_shorts.contains(short) {
+      buf.write_string(short)
+      i = dot_idx
+      continue
+    }
+    buf.write_string(toks[i].1)
+    i += 1
+  }
+  buf.to_string()
+}
+
+///|
+fn upsert_named_tuple_field(
+  out : Array[(String, String)],
+  name : String,
+  ty_s : String,
+  keep_known_on_unknown~ : Bool = false,
+) -> Unit {
+  for idx in 0..<out.length() {
+    if out[idx].0 == name {
+      if !keep_known_on_unknown || ty_s != "_" {
+        out[idx] = (name, ty_s)
+      }
+      return
+    }
+  }
+  out.push((name, ty_s))
+}
+
+///|
+fn extract_named_tuple_fields_from_ty(ty : @sema.Ty) -> Array[(
+  String,
+  String,
+)] {
+  let out : Array[(String, String)] = []
+  fn collect(t : @sema.Ty) -> Unit {
+    match t {
+      NamedTuple(fields) =>
+        for f in fields {
+          upsert_named_tuple_field(out, f.0, canonical_ty_display(f.1))
+        }
+      RowSpine(segs) =>
+        for seg in segs {
+          match seg {
+            Field(Label(k), v) =>
+              upsert_named_tuple_field(out, k, canonical_ty_display(v))
+            Splice(inner) => collect(inner)
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  collect(ty)
+  out
+}
+
+///|
+fn format_named_tuple_fields(fields : Array[(String, String)]) -> String {
+  if fields.is_empty() {
+    "#()"
+  } else {
+    let parts = fields.map(fn(f) { "\{f.0} : \{f.1}" })
+    "#(\{parts.join(", ")})"
+  }
+}
+
+///|
+/// Formats a NamedTuple container row compactly for hovers, truncating
+/// rows exceeding `max_fields` or `max_chars` UTF-16 code units to
+/// `#(a : Int, …, +N)`.
+fn format_named_tuple_fields_compact(
+  fields : Array[(String, String)],
+  max_fields~ : Int32 = 4,
+  max_chars~ : Int32 = 60,
+) -> String {
+  if fields.is_empty() {
+    return "#()"
+  }
+  let full = format_named_tuple_fields(fields)
+  if fields.length() <= max_fields && full.length() <= max_chars {
+    return full
+  }
+  let max_shown = if fields.length() > max_fields {
+    max_fields
+  } else {
+    fields.length()
+  }
+  let shown : Array[String] = []
+  let mut cur_len : Int32 = 3 // `#(` + `)`
+  for i in 0..<max_shown {
+    let part = "\{fields[i].0} : \{fields[i].1}"
+    let extra = if shown.is_empty() { part.length() } else { part.length() + 2 }
+    if !shown.is_empty() && cur_len + extra + 8 > max_chars {
+      break
+    }
+    shown.push(part)
+    cur_len += extra
+  }
+  let remaining = fields.length() - shown.length()
+  if remaining <= 0 {
+    full
+  } else {
+    "#(\{shown.join(", ")}, …, +\{remaining})"
+  }
+}
+
+///|
+fn extract_named_tuple_fields_from_cst_type(
+  node : @coppice.SyntaxNode,
+  aliases~ : Map[String, Array[(String, String)]] = Map([]),
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for f in @cst.extract_named_tuple_type_fields(node) {
+    if f.is_splice {
+      if aliases.get(trim_cst_text(f.ty_text)) is Some(afds) {
+        for af in afds {
+          upsert_named_tuple_field(out, af.0, af.1)
+        }
+      }
+    } else if !f.name.is_empty() {
+      let ty_s = if f.ty_text.is_empty() {
+        "_"
+      } else {
+        shorten_pkg_paths(f.ty_text)
+      }
+      upsert_named_tuple_field(out, f.name, ty_s)
+    }
+  }
+  out
+}
+
+///|
+fn infer_expr_node_type_hint(
+  node : @coppice.SyntaxNode,
+  lookup_var : (String) -> Array[(String, String)],
+) -> String {
+  match @cst.GKind::from_raw(node.kind()) {
+    NamedTupleExpr => {
+      let nested = extract_named_tuple_fields_from_cst_expr(node, lookup_var)
+      if nested.is_empty() { "#()" } else {
+        format_named_tuple_fields(nested)
+      }
+    }
+    ParenExpr | UnaryExpr =>
+      match first_child_node(node) {
+        Some(inner) => infer_expr_node_type_hint(inner, lookup_var)
+        None => "_"
+      }
+    MultilineStrExpr => "String"
+    LiteralExpr => {
+      for el in node.children_with_tokens() {
+        if el is Token(tok) && !@cst.GKind::from_raw(tok.kind()).is_trivia() {
+          return match @cst.GKind::from_raw(tok.kind()) {
+            IntLit => "Int"
+            Int64Lit => "Int64"
+            UIntLit => "UInt"
+            UInt64Lit => "UInt64"
+            FloatLit => "Float"
+            DoubleLit => "Double"
+            StringLit | InterpStringLit | MultilineStrLine => "String"
+            BytesLit => "Bytes"
+            CharLit => "Char"
+            ByteCharLit => "Byte"
+            KwTrue | KwFalse => "Bool"
+            _ => "_"
+          }
+        }
+      }
+      "_"
+    }
+    PathExpr => {
+      let fds = lookup_var(trim_cst_text(node.text()))
+      if !fds.is_empty() { format_named_tuple_fields(fds) } else { "_" }
+    }
+    _ => "_"
+  }
+}
+
+///|
+fn parse_named_tuple_type_str_fields(ty_str : String) -> Array[(
+  String,
+  String,
+)] {
+  let trimmed = trim_cst_text(ty_str)
+  if !trimmed.has_prefix("#(") {
+    return []
+  }
+  let toks = @cst.lex_cst(trimmed)
+  let out : Array[(String, String)] = []
+  let mut i : Int32 = 0
+  let mut end = toks.length()
+  while i < end &&
+    (toks[i].0 == Hash || toks[i].0 == LParen || toks[i].0.is_trivia()) {
+    i += 1
+  }
+  while end > i && (toks[end - 1].0 == RParen || toks[end - 1].0.is_trivia()) {
+    end -= 1
+  }
+  while i < end {
+    if toks[i].0.is_trivia() || toks[i].0 == Comma {
+      i += 1
+      continue
+    }
+    let name_opt : String? = match toks[i].0 {
+      Ident | UpperIdent => Some(toks[i].1)
+      StringLit if toks[i].1.length() >= 2 =>
+        Some(
+          toks[i].1.clamped_view(
+            start=1,
+            end=toks[i].1.length() - 1,
+          ).to_owned(),
+        )
+      _ => None
+    }
+    let mut j = i + 1
+    while j < end && toks[j].0.is_trivia() {
+      j += 1
+    }
+    if name_opt is Some(fname) && j < end && toks[j].0 == Colon {
+      j += 1
+      let buf = StringBuilder()
+      let mut depth : Int32 = 0
+      while j < end {
+        let (tk, txt) = toks[j]
+        if tk == LParen || tk == LBracket || tk == LBrace {
+          depth += 1
+        } else if tk == RParen || tk == RBracket || tk == RBrace {
+          if depth > 0 {
+            depth -= 1
+          }
+        } else if tk == Comma && depth == 0 {
+          j += 1
+          break
+        }
+        buf.write_string(txt)
+        j += 1
+      }
+      let ty_txt = trim_cst_text(buf.to_string())
+      upsert_named_tuple_field(
+        out,
+        fname,
+        if ty_txt.is_empty() { "_" } else { ty_txt },
+      )
+      i = j
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
+///|
+fn resolve_splice_expr_fields(
+  vnode : @coppice.SyntaxNode,
+  lookup_var : (String) -> Array[(String, String)],
+) -> Array[(String, String)] {
+  match @cst.GKind::from_raw(vnode.kind()) {
+    NamedTupleExpr =>
+      extract_named_tuple_fields_from_cst_expr(vnode, lookup_var)
+    ParenExpr =>
+      match first_child_node(vnode) {
+        Some(inner) => resolve_splice_expr_fields(inner, lookup_var)
+        None => []
+      }
+    FieldExpr =>
+      match split_field_expr(vnode) {
+        Some((ir, fname)) => {
+          for bf in resolve_splice_expr_fields(ir, lookup_var) {
+            if bf.0 == fname {
+              return parse_named_tuple_type_str_fields(bf.1)
+            }
+          }
+          []
+        }
+        None => []
+      }
+    _ => {
+      let name = trim_cst_text(vnode.text())
+      if !name.is_empty() { lookup_var(name) } else { [] }
+    }
+  }
+}
+
+///|
+fn extract_named_tuple_fields_from_cst_expr(
+  node : @coppice.SyntaxNode,
+  lookup_var : (String) -> Array[(String, String)],
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for f in @cst.extract_named_tuple_expr_fields(node) {
+    if f.is_splice {
+      if f.value_node is Some(vn) {
+        for bf in resolve_splice_expr_fields(vn, lookup_var) {
+          upsert_named_tuple_field(out, bf.0, bf.1, keep_known_on_unknown=true)
+        }
+      }
+      continue
+    }
+    if f.name.is_empty() {
+      continue
+    }
+    let hint = if f.is_shorthand {
+      let vf = lookup_var(f.name)
+      if !vf.is_empty() { format_named_tuple_fields(vf) } else { "_" }
+    } else {
+      match f.value_node {
+        Some(vn) => infer_expr_node_type_hint(vn, lookup_var)
+        None => "_"
+      }
+    }
+    upsert_named_tuple_field(out, f.name, hint, keep_known_on_unknown=true)
+  }
+  out
+}
+
+///|
+fn collect_local_named_tuple_aliases(
+  root : @coppice.SyntaxNode,
+) -> Map[String, Array[(String, String)]] {
+  let out : Map[String, Array[(String, String)]] = Map([])
+  for child in root.children() {
+    if @cst.GKind::from_raw(child.kind()) == TypeAliasItem {
+      let mut name = ""
+      let mut nt_node : @coppice.SyntaxNode? = None
+      for el in child.children_with_tokens() {
+        match el {
+          Token(t) if name.is_empty() &&
+            @cst.GKind::from_raw(t.kind()) == UpperIdent => name = t.text()
+          Node(sub) if @cst.GKind::from_raw(sub.kind()) == NamedTupleType =>
+            nt_node = Some(sub)
+          _ => ()
+        }
+      }
+      if !name.is_empty() && nt_node is Some(nt) {
+        let fds = extract_named_tuple_fields_from_cst_type(nt, aliases=out)
+        if !fds.is_empty() {
+          out[name] = fds
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn get_or_collect_aliases(
+  cache : Map[String, Map[String, Array[(String, String)]]],
+  uri : String,
+  root : @coppice.SyntaxNode,
+) -> Map[String, Array[(String, String)]] {
+  match cache.get(uri) {
+    Some(existing) => existing
+    None => {
+      let collected = collect_local_named_tuple_aliases(root)
+      cache[uri] = collected
+      collected
+    }
+  }
+}
+
+///|
+fn lookup_alias_fields_in_pkg(
+  parsed : @cst.CstParseResult,
+  aliases : Map[String, Array[(String, String)]],
+  tname : String,
+  alias_cache~ : Map[String, Map[String, Array[(String, String)]]] = Map([]),
+) using (db : LspDb, st : DocState) -> Array[(String, String)]? {
+  if aliases.get(tname) is Some(fds) {
+    return Some(fds)
+  }
+  if find_type_alias_item_in_pkg(parsed, tname) is Some(
+    #(uri = sib_uri, line_index = _, node~, def_tok = _)
+  ) &&
+    find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) {
+    let sib_aliases = if sib_uri == st.uri {
+      aliases
+    } else {
+      get_or_collect_aliases(alias_cache, sib_uri, db.cst_of(sib_uri).root)
+    }
+    let fds = extract_named_tuple_fields_from_cst_type(nt, aliases=sib_aliases)
+    if !fds.is_empty() {
+      return Some(fds)
+    }
+  }
+  None
+}
+
+///|
+fn resolve_named_tuple_fields_using(
+  var_name : String,
+  offset_ts : ByteOff[Src],
+  alias_cache~ : Map[String, Map[String, Array[(String, String)]]] = Map([]),
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let offset = @coppice.TextSize::from_int(offset_ts.val)
+  let parsed = db.cst_of(st.uri)
+  if is_offset_in_opaque_macro_body(parsed, offset) {
+    return []
+  }
+  let aliases = get_or_collect_aliases(alias_cache, st.uri, parsed.root)
+  let resolved : Map[String, Array[(String, String)]] = Map([])
+  let non_nt : Map[String, Bool] = Map([])
+  let lookup_var = fn(n : String) { resolved.get(n).unwrap_or([]) }
+  let set_nt = fn(n : String, fds : Array[(String, String)]) {
+    if !fds.is_empty() {
+      resolved[n] = fds
+      non_nt.remove(n)
+    } else {
+      resolved.remove(n)
+      non_nt[n] = true
+    }
+  }
+  walk_visible_value_decls(
+    parsed.root,
+    offset,
+    fn(pname, node, pt) {
+      if find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) {
+        set_nt(pname, extract_named_tuple_fields_from_cst_type(nt, aliases~))
+      } else if extract_type_name_from_node(node) is Some(tname) {
+        set_nt(
+          pname,
+          lookup_alias_fields_in_pkg(
+            parsed,
+            aliases,
+            tname,
+            alias_cache~,
+          ).unwrap_or([]),
+        )
+      } else if resolve_param_info_ty(st, pt) is Some(ty) {
+        set_nt(pname, extract_named_tuple_fields_from_ty(ty))
+      }
+    },
+    fn(pname, pt) {
+      if resolve_param_info_ty(st, pt) is Some(ty) {
+        set_nt(pname, extract_named_tuple_fields_from_ty(ty))
+      }
+    },
+    fn(lname, node, btok) {
+      let info_ty = resolve_let_info_ty(st, node, btok)
+      let info_fds = match info_ty {
+        Some(ty) => extract_named_tuple_fields_from_ty(ty)
+        None => []
+      }
+      if !info_fds.is_empty() {
+        set_nt(lname, info_fds)
+      } else {
+        let ann = find_let_type_annotation_node(node)
+        if ann is Some(an) &&
+          @cst.GKind::from_raw(an.kind()) == NamedTupleType {
+          set_nt(lname, extract_named_tuple_fields_from_cst_type(an, aliases~))
+        } else if find_let_type_alias_name(node) is Some(tname) &&
+          lookup_alias_fields_in_pkg(
+            parsed,
+            aliases,
+            tname,
+            alias_cache~,
+          ) is Some(fds) {
+          set_nt(lname, fds)
+        } else if find_direct_rhs_named_tuple_expr(node) is Some(ne) {
+          set_nt(
+            lname,
+            extract_named_tuple_fields_from_cst_expr(ne, lookup_var),
+          )
+        } else if info_ty is Some(_) || ann is Some(_) {
+          set_nt(lname, [])
+        }
+      }
+    },
+  )
+  if resolved.get(var_name) is Some(fds) && !fds.is_empty() {
+    return fds
+  }
+  if non_nt.contains(var_name) {
+    return []
+  }
+  for item in st.info_index.query_at(offset_ts.val, inclusive=true) {
+    if info_entry_matches_doc(item.entry, st.path) &&
+      item.entry.kind is TermTy(ty) {
+      let fds = extract_named_tuple_fields_from_ty(ty)
+      if !fds.is_empty() &&
+        item.is_ranged &&
+        item.start <= offset_ts.val &&
+        offset_ts.val <= item.end &&
+        item.end - item.start <= var_name.length() {
+        return fds
+      }
+    }
+  }
+  []
+}
+
+///|
+fn resolve_named_tuple_fields_from_type_str(
+  parsed : @cst.CstParseResult,
+  ty_str : String,
+  alias_cache~ : Map[String, Map[String, Array[(String, String)]]] = Map([]),
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let inline = parse_named_tuple_type_str_fields(ty_str)
+  if !inline.is_empty() {
+    return inline
+  }
+  match extract_owner_type_name_from_str(ty_str) {
+    Some(tname) =>
+      lookup_alias_fields_in_pkg(
+        parsed,
+        get_or_collect_aliases(alias_cache, st.uri, parsed.root),
+        tname,
+        alias_cache~,
+      ).unwrap_or([])
+    None => []
+  }
+}
+
+///|
+fn extract_named_ty_alias(ty : @sema.Ty) -> String? {
+  match ty {
+    Named(def~, ..) if !def.name.is_empty() => Some(def.name)
+    _ => None
+  }
+}
+
+///|
+fn is_single_elem_indexed_container(name : String) -> Bool {
+  match name {
+    "Array" | "FixedArray" | "ReadOnlyArray" | "ArrayView" | "Slice" | "List" =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn extract_indexed_elem_ty(ty : @sema.Ty) -> @sema.Ty? {
+  match ty {
+    Named(def~, args~) if args.length() == 1 &&
+      is_single_elem_indexed_container(def.name) => Some(args[0])
+    _ => None
+  }
+}
+
+///|
+fn resolve_named_tuple_fields_from_ty(
+  parsed : @cst.CstParseResult,
+  ty : @sema.Ty,
+  alias_cache~ : Map[String, Map[String, Array[(String, String)]]] = Map([]),
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let direct = extract_named_tuple_fields_from_ty(ty)
+  if !direct.is_empty() {
+    return direct
+  }
+  match extract_named_ty_alias(ty) {
+    Some(name) =>
+      lookup_alias_fields_in_pkg(
+        parsed,
+        get_or_collect_aliases(alias_cache, st.uri, parsed.root),
+        name,
+        alias_cache~,
+      ).unwrap_or([])
+    None => []
+  }
+}
+
+///|
+fn extract_direct_type_ann_node(
+  node : @coppice.SyntaxNode,
+) -> @coppice.SyntaxNode? {
+  let mut saw_colon = false
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Eq || tk == LBrace {
+          return None
+        }
+        if tk == Colon {
+          saw_colon = true
+        }
+      }
+      Node(sub) if saw_colon => return Some(sub)
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn extract_single_bracket_type_arg(bracket : @coppice.SyntaxNode) -> String? {
+  let buf = StringBuilder()
+  let mut depth : Int32 = 0
+  let mut started = false
+  for el in bracket.children_with_tokens() {
+    let text = match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if !started {
+          if tk == LBracket {
+            started = true
+            depth = 1
+          }
+          continue
+        }
+        if tk == LBracket || tk == LParen || tk == LBrace {
+          depth += 1
+        } else if tk == RBracket || tk == RParen || tk == RBrace {
+          depth -= 1
+          if depth == 0 {
+            break
+          }
+        } else if tk == Comma && depth == 1 {
+          return None
+        }
+        tok.text()
+      }
+      Node(sub) => {
+        if !started {
+          continue
+        }
+        sub.text()
+      }
+    }
+    buf.write_string(text)
+  }
+  let arg = trim_cst_text(buf.to_string())
+  if arg.is_empty() { None } else { Some(arg) }
+}
+
+///|
+fn extract_indexed_elem_type_str_from_node(
+  node : @coppice.SyntaxNode,
+) -> String? {
+  guard extract_direct_type_ann_node(node) is Some(ann) else { return None }
+  guard @cst.GKind::from_raw(ann.kind()) == NamedType else { return None }
+  let mut type_name = ""
+  let mut bracket : @coppice.SyntaxNode? = None
+  for el in ann.children_with_tokens() {
+    match el {
+      Token(tok) if @cst.GKind::from_raw(tok.kind()) == UpperIdent =>
+        type_name = tok.text()
+      Node(sub) if @cst.GKind::from_raw(sub.kind()) == BracketGroup =>
+        bracket = Some(sub)
+      _ => ()
+    }
+  }
+  guard is_single_elem_indexed_container(type_name) &&
+    bracket is Some(bn) else {
+    return None
+  }
+  extract_single_bracket_type_arg(bn)
+}
+
+///|
+fn resolve_indexed_elem_fields(
+  parsed : @cst.CstParseResult,
+  base_node : @coppice.SyntaxNode,
+  alias_cache : Map[String, Map[String, Array[(String, String)]]],
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let btr = base_node.text_range()
+  let (bs, be) = (btr.start().to_int(), btr.end().to_int())
+  if query_best_receiver_info(st, bs, be, extract_indexed_elem_ty) is Some(
+    elem_ty
+  ) {
+    let fds = resolve_named_tuple_fields_from_ty(parsed, elem_ty, alias_cache~)
+    if !fds.is_empty() {
+      return fds
+    }
+  }
+  guard extract_single_ident_from_node(base_node) is Some(vname) else {
+    return []
+  }
+  let mut best : Array[(String, String)] = []
+  walk_visible_value_decls(
+    parsed.root,
+    btr.start(),
+    fn(pname, node, pt) {
+      if pname != vname {
+        return
+      }
+      if extract_indexed_elem_type_str_from_node(node) is Some(estr) {
+        let fds = resolve_named_tuple_fields_from_type_str(
+          parsed,
+          estr,
+          alias_cache~,
+        )
+        if !fds.is_empty() {
+          best = fds
+          return
+        }
+      }
+      if resolve_param_info_ty(st, pt) is Some(pty) &&
+        extract_indexed_elem_ty(pty) is Some(elem_ty) {
+        let fds = resolve_named_tuple_fields_from_ty(
+          parsed,
+          elem_ty,
+          alias_cache~,
+        )
+        if !fds.is_empty() {
+          best = fds
+        }
+      }
+    },
+    fn(pname, pt) {
+      if pname != vname {
+        return
+      }
+      if resolve_param_info_ty(st, pt) is Some(pty) &&
+        extract_indexed_elem_ty(pty) is Some(elem_ty) {
+        let fds = resolve_named_tuple_fields_from_ty(
+          parsed,
+          elem_ty,
+          alias_cache~,
+        )
+        if !fds.is_empty() {
+          best = fds
+        }
+      }
+    },
+    fn(lname, node, btok) {
+      if lname != vname {
+        return
+      }
+      if resolve_let_info_ty(st, node, btok) is Some(lty) &&
+        extract_indexed_elem_ty(lty) is Some(elem_ty) {
+        let fds = resolve_named_tuple_fields_from_ty(
+          parsed,
+          elem_ty,
+          alias_cache~,
+        )
+        if !fds.is_empty() {
+          best = fds
+          return
+        }
+      }
+      if extract_indexed_elem_type_str_from_node(node) is Some(estr) {
+        let fds = resolve_named_tuple_fields_from_type_str(
+          parsed,
+          estr,
+          alias_cache~,
+        )
+        if !fds.is_empty() {
+          best = fds
+        }
+      }
+    },
+  )
+  best
+}
+
+///|
+fn resolve_named_tuple_fields_for_node_cached(
+  parsed : @cst.CstParseResult,
+  recv_node : @coppice.SyntaxNode,
+  alias_cache : Map[String, Map[String, Array[(String, String)]]],
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let tr = recv_node.text_range()
+  let (rs, re) = (tr.start().to_int(), tr.end().to_int())
+  if query_best_receiver_info(
+    st,
+    rs,
+    re,
+    fn(ty) {
+      let fds = resolve_named_tuple_fields_from_ty(parsed, ty, alias_cache~)
+      if fds.is_empty() { None } else { Some(fds) }
+    },
+  ) is Some(fds) {
+    return fds
+  }
+  match @cst.GKind::from_raw(recv_node.kind()) {
+    NamedTupleExpr =>
+      return extract_named_tuple_fields_from_cst_expr(
+        recv_node,
+        fn(name) {
+          resolve_named_tuple_fields_using(name, src_off(rs), alias_cache~)
+        },
+      )
+    ParenExpr =>
+      if first_child_node(recv_node) is Some(inner) {
+        return resolve_named_tuple_fields_for_node_cached(
+          parsed,
+          inner,
+          alias_cache,
+        )
+      }
+    IndexExpr =>
+      if first_child_node(recv_node) is Some(base) {
+        let fds = resolve_indexed_elem_fields(parsed, base, alias_cache)
+        if !fds.is_empty() {
+          return fds
+        }
+      }
+    FieldExpr =>
+      if split_field_expr(recv_node) is Some((ir, fname)) {
+        for f in resolve_named_tuple_fields_for_node_cached(
+          parsed,
+          ir,
+          alias_cache,
+        ) {
+          if f.0 == fname {
+            let nested = resolve_named_tuple_fields_from_type_str(
+              parsed,
+              f.1,
+              alias_cache~,
+            )
+            if !nested.is_empty() {
+              return nested
+            }
+          }
+        }
+      }
+    _ => ()
+  }
+  match extract_single_ident_from_node(recv_node) {
+    Some(vname) =>
+      resolve_named_tuple_fields_using(vname, src_off(rs), alias_cache~)
+    None => []
+  }
+}
+
+///|
+fn resolve_named_tuple_fields_for_node(
+  parsed : @cst.CstParseResult,
+  recv_node : @coppice.SyntaxNode,
+) using (db : LspDb, st : DocState) -> Array[(String, String)] {
+  let alias_cache : Map[String, Map[String, Array[(String, String)]]] = Map([])
+  resolve_named_tuple_fields_for_node_cached(parsed, recv_node, alias_cache)
+}

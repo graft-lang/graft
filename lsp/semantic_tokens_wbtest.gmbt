@@ -1,0 +1,581 @@
+///|
+/// Whitebox tests for `semanticTokens/full`, `semanticTokens/range`,
+/// `semanticTokens/full/delta`, multiline CST splitting, NamedTuple key isolation,
+/// incomplete `MacroCallNode`, opaque macro isolation, and UTF-32/16/8 encoding.
+
+///|
+fn default_test_legend() -> Array[String] {
+  [
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "keyword",
+    "modifier",
+    "comment",
+    "string",
+    "number",
+    "regexp",
+    "operator",
+  ]
+}
+
+///|
+fn extract_int32_array(j : Json) -> Array[Int32] raise {
+  guard j is Array(items) else { fail("expected JSON array of ints") }
+  let out : Array[Int32] = Array(capacity=items.length())
+  for it in items {
+    guard it is Number(n, ..) else {
+      fail("expected number in semanticTokens data")
+    }
+    out.push(n.to_int())
+  }
+  out
+}
+
+///|
+priv struct ParsedDeltaEdit {
+  start : Int32
+  del : Int32
+  data : Array[Int32]
+}
+
+///|
+fn apply_semantic_tokens_edits(
+  prev : Array[Int32],
+  edits_json : Json,
+) -> Array[Int32] raise {
+  guard edits_json is Array(edits) else { fail("expected edits array") }
+  let cur = prev.copy()
+  // LSP SemanticTokensEdit positions refer to the original `prev` array; apply from back to front
+  let parsed : Array[ParsedDeltaEdit] = []
+  for ed in edits {
+    guard ed is Object(obj) else { fail("SemanticTokensEdit must be object") }
+    let start = json_int_field(obj, "start").unwrap()
+    let del = json_int_field(obj, "deleteCount").unwrap()
+    let data = match obj.get("data") {
+      Some(d) => extract_int32_array(d)
+      None => []
+    }
+    parsed.push({ start, del, data, })
+  }
+  parsed.sort_by(fn(a, b) { b.start - a.start })
+  for e in parsed {
+    let next : Array[Int32] = []
+    for i in 0..<e.start {
+      next.push(cur[i])
+    }
+    for v in e.data {
+      next.push(v)
+    }
+    let mut k = e.start + e.del
+    while k < cur.length() {
+      next.push(cur[k])
+      k += 1
+    }
+    cur.clear()
+    for v in next {
+      cur.push(v)
+    }
+  }
+  cur
+}
+
+///|
+test "semanticTokens: full, range, and full/delta SemanticTokensEdit diffing + stale resultId fallback" {
+  let src =
+    #|pub fn alpha() -> Int {
+    #|  let row = #(id = 1, name = "ok")
+    #|  row.id
+    #|}
+    #|
+    #|pub fn beta() -> Int {
+    #|  let y = 42
+    #|  y
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+
+  // Full tokens + strict protocol invariant validation
+  let full_res = handle_native_semantic_tokens(fx.db, fx.active_uri)
+  let full_toks = assert_valid_semantic_tokens(
+    fx.active_text,
+    Utf16,
+    legend.length(),
+    full_res,
+  )
+  assert_true(full_toks.length() > 0)
+  guard full_res is Object(fobj) &&
+    fobj.get("resultId") is Some(String(rid1)) &&
+    fobj.get("data") is Some(prev_data_json) else {
+    fail("expected resultId and data on semanticTokens/full response")
+  }
+  let prev_data = extract_int32_array(prev_data_json)
+
+  // Range query restricts decoded tokens strictly to requested lines [5, 7]
+  let range_toks = check_semantic_tokens(
+    fx.db,
+    fx.active_uri,
+    line_range=(5, 7),
+    legend_len=legend.length(),
+  )
+  assert_true(range_toks.length() > 0)
+  for t in range_toks {
+    assert_true(t.line >= 5 && t.line <= 7)
+  }
+
+  // Delta with matching `previous_result_id` after NO edit -> empty `edits: []`
+  let delta_same = handle_semantic_tokens_delta(fx.db, fx.active_uri, rid1)
+  guard delta_same is Object(dobj1) &&
+    dobj1.get("edits") is Some(Array(edits1)) else {
+    fail(
+      "expected SemanticTokensDelta with `edits` array, got \{delta_same.stringify()}",
+    )
+  }
+  assert_eq(edits1.length(), 0)
+  let rid2 = match dobj1.get("resultId") {
+    Some(String(r)) => r
+    _ => rid1
+  }
+
+  // Edit document and request delta against `rid2` -> returns minimal `edits` (not full dump)
+  let edited =
+    #|pub fn alpha() -> Int {
+    #|  let row = #(id = 1, name = "ok")
+    #|  row.id
+    #|}
+    #|
+    #|pub fn beta() -> Int {
+    #|  let y = 42
+    #|  let z = #(extra = 99)
+    #|  y + z.extra
+    #|}
+    #|
+  ignore(fx.db.set_document(fx.active_uri, edited, version=2))
+  let delta_edit = handle_semantic_tokens_delta(fx.db, fx.active_uri, rid2)
+  guard delta_edit is Object(dobj2) && dobj2.get("edits") is Some(edits2) else {
+    fail(
+      "expected SemanticTokensDelta edits after edit, got \{delta_edit.stringify()}",
+    )
+  }
+  let reconstructed = apply_semantic_tokens_edits(prev_data, edits2)
+  // Reconstructed data from delta edits MUST match a fresh `semanticTokens/full` array EXACTLY.
+  let fresh_full = handle_native_semantic_tokens(fx.db, fx.active_uri)
+  guard fresh_full is Object(ffobj) &&
+    ffobj.get("data") is Some(fresh_data_json) else {
+    fail("missing fresh full data")
+  }
+  assert_eq(reconstructed, extract_int32_array(fresh_data_json))
+
+  // Stale `previous_result_id` falls back to full `{ resultId, data }`.
+  let stale = handle_semantic_tokens_delta(fx.db, fx.active_uri, "stale-id-999")
+  let stale_toks = assert_valid_semantic_tokens(
+    edited,
+    Utf16,
+    legend.length(),
+    stale,
+  )
+  assert_true(stale_toks.length() > 0)
+}
+
+///|
+test "semanticTokens: multiline CST token splitting, NamedTuple key isolation & incomplete MacroCallNode" {
+  let src =
+    #|pub fn demo() -> Unit {
+    #|  let nested = #(u = { name: "a" })
+    #|  let q = @sql.query$|SELECT id
+    #|    $|FROM users
+    #|    $|WHERE active = true
+    #|  let m = @sql.raw
+    #|}
+    #|
+  let fx = compile_fixture(src, allow_errors=true)
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+
+  let toks = check_semantic_tokens(
+    fx.db,
+    fx.active_uri,
+    legend_len=legend.length(),
+  )
+
+  // Multiline TaggedStr spans lines 2..5 -> continuation lines 3 and 4 MUST be covered (never dropped)
+  let has_line3 = toks.any(fn(t) { t.line == 3 })
+  let has_line4 = toks.any(fn(t) { t.line == 4 })
+  assert_true(has_line3 && has_line4)
+
+  // NamedTuple key isolation: `u` on line 1 is highlighted as property (index 9),
+  // whereas nested struct literal field `name` inside `{ name: "a" }` MUST NOT be hijacked as a NamedTuple key.
+  let line1_props = toks.filter(fn(t) { t.line == 1 && t.ty == 9 })
+  let u_col = 17 // `  let nested = #(u`
+  let name_col = 23 // `  let nested = #(u = { name`
+  assert_true(line1_props.any(fn(t) { t.col == u_col && t.len == 1 }))
+  assert_false(line1_props.any(fn(t) { t.col == name_col }))
+
+  // Incomplete macro call `@sql.raw` (no `!` yet) must stay within line 5 bounds without over-highlighting `}` on line 6
+  for t in toks {
+    if t.line == 6 {
+      assert_true(t.col == 0 && t.len <= 1)
+    }
+  }
+}
+
+///|
+test "semanticTokens: opaque macro body isolation + MacroHighlight overlay" {
+  let src =
+    #|pub fn run() -> String {
+    #|  @sql.query! { SELECT fn let pub FROM users }
+    #|}
+    #|
+  let fx = compile_fixture(src, allow_errors=true)
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+  let sel_off = src.find("SELECT").unwrap()
+  let from_off = src.find("FROM").unwrap()
+  let empty_hovers : Array[MacroHoverTip] = []
+  fx.db.set_macro_semantics(
+    fx.active_uri,
+    [
+      {
+        start: sel_off,
+        end: sel_off + 6,
+        token_type: "keyword",
+        modifiers: [],
+      },
+      {
+        start: from_off,
+        end: from_off + 4,
+        token_type: "keyword",
+        modifiers: [],
+      },
+    ],
+    empty_hovers,
+  )
+  let toks = check_semantic_tokens(
+    fx.db,
+    fx.active_uri,
+    legend_len=legend.length(),
+  )
+
+  // Host MoonBit keywords `fn`, `let`, `pub` inside opaque macro body MUST NOT bleed as host keywords
+  let fn_col = src.find("fn let").unwrap() - src.find("\n").unwrap() - 1
+  assert_false(toks.any(fn(t) { t.line == 1 && t.col == fn_col && t.ty == 15 }))
+
+  // Explicit `MacroHighlight` tokens for `SELECT` and `FROM` appear.
+  let sel_col = sel_off - src.find("\n").unwrap() - 1
+  assert_true(toks.any(fn(t) { t.line == 1 && t.col == sel_col && t.len == 6 }))
+}
+
+///|
+test "semanticTokens: upstream moon lsp UTF-32 -> UTF-16 -> UTF-8 client encoding on emoji lines" {
+  let src = "pub fn demo() -> Int {\n  let s = \"😀😀\"\n  let x = 1\n  x\n}\n"
+  let fx = compile_fixture(src, encoding=Utf8)
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+
+  // Simulate exact 1:1 segment map on line 1 (`  let s = "😀😀"`) where `moon lsp`
+  // reports a UTF-32 token for `"😀😀"` at UTF-32 col 10, UTF-32 len 4 (`"`, 😀, 😀, `"`).
+  // In UTF-8 client encoding, `"😀😀"` starts at byte 10 and has byte length 1 + 4 + 4 + 1 = 10.
+  let l1_start = st.src_coppice_index.line_range_trimmed(
+    1,
+  ).unwrap().start().to_int()
+  let l1_end = st.src_coppice_index.line_range_trimmed(
+    1,
+  ).unwrap().end().to_int()
+  let sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: fx.active_path,
+        src_range: @lower.TextRange::new(l1_start, l1_end),
+        out_range: @lower.TextRange::new(l1_start, l1_end),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  let empty_entries : Array[@elab.InfoEntry] = []
+  let empty_diags : Array[Json] = []
+  fx.db.update_analysis(
+    fx.active_uri,
+    sm,
+    empty_entries,
+    empty_diags,
+    out_text=src,
+  )
+  let st2 = fx.db.get_by_uri(fx.active_uri).unwrap()
+  // Upstream token: deltaLine=1, deltaStart=10 (UTF-32), len=4 (UTF-32), type=18 (string), mods=0
+  let upstream_res = encode_row(#(data = [1, 10, 4, 18, 0]))
+  let rewritten = rewrite_semantic_tokens_response(fx.db, st2, upstream_res)
+  let toks = assert_valid_semantic_tokens(src, Utf8, legend.length(), rewritten)
+  assert_true(
+    toks.any(fn(t) { t.line == 1 && t.col == 10 && t.len == 10 && t.ty == 18 }),
+  )
+}
+
+///|
+test "semanticTokens: FieldPat splice not property, string-aware interp, range preserves cached upstream" {
+  let src =
+    #|pub fn f(r : #(a : Int, b : Int)) -> Int {
+    #|  match r {
+    #|    #(a~, ..rest) => a
+    #|  }
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let legend = semantic_token_types_legend()
+  fx.db.set_semantic_token_legend(legend)
+  let prop_idx = find_legend_index(legend, ["property"])
+  let toks = check_semantic_tokens(
+    fx.db,
+    fx.active_uri,
+    legend_len=legend.length(),
+  )
+  // `a` in `#(a~, ..rest)` is `property`; `rest` MUST NOT be `property`
+  let a_col = 6
+  let rest_col = 12
+  assert_true(
+    toks.any(fn(t) { t.line == 2 && t.col == a_col && t.ty == prop_idx }),
+  )
+  assert_false(
+    toks.any(fn(t) { t.line == 2 && t.col == rest_col && t.ty == prop_idx }),
+  )
+
+  // `offset_is_inside_tagged_interp` handles `\{"}"}` without prematurely closing depth
+  let tag_src = "let _ = sql$|SELECT \\{\"}\"} x|\n"
+  let tag_cst = @cst.parse_cst(tag_src)
+  let mut tag_tok_opt : @coppice.SyntaxToken? = None
+  for el in tag_cst.root.descendants_with_tokens() {
+    if el is Token(t) && @cst.GKind::from_raw(t.kind()) == TaggedStr {
+      tag_tok_opt = Some(t)
+      break
+    }
+  }
+  if tag_tok_opt is Some(tt) {
+    let x_off = tag_src.find(" x").unwrap()
+    assert_false(offset_is_inside_tagged_interp(tt, x_off))
+    let brace_off = tag_src.find("\"}\"").unwrap() + 2
+    assert_true(offset_is_inside_tagged_interp(tt, brace_off))
+  }
+
+  // `semanticTokens/range` with `Null` response preserves cached prio-1 upstream tokens
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: fx.active_path,
+        src_range: @lower.TextRange::new(0, src.length()),
+        out_range: @lower.TextRange::new(0, src.length()),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  fx.db.update_analysis(fx.active_uri, sm, [], [], out_text=src)
+  let st2 = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let fn_idx = find_legend_index(legend, ["function"])
+  let full_up = encode_row(#(data = [0, 7, 1, fn_idx, 0]))
+  ignore(rewrite_semantic_tokens_response(fx.db, st2, full_up))
+  let range_res = rewrite_semantic_tokens_response(
+    fx.db,
+    st2,
+    Json::null(),
+    line_range=(0, 1),
+  )
+  let rtoks = assert_valid_semantic_tokens(
+    src,
+    Utf16,
+    legend.length(),
+    range_res,
+  )
+  assert_true(rtoks.any(fn(t) { t.line == 0 && t.col == 7 && t.ty == fn_idx }))
+  ignore(st)
+}
+
+///|
+test "semanticTokens & opaque gating: @graft.quote! highlights prefix/sigils and keeps $x/$(expr)/$*(xs) native" {
+  let src =
+    #|pub fn build(name : Int, xs : Array[Int]) -> Int {
+    #|  @graft.quote! {
+    #|    pub fn $name() -> Int { $(name + 1) + $*(xs, ", ") }
+    #|  }
+    #|}
+    #|
+  let parsed = @cst.parse_cst(src)
+  assert_eq(parsed.errors, [])
+
+  let head_off = src.find("quote").unwrap()
+  assert_eq(
+    detect_macro_ref_at(parsed, @coppice.TextSize::from_int(head_off)),
+    Some(#(kind = "expr", alias_ = "graft", name = "quote")),
+  )
+
+  // Static template token `pub` inside `@graft.quote! { ... }` is opaque to upstream moon lsp
+  let static_pub = src.find("pub fn $name").unwrap()
+  assert_true(
+    is_opaque_macro_cursor_for_upstream(parsed, static_pub, @lower.CAP_HOVER),
+  )
+  assert_true(is_blocked_by_opaque_macro(parsed.root, static_pub))
+
+  // Splices `$name`, `$(name + 1)`, `$*(xs, ", ")` are NEVER opaque — full native LSP flows in!
+  let splice_ident = src.find("$name").unwrap() + 1
+  let splice_expr = src.find("$(name + 1)").unwrap() + 2
+  let splice_rep = src.find("$*(xs").unwrap() + 3
+  assert_false(
+    is_opaque_macro_cursor_for_upstream(parsed, splice_ident, @lower.CAP_HOVER),
+  )
+  assert_false(
+    is_opaque_macro_cursor_for_upstream(
+      parsed,
+      splice_expr,
+      @lower.CAP_NAVIGATE,
+    ),
+  )
+  assert_false(
+    is_opaque_macro_cursor_for_upstream(
+      parsed,
+      splice_rep,
+      @lower.CAP_COMPLETE,
+    ),
+  )
+  assert_false(is_blocked_by_opaque_macro(parsed.root, splice_ident))
+  assert_false(is_blocked_by_opaque_macro(parsed.root, splice_expr))
+  assert_false(is_blocked_by_opaque_macro(parsed.root, splice_rep))
+
+  // Semantic tokens highlight `@graft.quote!` and `$` / `$*` sigils as `macro`
+  let legend = semantic_token_types_legend()
+  let mac_idx = find_legend_index(legend, ["macro"])
+  let out : Array[SemToken] = []
+  given ctx : SemEmitCtx = {
+    line_index: parsed.line_index,
+    line_count: parsed.line_index.line_count(),
+    line_range: None,
+    out,
+  }
+  collect_gmbt_cst_semantic_tokens(parsed, legend)
+  assert_true(
+    out.any(fn(t) { t.line == 1 && t.token_type == mac_idx && t.len == 13 }),
+  )
+  assert_true(
+    out.any(fn(t) { t.line == 2 && t.token_type == mac_idx && t.len == 1 }),
+  )
+  assert_true(
+    out.any(fn(t) { t.line == 2 && t.token_type == mac_idx && t.len == 2 }),
+  )
+}
+
+///|
+test "semanticTokens & foldingRange: multiline LabelType emits per-line string tokens without indentation and folds as region" {
+  let src =
+    #|pub type Single = "ok"
+    #|
+    #|pub type Prog =
+    #|  #|line1
+    #|  // comment inside label
+    #|  #|line2
+    #|
+    #|pub type Eval = EvalLisp[
+    #|  #|((lambda (x) x)
+    #|  #| (quote foo))
+    #|]
+    #|
+    #|pub type MatchLbl[S] = match S {
+    #|  #|a
+    #|  #|b
+    #|  => Int
+    #|  _ => String
+    #|}
+    #|
+  let fx = compile_fixture(src, allow_errors=true)
+  let parsed = fx.db.cst_of(fx.active_uri)
+  assert_eq(parsed.errors, [])
+
+  let legend = default_test_legend()
+  fx.db.set_semantic_token_legend(legend)
+  let str_idx = find_legend_index(legend, ["string"])
+  let cmt_idx = find_legend_index(legend, ["comment"])
+
+  let toks = check_semantic_tokens(
+    fx.db,
+    fx.active_uri,
+    legend_len=legend.length(),
+  )
+
+  // Single-line `LabelType` `"ok"` on line 0 still highlighted as string
+  assert_true(
+    toks.any(fn(t) { t.line == 0 && t.col == 18 && t.len == 4 && t.ty == str_idx }),
+  )
+
+  // Multiline `LabelType` lines are emitted individually starting at `#|` (col 2),
+  // never covering leading indentation (col 0..2), and preserving intervening `//` comments.
+  assert_true(
+    toks.any(fn(t) { t.line == 3 && t.col == 2 && t.len == 7 && t.ty == str_idx }),
+  )
+  assert_false(toks.any(fn(t) { t.line == 3 && t.col < 2 }))
+  assert_true(
+    toks.any(
+      fn(t) { t.line == 4 && t.col == 2 && t.len == 23 && t.ty == cmt_idx },
+    ),
+  )
+  assert_false(toks.any(fn(t) { t.line == 4 && t.ty == str_idx }))
+  assert_true(
+    toks.any(fn(t) { t.line == 5 && t.col == 2 && t.len == 7 && t.ty == str_idx }),
+  )
+  assert_false(toks.any(fn(t) { t.line == 5 && t.col < 2 }))
+
+  // Generic type arg multiline `LabelType` (lines 8..9)
+  assert_true(
+    toks.any(
+      fn(t) { t.line == 8 && t.col == 2 && t.len == 17 && t.ty == str_idx },
+    ),
+  )
+  assert_true(
+    toks.any(
+      fn(t) { t.line == 9 && t.col == 2 && t.len == 15 && t.ty == str_idx },
+    ),
+  )
+  assert_false(toks.any(fn(t) { t.line == 9 && t.col < 2 }))
+
+  // Match type pattern multiline `LabelType` (lines 13..14)
+  assert_true(
+    toks.any(fn(t) { t.line == 13 && t.col == 2 && t.len == 3 && t.ty == str_idx }),
+  )
+  assert_true(
+    toks.any(fn(t) { t.line == 14 && t.col == 2 && t.len == 3 && t.ty == str_idx }),
+  )
+  assert_false(toks.any(fn(t) { t.line == 14 && t.col < 2 }))
+
+  // `foldingRange`: multiline `LabelType` nodes produce `"region"` folds
+  // (including `[3..5]` across the intervening comment line, `[8..9]`, and `[13..14]`),
+  // while single-line `"ok"` on line 0 produces no fold.
+  let folds = check_folding(fx.db, fx.active_uri)
+  guard folds is Array(items) else { fail("expected folding array") }
+  let has_fold = fn(s : Int, e : Int, k : String) -> Bool {
+    items.any(
+      fn(it) {
+        it is Object(o) &&
+        json_int_field(o, "startLine") == Some(s) &&
+        json_int_field(o, "endLine") == Some(e) &&
+        o.get("kind") == Some(Json::string(k))
+      },
+    )
+  }
+  assert_false(items.any(fn(it) { it is Object(o) && json_int_field(o, "startLine") == Some(0) }))
+  assert_true(has_fold(3, 5, "region"))
+  assert_true(has_fold(8, 9, "region"))
+  assert_true(has_fold(13, 14, "region"))
+}
+

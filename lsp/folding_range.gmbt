@@ -1,0 +1,370 @@
+///|
+/// Lossless CST `textDocument/foldingRange` handler supporting Graft items,
+/// expressions, `///|` (`BlockSep`) sections, consecutive `using` import groups,
+/// separated `LineComment`/`DocComment` runs, and multiline strings while keeping
+/// closing delimiters visible and enforcing `0 <= startLine < endLine < line_count`.
+
+///|
+priv enum CommentRunKind {
+  NoRun
+  LineRun
+  DocRun
+}
+
+///|
+priv struct FoldEntry {
+  start : Int32
+  end : Int32
+  kind : String
+}
+
+///|
+priv struct FoldCollector {
+  line_index : @coppice.LineIndex
+  line_count : Int32
+  seen : Map[String, Bool]
+  entries : Array[FoldEntry]
+}
+
+///|
+fn push_fold(start_line : Int32, end_line : Int32, kind : String) using (
+  fc : FoldCollector,
+) -> Unit {
+  if start_line < 0 || end_line <= start_line || end_line >= fc.line_count {
+    return
+  }
+  let key = "\{start_line}:\{end_line}"
+  if !fc.seen.contains(key) {
+    fc.seen[key] = true
+    fc.entries.push({ start: start_line, end: end_line, kind, })
+  }
+}
+
+///|
+fn is_closing_delim_kind(kind : @cst.GKind) -> Bool {
+  kind == RBrace || kind == RParen || kind == RBracket
+}
+
+///|
+fn token_starts_on_own_line(
+  idx : @coppice.LineIndex,
+  tok : @coppice.SyntaxToken,
+) -> Bool {
+  let tok_start = tok.text_range().start()
+  let lc = idx.line_col(tok_start)
+  guard idx.line_range(lc.line) is Some(lr) else { return false }
+  // Walk backward across preceding tokens on the same line; only horizontal whitespace allowed.
+  let mut cur = tok.prev_token()
+  while cur is Some(prev) {
+    if prev.text_range().end() <= lr.start() {
+      break
+    }
+    let pk = @cst.GKind::from_raw(prev.kind())
+    if pk != Whitespace && pk != Newline {
+      return false
+    }
+    cur = prev.prev_token()
+  }
+  true
+}
+
+///|
+fn node_fold_end_line(
+  idx : @coppice.LineIndex,
+  node : @coppice.SyntaxNode,
+  start_line : Int32,
+) -> Int32 {
+  let last_sig = node.last_non_trivia_token(
+    fn(raw) {
+      let k = @cst.GKind::from_raw(raw)
+      k == Whitespace || k == Newline
+    },
+  )
+  let end_tok = match last_sig {
+    Some(t) => t
+    None =>
+      match node.last_leaf_token() {
+        Some(t) => t
+        None => return start_line
+      }
+  }
+  let end_off = end_tok.text_range().end()
+  let probe = if end_off > end_tok.text_range().start() {
+    @coppice.TextSize::from_int(end_off.to_int() - 1)
+  } else {
+    end_off
+  }
+  let raw_end = idx.line_col(probe).line
+  if raw_end <= start_line {
+    return raw_end
+  }
+  let tk = @cst.GKind::from_raw(end_tok.kind())
+  if is_closing_delim_kind(tk) && token_starts_on_own_line(idx, end_tok) {
+    raw_end - 1
+  } else {
+    raw_end
+  }
+}
+
+///|
+fn foldable_node_kind(kind : @cst.GKind) -> String? {
+  match kind {
+    FnItem
+    | StructItem
+    | EnumItem
+    | TraitItem
+    | ImplItem
+    | MatchTypeItem
+    | MatchType
+    | InlineMatchExpr
+    | TestItem
+    | ExtendItem
+    | SuberrorItem
+    | BlockExpr
+    | TrailingBlock
+    | BraceGroup
+    | MatchExpr
+    | LexmatchExpr
+    | TryExpr
+    | CatchClause
+    | RecordExpr
+    | ArrayExpr
+    | MapExpr
+    | NamedTupleExpr
+    | NamedTupleType
+    | NamedTuplePat
+    | ParamList
+    | ArgList
+    | MacroCallNode
+    | QuoteBlockNode
+    | TaggedStrNode
+    | MultilineStrExpr
+    | LabelType => Some("region")
+    UsingDeclItem => Some("imports")
+    _ => None
+  }
+}
+
+///|
+fn collect_top_level_section_and_import_folds(
+  root : @coppice.SyntaxNode,
+) using (fc : FoldCollector) -> Unit {
+  let idx = fc.line_index
+  let mut active_sep_line : Int32 = -1
+  let mut last_content_line : Int32 = -1
+  let mut using_start_line : Int32 = -1
+  let mut using_end_line : Int32 = -1
+  let mut using_count : Int32 = 0
+
+  let flush_using_group = fn() {
+    if using_count >= 2 {
+      push_fold(using_start_line, using_end_line, "imports")
+    }
+    using_start_line = -1
+    using_end_line = -1
+    using_count = 0
+  }
+
+  for el in root.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Whitespace || tk == Newline {
+          continue
+        }
+        let tr = tok.text_range()
+        let start_l = idx.line_col(tr.start()).line
+        let end_off = if tr.end() > tr.start() {
+          @coppice.TextSize::from_int(tr.end().to_int() - 1)
+        } else {
+          tr.start()
+        }
+        let end_l = idx.line_col(end_off).line
+        flush_using_group()
+        if tk == BlockSep {
+          if active_sep_line >= 0 {
+            let sec_end = if last_content_line >= start_l {
+              start_l - 1
+            } else {
+              last_content_line
+            }
+            push_fold(active_sep_line, sec_end, "region")
+          }
+          active_sep_line = start_l
+          last_content_line = start_l
+        } else if end_l > last_content_line {
+          last_content_line = end_l
+        }
+      }
+      Node(node) => {
+        let nk = @cst.GKind::from_raw(node.kind())
+        let tr = node.text_range()
+        let start_l = idx.line_col(tr.start()).line
+        let end_off = if tr.end() > tr.start() {
+          @coppice.TextSize::from_int(tr.end().to_int() - 1)
+        } else {
+          tr.start()
+        }
+        let end_l = idx.line_col(end_off).line
+        if end_l > last_content_line {
+          last_content_line = end_l
+        }
+        if nk == UsingDeclItem {
+          if using_count == 0 {
+            using_start_line = start_l
+            using_end_line = end_l
+            using_count = 1
+          } else if start_l > using_end_line + 1 {
+            flush_using_group()
+            using_start_line = start_l
+            using_end_line = end_l
+            using_count = 1
+          } else {
+            using_end_line = end_l
+            using_count += 1
+          }
+        } else {
+          flush_using_group()
+        }
+      }
+    }
+  }
+  flush_using_group()
+  if active_sep_line >= 0 && last_content_line > active_sep_line {
+    push_fold(active_sep_line, last_content_line, "region")
+  }
+}
+
+///|
+/// Handles `textDocument/foldingRange` directly via `graft/cst` + Cambium memoization,
+/// folding items, control-flow/data expressions, `///|` sections, consecutive `using`
+/// import groups, separated `LineComment`/`DocComment` runs, and multiline strings.
+pub fn handle_folding_range(db : LspDb, uri : String) -> Json {
+  let parsed = db.cst_of(uri)
+  let line_count = parsed.line_index.line_count()
+  if line_count <= 1 {
+    return Json::array([])
+  }
+  given fc : FoldCollector = {
+    line_index: parsed.line_index,
+    line_count,
+    seen: Map([]),
+    entries: [],
+  }
+  collect_top_level_section_and_import_folds(parsed.root)
+
+  let mut cmt_kind : CommentRunKind = NoRun
+  let mut cmt_start : Int32 = -1
+  let mut cmt_end : Int32 = -1
+  let mut str_start : Int32 = -1
+  let mut str_end : Int32 = -1
+
+  let flush_comments = fn() {
+    if !(cmt_kind is NoRun) {
+      push_fold(cmt_start, cmt_end, "comment")
+      cmt_kind = NoRun
+      cmt_start = -1
+      cmt_end = -1
+    }
+  }
+
+  let flush_str_lines = fn() {
+    if str_start >= 0 {
+      push_fold(str_start, str_end, "region")
+      str_start = -1
+      str_end = -1
+    }
+  }
+
+  for el in parsed.root.descendants_with_tokens() {
+    match el {
+      Node(node) => {
+        let kind = @cst.GKind::from_raw(node.kind())
+        if foldable_node_kind(kind) is Some(fold_kind) {
+          let start_line = parsed.line_index.line_col(
+            node.text_range().start(),
+          ).line
+          let end_line = node_fold_end_line(parsed.line_index, node, start_line)
+          push_fold(start_line, end_line, fold_kind)
+        }
+      }
+      Token(tok) => {
+        let kind = @cst.GKind::from_raw(tok.kind())
+        if kind == Whitespace || kind == Newline {
+          continue
+        }
+        let tr = tok.text_range()
+        let start_line = parsed.line_index.line_col(tr.start()).line
+        let end_off = if tr.end() > tr.start() {
+          @coppice.TextSize::from_int(tr.end().to_int() - 1)
+        } else {
+          tr.start()
+        }
+        let end_line = parsed.line_index.line_col(end_off).line
+
+        if kind == LineComment {
+          flush_str_lines()
+          if cmt_kind is LineRun && start_line <= cmt_end + 1 {
+            if end_line > cmt_end {
+              cmt_end = end_line
+            }
+          } else {
+            flush_comments()
+            cmt_kind = LineRun
+            cmt_start = start_line
+            cmt_end = end_line
+          }
+        } else if kind == DocComment {
+          flush_str_lines()
+          if cmt_kind is DocRun && start_line <= cmt_end + 1 {
+            if end_line > cmt_end {
+              cmt_end = end_line
+            }
+          } else {
+            flush_comments()
+            cmt_kind = DocRun
+            cmt_start = start_line
+            cmt_end = end_line
+          }
+        } else if kind == MultilineStrLine {
+          flush_comments()
+          if str_start >= 0 && start_line <= str_end + 1 {
+            if end_line > str_end {
+              str_end = end_line
+            }
+          } else {
+            flush_str_lines()
+            str_start = start_line
+            str_end = end_line
+          }
+        } else {
+          flush_comments()
+          flush_str_lines()
+          if (kind == StringLit ||
+            kind == InterpStringLit ||
+            kind == TaggedStr) &&
+            end_line > start_line {
+            push_fold(start_line, end_line, "region")
+          }
+        }
+      }
+    }
+  }
+  flush_comments()
+  flush_str_lines()
+
+  fc.entries.sort_by(
+    fn(a, b) {
+      if a.start != b.start {
+        a.start - b.start
+      } else {
+        a.end - b.end
+      }
+    },
+  )
+  Json::array(
+    fc.entries.map(
+      fn(e) { lsp_folding_range_json(e.start, e.end, kind=e.kind) },
+    ),
+  )
+}

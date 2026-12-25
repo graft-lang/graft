@@ -1,0 +1,1088 @@
+///|
+/// CST pattern lowering into typed `CorePat` (`WildPat`, `IdentPat`, `LitPat`,
+/// `TuplePat`, `NamedTuplePat`, `RecordPat`, `ArrayPat`, `MapPat`, `RangePat`,
+/// `ConstraintPat`, `CtorPat`, `OrPat`, `AsPat`) with full structural validation
+/// and ADT/Option/Result payload type propagation.
+
+///|
+fn remap_pat_inner(pat : CorePat) using (
+  remap : Map[Int32, LocalId],
+) -> CorePat {
+  match pat {
+    Wildcard | Lit(_) => pat
+    Bind(id, ty~) =>
+      match remap.get(id.id()) {
+        Some(canon) => .Bind(canon, ty~)
+        None => pat
+      }
+    Tuple(items) => .Tuple(items.map(fn(p) { remap_pat_inner(p) }))
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      .NamedTuple(
+        fields=fields.map(fn(pair) { (pair.0, remap_pat_inner(pair.1)) }),
+        has_rest~,
+        expected_labels~,
+      )
+    Array(prefix~, rest~, suffix~) =>
+      .Array(
+        prefix=prefix.map(fn(p) { remap_pat_inner(p) }),
+        rest=rest.map(fn(rid) { remap.get(rid.id()).unwrap_or(rid) }),
+        suffix=suffix.map(fn(p) { remap_pat_inner(p) }),
+      )
+    Range(lhs~, rhs~, inclusive~) =>
+      .Range(lhs=remap_pat_inner(lhs), rhs=remap_pat_inner(rhs), inclusive~)
+    Ctor(def~, name~, args~) =>
+      .Ctor(
+        def~,
+        name~,
+        args=args.map(fn(pair) { (pair.0, remap_pat_inner(pair.1)) }),
+      )
+    Record(def~, fields~, is_closed~) =>
+      .Record(
+        def~,
+        fields=fields.map(fn(pair) { (pair.0, remap_pat_inner(pair.1)) }),
+        is_closed~,
+      )
+    Or(a, b) => .Or(remap_pat_inner(a), remap_pat_inner(b))
+    Alias(pat=inner, binder~, ty~) =>
+      .Alias(
+        pat=remap_pat_inner(inner),
+        binder=remap.get(binder.id()).unwrap_or(binder),
+        ty~,
+      )
+  }
+}
+
+///|
+/// Rewrites pattern binder `LocalId`s using `remap` so both sides of `CorePat::Or`
+/// share the exact same canonical `LocalId` per variable name.
+fn remap_pat_locals(pat : CorePat, remap : Map[Int32, LocalId]) -> CorePat {
+  given cur_remap : Map[Int32, LocalId] = remap
+  remap_pat_inner(pat)
+}
+
+///|
+fn refine_pat_binder_tys(
+  pat : CorePat,
+  refined : Map[Int32, @sema.Ty],
+) -> CorePat {
+  match pat {
+    Wildcard | Lit(_) => pat
+    Bind(id, ty~) =>
+      match refined.get(id.id()) {
+        Some(rty) => .Bind(id, ty=rty)
+        None => .Bind(id, ty~)
+      }
+    Tuple(ps) => .Tuple(ps.map(fn(p) { refine_pat_binder_tys(p, refined) }))
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      .NamedTuple(
+        fields=fields.map(fn(f) { (f.0, refine_pat_binder_tys(f.1, refined)) }),
+        has_rest~,
+        expected_labels~,
+      )
+    Array(prefix~, rest~, suffix~) =>
+      .Array(
+        prefix=prefix.map(fn(p) { refine_pat_binder_tys(p, refined) }),
+        rest~,
+        suffix=suffix.map(fn(p) { refine_pat_binder_tys(p, refined) }),
+      )
+    Range(lhs~, rhs~, inclusive~) =>
+      .Range(
+        lhs=refine_pat_binder_tys(lhs, refined),
+        rhs=refine_pat_binder_tys(rhs, refined),
+        inclusive~,
+      )
+    Ctor(def~, name~, args~) =>
+      .Ctor(
+        def~,
+        name~,
+        args=args.map(fn(a) { (a.0, refine_pat_binder_tys(a.1, refined)) }),
+      )
+    Record(def~, fields~, is_closed~) =>
+      .Record(
+        def~,
+        fields=fields.map(fn(f) { (f.0, refine_pat_binder_tys(f.1, refined)) }),
+        is_closed~,
+      )
+    Or(a, b) =>
+      .Or(
+        refine_pat_binder_tys(a, refined),
+        refine_pat_binder_tys(b, refined),
+      )
+    Alias(pat=inner, binder~, ty~) => {
+      let next_ty = refined.get(binder.id()).unwrap_or(ty)
+      CorePat::Alias(
+        pat=refine_pat_binder_tys(inner, refined),
+        binder~,
+        ty=next_ty,
+      )
+    }
+  }
+}
+
+///|
+fn cst_extract_array_pat_elem_ty(ty : @sema.Ty) -> #(
+  elem : @sema.Ty,
+  rest : @sema.Ty,
+) {
+  match ty.as_builtin_array_like() {
+    Some((_, elem)) =>
+      #(elem~, rest = Named(def={ pkg: "", name: "ArrayView", }, args=[elem]))
+    None =>
+      match ty {
+        Prim(Bytes) =>
+          #(
+            elem = Prim(Byte),
+            rest = Named(def={ pkg: "", name: "BytesView", }, args=[]),
+          )
+        Prim(String) =>
+          #(
+            elem = Prim(Char),
+            rest = Named(def={ pkg: "", name: "StringView", }, args=[]),
+          )
+        Named(def~, ..) if def.name == "BytesView" =>
+          #(elem = Prim(Byte), rest = ty)
+        Named(def~, ..) if def.name == "StringView" =>
+          #(elem = Prim(Char), rest = ty)
+        _ => #(elem = Error, rest = Error)
+      }
+  }
+}
+
+///|
+fn cst_parse_field_pat(ch : @coppice.SyntaxNode) -> #(
+  name : String,
+  pat : @coppice.SyntaxNode?,
+) {
+  let mut fname = ""
+  let mut pat_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(ch) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if fname.is_empty() && cst_is_field_ident_kind(tk) {
+          fname = tok.text()
+        }
+      }
+      Node(sub) => pat_node = Some(sub)
+    }
+  }
+  #(name = fname, pat = pat_node)
+}
+
+///|
+fn cst_parse_map_field_pat(ch : @coppice.SyntaxNode) -> #(
+  key_raw : String,
+  has_q : Bool,
+  pat : @coppice.SyntaxNode?,
+) {
+  let mut key_raw = ""
+  let mut has_q = false
+  let mut pat_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(ch) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Question {
+          has_q = true
+        } else if key_raw.is_empty() && tk != Colon {
+          key_raw = tok.text()
+        }
+      }
+      Node(sub) => pat_node = Some(sub)
+    }
+  }
+  #(key_raw~, has_q~, pat = pat_node)
+}
+
+///|
+fn cst_parse_record_pat_prefix(
+  node : @coppice.SyntaxNode,
+  ety : @sema.Ty,
+) using (ctx : BodyElabCtx) -> @sema.TypeId {
+  let mut saw_at = false
+  let pkg_buf = StringBuilder()
+  let mut pkg_opt : String? = None
+  let mut tname = ""
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == LBrace {
+        break
+      } else if tk == At {
+        saw_at = true
+      } else if saw_at && tk == Dot {
+        pkg_opt = Some(pkg_buf.to_string())
+        saw_at = false
+      } else if saw_at {
+        @graft_macros.sb_fmt!(pkg_buf, "{:s}", tok.text())
+      } else if tk == UpperIdent || tk == Ident {
+        tname = tok.text()
+      }
+    }
+  }
+  if !tname.is_empty() {
+    let pkg = match pkg_opt {
+      Some(al) => ctx.resolve_pkg_alias(al)
+      None => ctx.pkg_name
+    }
+    { pkg, name: tname, }
+  } else {
+    match ety {
+      Named(def~, ..) => def
+      _ => { pkg: "", name: "", }
+    }
+  }
+}
+
+///|
+fn lookup_ctor_variant_params(
+  ety : @sema.Ty,
+  ctor_raw : String,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Array[@sema.VariantParamView]? {
+  // Unwrap bare variant name (`MyEnum::Foo` -> `Foo`, `.Foo` -> `Foo`)
+  let vname = match ctor_raw.find("::") {
+    Some(idx) =>
+      ctor_raw.clamped_view(start=idx + 2, end=ctor_raw.length()).to_owned()
+    None =>
+      if ctor_raw.has_prefix(".") {
+        ctor_raw.clamped_view(start=1, end=ctor_raw.length()).to_owned()
+      } else if ctor_raw.has_prefix("@") && ctor_raw.contains(".") {
+        let dot = ctor_raw.find(".").unwrap()
+        ctor_raw.clamped_view(start=dot + 1, end=ctor_raw.length()).to_owned()
+      } else {
+        ctor_raw
+      }
+  }
+  match ety {
+    Option(inner) =>
+      if vname == "Some" {
+        Some([{ label: None, ty: inner, mutable: false, }])
+      } else {
+        Some([])
+      }
+    Named(def~, args~) if def.name == "Option" && args.length() == 1 =>
+      if vname == "Some" {
+        Some([{ label: None, ty: args[0], mutable: false, }])
+      } else {
+        Some([])
+      }
+    Named(def~, args~) if def.name == "Result" && args.length() == 2 =>
+      if vname == "Ok" {
+        Some([{ label: None, ty: args[0], mutable: false, }])
+      } else if vname == "Err" {
+        Some([{ label: None, ty: args[1], mutable: false, }])
+      } else {
+        None
+      }
+    Named(def~, args~) => {
+      if ctx.sema_env.lookup_variant_params(
+        def,
+        vname,
+        args~,
+        from_pkg=ctx.pkg_name,
+        span=sp,
+      )
+        is Some(vps) {
+        return Some(vps)
+      }
+      let adt = ctx.sema_env.inspect_adt(
+        ety,
+        from_pkg=ctx.pkg_name,
+        span=sp,
+      ) catch {
+        _ => return None
+      }
+      if adt is Enum(variants~, ..) {
+        for v in variants {
+          if v.name == vname {
+            return Some(v.params)
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+/// Expands transparent `.gmbt`, `.gmbti`, and `.mbt` type aliases at the head of
+/// `ty` (recursively, with cycle protection) so pattern destructuring and field
+/// access see structural targets (`#(...)`, tuples, `Option`, ADTs) without
+/// erasing alias names from emitted function signatures.
+fn expand_alias_head(ty : @sema.Ty, span : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> @sema.Ty {
+  let mut cur = ctx.eval_ty_quiet(ty, span)
+  let seen : Array[@sema.TypeId] = []
+  for _ in 0..<16 {
+    match cur {
+      Named(def~, args~) => {
+        if seen.contains(def) {
+          break
+        }
+        if ctx.plain_aliases.get(def) is Some((tp_names, target)) &&
+          args.length() == tp_names.length() {
+          seen.push(def)
+          let bindings : Map[String, @sema.Ty] = Map([])
+          for i, p in tp_names {
+            bindings[p] = args[i]
+          }
+          cur = ctx.eval_ty_quiet(target.subst(bindings), span)
+          continue
+        }
+        if ctx.sema_env.expand_alias_app(def, args) is Some(expanded) &&
+          expanded != cur {
+          seen.push(def)
+          cur = ctx.eval_ty_quiet(expanded, span)
+          continue
+        }
+        break
+      }
+      _ => break
+    }
+  }
+  cur
+}
+
+///|
+fn bind_restored_core_pat_locals(
+  pat : CorePat,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit {
+  match pat {
+    Wildcard | Lit(_) => ()
+    Bind(id, ty~) => {
+      let (orig_name, orig_scope) = match ctx.local_registry.get(id.id()) {
+        Some(orig_b) => (orig_b.name, orig_b.scope_set)
+        None => (id.hint(), ctx.cur_macro_scope)
+      }
+      ctx.bind_existing_local(
+        orig_name,
+        id,
+        ty,
+        mutable=false,
+        is_given=false,
+        scope_set=orig_scope,
+        span=sp,
+      )
+    }
+    Tuple(items) =>
+      for it in items {
+        bind_restored_core_pat_locals(it, sp)
+      }
+    NamedTuple(fields~, ..) =>
+      for f in fields {
+        bind_restored_core_pat_locals(f.1, sp)
+      }
+    Array(prefix~, rest~, suffix~) => {
+      for p in prefix {
+        bind_restored_core_pat_locals(p, sp)
+      }
+      if rest is Some(rid) && rid.hint() != "_" {
+        let (orig_name, rty, orig_scope) = match ctx.local_registry.get(rid.id()) {
+          Some(orig_b) => (orig_b.name, orig_b.ty, orig_b.scope_set)
+          None => (rid.hint(), @sema.Ty::Error, ctx.cur_macro_scope)
+        }
+        ctx.bind_existing_local(
+          orig_name,
+          rid,
+          rty,
+          mutable=false,
+          is_given=false,
+          scope_set=orig_scope,
+          span=sp,
+        )
+      }
+      for p in suffix {
+        bind_restored_core_pat_locals(p, sp)
+      }
+    }
+    Range(lhs~, rhs~, ..) => {
+      bind_restored_core_pat_locals(lhs, sp)
+      bind_restored_core_pat_locals(rhs, sp)
+    }
+    Ctor(args~, ..) =>
+      for a in args {
+        bind_restored_core_pat_locals(a.1, sp)
+      }
+    Record(fields~, ..) =>
+      for f in fields {
+        bind_restored_core_pat_locals(f.1, sp)
+      }
+    Or(a, _) => bind_restored_core_pat_locals(a, sp)
+    Alias(pat=inner, binder~, ty~) => {
+      bind_restored_core_pat_locals(inner, sp)
+      let (orig_name, orig_scope) = match ctx.local_registry.get(binder.id()) {
+        Some(orig_b) => (orig_b.name, orig_b.scope_set)
+        None => (binder.hint(), ctx.cur_macro_scope)
+      }
+      ctx.bind_existing_local(
+        orig_name,
+        binder,
+        ty,
+        mutable=false,
+        is_given=false,
+        scope_set=orig_scope,
+        span=sp,
+      )
+    }
+  }
+}
+
+///|
+/// Lowers a CST pattern into `CorePat`, binding variables into the active local scope.
+fn lower_pat(node : @coppice.SyntaxNode, expected_ty : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> CorePat raise ElabError {
+  let sp = ctx.span_of(node)
+  ctx.check_elab_depth(sp)
+  ctx.elab_depth += 1
+  defer dec_elab_depth()
+  let ety = ctx.eval_ty(expected_ty, sp)
+  let struct_ety = expand_alias_head(ety, sp)
+  let kind = @cst.GKind::from_raw(node.kind())
+  match kind {
+    WildPat => .Wildcard
+    PreElabPat => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      if slot >= 0 && slot < ctx.quote_pat_slots.length() {
+        let ph = ctx.quote_pat_slots[slot]
+        match ctx.resolve_arena_pat(ph) {
+          Some(entry) => {
+            ignore(entry.text)
+            let eff_sp = if entry.span.line > 0 { entry.span } else { sp }
+            bind_restored_core_pat_locals(entry.pat, eff_sp)
+            entry.pat
+          }
+          None => {
+            let diag = Diagnostic::error(
+              span=sp,
+              code="G0707",
+              message="stale or cross-body PatId handle used in macro Quote splice",
+              primary_label="invalid or stale `PatId` splice",
+              help="only splice `PatId` handles inspected during the current macro invocation",
+            )
+            ctx.diagnostics.push(diag)
+            CorePat::Wildcard
+          }
+        }
+      } else {
+        let diag = Diagnostic::error(
+          span=sp,
+          code="G0707",
+          message=@graft_macros.fmt_str!(
+            "invalid pre-elaborated pattern slot `{:s}`",
+            node.text().trim().to_owned(),
+          ),
+          primary_label="invalid pre-elaborated pattern slot",
+          help="splice only `PatId` handles obtained from `ctx.inspect_expr` in the active macro invocation",
+        )
+        ctx.diagnostics.push(diag)
+        CorePat::Wildcard
+      }
+    }
+    PreElabLocal => {
+      let slot = parse_slot_index(node.text().trim().to_owned())
+      match ctx.bind_pre_elab_local_slot(slot, ety, span=sp) {
+        Some(id) => {
+          if is_recordable_term_ty(ety) {
+            ctx.record_node_info(node, TermTy(ety))
+          }
+          CorePat::Bind(id, ty=ety)
+        }
+        None => {
+          let diag = Diagnostic::error(
+            span=sp,
+            code="G0707",
+            message=@graft_macros.fmt_str!(
+              "invalid pre-elaborated local slot `{:s}` in pattern",
+              node.text().trim().to_owned(),
+            ),
+            primary_label="invalid pre-elaborated local slot",
+            help="splice only `LocalId` handles obtained from the active macro invocation",
+          )
+          ctx.diagnostics.push(diag)
+          CorePat::Wildcard
+        }
+      }
+    }
+    IdentPat => {
+      let name = node.text().trim().to_owned()
+      if name == "_" {
+        .Wildcard
+      } else {
+        if is_recordable_term_ty(ety) {
+          ctx.record_node_info(node, TermTy(ety))
+        }
+        let id = ctx.bind_local(
+          name,
+          ety,
+          scope_set=ctx.scope_for_node(node),
+          span=sp,
+        )
+        CorePat::Bind(id, ty=ety)
+      }
+    }
+    LitPat => .Lit(cst_parse_literal(node.text().trim().to_owned()))
+    ParenPat => {
+      let chs = cst_child_nodes(node)
+      if chs.is_empty() {
+        .Tuple([])
+      } else {
+        lower_pat(chs[0], ety)
+      }
+    }
+    ConstraintPat => {
+      // Type-constrained pattern `(pat : Type)`
+      let chs = cst_child_nodes(node)
+      if chs.length() >= 2 {
+        let ann_ty = ctx.eval_ty(ctx.lower_ty(chs[1]), sp)
+        lower_pat(chs[0], ann_ty)
+      } else if chs.length() == 1 { lower_pat(chs[0], ety) } else { .Wildcard }
+    }
+    TuplePat => {
+      let chs = cst_child_nodes(node)
+      if chs.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=chs.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      let sub_tys : Array[@sema.Ty] = match struct_ety {
+        Tuple(items) => items
+        _ => []
+      }
+      let out : Array[CorePat] = []
+      for i, ch in chs {
+        let sty : @sema.Ty = if i < sub_tys.length() {
+          sub_tys[i]
+        } else {
+          .Error
+        }
+        out.push(lower_pat(ch, sty))
+      }
+      CorePat::Tuple(out)
+    }
+    NamedTuplePat => {
+      let chs = cst_child_nodes(node)
+      let mut has_rest = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == DotDot {
+          has_rest = true
+        }
+      }
+      let field_map : Map[String, @sema.Ty] = Map([])
+      let expected_labels : Array[String] = []
+      let has_expected_row = match struct_ety {
+        NamedTuple(fs) => {
+          if fs.length() > MAX_TUPLE_ARITY {
+            raise TupleArityLimit(
+              arity=fs.length(),
+              limit=MAX_TUPLE_ARITY,
+              span=sp,
+            )
+          }
+          for f in fs {
+            field_map[f.0] = f.1
+            expected_labels.push(f.0)
+          }
+          true
+        }
+        _ => false
+      }
+      let seen_labels : Map[String, Bool] = Map([])
+      let out_fields : Array[(String, CorePat)] = []
+      for ch in chs {
+        if @cst.GKind::from_raw(ch.kind()) == FieldPat {
+          let #(name = fname, pat = pat_node) = cst_parse_field_pat(ch)
+          if seen_labels.contains(fname) {
+            raise DuplicateLabel(
+              callee="#(...)",
+              label=fname,
+              span=ctx.span_of(ch),
+            )
+          }
+          seen_labels[fname] = true
+          if has_expected_row && !field_map.contains(fname) {
+            raise UnknownField(ty=ety, field=fname, span=ctx.span_of(ch))
+          }
+          let fty = field_map.get(fname).unwrap_or(Error)
+          let fpat : CorePat = match pat_node {
+            Some(pn) => lower_pat(pn, fty)
+            None => {
+              if is_recordable_term_ty(fty) {
+                ctx.record_node_info(ch, TermTy(fty))
+              }
+              let id = ctx.bind_local(
+                fname,
+                fty,
+                scope_set=ctx.scope_for_node(ch),
+                span=ctx.span_of(ch),
+              )
+              CorePat::Bind(id, ty=fty)
+            }
+          }
+          out_fields.push((fname, fpat))
+        }
+      }
+      if out_fields.length() > MAX_TUPLE_ARITY {
+        raise TupleArityLimit(
+          arity=out_fields.length(),
+          limit=MAX_TUPLE_ARITY,
+          span=sp,
+        )
+      }
+      if has_expected_row && !has_rest {
+        let missing : Array[String] = []
+        for lbl in expected_labels {
+          if !seen_labels.contains(lbl) {
+            missing.push(lbl)
+          }
+        }
+        if !missing.is_empty() {
+          raise MissingFields(ty=ety, fields=missing, span=sp)
+        }
+      }
+      CorePat::NamedTuple(fields=out_fields, has_rest~, expected_labels~)
+    }
+    RecordPat => {
+      let def_id = cst_parse_record_pat_prefix(node, struct_ety)
+      let mut has_rest = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == DotDot {
+          has_rest = true
+        }
+      }
+      // Resolve record field types from `sema_env` if available.
+      let field_tys : Map[String, @sema.Ty] = Map([])
+      let record_ty : @sema.Ty = if !(struct_ety is Error) {
+        struct_ety
+      } else if !def_id.name.is_empty() {
+        .Named(def=def_id, args=[])
+      } else {
+        .Error
+      }
+      if !(record_ty is Error) {
+        let adt = ctx.sema_env.inspect_adt(
+          record_ty,
+          from_pkg=ctx.pkg_name,
+          span=sp,
+        ) catch {
+          _ => OpaqueSealed
+        }
+        if adt is Record(fields~, ..) {
+          for fv in fields {
+            field_tys[fv.name] = fv.ty
+          }
+        }
+      }
+      let out_fields : Array[(String, CorePat)] = []
+      for ch in cst_child_nodes(node) {
+        if @cst.GKind::from_raw(ch.kind()) != FieldPat {
+          continue
+        }
+        let #(name = fname, pat = pat_node) = cst_parse_field_pat(ch)
+        let fty = field_tys.get(fname).unwrap_or(Error)
+        let fpat : CorePat = match pat_node {
+          Some(pn) => lower_pat(pn, fty)
+          None => {
+            if is_recordable_term_ty(fty) {
+              ctx.record_node_info(ch, TermTy(fty))
+            }
+            let id = ctx.bind_local(
+              fname,
+              fty,
+              scope_set=ctx.scope_for_node(ch),
+              span=ctx.span_of(ch),
+            )
+            CorePat::Bind(id, ty=fty)
+          }
+        }
+        out_fields.push((fname, fpat))
+      }
+      CorePat::Record(def=def_id, fields=out_fields, is_closed=!has_rest)
+    }
+    ArrayPat => {
+      let #(elem = elem_ty, rest = rest_ty) = cst_extract_array_pat_elem_ty(
+        struct_ety,
+      )
+      let prefix : Array[CorePat] = []
+      let suffix : Array[CorePat] = []
+      let mut rest : LocalId? = None
+      let mut saw_rest = false
+      for ch in cst_child_nodes(node) {
+        let ck = @cst.GKind::from_raw(ch.kind())
+        let txt = ch.text().trim().to_owned()
+        if ck == IdentPat && txt.has_prefix("..") {
+          let after_dd : Array[@coppice.SyntaxToken] = []
+          let mut saw_dd = false
+          for el in cst_sig_elements(ch) {
+            if el is Token(tok) {
+              let tk = @cst.GKind::from_raw(tok.kind())
+              if !saw_dd && tk == DotDot {
+                saw_dd = true
+              } else if saw_dd {
+                after_dd.push(tok)
+              }
+            }
+          }
+          // Slice literal/const patterns (`.."abc"`, `..b"xy"`, `..CONST`, `..@pkg.C`)
+          // match a fixed prefix/suffix slice and MUST NOT become wildcard `..` or
+          // bind a local variable such as `pkg`.
+          let is_slice_const_or_lit = !after_dd.is_empty() &&
+            (match @cst.GKind::from_raw(after_dd[0].kind()) {
+              StringLit | BytesLit | UpperIdent | At => true
+              _ => false
+            })
+          if is_slice_const_or_lit {
+            let slice_buf = StringBuilder()
+            slice_buf.write_string("..")
+            for tok in after_dd {
+              slice_buf.write_string(tok.text())
+            }
+            let slice_pat : CorePat = CorePat::Ctor(
+              def={ pkg: "", name: "", },
+              name=slice_buf.to_string(),
+              args=[],
+            )
+            if saw_rest {
+              suffix.push(slice_pat)
+            } else {
+              prefix.push(slice_pat)
+            }
+          } else {
+            saw_rest = true
+            // Extract optional binder name or PreElabLocal from `..rest` or `.. as rest`
+            let mut bname = ""
+            let mut bname_tok : @coppice.SyntaxToken? = None
+            let mut pre_slot : Int32 = -1
+            for tok in after_dd {
+              let tk = @cst.GKind::from_raw(tok.kind())
+              if tk == PreElabLocal {
+                pre_slot = parse_slot_index(tok.text().trim().to_owned())
+              } else if tk == KwAs || tk == KwUnderscore {
+                ()
+              } else if bname.is_empty() {
+                bname = tok.text()
+                bname_tok = Some(tok)
+              }
+            }
+            if pre_slot >= 0 {
+              match ctx.bind_pre_elab_local_slot(pre_slot, rest_ty, span=ctx.span_of(ch)) {
+                Some(rid) => rest = Some(rid)
+                None => rest = Some(ctx.fresh_synthetic_local("_"))
+              }
+            } else if !bname.is_empty() {
+              let bscope = match bname_tok {
+                Some(bt) => ctx.scope_for_token(bt)
+                None => ctx.scope_for_node(ch)
+              }
+              let rid = ctx.bind_local(
+                bname,
+                rest_ty,
+                scope_set=bscope,
+                span=ctx.span_of(ch),
+              )
+              rest = Some(rid)
+            } else {
+              // Preserve bare `..` via wildcard rest binder when suffix might be empty.
+              rest = Some(ctx.fresh_synthetic_local("_"))
+            }
+          }
+        } else {
+          let p = lower_pat(ch, elem_ty)
+          if saw_rest {
+            suffix.push(p)
+          } else {
+            prefix.push(p)
+          }
+        }
+      }
+      if saw_rest && !suffix.is_empty() {
+        if rest is Some(rid) && rid.hint() == "_" {
+          // `doc_emit` emits bare `..` automatically when `rest == None && !suffix.is_empty()`
+          rest = None
+        }
+      }
+      CorePat::Array(prefix~, rest~, suffix~)
+    }
+    MapPat => {
+      // Lower map pattern `{ "k": v, "k2"?: w, .. }` preserving exact key literals,
+      // optional `?` marker, value subpatterns, and open/closed `..` into `CorePat::Record`
+      // with empty `TypeId` (which `doc_emit` renders verbatim as `{ "k": v, ... }`).
+      let val_ty : @sema.Ty = match struct_ety.as_builtin_map() {
+        Some((_, v)) => v
+        None => .Error
+      }
+      let mut has_rest = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == DotDot {
+          has_rest = true
+        }
+      }
+      let out_fields : Array[(String, CorePat)] = []
+      for ch in cst_child_nodes(node) {
+        if @cst.GKind::from_raw(ch.kind()) != FieldPat {
+          continue
+        }
+        let #(key_raw~, has_q~, pat = pat_node) = cst_parse_map_field_pat(ch)
+        let map_key = if has_q {
+          @graft_macros.fmt_str!("{:s}?", key_raw)
+        } else {
+          key_raw
+        }
+        let entry_val_ty : @sema.Ty = if has_q {
+          .Option(val_ty)
+        } else {
+          val_ty
+        }
+        let vpat : CorePat = match pat_node {
+          Some(pn) => lower_pat(pn, entry_val_ty)
+          None => .Wildcard
+        }
+        out_fields.push((map_key, vpat))
+      }
+      CorePat::Record(
+        def={ pkg: "", name: "", },
+        fields=out_fields,
+        is_closed=!has_rest,
+      )
+    }
+    RangePat => {
+      let chs = cst_child_nodes(node)
+      let mut inclusive = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == DotDotEq {
+          inclusive = true
+        }
+      }
+      if chs.length() >= 2 {
+        let lhs = lower_pat(chs[0], ety)
+        let rhs = lower_pat(chs[1], ety)
+        CorePat::Range(lhs~, rhs~, inclusive~)
+      } else {
+        .Wildcard
+      }
+    }
+    CtorPat => {
+      let cname_buf = StringBuilder()
+      let mut paren_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) => @graft_macros.sb_fmt!(cname_buf, "{:s}", tok.text())
+          Node(sub) =>
+            if @cst.GKind::from_raw(sub.kind()) == ParenGroup {
+              paren_node = Some(sub)
+            }
+        }
+      }
+      let cname = cname_buf.to_string()
+      let eff_struct_ety : @sema.Ty = match struct_ety {
+        Meta(mid) if ctx.meta_ctx.is_local_infer(mid) &&
+          (cname == "Some" || cname == "None") => {
+          let elem_m = ctx.fresh_local_meta(span=sp, hint="opt_pat_elem")
+          let opt_ty : @sema.Ty =.Option(elem_m)
+          ignore(ctx.try_unify_local(struct_ety, opt_ty, span=sp))
+          ctx.meta_ctx.zonk(opt_ty)
+        }
+        _ => struct_ety
+      }
+      let variant_params = lookup_ctor_variant_params(eff_struct_ety, cname, sp)
+      let arg_pats : Array[(String?, CorePat)] = []
+      if paren_node is Some(sub) {
+        let mut pos_idx = 0
+        for inner in cst_sig_elements(sub) {
+          match inner {
+            Token(itok) =>
+              if @cst.GKind::from_raw(itok.kind()) == DotDot {
+                arg_pats.push((Some(".."), Wildcard))
+              }
+            Node(ch) =>
+              if @cst.GKind::from_raw(ch.kind()) == FieldPat {
+                let #(name = fname, pat = pat_node) = cst_parse_field_pat(ch)
+                let mut arg_ety : @sema.Ty =.Error
+                if variant_params is Some(vps) {
+                  for vp in vps {
+                    if vp.label == Some(fname) {
+                      arg_ety = vp.ty
+                      break
+                    }
+                  }
+                }
+                let fpat : CorePat = match pat_node {
+                  Some(pn) => lower_pat(pn, arg_ety)
+                  None => {
+                    if is_recordable_term_ty(arg_ety) {
+                      ctx.record_node_info(ch, TermTy(arg_ety))
+                    }
+                    let id = ctx.bind_local(
+                      fname,
+                      arg_ety,
+                      scope_set=ctx.scope_for_node(ch),
+                      span=ctx.span_of(ch),
+                    )
+                    CorePat::Bind(id, ty=arg_ety)
+                  }
+                }
+                arg_pats.push((Some(fname), fpat))
+              } else {
+                let arg_ety : @sema.Ty = match variant_params {
+                  Some(vps) if pos_idx < vps.length() => vps[pos_idx].ty
+                  _ => .Error
+                }
+                pos_idx += 1
+                arg_pats.push((None, lower_pat(ch, arg_ety)))
+              }
+          }
+        }
+      }
+      let ctor_def : @sema.TypeId = if variant_params is Some(_) &&
+        !cname.contains("::") &&
+        !cname.has_prefix("@") &&
+        !cname.has_prefix(".") {
+        match struct_ety {
+          Named(def=tid, ..) if !tid.pkg.is_empty() &&
+            tid.pkg != ctx.pkg_name &&
+            !@sema.is_builtin_pkg(tid.pkg) => tid
+          _ => { pkg: "", name: "", }
+        }
+      } else {
+        { pkg: "", name: "", }
+      }
+      CorePat::Ctor(def=ctor_def, name=cname, args=arg_pats)
+    }
+    OrPat => {
+      let chs = cst_child_nodes(node)
+      if chs.length() >= 2 {
+        let (first_pat, first_bindings) = {
+          ctx.push_scope(kind=Block)
+          defer ctx.pop_scope()
+          let first_blk = ctx.cur_block
+          let p0 = lower_pat(chs[0], ety)
+          let b0 = collect_bindings_in_block(ctx.local_env, first_blk)
+          (p0, b0)
+        }
+        let first_by_key : Map[(String, MacroScopeSetId), Int32] = Map([])
+        for idx, fb in first_bindings {
+          first_by_key[(fb.name, fb.scope_set)] = idx
+        }
+        let mut acc = first_pat
+        for i in 1..<chs.length() {
+          let (branch_raw, branch_bindings) = {
+            ctx.push_scope(kind=Block)
+            defer ctx.pop_scope()
+            let b_blk = ctx.cur_block
+            let bp = lower_pat(chs[i], ety)
+            let bb = collect_bindings_in_block(ctx.local_env, b_blk)
+            (bp, bb)
+          }
+          let remap : Map[Int32, LocalId] = Map([])
+          let branch_keys : Map[(String, MacroScopeSetId), Bool] = Map([])
+          for bb in branch_bindings {
+            let bkey = (bb.name, bb.scope_set)
+            branch_keys[bkey] = true
+            if first_by_key.get(bkey) is Some(fidx) {
+              let fb = first_bindings[fidx]
+              remap[bb.id.id()] = fb.id
+              if fb.ty is Error && !(bb.ty is Error) {
+                first_bindings[fidx] = { ..fb, ty: bb.ty, }
+              } else if !(fb.ty is Error) && !(bb.ty is Error) {
+                let cp = ctx.checkpoint()
+                let joined_ty : @sema.Ty = try {
+                  ctx.unify(fb.ty, bb.ty, span=bb.span)
+                  ctx.commit(cp)
+                  ctx.meta_ctx.zonk(fb.ty)
+                } catch {
+                  TypeMismatch(..) => {
+                    ctx.rollback(cp)
+                    ctx.unify(bb.ty, fb.ty, span=bb.span)
+                    ctx.meta_ctx.zonk(bb.ty)
+                  }
+                  e => {
+                    ctx.rollback(cp)
+                    raise e
+                  }
+                }
+                first_bindings[fidx] = { ..fb, ty: joined_ty, }
+              }
+            } else {
+              raise OrPatternBinderMismatch(name=bb.name, span=bb.span)
+            }
+          }
+          for fb in first_bindings {
+            if !branch_keys.contains((fb.name, fb.scope_set)) {
+              raise OrPatternBinderMismatch(name=fb.name, span=ctx.span_of(chs[i]))
+            }
+          }
+          let branch_pat = if remap.is_empty() {
+            branch_raw
+          } else {
+            remap_pat_locals(branch_raw, remap)
+          }
+          acc =.Or(acc, branch_pat)
+        }
+        let refined_tys : Map[Int32, @sema.Ty] = Map([])
+        for fb in first_bindings {
+          refined_tys[fb.id.id()] = fb.ty
+          ctx.bind_existing_local(
+            fb.name,
+            fb.id,
+            fb.ty,
+            mutable=fb.mutable,
+            is_given=fb.is_given,
+            scope_set=fb.scope_set,
+            span=fb.span,
+          )
+        }
+        if !refined_tys.is_empty() {
+          acc = refine_pat_binder_tys(acc, refined_tys)
+        }
+        acc
+      } else if chs.length() == 1 { lower_pat(chs[0], ety) } else { .Wildcard }
+    }
+    AsPat => {
+      let chs = cst_child_nodes(node)
+      let mut bname = "_"
+      let mut bname_tok : @coppice.SyntaxToken? = None
+      let mut pre_slot : Int32 = -1
+      let mut saw_as = false
+      for el in cst_sig_elements(node) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwAs {
+            saw_as = true
+          } else if tk == PreElabLocal {
+            pre_slot = parse_slot_index(tok.text().trim().to_owned())
+          } else if saw_as && bname_tok is None {
+            bname = tok.text()
+            bname_tok = Some(tok)
+          } else if tk == Ident && bname_tok is None {
+            bname = tok.text()
+            bname_tok = Some(tok)
+          }
+        }
+      }
+      let inner : CorePat = if chs.is_empty() {
+        .Wildcard
+      } else {
+        lower_pat(chs[0], ety)
+      }
+      let as_scope = match bname_tok {
+        Some(bt) => ctx.scope_for_token(bt)
+        None => ctx.scope_for_node(node)
+      }
+      let id = if pre_slot >= 0 {
+        ctx.bind_pre_elab_local_slot(pre_slot, ety, span=sp).unwrap_or_else(
+          fn() { ctx.bind_local(bname, ety, scope_set=as_scope, span=sp) },
+        )
+      } else {
+        ctx.bind_local(bname, ety, scope_set=as_scope, span=sp)
+      }
+      CorePat::Alias(pat=inner, binder=id, ty=ety)
+    }
+    _ => .Wildcard
+  }
+}

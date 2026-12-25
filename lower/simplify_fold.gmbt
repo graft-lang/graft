@@ -1,0 +1,1724 @@
+///|
+/// CoreIR simplification & ANF cleanup pass executed after `lower_tuple_decl` and
+/// before rendering in both `Pretty` and `Compact` modes:
+/// - Literal constant folding (`Int`, `Int64`, `String`, `Bool`) and boolean identities
+/// - Nested `Seq`/`Block` flattening and dead trailing `()` elision
+/// - `Unit`-typed `let _ = e` unwrapping
+/// - Effect-order-safe single-use copy propagation for synthetic `__t*` temps
+/// - Redundant `Ascribe` elimination on `Let` and nested ascriptions
+
+///|
+/// Maximum folded string length (in UTF-16 code units) to guard against exponential
+/// blowup from chained `const S2 = S1 + S1` declarations.
+const MAX_FOLDED_STRING_LEN : Int32 = 65536
+
+///|
+priv struct LocalConstEnv {
+  folded : Map[String, @elab.CoreExpr]
+}
+
+///|
+fn LocalConstEnv::empty() -> LocalConstEnv {
+  { folded: Map([]) }
+}
+
+///|
+priv struct ConstFoldCtx {
+  aggressive : Bool
+  resolve_const : (String, @syn.Span) -> @elab.CoreExpr?
+}
+
+///|
+fn ConstFoldCtx::runtime() -> ConstFoldCtx {
+  { aggressive: false, resolve_const: fn(_, _) { None } }
+}
+
+///|
+fn ConstFoldCtx::from_env(env : LocalConstEnv) -> ConstFoldCtx {
+  {
+    aggressive: true,
+    resolve_const: fn(name, span) {
+      env.folded.get(name).map(fn(e) { replace_const_lit_span(e, span) })
+    },
+  }
+}
+
+///|
+priv enum ConstEvalState {
+  Visiting
+  Visited
+}
+
+///|
+fn replace_const_lit_span(
+  expr : @elab.CoreExpr,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  match expr {
+    Lit(l, ty~, ..) => .Lit(l, ty~, span~)
+    Unary(op~, expr=inner, ty~, ..) =>
+      .Unary(op~, expr=replace_const_lit_span(inner, span), ty~, span~)
+    Binary(op~, lhs~, rhs~, ty~, ..) =>
+      .Binary(
+        op~,
+        lhs=replace_const_lit_span(lhs, span),
+        rhs=replace_const_lit_span(rhs, span),
+        ty~,
+        span~,
+      )
+    _ => expr
+  }
+}
+
+///|
+fn hex_digit_val(cu : UInt16) -> UInt64? {
+  if cu >= 0x30 && cu <= 0x39 {
+    .Some((cu.to_int() - 0x30).to_uint64())
+  } else if cu >= 0x61 && cu <= 0x66 {
+    .Some((cu.to_int() - 0x61 + 10).to_uint64())
+  } else if cu >= 0x41 && cu <= 0x46 {
+    .Some((cu.to_int() - 0x41 + 10).to_uint64())
+  } else {
+    .None
+  }
+}
+
+///|
+/// Parses an unsigned integer magnitude slice `raw[start..end]`.
+/// When `allow_radix_and_sep` is `false` (Mode 1 runtime expressions), rejects
+/// hex/octal/binary prefixes (`0x`/`0o`/`0b`) and `_` separators so human
+/// formatting and radix intent are preserved.
+fn parse_uint64_mag(
+  raw : String,
+  start : Int32,
+  end : Int32,
+  allow_radix_and_sep : Bool,
+) -> #(mag : UInt64, non_decimal : Bool)? {
+  if start >= end {
+    return.None
+  }
+  let mut i = start
+  let mut base : UInt64 = 10UL
+  let mut non_decimal = false
+  if end - i >= 2 && raw.code_unit_at(i) == 0x30 {
+    let second = raw.code_unit_at(i + 1)
+    if second == 0x78 || second == 0x58 {
+      if !allow_radix_and_sep {
+        return.None
+      }
+      base = 16UL
+      non_decimal = true
+      i += 2
+    } else if second == 0x6f || second == 0x4f {
+      if !allow_radix_and_sep {
+        return.None
+      }
+      base = 8UL
+      non_decimal = true
+      i += 2
+    } else if second == 0x62 || second == 0x42 {
+      if !allow_radix_and_sep {
+        return.None
+      }
+      base = 2UL
+      non_decimal = true
+      i += 2
+    }
+  }
+  let max_u64 : UInt64 = 18446744073709551615UL
+  let mut acc : UInt64 = 0UL
+  let mut has_digit = false
+  while i < end {
+    let cu = raw.code_unit_at(i)
+    if cu == 0x5f {
+      if !allow_radix_and_sep {
+        return.None
+      }
+      i += 1
+      continue
+    }
+    let d = match hex_digit_val(cu) {
+      Some(v) if v < base => v
+      _ => return.None
+    }
+    has_digit = true
+    if acc > (max_u64 - d) / base {
+      return.None
+    }
+    acc = acc * base + d
+    i += 1
+  }
+  if !has_digit {
+    return.None
+  }
+  return.Some(#(mag = acc, non_decimal~))
+}
+
+///|
+fn parse_int64_lit_signed(
+  raw : String,
+  outer_neg : Bool,
+  allow_radix_and_sep : Bool,
+) -> Int64? {
+  if raw.is_empty() {
+    return.None
+  }
+  if raw.has_suffix("UL") ||
+    raw.has_suffix("ul") ||
+    raw.has_suffix("Ul") ||
+    raw.has_suffix("uL") ||
+    raw.has_suffix("U") ||
+    raw.has_suffix("u") {
+    return.None
+  }
+  let end = if raw.has_suffix("L") || raw.has_suffix("l") {
+    raw.length() - 1
+  } else {
+    raw.length()
+  }
+  if end <= 0 {
+    return.None
+  }
+  let mut neg = outer_neg
+  let mut start = 0
+  if raw.code_unit_at(0) == 0x2d {
+    neg = !neg
+    start = 1
+  }
+  guard parse_uint64_mag(raw, start, end, allow_radix_and_sep) is Some(
+    #(mag~, non_decimal~)
+  ) else {
+    return.None
+  }
+  if neg {
+    if mag == 9223372036854775808UL {
+      return.Some(-9223372036854775808L)
+    } else if mag <= 9223372036854775807UL {
+      return.Some(-mag.reinterpret_as_int64())
+    } else {
+      return.None
+    }
+  } else if mag <= 9223372036854775807UL {
+    return.Some(mag.reinterpret_as_int64())
+  } else if non_decimal {
+    return.Some(mag.reinterpret_as_int64())
+  } else {
+    return.None
+  }
+}
+
+///|
+fn parse_int32_lit_signed(
+  raw : String,
+  outer_neg : Bool,
+  allow_radix_and_sep : Bool,
+) -> Int64? {
+  if raw.is_empty() {
+    return.None
+  }
+  if raw.has_suffix("L") ||
+    raw.has_suffix("l") ||
+    raw.has_suffix("U") ||
+    raw.has_suffix("u") {
+    return.None
+  }
+  let mut neg = outer_neg
+  let mut start = 0
+  if raw.code_unit_at(0) == 0x2d {
+    neg = !neg
+    start = 1
+  }
+  guard parse_uint64_mag(raw, start, raw.length(), allow_radix_and_sep) is Some(
+    #(mag~, non_decimal~)
+  ) else {
+    return.None
+  }
+  if neg {
+    if mag <= 2147483648UL {
+      return.Some(-mag.reinterpret_as_int64())
+    } else {
+      return.None
+    }
+  } else if mag <= 2147483647UL {
+    return.Some(mag.reinterpret_as_int64())
+  } else if non_decimal && mag <= 4294967295UL {
+    return.Some(mag.to_uint().reinterpret_as_int().to_int64())
+  } else {
+    return.None
+  }
+}
+
+///|
+fn parse_uint32_lit(raw : String, allow_radix_and_sep : Bool) -> UInt? {
+  if raw.is_empty() || raw.code_unit_at(0) == 0x2d {
+    return.None
+  }
+  if raw.has_suffix("UL") ||
+    raw.has_suffix("ul") ||
+    raw.has_suffix("Ul") ||
+    raw.has_suffix("uL") ||
+    raw.has_suffix("L") ||
+    raw.has_suffix("l") {
+    return.None
+  }
+  let end = if raw.has_suffix("U") || raw.has_suffix("u") {
+    raw.length() - 1
+  } else {
+    raw.length()
+  }
+  guard parse_uint64_mag(raw, 0, end, allow_radix_and_sep) is Some(#(mag~, ..)) else {
+    return.None
+  }
+  if mag <= 4294967295UL {
+    .Some(mag.to_uint())
+  } else {
+    .None
+  }
+}
+
+///|
+fn parse_uint64_lit(raw : String, allow_radix_and_sep : Bool) -> UInt64? {
+  if raw.is_empty() || raw.code_unit_at(0) == 0x2d {
+    return.None
+  }
+  let end = if raw.has_suffix("UL") ||
+    raw.has_suffix("ul") ||
+    raw.has_suffix("Ul") ||
+    raw.has_suffix("uL") {
+    raw.length() - 2
+  } else if raw.has_suffix("U") ||
+    raw.has_suffix("u") ||
+    raw.has_suffix("L") ||
+    raw.has_suffix("l") {
+    return.None
+  } else {
+    raw.length()
+  }
+  match parse_uint64_mag(raw, 0, end, allow_radix_and_sep) {
+    Some(#(mag~, ..)) => .Some(mag)
+    None => .None
+  }
+}
+
+///|
+fn extract_const_int32(
+  expr : @elab.CoreExpr,
+  allow_radix~ : Bool = false,
+) -> Int64? {
+  match expr {
+    Lit(Int(s), ..) => parse_int32_lit_signed(s, false, allow_radix)
+    Unary(op="-", expr=Lit(Int(s), ..), ..) =>
+      parse_int32_lit_signed(s, true, allow_radix)
+    Ascribe(expr=inner, target_ty~, ..) if allow_radix &&
+      normalize_spine_for_lower(target_ty) is Prim(Int32) =>
+      extract_const_int32(inner, allow_radix~)
+    _ => .None
+  }
+}
+
+///|
+fn extract_const_int64(
+  expr : @elab.CoreExpr,
+  allow_radix~ : Bool = false,
+  allow_unsuffixed~ : Bool = false,
+) -> Int64? {
+  match expr {
+    Lit(Int64(s), ..) => parse_int64_lit_signed(s, false, allow_radix)
+    Unary(op="-", expr=Lit(Int64(s), ..), ..) =>
+      parse_int64_lit_signed(s, true, allow_radix)
+    Binary(
+      op="-",
+      lhs=Unary(op="-", expr=Lit(Int64("9223372036854775807L"), ..), ..),
+      rhs=Lit(Int64("1L"), ..),
+      ..,
+    ) => .Some(-9223372036854775808L)
+    Lit(Int(s), ty~, ..) if allow_unsuffixed ||
+      normalize_spine_for_lower(ty) is Prim(Int64) =>
+      parse_int64_lit_signed(s, false, allow_radix)
+    Unary(op="-", expr=Lit(Int(s), ty~, ..), ..) if allow_unsuffixed ||
+      normalize_spine_for_lower(ty) is Prim(Int64) =>
+      parse_int64_lit_signed(s, true, allow_radix)
+    Ascribe(expr=inner, target_ty~, ..) if allow_radix &&
+      normalize_spine_for_lower(target_ty) is Prim(Int64) =>
+      extract_const_int64(inner, allow_radix~, allow_unsuffixed=true)
+    _ => .None
+  }
+}
+
+///|
+fn extract_const_uint32(
+  expr : @elab.CoreExpr,
+  allow_radix~ : Bool = false,
+  allow_unsuffixed~ : Bool = false,
+) -> UInt? {
+  match expr {
+    Lit(UInt(s), ..) => parse_uint32_lit(s, allow_radix)
+    Lit(Int(s), ty~, ..) if allow_unsuffixed ||
+      normalize_spine_for_lower(ty) is Prim(UInt32) =>
+      parse_uint32_lit(s, allow_radix)
+    Ascribe(expr=inner, target_ty~, ..) if allow_radix &&
+      normalize_spine_for_lower(target_ty) is Prim(UInt32) =>
+      extract_const_uint32(inner, allow_radix~, allow_unsuffixed=true)
+    _ => .None
+  }
+}
+
+///|
+fn extract_const_uint64(
+  expr : @elab.CoreExpr,
+  allow_radix~ : Bool = false,
+  allow_unsuffixed~ : Bool = false,
+) -> UInt64? {
+  match expr {
+    Lit(UInt64(s), ..) => parse_uint64_lit(s, allow_radix)
+    Lit(Int(s), ty~, ..) if allow_unsuffixed ||
+      normalize_spine_for_lower(ty) is Prim(UInt64) =>
+      parse_uint64_lit(s, allow_radix)
+    Ascribe(expr=inner, target_ty~, ..) if allow_radix &&
+      normalize_spine_for_lower(target_ty) is Prim(UInt64) =>
+      extract_const_uint64(inner, allow_radix~, allow_unsuffixed=true)
+    _ => .None
+  }
+}
+
+///|
+fn make_int32_lit_expr(
+  v : Int64,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  if v < 0L {
+    .Unary(
+      op="-",
+      expr=.Lit(.Int(@graft_macros.fmt_str!("{}", -v)), ty~, span~),
+      ty~,
+      span~,
+    )
+  } else {
+    .Lit(.Int(@graft_macros.fmt_str!("{}", v)), ty~, span~)
+  }
+}
+
+///|
+fn make_int64_lit_expr(
+  v : Int64,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  if v == -9223372036854775808L {
+    .Binary(
+      op="-",
+      lhs=.Unary(
+        op="-",
+        expr=.Lit(.Int64("9223372036854775807L"), ty~, span~),
+        ty~,
+        span~,
+      ),
+      rhs=.Lit(.Int64("1L"), ty~, span~),
+      ty~,
+      span~,
+    )
+  } else if v < 0L {
+    .Unary(
+      op="-",
+      expr=.Lit(.Int64(@graft_macros.fmt_str!("{}L", -v)), ty~, span~),
+      ty~,
+      span~,
+    )
+  } else {
+    .Lit(.Int64(@graft_macros.fmt_str!("{}L", v)), ty~, span~)
+  }
+}
+
+///|
+fn make_uint32_lit_expr(
+  v : UInt,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  .Lit(.UInt("\{v}U"), ty~, span~)
+}
+
+///|
+fn make_uint64_lit_expr(
+  v : UInt64,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  .Lit(.UInt64("\{v}UL"), ty~, span~)
+}
+
+///|
+fn checked_add_i64(a : Int64, b : Int64) -> Int64? {
+  if (b > 0L && a <= 9223372036854775807L - b) ||
+    (b < 0L && a >= -9223372036854775808L - b) ||
+    b == 0L {
+    .Some(a + b)
+  } else {
+    .None
+  }
+}
+
+///|
+fn checked_sub_i64(a : Int64, b : Int64) -> Int64? {
+  if (b < 0L && a <= 9223372036854775807L + b) ||
+    (b > 0L && a >= -9223372036854775808L + b) ||
+    b == 0L {
+    .Some(a - b)
+  } else {
+    .None
+  }
+}
+
+///|
+fn checked_mul_i64(a : Int64, b : Int64) -> Int64? {
+  if a == 0L || b == 0L {
+    return.Some(0L)
+  }
+  let max64 : Int64 = 9223372036854775807L
+  let min64 : Int64 = -9223372036854775808L
+  if a > 0L && b > 0L {
+    if a > max64 / b {
+      return.None
+    }
+  } else if a > 0L && b < 0L {
+    if b < min64 / a {
+      return.None
+    }
+  } else if a < 0L && b > 0L {
+    if a < min64 / b {
+      return.None
+    }
+  } else if a < max64 / b {
+    return.None
+  }
+  Some(a * b)
+}
+
+///|
+fn checked_div_i64(a : Int64, b : Int64) -> Int64? {
+  if b == 0L || (a == -9223372036854775808L && b == -1L) {
+    .None
+  } else {
+    .Some(a / b)
+  }
+}
+
+///|
+fn checked_mod_i64(a : Int64, b : Int64) -> Int64? {
+  if b == 0L || (a == -9223372036854775808L && b == -1L) {
+    .None
+  } else {
+    .Some(a % b)
+  }
+}
+
+///|
+fn eval_int32_bin_op(op : String, a : Int64, b : Int64) -> Int64? {
+  match op {
+    "+" => {
+      let res = a + b
+      if res >= -2147483648L && res <= 2147483647L {
+        .Some(res)
+      } else {
+        .None
+      }
+    }
+    "-" => {
+      let res = a - b
+      if res >= -2147483648L && res <= 2147483647L {
+        .Some(res)
+      } else {
+        .None
+      }
+    }
+    "*" => {
+      let res = a * b
+      if res >= -2147483648L && res <= 2147483647L {
+        .Some(res)
+      } else {
+        .None
+      }
+    }
+    "/" =>
+      if b == 0L || (a == -2147483648L && b == -1L) {
+        .None
+      } else {
+        .Some(a / b)
+      }
+    "%" =>
+      if b == 0L || (a == -2147483648L && b == -1L) {
+        .None
+      } else {
+        .Some(a % b)
+      }
+    "&" => .Some((a.to_int() & b.to_int()).to_int64())
+    "|" => .Some((a.to_int() | b.to_int()).to_int64())
+    "^" => .Some((a.to_int() ^ b.to_int()).to_int64())
+    "<<" =>
+      if b >= 0L && b < 32L {
+        .Some((a.to_int() << b.to_int()).to_int64())
+      } else {
+        .None
+      }
+    ">>" =>
+      if b >= 0L && b < 32L {
+        .Some((a.to_int() >> b.to_int()).to_int64())
+      } else {
+        .None
+      }
+    _ => .None
+  }
+}
+
+///|
+fn eval_int64_bin_op(op : String, a : Int64, b : Int64) -> Int64? {
+  match op {
+    "+" => checked_add_i64(a, b)
+    "-" => checked_sub_i64(a, b)
+    "*" => checked_mul_i64(a, b)
+    "/" => checked_div_i64(a, b)
+    "%" => checked_mod_i64(a, b)
+    "&" => .Some(a & b)
+    "|" => .Some(a | b)
+    "^" => .Some(a ^ b)
+    "<<" =>
+      if b >= 0L && b < 64L {
+        .Some(a << b.to_int())
+      } else {
+        .None
+      }
+    ">>" =>
+      if b >= 0L && b < 64L {
+        .Some(a >> b.to_int())
+      } else {
+        .None
+      }
+    _ => .None
+  }
+}
+
+///|
+fn eval_uint32_bin_op(op : String, a : UInt, b : UInt) -> UInt? {
+  let max_u32 : UInt = 4294967295U
+  match op {
+    "+" => if a <= max_u32 - b { .Some(a + b) } else { .None }
+    "-" => if a >= b { .Some(a - b) } else { .None }
+    "*" => if b == 0U || a <= max_u32 / b { .Some(a * b) } else { .None }
+    "/" => if b != 0U { .Some(a / b) } else { .None }
+    "%" => if b != 0U { .Some(a % b) } else { .None }
+    "&" => .Some(a & b)
+    "|" => .Some(a | b)
+    "^" => .Some(a ^ b)
+    _ => .None
+  }
+}
+
+///|
+fn eval_uint64_bin_op(op : String, a : UInt64, b : UInt64) -> UInt64? {
+  let max_u64 : UInt64 = 18446744073709551615UL
+  match op {
+    "+" => if a <= max_u64 - b { .Some(a + b) } else { .None }
+    "-" => if a >= b { .Some(a - b) } else { .None }
+    "*" => if b == 0UL || a <= max_u64 / b { .Some(a * b) } else { .None }
+    "/" => if b != 0UL { .Some(a / b) } else { .None }
+    "%" => if b != 0UL { .Some(a % b) } else { .None }
+    "&" => .Some(a & b)
+    "|" => .Some(a | b)
+    "^" => .Some(a ^ b)
+    _ => .None
+  }
+}
+
+///|
+fn eval_cmp_i64(op : String, a : Int64, b : Int64) -> Bool? {
+  match op {
+    "==" => .Some(a == b)
+    "!=" => .Some(a != b)
+    "<" => .Some(a < b)
+    "<=" => .Some(a <= b)
+    ">" => .Some(a > b)
+    ">=" => .Some(a >= b)
+    _ => .None
+  }
+}
+
+///|
+fn eval_cmp_u32(op : String, a : UInt, b : UInt) -> Bool? {
+  match op {
+    "==" => .Some(a == b)
+    "!=" => .Some(a != b)
+    "<" => .Some(a < b)
+    "<=" => .Some(a <= b)
+    ">" => .Some(a > b)
+    ">=" => .Some(a >= b)
+    _ => .None
+  }
+}
+
+///|
+fn eval_cmp_u64(op : String, a : UInt64, b : UInt64) -> Bool? {
+  match op {
+    "==" => .Some(a == b)
+    "!=" => .Some(a != b)
+    "<" => .Some(a < b)
+    "<=" => .Some(a <= b)
+    ">" => .Some(a > b)
+    ">=" => .Some(a >= b)
+    _ => .None
+  }
+}
+
+///|
+fn is_explicit_int64_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Lit(Int64(_), ..) | Unary(op="-", expr=Lit(Int64(_), ..), ..) => true
+    _ => normalize_spine_for_lower(expr.ty()) is Prim(Int64)
+  }
+}
+
+///|
+fn is_explicit_uint32_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Lit(UInt(_), ..) => true
+    _ => normalize_spine_for_lower(expr.ty()) is Prim(UInt32)
+  }
+}
+
+///|
+fn is_explicit_uint64_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Lit(UInt64(_), ..) => true
+    _ => normalize_spine_for_lower(expr.ty()) is Prim(UInt64)
+  }
+}
+
+///|
+fn is_explicit_int32_expr(expr : @elab.CoreExpr) -> Bool {
+  normalize_spine_for_lower(expr.ty()) is Prim(Int32)
+}
+
+///|
+fn fold_const_value_expr(
+  cty : @sema.Ty,
+  kind : @elab.ConstValueKind,
+  result_ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr? {
+  match (kind, normalize_spine_for_lower(cty)) {
+    (Int64Val, ConstInt(n)) => .Some(make_int64_lit_expr(n, result_ty, span))
+    (IntVal, ConstInt(n)) =>
+      if normalize_spine_for_lower(result_ty) is Prim(Int64) {
+        .Some(make_int64_lit_expr(n, result_ty, span))
+      } else if n >= -2147483648L && n <= 2147483647L {
+        .Some(make_int32_lit_expr(n, result_ty, span))
+      } else {
+        .None
+      }
+    (BoolVal, ConstBool(bv)) => .Some(.Lit(.Bool(bv), ty=result_ty, span~))
+    _ => .None
+  }
+}
+
+///|
+fn fold_unary_expr(
+  op : String,
+  inner : @elab.CoreExpr,
+  ty : @sema.Ty,
+  span : @syn.Span,
+  const_mode~ : Bool = false,
+) -> @elab.CoreExpr {
+  let norm_ty = normalize_spine_for_lower(ty)
+  match op {
+    "!" =>
+      if inner is Lit(Bool(b), ..) {
+        return .Lit(.Bool(!b), ty~, span~)
+      }
+    "+" =>
+      if const_mode {
+        match inner {
+          Lit(Int(_) | Int64(_) | UInt(_) | UInt64(_), ..)
+          | Unary(op="-", expr=Lit(Int(_) | Int64(_), ..), ..) => return inner
+          _ => ()
+        }
+      }
+    "-" => {
+      // In Mode 2 fold any constant integer negation; in Mode 1 only collapse a
+      // negated negative literal (`-Lit("-5")` from negative `ConstInt`) so
+      // hand-written runtime `-(-1)` stays preserved.
+      let inner_is_neg_lit = match inner {
+        Lit(Int(s), ..) | Lit(Int64(s), ..) => s.has_prefix("-")
+        _ => false
+      }
+      if const_mode || inner_is_neg_lit {
+        let eff_i64 = norm_ty is Prim(Int64) ||
+          (norm_ty is Error && is_explicit_int64_expr(inner))
+        let eff_i32 = norm_ty is Prim(Int32) ||
+          (const_mode && norm_ty is Error && is_explicit_int32_expr(inner))
+        if eff_i64 {
+          if extract_const_int64(inner, allow_radix=const_mode) is Some(v) &&
+            v != -9223372036854775808L {
+            return make_int64_lit_expr(-v, ty, span)
+          }
+        } else if eff_i32 {
+          if extract_const_int32(inner, allow_radix=const_mode) is Some(v) &&
+            v != -2147483648L {
+            return make_int32_lit_expr(-v, ty, span)
+          }
+        }
+      }
+    }
+    "~" =>
+      if const_mode {
+        let eff_ty = if norm_ty is Error {
+          normalize_spine_for_lower(inner.ty())
+        } else {
+          norm_ty
+        }
+        match eff_ty {
+          Prim(Int32) =>
+            if extract_const_int32(inner, allow_radix=true) is Some(v) {
+              return make_int32_lit_expr((v.to_int() ^ -1).to_int64(), ty, span)
+            }
+          Prim(Int64) =>
+            if extract_const_int64(inner, allow_radix=true) is Some(v) {
+              return make_int64_lit_expr(v ^ -1L, ty, span)
+            }
+          Prim(UInt32) =>
+            if extract_const_uint32(inner, allow_radix=true) is Some(v) {
+              return make_uint32_lit_expr(v ^ 4294967295U, ty, span)
+            }
+          Prim(UInt64) =>
+            if extract_const_uint64(inner, allow_radix=true) is Some(v) {
+              return make_uint64_lit_expr(
+                v ^ 18446744073709551615UL,
+                ty,
+                span,
+              )
+            }
+          _ => ()
+        }
+      }
+    _ => ()
+  }
+  @elab.CoreExpr::Unary(op~, expr=inner, ty~, span~)
+}
+
+///|
+fn fold_cmp_expr(
+  op : String,
+  lhs : @elab.CoreExpr,
+  rhs : @elab.CoreExpr,
+  ty : @sema.Ty,
+  span : @syn.Span,
+  const_mode : Bool,
+) -> @elab.CoreExpr? {
+  match (op, lhs, rhs) {
+    ("==", Lit(Bool(a), ..), Lit(Bool(b), ..)) =>
+      return .Some(.Lit(.Bool(a == b), ty~, span~))
+    ("!=", Lit(Bool(a), ..), Lit(Bool(b), ..)) =>
+      return .Some(.Lit(.Bool(a != b), ty~, span~))
+    ("==", Lit(String(a), ..), Lit(String(b), ..)) =>
+      return .Some(.Lit(.Bool(a == b), ty~, span~))
+    ("!=", Lit(String(a), ..), Lit(String(b), ..)) =>
+      return .Some(.Lit(.Bool(a != b), ty~, span~))
+    _ => ()
+  }
+  if is_explicit_uint64_expr(lhs) || is_explicit_uint64_expr(rhs) {
+    if extract_const_uint64(lhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(a) &&
+      extract_const_uint64(rhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(b) {
+      if eval_cmp_u64(op, a, b) is Some(res) {
+        return .Some(.Lit(.Bool(res), ty~, span~))
+      }
+    }
+    return .None
+  }
+  if is_explicit_uint32_expr(lhs) || is_explicit_uint32_expr(rhs) {
+    if extract_const_uint32(lhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(a) &&
+      extract_const_uint32(rhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(b) {
+      if eval_cmp_u32(op, a, b) is Some(res) {
+        return .Some(.Lit(.Bool(res), ty~, span~))
+      }
+    }
+    return .None
+  }
+  if is_explicit_int64_expr(lhs) || is_explicit_int64_expr(rhs) {
+    if extract_const_int64(lhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(a) &&
+      extract_const_int64(rhs, allow_radix=const_mode, allow_unsuffixed=true)
+      is Some(b) {
+      if eval_cmp_i64(op, a, b) is Some(res) {
+        return .Some(.Lit(.Bool(res), ty~, span~))
+      }
+    }
+    return .None
+  }
+  let both_i32 = (is_explicit_int32_expr(lhs) && is_explicit_int32_expr(rhs)) ||
+    (const_mode &&
+      !(normalize_spine_for_lower(lhs.ty()) is Prim(Byte | Float | Double)) &&
+      !(normalize_spine_for_lower(rhs.ty()) is Prim(Byte | Float | Double)))
+  if both_i32 {
+    if extract_const_int32(lhs, allow_radix=const_mode) is Some(a) &&
+      extract_const_int32(rhs, allow_radix=const_mode) is Some(b) {
+      if eval_cmp_i64(op, a, b) is Some(res) {
+        return .Some(.Lit(.Bool(res), ty~, span~))
+      }
+    }
+  }
+  None
+}
+
+fn pat_is_irrefutable(pat : @elab.CorePat) -> Bool {
+  match pat {
+    Wildcard | Bind(_, ..) => true
+    Tuple(ps) => ps.all(pat_is_irrefutable)
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      fields.all(fn(f) { pat_is_irrefutable(f.1) })
+    Alias(pat=inner, ..) => pat_is_irrefutable(inner)
+    Lit(_) | Array(..) | Range(..) | Ctor(..) | Or(_, _) => false
+  }
+}
+
+///|
+fn pat_has_any_binder(pat : @elab.CorePat) -> Bool {
+  match pat {
+    Bind(id, ..) => id.hint() != "_"
+    Alias(binder~, pat=inner, ..) =>
+      binder.hint() != "_" || pat_has_any_binder(inner)
+    Array(prefix~, rest~, suffix~) =>
+      (match rest {
+        Some(rid) => rid.hint() != "_"
+        None => false
+      }) ||
+        prefix.any(pat_has_any_binder) ||
+        suffix.any(pat_has_any_binder)
+    _ => any_core_pat_children(pat, pat_has_any_binder)
+  }
+}
+
+///|
+fn expr_introduces_is_pat_bindings(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    IsPat(pat~, ..) => pat_has_any_binder(pat)
+    Binary(op="&&", lhs~, rhs~, ..) =>
+      expr_introduces_is_pat_bindings(lhs) ||
+        expr_introduces_is_pat_bindings(rhs)
+    _ => false
+  }
+}
+
+///|
+fn fold_binary_expr(
+  op : String,
+  lhs : @elab.CoreExpr,
+  rhs : @elab.CoreExpr,
+  ty : @sema.Ty,
+  span : @syn.Span,
+  const_mode~ : Bool = false,
+) -> @elab.CoreExpr {
+  match op {
+    "&&" =>
+      match (lhs, rhs) {
+        (Lit(Bool(true), ..), _) => return rhs
+        (_, Lit(Bool(true), ..)) => return lhs
+        (Lit(Bool(false), ..), _) if !expr_introduces_is_pat_bindings(rhs) =>
+          return @elab.CoreExpr::Lit(@elab.Literal::Bool(false), ty~, span~)
+        _ => ()
+      }
+    "||" =>
+      match (lhs, rhs) {
+        (Lit(Bool(false), ..), _) => return rhs
+        (_, Lit(Bool(false), ..)) => return lhs
+        (Lit(Bool(true), ..), _) =>
+          return @elab.CoreExpr::Lit(@elab.Literal::Bool(true), ty~, span~)
+        _ => ()
+      }
+    "==" | "!=" | "<" | "<=" | ">" | ">=" =>
+      if fold_cmp_expr(op, lhs, rhs, ty, span, const_mode) is Some(folded) {
+        return folded
+      }
+    "+" => {
+      if lhs is Lit(String(a), ..) && rhs is Lit(String(b), ..) {
+        if a.length() + b.length() <= MAX_FOLDED_STRING_LEN {
+          return @elab.CoreExpr::Lit(
+            @elab.Literal::String(@graft_macros.fmt_str!("{:s}{:s}", a, b)),
+            ty~,
+            span~,
+          )
+        }
+      }
+      let norm_ty = normalize_spine_for_lower(ty)
+      let is_u64 = const_mode &&
+        (norm_ty is Prim(UInt64) ||
+          (norm_ty is Error &&
+            (is_explicit_uint64_expr(lhs) || is_explicit_uint64_expr(rhs))))
+      let is_u32 = const_mode &&
+        (norm_ty is Prim(UInt32) ||
+          (norm_ty is Error &&
+            (is_explicit_uint32_expr(lhs) || is_explicit_uint32_expr(rhs))))
+      let is_i64 = norm_ty is Prim(Int64) ||
+        (norm_ty is Error &&
+          (is_explicit_int64_expr(lhs) || is_explicit_int64_expr(rhs)))
+      let is_i32 = norm_ty is Prim(Int32) ||
+        (const_mode &&
+          norm_ty is Error &&
+          !is_u64 &&
+          !is_u32 &&
+          !is_i64 &&
+          is_explicit_int32_expr(lhs) &&
+          is_explicit_int32_expr(rhs))
+      if is_u64 {
+        if extract_const_uint64(lhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(a) &&
+          extract_const_uint64(rhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(b) &&
+          eval_uint64_bin_op("+", a, b) is Some(res) {
+          return make_uint64_lit_expr(res, .Prim(.UInt64), span)
+        }
+      } else if is_u32 {
+        if extract_const_uint32(lhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(a) &&
+          extract_const_uint32(rhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(b) &&
+          eval_uint32_bin_op("+", a, b) is Some(res) {
+          return make_uint32_lit_expr(res, .Prim(.UInt32), span)
+        }
+      } else if is_i64 {
+        if extract_const_int64(
+          lhs,
+          allow_radix=const_mode,
+          allow_unsuffixed=const_mode,
+        )
+          is Some(a) &&
+          extract_const_int64(
+            rhs,
+            allow_radix=const_mode,
+            allow_unsuffixed=const_mode,
+          )
+          is Some(b) &&
+          checked_add_i64(a, b) is Some(res) {
+          let rty = if norm_ty is Error { @sema.Ty::Prim(.Int64) } else { ty }
+          return make_int64_lit_expr(res, rty, span)
+        }
+      } else if is_i32 {
+        if extract_const_int32(lhs, allow_radix=const_mode) is Some(a) &&
+          extract_const_int32(rhs, allow_radix=const_mode) is Some(b) &&
+          eval_int32_bin_op("+", a, b) is Some(res) {
+          let rty = if norm_ty is Error { @sema.Ty::Prim(.Int32) } else { ty }
+          return make_int32_lit_expr(res, rty, span)
+        }
+      }
+    }
+    "-" | "*" => {
+      let norm_ty = normalize_spine_for_lower(ty)
+      let is_u64 = const_mode &&
+        (norm_ty is Prim(UInt64) ||
+          (norm_ty is Error &&
+            (is_explicit_uint64_expr(lhs) || is_explicit_uint64_expr(rhs))))
+      let is_u32 = const_mode &&
+        (norm_ty is Prim(UInt32) ||
+          (norm_ty is Error &&
+            (is_explicit_uint32_expr(lhs) || is_explicit_uint32_expr(rhs))))
+      let is_i64 = norm_ty is Prim(Int64) ||
+        (norm_ty is Error &&
+          (is_explicit_int64_expr(lhs) || is_explicit_int64_expr(rhs)))
+      let is_i32 = norm_ty is Prim(Int32) ||
+        (const_mode &&
+          norm_ty is Error &&
+          !is_u64 &&
+          !is_u32 &&
+          !is_i64 &&
+          is_explicit_int32_expr(lhs) &&
+          is_explicit_int32_expr(rhs))
+      if is_u64 {
+        if extract_const_uint64(lhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(a) &&
+          extract_const_uint64(rhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(b) &&
+          eval_uint64_bin_op(op, a, b) is Some(res) {
+          return make_uint64_lit_expr(res, .Prim(.UInt64), span)
+        }
+      } else if is_u32 {
+        if extract_const_uint32(lhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(a) &&
+          extract_const_uint32(rhs, allow_radix=true, allow_unsuffixed=true)
+          is Some(b) &&
+          eval_uint32_bin_op(op, a, b) is Some(res) {
+          return make_uint32_lit_expr(res, .Prim(.UInt32), span)
+        }
+      } else if is_i64 {
+        if extract_const_int64(
+          lhs,
+          allow_radix=const_mode,
+          allow_unsuffixed=const_mode,
+        )
+          is Some(a) &&
+          extract_const_int64(
+            rhs,
+            allow_radix=const_mode,
+            allow_unsuffixed=const_mode,
+          )
+          is Some(b) &&
+          eval_int64_bin_op(op, a, b) is Some(res) {
+          let rty = if norm_ty is Error { @sema.Ty::Prim(.Int64) } else { ty }
+          return make_int64_lit_expr(res, rty, span)
+        }
+      } else if is_i32 {
+        if extract_const_int32(lhs, allow_radix=const_mode) is Some(a) &&
+          extract_const_int32(rhs, allow_radix=const_mode) is Some(b) &&
+          eval_int32_bin_op(op, a, b) is Some(res) {
+          let rty = if norm_ty is Error { @sema.Ty::Prim(.Int32) } else { ty }
+          return make_int32_lit_expr(res, rty, span)
+        }
+      }
+    }
+    "/" | "%" | "&" | "|" | "^" =>
+      if const_mode {
+        let norm_ty = normalize_spine_for_lower(ty)
+        let is_u64 = norm_ty is Prim(UInt64) ||
+          (norm_ty is Error &&
+            (is_explicit_uint64_expr(lhs) || is_explicit_uint64_expr(rhs)))
+        let is_u32 = norm_ty is Prim(UInt32) ||
+          (norm_ty is Error &&
+            (is_explicit_uint32_expr(lhs) || is_explicit_uint32_expr(rhs)))
+        let is_i64 = norm_ty is Prim(Int64) ||
+          (norm_ty is Error &&
+            (is_explicit_int64_expr(lhs) || is_explicit_int64_expr(rhs)))
+        let is_i32 = norm_ty is Prim(Int32) ||
+          (norm_ty is Error &&
+            !is_u64 &&
+            !is_u32 &&
+            !is_i64 &&
+            is_explicit_int32_expr(lhs) &&
+            is_explicit_int32_expr(rhs))
+        if is_u64 {
+          if extract_const_uint64(lhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(a) &&
+            extract_const_uint64(rhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(b) &&
+            eval_uint64_bin_op(op, a, b) is Some(res) {
+            return make_uint64_lit_expr(res, .Prim(.UInt64), span)
+          }
+        } else if is_u32 {
+          if extract_const_uint32(lhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(a) &&
+            extract_const_uint32(rhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(b) &&
+            eval_uint32_bin_op(op, a, b) is Some(res) {
+            return make_uint32_lit_expr(res, .Prim(.UInt32), span)
+          }
+        } else if is_i64 {
+          if extract_const_int64(lhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(a) &&
+            extract_const_int64(rhs, allow_radix=true, allow_unsuffixed=true)
+            is Some(b) &&
+            eval_int64_bin_op(op, a, b) is Some(res) {
+            return make_int64_lit_expr(res, .Prim(.Int64), span)
+          }
+        } else if is_i32 {
+          if extract_const_int32(lhs, allow_radix=true) is Some(a) &&
+            extract_const_int32(rhs, allow_radix=true) is Some(b) &&
+            eval_int32_bin_op(op, a, b) is Some(res) {
+            return make_int32_lit_expr(res, .Prim(.Int32), span)
+          }
+        }
+      }
+    "<<" | ">>" =>
+      if const_mode {
+        if extract_const_int32(rhs, allow_radix=true) is Some(shift) {
+          let norm_ty = normalize_spine_for_lower(ty)
+          let is_u64 = norm_ty is Prim(UInt64) ||
+            (norm_ty is Error && is_explicit_uint64_expr(lhs))
+          let is_u32 = norm_ty is Prim(UInt32) ||
+            (norm_ty is Error && is_explicit_uint32_expr(lhs))
+          let is_i64 = norm_ty is Prim(Int64) ||
+            (norm_ty is Error && is_explicit_int64_expr(lhs))
+          let is_i32 = norm_ty is Prim(Int32) ||
+            (norm_ty is Error &&
+              !is_u64 &&
+              !is_u32 &&
+              !is_i64 &&
+              is_explicit_int32_expr(lhs))
+          if is_u64 {
+            if shift >= 0L &&
+              shift < 64L &&
+              extract_const_uint64(lhs, allow_radix=true, allow_unsuffixed=true)
+              is Some(a) {
+              let res = if op == "<<" {
+                a << shift.to_int()
+              } else {
+                a >> shift.to_int()
+              }
+              return make_uint64_lit_expr(res, .Prim(.UInt64), span)
+            }
+          } else if is_u32 {
+            if shift >= 0L &&
+              shift < 32L &&
+              extract_const_uint32(lhs, allow_radix=true, allow_unsuffixed=true)
+              is Some(a) {
+              let res = if op == "<<" {
+                a << shift.to_int()
+              } else {
+                a >> shift.to_int()
+              }
+              return make_uint32_lit_expr(res, .Prim(.UInt32), span)
+            }
+          } else if is_i64 {
+            if extract_const_int64(lhs, allow_radix=true, allow_unsuffixed=true)
+              is Some(a) &&
+              eval_int64_bin_op(op, a, shift) is Some(res) {
+              return make_int64_lit_expr(res, .Prim(.Int64), span)
+            }
+          } else if is_i32 {
+            if extract_const_int32(lhs, allow_radix=true) is Some(a) &&
+              eval_int32_bin_op(op, a, shift) is Some(res) {
+              return make_int32_lit_expr(res, .Prim(.Int32), span)
+            }
+          }
+        }
+      }
+    _ => ()
+  }
+  @elab.CoreExpr::Binary(op~, lhs~, rhs~, ty~, span~)
+}
+
+///|
+/// Returns `true` when a `CoreDecl::Const` RHS contains a construct that `moonc`
+/// rejects (`[4142]`/`[4143]`) or references a folded local `const`, so Mode 2
+/// aggressive primitive folding should run. Already-legal constant expressions
+/// such as `pub const MASK = 0xFF << 8` return `false` to preserve formatting.
+fn const_rhs_needs_aggressive_fold(
+  expr : @elab.CoreExpr,
+  local_consts : LocalConstEnv,
+) -> Bool {
+  match expr {
+    ConstValue(..)
+    | If(..)
+    | Match(..)
+    | Let(..)
+    | LetPat(..)
+    | LetFn(..)
+    | Block(..)
+    | Seq(..) => true
+    Global(name~, ..) =>
+      !name.contains("@") &&
+      !name.contains("::") &&
+      !name.contains(".") &&
+      local_consts.folded.contains(name)
+    Unary(op~, expr=inner, ..) =>
+      op == "!" ||
+      op == "~" ||
+      const_rhs_needs_aggressive_fold(inner, local_consts)
+    Binary(op~, lhs~, rhs~, ..) =>
+      match op {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => true
+        _ =>
+          const_rhs_needs_aggressive_fold(lhs, local_consts) ||
+          const_rhs_needs_aggressive_fold(rhs, local_consts)
+      }
+    Ascribe(expr=inner, ..) =>
+      const_rhs_needs_aggressive_fold(inner, local_consts)
+    _ => false
+  }
+}
+
+///|
+/// Canonicalizes a folded `CoreDecl::Const` RHS into a concrete typed primitive
+/// literal expression for local `const` propagation. Returns `None` if the RHS
+/// did not fold all the way to a supported pure primitive literal.
+fn canonicalize_folded_const_value(
+  expr : @elab.CoreExpr,
+  decl_ty : @sema.Ty,
+) -> @elab.CoreExpr? {
+  let sp = expr.span()
+  let norm_decl = normalize_spine_for_lower(decl_ty)
+  match expr {
+    Lit(Bool(b), ..) => .Some(.Lit(.Bool(b), ty=.Prim(.Bool), span=sp))
+    Lit(String(s), ..) =>
+      if s.length() <= MAX_FOLDED_STRING_LEN {
+        .Some(.Lit(.String(s), ty=.Prim(.String), span=sp))
+      } else {
+        .None
+      }
+    _ =>
+      match norm_decl {
+        Prim(Int64) =>
+          extract_const_int64(expr, allow_radix=true, allow_unsuffixed=true).map(
+            fn(v) { make_int64_lit_expr(v, .Prim(.Int64), sp) },
+          )
+        Prim(UInt32) =>
+          extract_const_uint32(expr, allow_radix=true, allow_unsuffixed=true).map(
+            fn(v) { make_uint32_lit_expr(v, .Prim(.UInt32), sp) },
+          )
+        Prim(UInt64) =>
+          extract_const_uint64(expr, allow_radix=true, allow_unsuffixed=true).map(
+            fn(v) { make_uint64_lit_expr(v, .Prim(.UInt64), sp) },
+          )
+        Prim(Int32) =>
+          extract_const_int32(expr, allow_radix=true).map(
+            fn(v) { make_int32_lit_expr(v, .Prim(.Int32), sp) },
+          )
+        Error =>
+          if is_explicit_uint64_expr(expr) {
+            extract_const_uint64(expr, allow_radix=true).map(
+              fn(v) { make_uint64_lit_expr(v, .Prim(.UInt64), sp) },
+            )
+          } else if is_explicit_uint32_expr(expr) {
+            extract_const_uint32(expr, allow_radix=true).map(
+              fn(v) { make_uint32_lit_expr(v, .Prim(.UInt32), sp) },
+            )
+          } else if is_explicit_int64_expr(expr) {
+            extract_const_int64(expr, allow_radix=true).map(
+              fn(v) { make_int64_lit_expr(v, .Prim(.Int64), sp) },
+            )
+          } else {
+            extract_const_int32(expr, allow_radix=true).map(
+              fn(v) { make_int32_lit_expr(v, .Prim(.Int32), sp) },
+            )
+          }
+        _ => .None
+      }
+  }
+}
+
+///|
+/// Builds the folded local `const` environment across all `CoreDecl::Const`
+/// declarations in the file/package in topological order with explicit
+/// `Visiting` / `Visited` cycle detection. Cyclic or non-primitive constants
+/// are left absent so cyclic references remain unfolded for `moonc` to report.
+fn build_local_const_env(
+  raw_consts : Map[String, (@sema.Ty, @elab.CoreExpr)],
+  sema_env : @sema.Env?,
+) -> LocalConstEnv {
+  if raw_consts.is_empty() {
+    return LocalConstEnv::empty()
+  }
+  let states : Map[String, ConstEvalState] = Map([])
+  let folded : Map[String, @elab.CoreExpr] = Map([])
+  fn resolve(name : String) -> @elab.CoreExpr? {
+    match states.get(name) {
+      Some(Visited) => return folded.get(name)
+      Some(Visiting) => return .None
+      None => ()
+    }
+    guard raw_consts.get(name) is Some((decl_ty, rhs)) else { return .None }
+    states[name] = Visiting
+    let mutated : Map[Int32, Bool] = Map([])
+    collect_mutated_locals(rhs, using out = mutated)
+    let ctx : ConstFoldCtx = {
+      aggressive: true,
+      resolve_const: fn(dep_name, span) {
+        resolve(dep_name).map(fn(e) { replace_const_lit_span(e, span) })
+      },
+    }
+    given sema_env : @sema.Env? = sema_env
+    given mutated : Map[Int32, Bool] = mutated
+    given originally_used : OriginallyUsedLocals = { ids: Map([]) }
+    given const_ctx : ConstFoldCtx = ctx
+    let simplified = simplify_expr_inner(rhs)
+    let canon = canonicalize_folded_const_value(simplified, decl_ty)
+    states[name] = Visited
+    if canon is Some(lit_expr) {
+      folded[name] = lit_expr
+    }
+    canon
+  }
+  for name, _ in raw_consts {
+    ignore(resolve(name))
+  }
+  { folded, }
+}
+
+///|
+fn expr_is_unit_literal(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Lit(Unit, ..) | Tuple(elems=[], ..) | NamedTuple(fields=[], ..) => true
+    _ => false
+  }
+}
+
+///|
+fn expr_has_scoped_stmt(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Let(..) | LetPat(..) | LetFn(..) | Guard(..) | Defer(..) => true
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) =>
+      stmts.any(expr_has_scoped_stmt) || expr_has_scoped_stmt(last)
+    _ => false
+  }
+}
+
+///|
+fn flatten_stmt_expr(
+  expr : @elab.CoreExpr,
+  out : Array[@elab.CoreExpr],
+) -> Unit {
+  if expr_is_unit_literal(expr) {
+    return
+  }
+  match expr {
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) if !expr_has_scoped_stmt(
+      expr,
+    ) => {
+      for s in stmts {
+        flatten_stmt_expr(s, out)
+      }
+      flatten_stmt_expr(last, out)
+    }
+    _ => out.push(expr)
+  }
+}
+
+///|
+fn loop_has_value_break(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Break(value=Some(_), ..) => true
+    Lambda(..) | LetFn(..) => false
+    Passthrough(..) | Raw(..) => true
+    _ => any_core_expr_children(expr, loop_has_value_break)
+  }
+}
+
+///|
+fn stmt_is_known_unit_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Assign(..) => true
+    If(else_=None, ..) => true
+    While(body~, ty~, ..) =>
+      match normalize_spine_for_lower(ty) {
+        Prim(Unit) | Tuple([]) | NamedTuple([]) => !loop_has_value_break(body)
+        _ => ty_contains_error(ty) && !loop_has_value_break(body)
+      }
+    For(body~, else_~, ty~, ..) | ForEach(body~, else_~, ty~, ..) => {
+      let else_is_unit = match else_ {
+        None => true
+        Some(el) => stmt_is_known_unit_expr(el)
+      }
+      match normalize_spine_for_lower(ty) {
+        Prim(Unit) | Tuple([]) | NamedTuple([]) =>
+          else_is_unit && !loop_has_value_break(body)
+        _ =>
+          ty_contains_error(ty) && else_is_unit && !loop_has_value_break(body)
+      }
+    }
+    _ =>
+      match normalize_spine_for_lower(expr.ty()) {
+        Prim(Unit) | Tuple([]) | NamedTuple([]) => true
+        _ => false
+      }
+  }
+}
+
+///|
+fn normalize_seq_block(
+  is_block : Bool,
+  stmts : Array[@elab.CoreExpr],
+  last : @elab.CoreExpr,
+  ty : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.CoreExpr {
+  let flat : Array[@elab.CoreExpr] = []
+  for s in stmts {
+    flatten_stmt_expr(s, flat)
+  }
+  let mut final_last = last
+  match last {
+    Seq(stmts=ls, last=ll, ..)
+    | Block(stmts=ls, last=ll, ..) if !expr_has_scoped_stmt(last) => {
+      for s in ls {
+        flatten_stmt_expr(s, flat)
+      }
+      final_last = ll
+    }
+    _ => ()
+  }
+  if expr_is_unit_literal(final_last) &&
+    !flat.is_empty() &&
+    stmt_is_known_unit_expr(flat[flat.length() - 1]) {
+    final_last = flat.pop().unwrap()
+  }
+  if flat.is_empty() {
+    final_last
+  } else if is_block {
+    .Block(stmts=flat, last=final_last, ty~, span~)
+  } else {
+    .Seq(stmts=flat, last=final_last, ty~, span~)
+  }
+}
+
+///|
+fn is_known_builtin_ctor_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Ctor(def~, name~, ..) => is_builtin_ctor_def(def, name)
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` when `arm` is an unguarded η-identity arm reconstructing the
+/// exact value matched by its pattern (e.g., `Ok(x) => Ok(x)`, `Err(e) => Err(e)`,
+/// `Some(x) => Some(x)`, `None => None`, or `x => x`).
+fn is_eta_identity_arm(arm : @elab.CoreArm) -> Bool {
+  if arm.guard_ is Some(_) {
+    return false
+  }
+  match (arm.pat, arm.body) {
+    (Bind(pid, ..), Local(bid, ..)) => pid.id() == bid.id()
+    (
+      Ctor(def=pd, name=pn, args=pargs),
+      Ctor(def=bd, name=bn, args=bargs, ..),
+    ) if pn == bn && pd == bd && pargs.length() == bargs.length() => {
+      for i in 0..<pargs.length() {
+        if pargs[i].0 != bargs[i].0 {
+          return false
+        }
+        match (pargs[i].1, bargs[i].1) {
+          (Bind(pid, ..), Local(bid, ..)) if pid.id() == bid.id() => ()
+          _ => return false
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn arm_ctor_may_have_mut_payload(
+  sty : @sema.Ty,
+  arm : @elab.CoreArm,
+  sema_env : @sema.Env?,
+) -> Bool {
+  match arm.pat {
+    Ctor(def=pdef, name=cname, args=pargs) if !pargs.is_empty() =>
+      match sty {
+        Option(_) => false
+        Named(def~, ..) =>
+          if def.is_builtin("Option") || def.is_builtin("Result") {
+            false
+          } else {
+            match sema_env {
+              Some(senv) => {
+                let target_def = if pdef.name.is_empty() { def } else { pdef }
+                let vp_opt = match senv.lookup_variant_params(
+                  target_def,
+                  cname,
+                ) {
+                  Some(vp) => Some(vp)
+                  None => senv.lookup_variant_params(def, cname)
+                }
+                match vp_opt {
+                  Some(vparams) => vparams.any(fn(vp) { vp.mutable })
+                  None => true
+                }
+              }
+              None => true
+            }
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` when every arm of `match scrut { ... }` is an unguarded η-identity
+/// reconstruction, the match covers all variants of `scrut`'s type (or ends in a
+/// catch-all binder arm), AND the scrutinee & match result have matching non-error types.
+fn is_eta_identity_match(
+  scrut : @elab.CoreExpr,
+  arms : Array[@elab.CoreArm],
+  match_ty : @sema.Ty,
+  sema_env : @sema.Env?,
+) -> Bool {
+  if arms.is_empty() || !arms.all(is_eta_identity_arm) {
+    return false
+  }
+  let sty = normalize_spine_for_lower(scrut.ty())
+  let rty = normalize_spine_for_lower(match_ty)
+  if ty_contains_error(sty) || ty_contains_error(rty) || sty != rty {
+    return false
+  }
+  // Never eta-fold an enum match when any matched constructor carries `mut`
+  // payload fields (reconstructing the variant performs a shallow copy).
+  if arms.any(fn(a) { arm_ctor_may_have_mut_payload(sty, a, sema_env) }) {
+    return false
+  }
+  // A catch-all `x => x` arm covers all remaining cases.
+  if arms.any(fn(a) { a.guard_ is None && a.pat is Bind(_) }) {
+    return true
+  }
+  let covered : Map[String, Bool] = Map([])
+  for a in arms {
+    match a.pat {
+      Ctor(name~, ..) => covered[name] = true
+      _ => return false
+    }
+  }
+  match sty {
+    Option(_) => covered.contains("Some") && covered.contains("None")
+    Named(def~, ..) =>
+      if def.is_builtin("Result") {
+        covered.contains("Ok") && covered.contains("Err")
+      } else {
+        match sema_env {
+          Some(senv) =>
+            match senv.lookup_enum(def) {
+              Some(ed) =>
+                !ed.variants.is_empty() &&
+                  ed.variants.all(fn(v) { covered.contains(v.name) })
+              None => false
+            }
+          None => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum TupleArmStatus {
+  Matched
+  Disjoint
+  Undecided
+}
+
+///|
+fn classify_tuple_ctor_arm(
+  elems : Array[@elab.CoreExpr],
+  sub_pats : Array[@elab.CorePat],
+) using (sema_env : @sema.Env?, mutated : Map[Int32, Bool]) -> #(
+  status : TupleArmStatus,
+  lets : Array[#(binder : @elab.LocalId, ty : @sema.Ty, val : @elab.CoreExpr)],
+) {
+  let mut status : TupleArmStatus =.Matched
+  let lets : Array[#(
+    binder : @elab.LocalId,
+    ty : @sema.Ty,
+    val : @elab.CoreExpr,
+  )] = []
+  for i in 0..<elems.length() {
+    guard elems[i] is Ctor(name=cname, args=cargs, ..) else {
+      return #(status = TupleArmStatus::Undecided, lets = [])
+    }
+    match sub_pats[i] {
+      Wildcard =>
+        if !cargs.all(fn(a) { expr_is_pure_and_immutable(a.1) }) &&
+          status.is_matched() {
+          status = TupleArmStatus::Undecided
+        }
+      Ctor(name=pname, args=pargs, ..) =>
+        if pname == cname {
+          if cargs.is_empty() && pargs.is_empty() {
+            ()
+          } else if cargs.length() == 1 &&
+            pargs.length() == 1 &&
+            cargs[0].0 is None &&
+            pargs[0].0 is None {
+            match pargs[0].1 {
+              Wildcard =>
+                if !expr_is_pure_and_immutable(cargs[0].1) &&
+                  status.is_matched() {
+                  status = TupleArmStatus::Undecided
+                }
+              Bind(bid, ty=bty) =>
+                lets.push(#(binder = bid, ty = bty, val = cargs[0].1))
+              _ =>
+                if status.is_matched() {
+                  status = TupleArmStatus::Undecided
+                }
+            }
+          } else if status.is_matched() {
+            status = TupleArmStatus::Undecided
+          }
+        } else if is_builtin_ctor_name(pname) {
+          status = TupleArmStatus::Disjoint
+        } else if status.is_matched() {
+          status = TupleArmStatus::Undecided
+        }
+      _ =>
+        if status.is_matched() {
+          status = TupleArmStatus::Undecided
+        }
+    }
+  }
+  #(status~, lets~)
+}
+
+///|
+/// Folds `match (Some(a), Some(b)) { (Some(x), Some(y)) => body, _ => ... }`
+/// when every tuple element is a known builtin constructor (`Some`/`None`/`Ok`/`Err`)
+/// and arm order / guards / pure-discard invariants hold.
+fn try_fold_tuple_ctor_match(
+  elems : Array[@elab.CoreExpr],
+  arms : Array[@elab.CoreArm],
+  ty : @sema.Ty,
+  span : @syn.Span,
+) using (sema_env : @sema.Env?, mutated : Map[Int32, Bool]) -> @elab.CoreExpr? {
+  let all_payloads_pure = fn() -> Bool {
+    elems.all(
+      fn(el) {
+        match el {
+          Ctor(args~, ..) => args.all(fn(a) { expr_is_pure_and_immutable(a.1) })
+          _ => false
+        }
+      },
+    )
+  }
+  for arm in arms {
+    if arm.guard_ is Some(_) {
+      return.None
+    }
+    match arm.pat {
+      Wildcard =>
+        if all_payloads_pure() { return.Some(arm.body) } else { return.None }
+      Tuple(sub_pats) if sub_pats.length() == elems.length() => {
+        let #(status~, lets~) = classify_tuple_ctor_arm(elems, sub_pats)
+        match status {
+          Matched => {
+            // Prevent sequential `let b0 = v0; let b1 = v1` from capturing an
+            // outer local or global variable referenced inside any later `v_j`
+            // (e.g. `let f = 42; match (Some(10), Some(f)) { (Some(f), Some(y)) => f + y }`).
+            for i in 0..<lets.length() {
+              let bi = lets[i].binder
+              let hint = bi.hint()
+              given target_id : Int32 = bi.id()
+              for j in (i + 1)..<lets.length() {
+                let vj = lets[j].val
+                if expr_has_opaque_passthrough(vj) ||
+                  count_local_uses(vj) > 0 ||
+                  expr_uses_local_hint(vj, hint) ||
+                  expr_uses_global_name(vj, hint) {
+                  return.None
+                }
+              }
+            }
+            let mut acc = arm.body
+            let mut j = lets.length() - 1
+            while j >= 0 {
+              let #(binder~, ty = bty, val~) = lets[j]
+              acc =.Let(
+                binder~,
+                mutable=false,
+                ty=bty,
+                val~,
+                body=acc,
+                result_ty=ty,
+                span~,
+              )
+              j -= 1
+            }
+            return.Some(acc)
+          }
+          Disjoint => continue
+          Undecided => return.None
+        }
+      }
+      _ => return.None
+    }
+  }
+  return.None
+}

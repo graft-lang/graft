@@ -1,0 +1,664 @@
+///|
+/// Unified lossless lexer for MoonBit + Graft (`.gmbt`).
+///
+/// Guarantees `lex_cst(src).map(_.1).join("") == src` for arbitrary UTF-16 input,
+/// including malformed/incomplete code during live editing, nested string
+/// interpolations containing char/string literals, multiline `#|`/`$|`/`tag$|`
+/// strings, `tag$"..."` / `tag"..."` tagged strings, all numeric bases/suffixes,
+/// and non-ASCII Unicode proof symbols.
+priv struct LexCtx {
+  src : String
+  len : Int32
+  out : Array[(GKind, String)]
+}
+
+///|
+type TokenSpan = #(start : Int32, end : Int32)
+
+///|
+type QuotedScan = #(end : Int32, has_interp : Bool, closed : Bool)
+
+///|
+type PunctToken = #(kind : GKind, width : Int32)
+
+///|
+fn is_ident_start(ch : UInt16) -> Bool {
+  (ch >= 0x61 && ch <= 0x7a) || (ch >= 0x41 && ch <= 0x5a) || ch == 0x5f
+}
+
+///|
+fn is_ident_cont(ch : UInt16) -> Bool {
+  is_ident_start(ch) || (ch >= 0x30 && ch <= 0x39)
+}
+
+///|
+fn is_upper(ch : UInt16) -> Bool {
+  ch >= 0x41 && ch <= 0x5a
+}
+
+///|
+fn is_digit(ch : UInt16) -> Bool {
+  ch >= 0x30 && ch <= 0x39
+}
+
+///|
+fn is_hex_digit(ch : UInt16) -> Bool {
+  is_digit(ch) || (ch >= 0x61 && ch <= 0x66) || (ch >= 0x41 && ch <= 0x46)
+}
+
+///|
+fn is_high_surrogate(ch : UInt16) -> Bool {
+  ch >= 0xd800 && ch <= 0xdbff
+}
+
+///|
+fn is_low_surrogate(ch : UInt16) -> Bool {
+  ch >= 0xdc00 && ch <= 0xdfff
+}
+
+///|
+fn slice_span(span : TokenSpan) using (lex : LexCtx) -> String {
+  let #(start~, end~) = span
+  lex.src.clamped_view(start~, end~).to_owned()
+}
+
+///|
+fn emit_tok(kind : GKind, span : TokenSpan) using (lex : LexCtx) -> Unit {
+  lex.out.push((kind, slice_span(span)))
+}
+
+let max_interp_depth : Int32 = 128
+
+///|
+/// Scans a quoted string or char literal starting just after the opening quote.
+/// Properly tracks nested `{...}`, nested `"..."`, and char literals `'{'`/`'}'`
+/// inside `\{...}` string interpolations without miscounting brace depth.
+fn scan_quoted(
+  start : Int32,
+  quote : UInt16,
+  allow_interp : Bool,
+  interp_depth~ : Int32 = 0,
+) using (lex : LexCtx) -> QuotedScan {
+  let src = lex.src
+  let len = lex.len
+  let mut i = start
+  let mut has_interp = false
+  while i < len {
+    let ch = src.code_unit_at(i)
+    if ch == quote {
+      return #(end = i + 1, has_interp~, closed = true)
+    }
+    if (ch == 0x0a || ch == 0x0d) && (quote == 0x22 || quote == 0x27) {
+      return #(end = i, has_interp~, closed = false)
+    }
+    if ch == 0x5c {
+      i += 1
+      if i >= len {
+        return #(end = len, has_interp~, closed = false)
+      }
+      let esc = src.code_unit_at(i)
+      if allow_interp && esc == 0x7b {
+        if interp_depth >= max_interp_depth {
+          return #(end = i + 1, has_interp = true, closed = false)
+        }
+        has_interp = true
+        i += 1
+        let mut depth : Int32 = 1
+        while i < len && depth > 0 {
+          let c = src.code_unit_at(i)
+          if c == 0x7b {
+            depth += 1
+            i += 1
+          } else if c == 0x7d {
+            depth -= 1
+            i += 1
+          } else if c == 0x22 {
+            // Nested quoted string (`"..."` / `tag$"..."`) vs raw (`b"..."` / `tag"..."`) inside `\{...}`.
+            let is_raw_prefix = i > 0 && is_ident_cont(src.code_unit_at(i - 1))
+            let #(end = next_i, ..) = scan_quoted(
+              i + 1,
+              0x22,
+              !is_raw_prefix,
+              interp_depth=interp_depth + 1,
+            )
+            i = next_i
+          } else if c == 0x27 {
+            // Char literal inside `\{...}` (e.g. `'{'`, `'}'`, `'\''`).
+            let #(end = next_i, ..) = scan_quoted(
+              i + 1,
+              0x27,
+              false,
+              interp_depth=interp_depth + 1,
+            )
+            i = next_i
+          } else if c == 0x0a || c == 0x0d {
+            // Don't swallow past newline if interpolation is unclosed.
+            break
+          } else {
+            i += 1
+          }
+        }
+        continue
+      }
+      // Skip surrogate pair if escaped, otherwise single code unit.
+      if is_high_surrogate(esc) &&
+        i + 1 < len &&
+        is_low_surrogate(src.code_unit_at(i + 1)) {
+        i += 2
+      } else {
+        i += 1
+      }
+      continue
+    }
+    if is_high_surrogate(ch) &&
+      i + 1 < len &&
+      is_low_surrogate(src.code_unit_at(i + 1)) {
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  #(end = len, has_interp~, closed = false)
+}
+
+///|
+/// Scans until the end of the current line (excluding `\r` / `\n`).
+fn scan_to_eol(start : Int32) using (lex : LexCtx) -> Int32 {
+  let src = lex.src
+  let len = lex.len
+  let mut i = start
+  while i < len {
+    let ch = src.code_unit_at(i)
+    if ch == 0x0a || ch == 0x0d {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+///|
+fn prev_non_ws_is_dot() using (lex : LexCtx) -> Bool {
+  let mut i = lex.out.length() - 1
+  while i >= 0 {
+    let k = lex.out[i].0
+    if k.is_trivia() {
+      i -= 1
+    } else {
+      return k == Dot
+    }
+  }
+  false
+}
+
+///|
+fn make_punct(kind : GKind, width : Int32) -> PunctToken {
+  #(kind~, width~)
+}
+
+///|
+fn scan_punct(pos : Int32, ch : UInt16) using (lex : LexCtx) -> PunctToken {
+  let src = lex.src
+  let len = lex.len
+  let p1 : UInt16 = if pos + 1 < len { src.code_unit_at(pos + 1) } else { 0 }
+  let p2 : UInt16 = if pos + 2 < len { src.code_unit_at(pos + 2) } else { 0 }
+  let p3 : UInt16 = if pos + 3 < len { src.code_unit_at(pos + 3) } else { 0 }
+  match ch {
+    0x28 => make_punct(.LParen, 1)
+    0x29 => make_punct(.RParen, 1)
+    0x5b => make_punct(.LBracket, 1)
+    0x5d => make_punct(.RBracket, 1)
+    0x7b => make_punct(.LBrace, 1)
+    0x7d => make_punct(.RBrace, 1)
+    0x2c => make_punct(.Comma, 1)
+    0x3b => make_punct(.Semi, 1)
+    0x3a =>
+      if p1 == 0x3a {
+        make_punct(.ColonColon, 2)
+      } else {
+        make_punct(.Colon, 1)
+      }
+    0x2e =>
+      if p1 == 0x2e && p2 == 0x2e {
+        make_punct(.DotDotDot, 3)
+      } else if p1 == 0x2e && p2 == 0x3c && p3 == 0x3d {
+        make_punct(.DotDotEq, 4)
+      } else if p1 == 0x2e && p2 == 0x3d {
+        make_punct(.DotDotEq, 3)
+      } else if p1 == 0x2e && p2 == 0x3c {
+        make_punct(.DotDotLt, 3)
+      } else if p1 == 0x2e {
+        make_punct(.DotDot, 2)
+      } else {
+        make_punct(.Dot, 1)
+      }
+    0x3c =>
+      if p1 == 0x7c {
+        make_punct(.LtPipe, 2)
+      } else if p1 == 0x3c {
+        make_punct(.Shl, 2)
+      } else if p1 == 0x3d { make_punct(.LtEq, 2) } else { make_punct(.Lt, 1) }
+    0x2d =>
+      if p1 == 0x3e {
+        make_punct(.RArrow, 2)
+      } else if p1 == 0x3d {
+        make_punct(.MinusEq, 2)
+      } else {
+        make_punct(.Minus, 1)
+      }
+    0x3d =>
+      if p1 == 0x3e {
+        make_punct(.FatArrow, 2)
+      } else if p1 == 0x3d {
+        make_punct(.EqEq, 2)
+      } else if p1 == 0x7e {
+        make_punct(.EqTilde, 2)
+      } else {
+        make_punct(.Eq, 1)
+      }
+    0x3e =>
+      if p1 == 0x3e {
+        make_punct(.Shr, 2)
+      } else if p1 == 0x3d { make_punct(.GtEq, 2) } else { make_punct(.Gt, 1) }
+    0x21 =>
+      if p1 == 0x3d { make_punct(.BangEq, 2) } else { make_punct(.Bang, 1) }
+    0x3f => make_punct(.Question, 1)
+    0x7e => make_punct(.Tilde, 1)
+    0x40 => make_punct(.At, 1)
+    0x23 => make_punct(.Hash, 1)
+    0x24 => make_punct(.Dollar, 1)
+    0x2b =>
+      if p1 == 0x3d { make_punct(.PlusEq, 2) } else { make_punct(.Plus, 1) }
+    0x2a =>
+      if p1 == 0x3d { make_punct(.StarEq, 2) } else { make_punct(.Star, 1) }
+    0x2f =>
+      if p1 == 0x3d { make_punct(.SlashEq, 2) } else { make_punct(.Slash, 1) }
+    0x25 =>
+      if p1 == 0x3d {
+        make_punct(.PercentEq, 2)
+      } else {
+        make_punct(.Percent, 1)
+      }
+    0x26 =>
+      if p1 == 0x26 { make_punct(.AmpAmp, 2) } else { make_punct(.Amp, 1) }
+    0x7c =>
+      if p1 == 0x7c {
+        make_punct(.PipePipe, 2)
+      } else if p1 == 0x3e {
+        make_punct(.PipeGt, 2)
+      } else {
+        make_punct(.Pipe, 1)
+      }
+    0x5e => make_punct(.Caret, 1)
+    _ => make_punct(.ErrorTok, 1)
+  }
+}
+
+///|
+fn scan_num_suffix(pos : Int32, is_float : Bool) using (
+  lex : LexCtx,
+) -> PunctToken {
+  let src = lex.src
+  let len = lex.len
+  if pos + 1 < len &&
+    src.code_unit_at(pos) == 0x55 &&
+    src.code_unit_at(pos + 1) == 0x4c {
+    make_punct(if is_float { .ErrorTok } else { .UInt64Lit }, 2)
+  } else if pos < len && src.code_unit_at(pos) == 0x4c {
+    make_punct(if is_float { .ErrorTok } else { .Int64Lit }, 1)
+  } else if pos < len && src.code_unit_at(pos) == 0x55 {
+    make_punct(if is_float { .ErrorTok } else { .UIntLit }, 1)
+  } else if pos < len &&
+    (src.code_unit_at(pos) == 0x46 || src.code_unit_at(pos) == 0x66) {
+    make_punct(.FloatLit, 1)
+  } else if pos < len && src.code_unit_at(pos) == 0x4e {
+    make_punct(if is_float { .ErrorTok } else { .BigIntLit }, 1)
+  } else if is_float {
+    make_punct(.DoubleLit, 0)
+  } else {
+    make_punct(.IntLit, 0)
+  }
+}
+
+///|
+/// Tokenizes `src` into lossless `(GKind, text)` pairs preserving every UTF-16 code unit.
+pub fn lex_cst(src : String) -> Array[(GKind, String)] {
+  let len = src.length()
+  let out : Array[(GKind, String)] = []
+  given lex : LexCtx = { src, len, out, }
+  let mut pos : Int32 = 0
+  while pos < len {
+    let start = pos
+    let ch = src.code_unit_at(pos)
+    // Newlines (`\r\n`, `\r`, `\n`)
+    if ch == 0x0d {
+      pos += 1
+      if pos < len && src.code_unit_at(pos) == 0x0a {
+        pos += 1
+      }
+      emit_tok(.Newline, #(start~, end = pos))
+      continue
+    }
+    if ch == 0x0a {
+      pos += 1
+      emit_tok(.Newline, #(start~, end = pos))
+      continue
+    }
+    // Horizontal whitespace
+    if ch == 0x20 || ch == 0x09 {
+      while pos < len {
+        let c = src.code_unit_at(pos)
+        if c == 0x20 || c == 0x09 {
+          pos += 1
+        } else {
+          break
+        }
+      }
+      emit_tok(.Whitespace, #(start~, end = pos))
+      continue
+    }
+    // Comments: `///|`, `///`, `//` (`////...` is a plain `LineComment`)
+    if ch == 0x2f && pos + 1 < len && src.code_unit_at(pos + 1) == 0x2f {
+      let end = scan_to_eol(pos + 2)
+      let text = slice_span(#(start~, end~))
+      let kind : GKind = if pos + 2 < len && src.code_unit_at(pos + 2) == 0x2f {
+        if pos + 3 < len && src.code_unit_at(pos + 3) == 0x2f {
+          .LineComment
+        } else if pos + 3 < len &&
+          src.code_unit_at(pos + 3) == 0x7c &&
+          text.trim() == "///|" {
+          let at_col_zero = out.is_empty() || out[out.length() - 1].0 == Newline
+          if at_col_zero {
+            .BlockSep
+          } else {
+            .LineComment
+          }
+        } else {
+          .DocComment
+        }
+      } else {
+        .LineComment
+      }
+      pos = end
+      out.push((kind, text))
+      continue
+    }
+    // Multiline string lines `#|...` and `$|...`
+    if (ch == 0x23 || ch == 0x24) &&
+      pos + 1 < len &&
+      src.code_unit_at(pos + 1) == 0x7c {
+      let end = scan_to_eol(pos + 2)
+      pos = end
+      emit_tok(.MultilineStrLine, #(start~, end~))
+      continue
+    }
+    // Quoted string literal
+    if ch == 0x22 {
+      let #(end~, has_interp~, closed~) = scan_quoted(pos + 1, 0x22, true)
+      pos = end
+      let kind : GKind = if !closed {
+        .ErrorTok
+      } else if has_interp { .InterpStringLit } else { .StringLit }
+      emit_tok(kind, #(start~, end~))
+      continue
+    }
+    // Char literal
+    if ch == 0x27 {
+      let #(end~, closed~, ..) = scan_quoted(pos + 1, 0x27, false)
+      pos = end
+      emit_tok(if closed { .CharLit } else { .ErrorTok }, #(start~, end~))
+      continue
+    }
+    // Numbers (hex `0x`, binary `0b`, octal `0o`, decimal, floats, suffixes `UL`/`L`/`U`/`F`/`f`/`N`)
+    if is_digit(ch) {
+      let mut is_float = false
+      let mut invalid_num = false
+      if ch == 0x30 &&
+        pos + 1 < len &&
+        (src.code_unit_at(pos + 1) == 0x78 ||
+          src.code_unit_at(pos + 1) == 0x58) {
+        pos += 2
+        let mut has_hex_digits = false
+        while pos < len {
+          let c = src.code_unit_at(pos)
+          if is_hex_digit(c) {
+            has_hex_digits = true
+            pos += 1
+          } else if c == 0x5f {
+            pos += 1
+          } else {
+            break
+          }
+        }
+        // Hex float fractional part (`0x1.fp+2`, `0x1.0p0`, `0x1.p-3`):
+        // only consume `.hex_digits` when followed by a valid `p`/`P` exponent
+        // (`[pP][+-]?[0-9]`), so `0x1.add(2)` / `0x1.pow(2)` lex as method access.
+        if !prev_non_ws_is_dot() &&
+          pos < len &&
+          src.code_unit_at(pos) == 0x2e {
+          let mut frac_pos = pos + 1
+          let mut frac_has_digits = false
+          while frac_pos < len {
+            let c = src.code_unit_at(frac_pos)
+            if is_hex_digit(c) {
+              frac_has_digits = true
+              frac_pos += 1
+            } else if c == 0x5f {
+              frac_pos += 1
+            } else {
+              break
+            }
+          }
+          if (has_hex_digits || frac_has_digits) &&
+            frac_pos < len &&
+            (src.code_unit_at(frac_pos) == 0x70 ||
+              src.code_unit_at(frac_pos) == 0x50) {
+            let exp_start = frac_pos + 1
+            let exp_digit_pos = if exp_start < len &&
+              (src.code_unit_at(exp_start) == 0x2b ||
+                src.code_unit_at(exp_start) == 0x2d) {
+              exp_start + 1
+            } else {
+              exp_start
+            }
+            if exp_digit_pos < len && is_digit(src.code_unit_at(exp_digit_pos)) {
+              is_float = true
+              has_hex_digits = true
+              pos = frac_pos
+            }
+          }
+        }
+        if !has_hex_digits {
+          invalid_num = true
+        }
+        if pos < len &&
+          (src.code_unit_at(pos) == 0x70 || src.code_unit_at(pos) == 0x50) {
+          is_float = true
+          pos += 1
+          if pos < len &&
+            (src.code_unit_at(pos) == 0x2b || src.code_unit_at(pos) == 0x2d) {
+            pos += 1
+          }
+          let mut has_exp_digits = false
+          while pos < len {
+            let c = src.code_unit_at(pos)
+            if is_digit(c) {
+              has_exp_digits = true
+              pos += 1
+            } else if c == 0x5f {
+              pos += 1
+            } else {
+              break
+            }
+          }
+          if !has_exp_digits {
+            invalid_num = true
+          }
+        }
+      } else if ch == 0x30 &&
+        pos + 1 < len &&
+        (src.code_unit_at(pos + 1) == 0x62 ||
+          src.code_unit_at(pos + 1) == 0x42) {
+        pos += 2
+        let mut has_bin_digits = false
+        while pos < len {
+          let c = src.code_unit_at(pos)
+          if c == 0x30 || c == 0x31 {
+            has_bin_digits = true
+            pos += 1
+          } else if c == 0x5f {
+            pos += 1
+          } else {
+            break
+          }
+        }
+        if !has_bin_digits {
+          invalid_num = true
+        }
+      } else if ch == 0x30 &&
+        pos + 1 < len &&
+        (src.code_unit_at(pos + 1) == 0x6f ||
+          src.code_unit_at(pos + 1) == 0x4f) {
+        pos += 2
+        let mut has_oct_digits = false
+        while pos < len {
+          let c = src.code_unit_at(pos)
+          if c >= 0x30 && c <= 0x37 {
+            has_oct_digits = true
+            pos += 1
+          } else if c == 0x5f {
+            pos += 1
+          } else {
+            break
+          }
+        }
+        if !has_oct_digits {
+          invalid_num = true
+        }
+      } else {
+        while pos < len &&
+          (is_digit(src.code_unit_at(pos)) || src.code_unit_at(pos) == 0x5f) {
+          pos += 1
+        }
+        if !prev_non_ws_is_dot() &&
+          pos + 1 < len &&
+          src.code_unit_at(pos) == 0x2e &&
+          is_digit(src.code_unit_at(pos + 1)) {
+          is_float = true
+          pos += 1
+          while pos < len &&
+            (is_digit(src.code_unit_at(pos)) || src.code_unit_at(pos) == 0x5f) {
+            pos += 1
+          }
+        }
+        if pos < len &&
+          (src.code_unit_at(pos) == 0x65 || src.code_unit_at(pos) == 0x45) &&
+          pos + 1 < len &&
+          (is_digit(src.code_unit_at(pos + 1)) ||
+            src.code_unit_at(pos + 1) == 0x2b ||
+            src.code_unit_at(pos + 1) == 0x2d) {
+          is_float = true
+          pos += 1
+          if pos < len &&
+            (src.code_unit_at(pos) == 0x2b || src.code_unit_at(pos) == 0x2d) {
+            pos += 1
+          }
+          let mut has_exp_digits = false
+          while pos < len {
+            let c = src.code_unit_at(pos)
+            if is_digit(c) {
+              has_exp_digits = true
+              pos += 1
+            } else if c == 0x5f {
+              pos += 1
+            } else {
+              break
+            }
+          }
+          if !has_exp_digits {
+            invalid_num = true
+          }
+        }
+      }
+      // Suffixes: UL, L, U, F, f, N
+      let #(kind~, width~) = scan_num_suffix(pos, is_float)
+      pos += width
+      emit_tok(if invalid_num { .ErrorTok } else { kind }, #(start~, end = pos))
+      continue
+    }
+    // Identifiers, keywords, byte literals, and tagged strings
+    if is_ident_start(ch) {
+      while pos < len && is_ident_cont(src.code_unit_at(pos)) {
+        pos += 1
+      }
+      let word = slice_span(#(start~, end = pos))
+      // `b"..."` / `b'...'`
+      if word == "b" && pos < len {
+        let next = src.code_unit_at(pos)
+        if next == 0x22 {
+          let #(end~, closed~, ..) = scan_quoted(pos + 1, 0x22, false)
+          pos = end
+          emit_tok(if closed { .BytesLit } else { .ErrorTok }, #(start~, end~))
+          continue
+        }
+        if next == 0x27 {
+          let #(end~, closed~, ..) = scan_quoted(pos + 1, 0x27, false)
+          pos = end
+          emit_tok(
+            if closed { .ByteCharLit } else { .ErrorTok },
+            #(start~, end~),
+          )
+          continue
+        }
+      }
+      // Tagged strings (lowercase non-keyword tags):
+      // `tag$|...`, `tag#|...`, `tag$"..."`, `tag"..."`
+      if !is_upper(ch) && keyword_kind(word) is None {
+        if pos + 1 < len &&
+          (src.code_unit_at(pos) == 0x24 || src.code_unit_at(pos) == 0x23) &&
+          src.code_unit_at(pos + 1) == 0x7c {
+          let end = scan_to_eol(pos + 2)
+          pos = end
+          emit_tok(.TaggedStr, #(start~, end~))
+          continue
+        }
+        if pos + 1 < len &&
+          src.code_unit_at(pos) == 0x24 &&
+          src.code_unit_at(pos + 1) == 0x22 {
+          let #(end~, closed~, ..) = scan_quoted(pos + 2, 0x22, true)
+          pos = end
+          emit_tok(if closed { .TaggedStr } else { .ErrorTok }, #(start~, end~))
+          continue
+        }
+        if pos < len && src.code_unit_at(pos) == 0x22 {
+          let #(end~, closed~, ..) = scan_quoted(pos + 1, 0x22, false)
+          pos = end
+          emit_tok(if closed { .TaggedStr } else { .ErrorTok }, #(start~, end~))
+          continue
+        }
+      }
+      let kind : GKind = match keyword_kind(word) {
+        Some(kw) => kw
+        None => if is_upper(ch) { .UpperIdent } else { .Ident }
+      }
+      out.push((kind, word))
+      continue
+    }
+    // Non-ASCII Unicode characters (proof symbols, Unicode identifiers/operators)
+    // Never emit bogus `ErrorTok` on valid non-ASCII characters; keep surrogate pairs intact.
+    if ch >= 0x80 {
+      pos += 1
+      if is_high_surrogate(ch) &&
+        pos < len &&
+        is_low_surrogate(src.code_unit_at(pos)) {
+        pos += 1
+      }
+      emit_tok(.ProofSym, #(start~, end = pos))
+      continue
+    }
+    let #(kind~, width~) = scan_punct(pos, ch)
+    pos += width
+    emit_tok(kind, #(start~, end = pos))
+  }
+  out
+}

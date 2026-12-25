@@ -1,0 +1,2039 @@
+///|
+priv enum CliDiagFormat {
+  Human
+  Json
+}
+
+///|
+fn parse_cli_diag_format(raw : String) -> CliDiagFormat? {
+  match raw {
+    "human" => {
+      let fmt : CliDiagFormat =.Human
+      Some(fmt)
+    }
+    "json" => {
+      let fmt : CliDiagFormat =.Json
+      Some(fmt)
+    }
+    _ => None
+  }
+}
+
+///|
+fn apply_cli_diag_format(fmt : CliDiagFormat) -> Unit {
+  match fmt {
+    Human => cli_json_format.val = false
+    Json => cli_json_format.val = true
+  }
+}
+
+///|
+fn default_cli_color_mode() -> @ansi.ColorMode {
+  .Auto
+}
+
+///|
+let cli_color_mode : Ref[@ansi.ColorMode] = { val: default_cli_color_mode(), }
+
+///|
+let cli_json_format : Ref[Bool] = { val: false, }
+
+///|
+let cli_quiet : Ref[Bool] = { val: false, }
+
+///|
+let cli_verbose_types : Ref[Bool] = { val: false, }
+
+///|
+let cli_emit_style : Ref[@emit.EmitStyle?] = { val: None, }
+
+///|
+let cli_max_match_ty_steps : Ref[Int32?] = { val: None, }
+
+///|
+/// Immutable snapshot of CLI diagnostic formatting options threaded implicitly via `using`/`given`.
+priv struct DiagRenderOpts {
+  color_mode : @ansi.ColorMode
+  json_format : Bool
+  verbose_types : Bool
+}
+
+///|
+/// Negotiated LSP encoding context threaded implicitly into range encoders via `using`/`given`.
+priv struct LspRangeCtx {
+  encoding : @lsp.PositionEncoding
+  default_uri : String
+  src_text : String?
+  db : @lsp.LspDb?
+}
+
+///|
+fn current_diag_render_opts() -> DiagRenderOpts {
+  {
+    color_mode: cli_color_mode.val,
+    json_format: cli_json_format.val,
+    verbose_types: cli_verbose_types.val,
+  }
+}
+
+///|
+fn diag_render_opts_with_verbose(verbose_types : Bool) -> DiagRenderOpts {
+  {
+    color_mode: cli_color_mode.val,
+    json_format: cli_json_format.val,
+    verbose_types,
+  }
+}
+
+///|
+/// Parses a strictly positive 32-bit decimal integer (`>= 1`) for `--max-match-ty-steps`.
+fn parse_cli_max_match_ty_steps(raw : String) -> Int32? {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return None
+  }
+  let mut acc : Int64 = 0L
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10L + (cu - 0x30).to_int64()
+    if acc > 2147483647L {
+      return None
+    }
+  }
+  if acc <= 0L {
+    None
+  } else {
+    Some(acc.to_int())
+  }
+}
+
+///|
+/// Resolves effective package-level `max_match_ty_steps` with strict precedence:
+/// explicit override > CLI `--max-match-ty-steps` > `None` (`@sema.MAX_MATCH_TY_STEPS` = 8192).
+fn resolve_max_match_ty_steps(explicit_override? : Int32) -> Int32? {
+  if explicit_override is Some(n) {
+    return Some(n)
+  }
+  cli_max_match_ty_steps.val
+}
+
+///|
+/// Resolves effective `EmitStyle` with strict precedence:
+/// CLI flag (`--emit-style` / `--compact` / `--pretty`) > `GRAFT_EMIT_STYLE` env
+/// > default `Pretty`.
+fn resolve_emit_style() -> @emit.EmitStyle {
+  if cli_emit_style.val is Some(s) {
+    return s
+  }
+  if @env.get_env_vars().get("GRAFT_EMIT_STYLE") is Some(raw) {
+    if @emit.EmitStyle::parse(raw) is Some(s) {
+      return s
+    }
+  }
+  @emit.EmitStyle::pretty()
+}
+
+///|
+/// Writes a line to `stderr` so CLI diagnostics and warnings never pollute `stdout` pipes.
+async fn eprintln(msg : String) -> Unit noraise {
+  let bytes = @utf8.encode("\{msg}\n")
+  @stdio.stderr.write(bytes) catch {
+    _ => ()
+  }
+}
+
+///|
+let known_subcommands : Array[String] = [
+  "new",
+  "build",
+  "check",
+  "test",
+  "run",
+  "info",
+  "fmt",
+  "lsp",
+  "package",
+  "publish",
+  "clean",
+  "gen",
+  "compile",
+  "emit",
+  "expand",
+  "inspect",
+  "completions",
+  "add",
+  "update",
+  "remove",
+  "doc",
+  "bench",
+  "coverage",
+  "login",
+  "install",
+  "upgrade",
+  "tree",
+  "ide",
+  "version",
+  "help",
+]
+
+///|
+extern "c" fn c_isatty(fd : Int32) -> Int32 = "isatty"
+
+///|
+extern "c" fn c_terminal_width(
+  fd : Int32,
+) -> Int32 = "mbt_graft_cli_terminal_width"
+
+///|
+fn parse_positive_int32(raw : String) -> Int32? {
+  let trimmed = raw.trim()
+  if trimmed.is_empty() {
+    return None
+  }
+  let mut acc : Int64 = 0L
+  for i in 0..<trimmed.length() {
+    let cu = trimmed.code_unit_at(i)
+    if cu < 0x30 || cu > 0x39 {
+      return None
+    }
+    acc = acc * 10L + (cu - 0x30).to_int64()
+    if acc > 2147483647L {
+      return None
+    }
+  }
+  if acc <= 0L {
+    None
+  } else {
+    Some(acc.to_int())
+  }
+}
+
+///|
+fn resolve_term_width() -> Int32 {
+  // Query STDOUT_FILENO only, then fall back to `COLUMNS`, returning 0 (no wrap)
+  // when stdout is piped and no `COLUMNS` override is set.
+  let w = c_terminal_width(1)
+  if w > 0 {
+    return w
+  }
+  if @env.get_env_vars().get("COLUMNS") is Some(raw) {
+    if parse_positive_int32(raw) is Some(cols) {
+      return cols
+    }
+  }
+  0
+}
+
+///|
+fn stderr_is_tty() -> Bool {
+  c_isatty(2) != 0
+}
+
+///|
+fn resolve_color_level_with() using (
+  opts : DiagRenderOpts,
+) -> @ansi.ColorLevel {
+  let env = @env.get_env_vars()
+  @ansi.resolve_color_level(
+    opts.color_mode,
+    stderr_is_tty(),
+    no_color?=env.get("NO_COLOR"),
+    force_color?=env.get("FORCE_COLOR"),
+    clicolor?=env.get("CLICOLOR"),
+    clicolor_force?=env.get("CLICOLOR_FORCE"),
+    colorterm?=env.get("COLORTERM"),
+    term?=env.get("TERM"),
+    ci?=env.get("CI"),
+    wt_session?=env.get("WT_SESSION"),
+  )
+}
+
+///|
+fn resolve_color_level() -> @ansi.ColorLevel {
+  given opts : DiagRenderOpts = current_diag_render_opts()
+  resolve_color_level_with()
+}
+
+///|
+fn resolve_briar_config_with() using (
+  opts : DiagRenderOpts,
+) -> @briar.RenderConfig {
+  let lvl = resolve_color_level_with()
+  @briar.RenderConfig::colored(lvl, hyperlinks=lvl.is_enabled())
+}
+
+///|
+fn resolve_briar_config() -> @briar.RenderConfig {
+  given opts : DiagRenderOpts = current_diag_render_opts()
+  resolve_briar_config_with()
+}
+
+///|
+fn resolve_cli_theme() -> @cli.Theme {
+  @cli.Theme::default(enabled=resolve_color_level().is_enabled())
+}
+
+///|
+let graft_cli_version : String = "0.2.1"
+
+///|
+fn make_cli_command() -> @cli.Command {
+  @cli.Command::new(
+    "graft",
+    "Typed elaborator, in-process macro VM host, and MoonBit superset toolchain (.gmbt)",
+    version=graft_cli_version,
+  ).opt(
+    @cli.Opt::value(
+      "color",
+      "Control terminal color output",
+      "<WHEN>",
+      default_val="auto",
+      possible_values=["auto", "always", "never"],
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "format",
+      "Diagnostic output format",
+      "<FMT>",
+      default_val="human",
+      possible_values=["human", "json"],
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::flag(
+      "quiet",
+      "Suppress non-error status output",
+      short="q",
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "emit-style",
+      "Lowered .mbt emission style",
+      "<STYLE>",
+      default_val="pretty",
+      possible_values=["pretty", "compact"],
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::flag(
+      "pretty",
+      "Emit canonical moonfmt-aligned lowered .mbt (alias for --emit-style=pretty)",
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::flag(
+      "compact",
+      "Emit compact lowered .mbt for synthesized code (alias for --emit-style=compact)",
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::flag(
+      "verbose-types",
+      "Show full Match Type reduction traces without collapsing graft-lang/std frames",
+      global=true,
+    ),
+  ).opt(
+    @cli.Opt::value(
+      "max-match-ty-steps",
+      "Maximum Match Type reduction steps per package (default: 8192)",
+      "<N>",
+      global=true,
+    ),
+  ).subcommand(
+    @cli.Command::new(
+      "new",
+      "Scaffold a new .gmbt project (--lib or --bin)",
+    ).opt(@cli.Opt::flag("lib", "Create a library module")).opt(
+      @cli.Opt::flag("bin", "Create an executable module"),
+    ).opt(@cli.Opt::value("user", "Module owner namespace", "<OWNER>")).opt(
+      @cli.Opt::value("name", "Module package name", "<NAME>"),
+    ).opt(
+      @cli.Opt::value(
+        "mbt-compat",
+        "Pure-MoonBit compatibility mode (strict or off; bare --mbt-compat defaults to strict)",
+        "<MODE>",
+        possible_values=["strict", "off"],
+      ),
+    ),
+  ).subcommand(
+    @cli.Command::new("build", "Sync .gmbt sources then run moon build").opt(
+      @cli.Opt::value("target", "Compilation target", "<TARGET>"),
+    ),
+  ).subcommand(
+    @cli.Command::new(
+      "check",
+      "Type-check .gmbt sources and run moon check",
+    ).opt(@cli.Opt::flag("gmbt-only", "Run only the graft frontend check")).opt(
+      @cli.Opt::flag(
+        "mbt-compat",
+        "Enforce mbt_compat = \"strict\" pure-MoonBit boundary audit on all packages",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "test",
+      "Sync .gmbt sources, run moon test, and verify README.mbt.md gmbt check doctests",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "run",
+      "Run a single .gmbt script directly, or sync and run a MoonBit package",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new("info", "Sync .gmbt sources then run moon info").opt(
+      @cli.Opt::value("target", "Compilation target", "<TARGET>"),
+    ),
+  ).subcommand(
+    @cli.Command::new(
+      "fmt",
+      "Format .gmbt sources with graft/fmt, run moon fmt, then re-sync _gmbt_*.mbt",
+    ).opt(
+      @cli.Opt::flag("check", "Fail if any .gmbt file needs formatting"),
+    ).opt(@cli.Opt::flag("stdin", "Format .gmbt source read from stdin")),
+  ).subcommand(
+    @cli.Command::new(
+      "lsp",
+      "Run the proxy LSP server over official `moon lsp --stdio`",
+    ),
+  ).subcommand(
+    @cli.Command::new(
+      "package",
+      "Sync .gmbt sources, run preflight checks, and build a publishable archive via moon package",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "publish",
+      "Sync .gmbt sources, run publish preflight checks, and publish to mooncakes.io",
+    ).opt(
+      @cli.Opt::flag(
+        "dry-run",
+        "Run all preflight checks and print summary without uploading",
+      ),
+    ).opt(
+      @cli.Opt::flag(
+        "allow-dirty",
+        "Allow publishing with uncommitted non-generated VCS changes",
+      ),
+    ).opt(
+      @cli.Opt::flag(
+        "skip-tests",
+        "Skip offline moon check/test and gmbt check doctests",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "clean",
+      "Remove Graft-emitted _gmbt_*.mbt / pkg.generated.gmbti and run moon clean",
+    ).opt(@cli.Opt::flag("all", "Also run moon clean for subdirectories")),
+  ).subcommand(
+    @cli.Command::new(
+      "compile",
+      "Emit 1:1 lowered MoonBit code for a file or dir (alias: gen)",
+    ).opt(
+      @cli.Opt::value("out", "Output file or directory path", "<PATH>"),
+    ).opt(@cli.Opt::value("pkg", "Override package name", "<PKG>")).opt(
+      @cli.Opt::flag("check", "Fail if generated outputs are out of date"),
+    ).opt(
+      @cli.Opt::flag("include-tests", "Include *_test.gmbt during codegen"),
+    ).opt(
+      @cli.Opt::flag(
+        "no-tests",
+        "Skip *_test.gmbt / *_wbtest.gmbt during directory codegen",
+      ),
+    ).opt(
+      @cli.Opt::flag(
+        "mbt-compat",
+        "Enforce mbt_compat = \"strict\" pure-MoonBit boundary audit",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "gen",
+      "Emit 1:1 lowered MoonBit code for a file or dir",
+    ).opt(
+      @cli.Opt::value("out", "Output file or directory path", "<PATH>"),
+    ).opt(@cli.Opt::value("pkg", "Override package name", "<PKG>")).opt(
+      @cli.Opt::flag("check", "Fail if generated outputs are out of date"),
+    ).opt(
+      @cli.Opt::flag("include-tests", "Include *_test.gmbt during codegen"),
+    ).opt(
+      @cli.Opt::flag(
+        "no-tests",
+        "Skip *_test.gmbt / *_wbtest.gmbt during directory codegen",
+      ),
+    ).opt(
+      @cli.Opt::flag(
+        "mbt-compat",
+        "Enforce mbt_compat = \"strict\" pure-MoonBit boundary audit",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "emit",
+      "Print lowered MoonBit code for a .gmbt file or dir to stdout",
+    ).opt(
+      @cli.Opt::value(
+        "item",
+        "Emit lowered MoonBit code for a single top-level item",
+        "<NAME>",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "expand",
+      "Expand macros and lower a .gmbt file to pure MoonBit on stdout",
+    ).arg(@cli.Arg::new("file", "Target .gmbt file", required=true)).opt(
+      @cli.Opt::value(
+        "item",
+        "Expand a single top-level item",
+        "<NAME>",
+      ),
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "inspect",
+      "Inspect elaborated InfoTree, diagnostics, deps, and macros",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "completions",
+      "Generate shell completion script (bash, zsh, fish, nushell)",
+    ).arg(@cli.Arg::new("shell", "Target shell", required=true)),
+  ).subcommand(
+    @cli.Command::new(
+      "add",
+      "Add a Mooncakes dependency and prewarm any Graft macros",
+    ),
+  ).subcommand(
+    @cli.Command::new("update", "Update dependencies (pass-through)"),
+  ).subcommand(
+    @cli.Command::new("remove", "Remove a dependency (pass-through)"),
+  ).subcommand(
+    @cli.Command::new(
+      "doc",
+      "Sync .gmbt sources then generate documentation via moon doc",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "bench",
+      "Sync .gmbt sources then run benchmarks via moon bench",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new(
+      "coverage",
+      "Sync .gmbt sources then generate coverage reports via moon coverage",
+    ).opt(@cli.Opt::value("target", "Compilation target", "<TARGET>")),
+  ).subcommand(
+    @cli.Command::new("login", "Log in to mooncakes.io (pass-through)"),
+  ).subcommand(
+    @cli.Command::new(
+      "install",
+      "Install a MoonBit binary package (pass-through)",
+    ),
+  ).subcommand(
+    @cli.Command::new("upgrade", "Upgrade MoonBit toolchain (pass-through)"),
+  ).subcommand(
+    @cli.Command::new("tree", "Display module dependency tree (pass-through)"),
+  ).subcommand(
+    @cli.Command::new(
+      "ide",
+      "Run MoonBit IDE inspection utilities (pass-through)",
+    ),
+  ).subcommand(@cli.Command::new("version", "Show graft and moon versions"))
+}
+
+///|
+fn extract_global_flags(
+  raw : Array[String],
+) -> Array[String] raise DriverError {
+  let (color_mode, after_color) = @cli.extract_color_arg(
+    raw,
+    cmd_path="graft",
+  ) catch {
+    e => raise DriverError::Usage(e.message())
+  }
+  cli_color_mode.val = color_mode
+  let rest : Array[String] = []
+  let mut i = 0
+  let mut after_double_dash = false
+  while i < after_color.length() {
+    let a = after_color[i]
+    if after_double_dash {
+      rest.push(a)
+      i += 1
+      continue
+    }
+    if a == "--" {
+      after_double_dash = true
+      rest.push(a)
+      i += 1
+      continue
+    }
+    if a == "--format" {
+      if i + 1 >= after_color.length() {
+        raise DriverError::Usage(
+          "missing value for --format (expected 'human' or 'json')",
+        )
+      }
+      let fmt = after_color[i + 1]
+      match parse_cli_diag_format(fmt) {
+        Some(parsed) => apply_cli_diag_format(parsed)
+        None =>
+          raise DriverError::Usage(
+            "invalid --format '\{fmt}' (expected 'human' or 'json')",
+          )
+      }
+      i += 2
+      continue
+    }
+    if a.has_prefix("--format=") {
+      let fmt = a.clamped_view(start=9, end=a.length()).to_owned()
+      match parse_cli_diag_format(fmt) {
+        Some(parsed) => apply_cli_diag_format(parsed)
+        None =>
+          raise DriverError::Usage(
+            "invalid --format '\{fmt}' (expected 'human' or 'json')",
+          )
+      }
+      i += 1
+      continue
+    }
+    if a == "--emit-style" {
+      if i + 1 >= after_color.length() {
+        raise DriverError::Usage(
+          "missing value for --emit-style (expected 'pretty' or 'compact')",
+        )
+      }
+      let raw = after_color[i + 1]
+      match @emit.EmitStyle::parse(raw) {
+        Some(style) => cli_emit_style.val = Some(style)
+        None =>
+          raise DriverError::Usage(
+            "invalid --emit-style '\{raw}' (expected 'pretty' or 'compact')",
+          )
+      }
+      i += 2
+      continue
+    }
+    if a.has_prefix("--emit-style=") {
+      let raw = a.clamped_view(start=13, end=a.length()).to_owned()
+      match @emit.EmitStyle::parse(raw) {
+        Some(style) => cli_emit_style.val = Some(style)
+        None =>
+          raise DriverError::Usage(
+            "invalid --emit-style '\{raw}' (expected 'pretty' or 'compact')",
+          )
+      }
+      i += 1
+      continue
+    }
+    if a == "--pretty" {
+      cli_emit_style.val = Some(@emit.EmitStyle::pretty())
+      i += 1
+      continue
+    }
+    if a == "--compact" {
+      cli_emit_style.val = Some(@emit.EmitStyle::compact())
+      i += 1
+      continue
+    }
+    if a == "--quiet" || a == "-q" {
+      cli_quiet.val = true
+      i += 1
+      continue
+    }
+    if a == "--verbose-types" {
+      cli_verbose_types.val = true
+      i += 1
+      continue
+    }
+    if a == "--max-match-ty-steps" {
+      if i + 1 >= after_color.length() {
+        raise DriverError::Usage(
+          "missing value for --max-match-ty-steps (expected positive integer >= 1)",
+        )
+      }
+      let raw = after_color[i + 1]
+      match parse_cli_max_match_ty_steps(raw) {
+        Some(n) => cli_max_match_ty_steps.val = Some(n)
+        None =>
+          raise DriverError::Usage(
+            "invalid --max-match-ty-steps '\{raw}' (expected positive integer >= 1)",
+          )
+      }
+      i += 2
+      continue
+    }
+    if a.has_prefix("--max-match-ty-steps=") {
+      let raw = a.clamped_view(start=21, end=a.length()).to_owned()
+      match parse_cli_max_match_ty_steps(raw) {
+        Some(n) => cli_max_match_ty_steps.val = Some(n)
+        None =>
+          raise DriverError::Usage(
+            "invalid --max-match-ty-steps '\{raw}' (expected positive integer >= 1)",
+          )
+      }
+      i += 1
+      continue
+    }
+    rest.push(a)
+    i += 1
+  }
+  rest
+}
+
+///|
+fn subcommand_help_text(name : String) -> String? {
+  let root = make_cli_command()
+  for sub in root.subcommands {
+    if sub.name == name {
+      return Some(
+        sub.render_help(
+          theme=resolve_cli_theme(),
+          term_width=resolve_term_width(),
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+fn make_briar_span(sp : @syn.Span) -> @briar.SourceSpan? {
+  if !sp.is_valid() {
+    return None
+  }
+  let col = if sp.col > 0 { sp.col } else { 1 }
+  let has_end = sp.end_line > 0 &&
+    sp.end_col > 0 &&
+    (sp.end_line > sp.line || (sp.end_line == sp.line && sp.end_col > col))
+  if has_end {
+    Some(
+      @briar.SourceSpan::new(
+        sp.file,
+        sp.line,
+        col,
+        end_line=sp.end_line,
+        end_col=sp.end_col,
+      ),
+    )
+  } else {
+    Some(@briar.SourceSpan::new(sp.file, sp.line, col))
+  }
+}
+
+///|
+fn span_to_lsp_line_col(sp : @syn.Span) -> #(line : Int32, col : Int32) {
+  let line = if sp.line > 0 { sp.line - 1 } else { 0 }
+  let col = if sp.col > 0 { sp.col - 1 } else { 0 }
+  #(line~, col~)
+}
+
+///|
+priv suberror CliDiagError {
+  ElabDiagnostics(Array[@elab.Diagnostic])
+  DepElabDiagnostics(pkg_name~ : String, diags~ : Array[@elab.Diagnostic])
+  MbtCompatViolations(Array[@elab.CompatViolation])
+  MacroCycleError(cycle~ : Array[String])
+}
+
+///|
+impl Show for CliDiagError with fn output(self, logger) {
+  match self {
+    ElabDiagnostics(diags) =>
+      logger.write_string(render_elab_diagnostics(diags))
+    DepElabDiagnostics(pkg_name~, diags~) =>
+      logger.write_string(
+        "elaboration errors in imported dependency '\{pkg_name}':\n\{render_elab_diagnostics(diags)}",
+      )
+    MbtCompatViolations(violations) => {
+      let parts = violations.map(fn(v) { "\{v.rule}: \{v.message}" })
+      logger.write_string(parts.join("\n"))
+    }
+    MacroCycleError(cycle~) =>
+      logger.write_string(
+        "macro dependency cycle detected: \{cycle.join(" -> ")}",
+      )
+  }
+}
+
+///|
+fn manifest_error_to_report(err : @manifest.ManifestError) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let @manifest.ManifestError(message~, span~) = err
+  let mut report = @briar.Report::error("G0502", message)
+  let syn_sp : @syn.Span = @syn.Span::point(span.file, span.line, span.col)
+  if make_briar_span(syn_sp) is Some(bs) {
+    report = report.with_label(bs, message)
+  }
+  #(report~, suggestions = [], exit_code = 2)
+}
+
+///|
+fn iface_error_to_report(err : @iface.IfaceError) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  match err {
+    ParseError(message~, span~) => {
+      let mut report = @briar.Report::error("G0104", message).with_help(
+        "regenerate pkg.generated.gmbti with 'graft gen'",
+      )
+      if make_briar_span(span) is Some(bs) {
+        report = report.with_label(bs, "invalid .gmbti interface syntax")
+      }
+      #(report~, suggestions = [], exit_code = 1)
+    }
+    InvalidVisibility(item~, vis~) =>
+      #(
+        report = @briar.Report::error(
+          "G0501",
+          "invalid interface visibility '\{vis.to_source()}' on '\{item}'",
+        ).with_help("regenerate pkg.generated.gmbti with 'graft gen'"),
+        suggestions = [],
+        exit_code = 1,
+      )
+    ValidationError(message~) =>
+      #(
+        report = @briar.Report::error("G0501", message).with_help(
+          "regenerate pkg.generated.gmbti with 'graft gen'",
+        ),
+        suggestions = [],
+        exit_code = 1,
+      )
+  }
+}
+
+///|
+fn format_cli_trace_frame_line(
+  frame : @sema.MatchTypeTraceFrame,
+  verbose~ : Bool,
+) -> String {
+  if !verbose {
+    match frame.origin {
+      SyntheticInner(owner~, span~) => {
+        let loc = if span.line > 0 { " (line \{span.line})" } else { "" }
+        let owner_txt = if owner.is_empty() {
+          "inner `match`"
+        } else {
+          "inner `match` in `\{owner}`"
+        }
+        return match frame.scrutinee {
+          Some(sc) => "\{owner_txt}\{loc} on `\{sc.to_display_source()}`"
+          None => "\{owner_txt}\{loc}"
+        }
+      }
+      UserDeclared => {
+        let rendered_args = frame.args.map(
+          fn(a) { a.to_display_source() },
+        ).join(", ")
+        return "\{frame.def.name}[\{rendered_args}]"
+      }
+    }
+  }
+  let rendered_args = frame.args.map(fn(a) { a.to_display_source() }).join(", ")
+  "\{frame.def}[\{rendered_args}] at \{frame.span}"
+}
+
+///|
+fn append_match_type_trace_notes(
+  rep : @briar.Report,
+  trace : Array[@sema.MatchTypeTraceFrame],
+) using (opts : DiagRenderOpts) -> @briar.Report {
+  let mut r = rep
+  if opts.verbose_types {
+    let lines : Array[String] = []
+    for i, frame in trace {
+      let prefix = if i == 0 { "  " } else { "  -> " }
+      lines.push(prefix + format_cli_trace_frame_line(frame, verbose=true))
+    }
+    if !lines.is_empty() {
+      r = r.with_note("expansion trace:\n" + lines.join("\n"))
+    }
+  } else {
+    let lines : Array[String] = []
+    let mut collapsed = 0
+    for frame in trace {
+      if @elab.is_internal_std_frame(frame.def) {
+        collapsed += 1
+      } else {
+        let prefix = if lines.is_empty() { "  " } else { "  -> " }
+        lines.push(prefix + format_cli_trace_frame_line(frame, verbose=false))
+      }
+    }
+    if !lines.is_empty() {
+      r = r.with_note("expansion trace:\n" + lines.join("\n"))
+    }
+    if collapsed > 0 {
+      r = r.with_note(
+        "\{collapsed} internal graft-lang/std frame(s) collapsed; pass --verbose-types for full trace",
+      )
+    }
+  }
+  r
+}
+
+///|
+fn default_primary_label_for_kind(
+  kind : @elab.ElabDiagKind,
+  severity~ : @elab.Severity = Error,
+) -> String {
+  match kind {
+    TypeMismatch(..) => "mismatched type here"
+    OccursCheck(..) => "cyclic type inferred here"
+    ScopeEscape(..) => "type escapes its defining scope here"
+    StuckInference(..) => "cannot infer type here"
+    MatchTypeError(..) => "failed during type-level evaluation"
+    ImplicitError(..) => "implicit value required here"
+    _ =>
+      match severity {
+        Error => "error occurs here"
+        Warning => "warning here"
+        Note => "note here"
+      }
+  }
+}
+
+///|
+fn format_unsolved_meta_label(m : @elab.UnsolvedMeta) using (
+  opts : DiagRenderOpts,
+) -> String {
+  if opts.verbose_types {
+    if m.hint.is_empty() {
+      "unsolved metavariable \{m.id}"
+    } else {
+      "unsolved metavariable \{m.id} ('\{m.hint}')"
+    }
+  } else {
+    let clean = m.hint.trim().to_owned()
+    match clean {
+      "" | "_" => "unsolved metavariable"
+      "array_elem" => "unsolved metavariable (element type of array literal)"
+      "if_res" => "unsolved metavariable (result type of `if` expression)"
+      "match_res" => "unsolved metavariable (result type of `match` expression)"
+      "try_res" => "unsolved metavariable (result type of `try` expression)"
+      "for_elem" => "unsolved metavariable (element type of `for` loop)"
+      "local_fn_ret" => "unsolved metavariable (return type of local function)"
+      "result_ok" => "unsolved metavariable (success type of `Result`)"
+      "result_err" => "unsolved metavariable (error type of `Result`)"
+      "opt_pat_elem" => "unsolved metavariable (element type of `Option` pattern)"
+      "map_inv" => "unsolved metavariable (mapped element type)"
+      other =>
+        if other.has_prefix("__") {
+          "unsolved metavariable"
+        } else {
+          "unsolved metavariable '\{other}'"
+        }
+    }
+  }
+}
+
+///|
+fn is_valid_ident_replacement(cand : String) -> Bool {
+  let n = cand.length()
+  if n == 0 {
+    return false
+  }
+  let c0 = cand.code_unit_at(0)
+  let start_ok = (c0 >= 0x61 && c0 <= 0x7a) ||
+    (c0 >= 0x41 && c0 <= 0x5a) ||
+    c0 == 0x5f
+  if !start_ok {
+    return false
+  }
+  for i in 1..<n {
+    let c = cand.code_unit_at(i)
+    let ok = (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c == 0x5f
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Extracts the last backtick-quoted token from a diagnostic message (e.g.
+/// ``type `Point` has no field `widht` `` -> `Some("widht")`).
+fn last_backticked_token(msg : String) -> String? {
+  let n = msg.length()
+  let mut close : Int32 = -1
+  let mut i = n - 1
+  while i >= 0 {
+    if msg.code_unit_at(i) == 0x60 {
+      close = i
+      break
+    }
+    i -= 1
+  }
+  if close <= 0 {
+    return None
+  }
+  let mut open : Int32 = -1
+  let mut j = close - 1
+  while j >= 0 {
+    if msg.code_unit_at(j) == 0x60 {
+      open = j
+      break
+    }
+    j -= 1
+  }
+  if open < 0 || open + 1 >= close {
+    return None
+  }
+  Some(msg.clamped_view(start=open + 1, end=close).to_owned())
+}
+
+///|
+/// Returns `true` ONLY when `d.span` is guaranteed to cover an exact token
+/// (never a whole expression or macro prose diagnostic) safe to replace with
+/// `cand`.
+fn diag_allows_token_replacement(d : @elab.Diagnostic, cand : String) -> Bool {
+  if !is_valid_ident_replacement(cand) {
+    return false
+  }
+  if d.kind is TypeMismatch(..) {
+    return false
+  }
+  match d.code {
+    // Exact identifier / typed-hole token spans.
+    "G0204" | "G0213" => true
+    // Field / variant spans: only replace when the span is a single-line token
+    // matching the misspelled token width (never a whole `rec.field` expression).
+    "G0205" | "G0206" =>
+      if d.span.line > 0 &&
+        d.span.end_line == d.span.line &&
+        d.span.col > 0 &&
+        d.span.end_col > d.span.col {
+        match last_backticked_token(d.message) {
+          Some(bad_tok) => d.span.end_col - d.span.col == bad_tok.length()
+          None => false
+        }
+      } else {
+        false
+      }
+    _ => false
+  }
+}
+
+///|
+fn dedup_elab_diagnostics(
+  diags : Array[@elab.Diagnostic],
+) -> Array[@elab.Diagnostic] {
+  let out : Array[@elab.Diagnostic] = []
+  let seen : Map[String, Bool] = Map([])
+  for d in diags {
+    let col = if d.span.col > 0 { d.span.col } else { 1 }
+    let key = "\{d.code}\u{0}\{d.span.file}\u{0}\{d.span.line}\u{0}\{col}\u{0}\{d.message}"
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(d)
+    }
+  }
+  out
+}
+
+///|
+fn report_dedup_key(rep : @briar.Report) -> String {
+  let mut file = ""
+  let mut line : Int32 = 0
+  let mut col : Int32 = 0
+  let mut found_primary = false
+  for lbl in rep.labels {
+    if lbl.primary {
+      file = lbl.span.file
+      line = lbl.span.start_line
+      col = lbl.span.start_col
+      found_primary = true
+      break
+    }
+  }
+  if !found_primary && !rep.labels.is_empty() {
+    let lbl = rep.labels[0]
+    file = lbl.span.file
+    line = lbl.span.start_line
+    col = lbl.span.start_col
+  }
+  "\{rep.code}\u{0}\{file}\u{0}\{line}\u{0}\{col}\u{0}\{rep.message}"
+}
+
+///|
+fn dedup_reports(reports : Array[@briar.Report]) -> Array[@briar.Report] {
+  let out : Array[@briar.Report] = []
+  let seen : Map[String, Bool] = Map([])
+  for rep in reports {
+    let key = report_dedup_key(rep)
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(rep)
+    }
+  }
+  out
+}
+
+///|
+fn build_elab_diagnostic_report(d : @elab.Diagnostic) using (
+  opts : DiagRenderOpts,
+) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let suggestions : Array[@lsp.DiagnosticSuggestion] = []
+  let mut report = match d.severity {
+    Error => @briar.Report::error(d.code, d.message)
+    Warning => @briar.Report::warning(d.code, d.message)
+    Note => @briar.Report::note(d.code, d.message)
+  }
+  let labeled_spans : Array[@syn.Span] = []
+  if make_briar_span(d.span) is Some(bs) {
+    let lbl = match d.primary_label {
+      Some(pl) if !pl.is_empty() => pl
+      _ => default_primary_label_for_kind(d.kind, severity=d.severity)
+    }
+    report = report.with_label(bs, lbl)
+    labeled_spans.push(d.span)
+  }
+  for sec in d.secondary_labels {
+    if make_briar_span(sec.span) is Some(bs) {
+      report = report.with_secondary(bs, sec.message)
+      if !labeled_spans.contains(sec.span) {
+        labeled_spans.push(sec.span)
+      }
+    }
+  }
+  match d.kind {
+    MatchTypeError(trace~, ..) if !trace.is_empty() =>
+      report = append_match_type_trace_notes(report, trace)
+    StuckInference(metas~, reasons~) => {
+      for m in metas {
+        if !labeled_spans.contains(m.span) && make_briar_span(m.span) is Some(bs) {
+          labeled_spans.push(m.span)
+          report = report.with_secondary(bs, format_unsolved_meta_label(m))
+        }
+      }
+      for reason in reasons {
+        let note = "because: \{reason}"
+        if !report.notes.contains(note) {
+          report = report.with_note(note)
+        }
+      }
+    }
+    ImplicitError(ty~, candidates~) if candidates.is_empty() &&
+      !d.span.file.is_empty() &&
+      d.span.line > 0 => {
+      let loc = span_to_lsp_line_col(d.span)
+      let l0 = loc.line
+      let ty_s = ty.to_display_source()
+      let title = "Bind local `given` witness for `\{ty_s}`"
+      let new_text = "  given _ctx : \{ty_s} = abort(\"todo\")\n"
+      suggestions.push(
+        {
+          title,
+          uri: @lsp.path_to_uri(d.span.file),
+          start_line: l0,
+          start_col: 0,
+          end_line: l0,
+          end_col: 0,
+          new_text,
+        },
+      )
+      report = report.with_suggestion(
+        @briar.SourceSpan::insert(d.span.file, d.span.line, 1),
+        new_text,
+        title,
+        applicability=.HasPlaceholders,
+      )
+    }
+    _ => ()
+  }
+  for note in d.notes {
+    if !report.notes.contains(note) {
+      report = report.with_note(note)
+    }
+  }
+  if d.help is Some(h) && !h.is_empty() && !report.helps.contains(h) {
+    report = report.with_help(h)
+  }
+  if d.suggestions.length() == 1 && make_briar_span(d.span) is Some(bs) {
+    let cand = d.suggestions[0]
+    if diag_allows_token_replacement(d, cand) {
+      let title = "replace with `\{cand}`"
+      report = report.with_suggestion(
+        bs,
+        cand,
+        title,
+        applicability=.MaybeIncorrect,
+      )
+      if !d.span.file.is_empty() && d.span.line > 0 {
+        let r0 = briar_span_to_lsp_range_0(bs)
+        suggestions.push(
+          {
+            title,
+            uri: @lsp.path_to_uri(d.span.file),
+            start_line: r0.start_line,
+            start_col: r0.start_col,
+            end_line: r0.end_line,
+            end_col: r0.end_col,
+            new_text: cand,
+          },
+        )
+      }
+    }
+  }
+  let exit_code : Int32 = if d.severity is Error { 1 } else { 0 }
+  #(report~, suggestions~, exit_code~)
+}
+
+///|
+fn elab_diagnostic_to_report(
+  d : @elab.Diagnostic,
+  verbose_types~ : Bool = cli_verbose_types.val,
+) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  given opts : DiagRenderOpts = diag_render_opts_with_verbose(verbose_types)
+  build_elab_diagnostic_report(d)
+}
+
+///|
+fn build_elab_error_report(inner : @elab.ElabError) using (
+  opts : DiagRenderOpts,
+) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let diag = inner.to_diagnostic()
+  let suggestions : Array[@lsp.DiagnosticSuggestion] = []
+  let mut report = if inner is StuckMeta(metas~, tasks~, ..) {
+    let mut r = @briar.Report::error(diag.code, diag.message)
+    let mut is_first = true
+    let seen_spans : Array[@syn.Span] = []
+    for t in tasks {
+      if !seen_spans.contains(t.span) && make_briar_span(t.span) is Some(bs) {
+        seen_spans.push(t.span)
+        r = if is_first {
+          is_first = false
+          r.with_label(bs, t.reason)
+        } else {
+          r.with_secondary(bs, t.reason)
+        }
+      }
+      for reason in t.stuck_reasons {
+        let note = "because: \{reason}"
+        if !r.notes.contains(note) {
+          r = r.with_note(note)
+        }
+      }
+    }
+    for m in metas {
+      if !seen_spans.contains(m.span) && make_briar_span(m.span) is Some(bs) {
+        seen_spans.push(m.span)
+        let lbl = format_unsolved_meta_label(m)
+        r = if is_first {
+          is_first = false
+          r.with_label(bs, lbl)
+        } else {
+          r.with_secondary(bs, lbl)
+        }
+      }
+    }
+    for note in diag.notes {
+      if !r.notes.contains(note) {
+        r = r.with_note(note)
+      }
+    }
+    if diag.help is Some(h) && !h.is_empty() && !r.helps.contains(h) {
+      r = r.with_help(h)
+    }
+    r
+  } else {
+    let built = build_elab_diagnostic_report(diag)
+    for sg in built.suggestions {
+      suggestions.push(sg)
+    }
+    built.report
+  }
+  match inner {
+    MissingImplicit(ty~, span~) if suggestions.is_empty() &&
+      !span.file.is_empty() &&
+      span.line > 0 => {
+      let loc = span_to_lsp_line_col(span)
+      let l0 = loc.line
+      let ty_s = ty.to_display_source()
+      let title = "Bind local `given` witness for `\{ty_s}`"
+      let new_text = "  given _ctx : \{ty_s} = abort(\"todo\")\n"
+      suggestions.push(
+        {
+          title,
+          uri: @lsp.path_to_uri(span.file),
+          start_line: l0,
+          start_col: 0,
+          end_line: l0,
+          end_col: 0,
+          new_text,
+        },
+      )
+      report = report.with_suggestion(
+        @briar.SourceSpan::insert(span.file, span.line, 1),
+        new_text,
+        title,
+        applicability=.HasPlaceholders,
+      )
+    }
+    MissingFields(fields~, ..) if !fields.is_empty() => {
+      let hint = "add missing field(s): \{fields.join(", ")}"
+      if report.helps.is_empty() {
+        report = report.with_help(hint)
+      }
+    }
+    UsingClosureMismatch(expected~, actual~, ..) => {
+      let hint : String = match (expected, actual) {
+        (Arrow(using_tys=eu, ..), Arrow(using_tys=au, ..)) if eu.is_empty() &&
+          !au.is_empty() =>
+          "wrap the context function in a plain closure matching `\{expected.to_display_source()}`"
+        (Arrow(using_tys=eu, ..), Arrow(using_tys=au, ..)) if !eu.is_empty() &&
+          !au.is_empty() =>
+          "match the expected `using (...)` context clause `\{expected.to_display_source()}`"
+        _ =>
+          "annotate the closure with an explicit `using (...)` clause matching `\{expected.to_display_source()}`"
+      }
+      if !report.helps.contains(hint) {
+        report = report.with_help(hint)
+      }
+    }
+    _ => ()
+  }
+  #(report~, suggestions~, exit_code = 1)
+}
+
+///|
+/// Canonical diagnostic builder for `@elab.ElabError` shared by BOTH the CLI (`briar`)
+/// and the LSP server. Preserves every error code, multi-span labels, notes/help
+/// messages, `--verbose-types` trace collapsing, and structured quickfix suggestions.
+fn elab_error_to_report(
+  inner : @elab.ElabError,
+  verbose_types~ : Bool = cli_verbose_types.val,
+) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  given opts : DiagRenderOpts = diag_render_opts_with_verbose(verbose_types)
+  build_elab_error_report(inner)
+}
+
+///|
+fn lower_error_to_report(err : @lower.LowerError) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let built = elab_diagnostic_to_report(err.to_diagnostic())
+  let exit_code : Int32 = if err is ValidationFailed(..) {
+    101
+  } else {
+    built.exit_code
+  }
+  #(report = built.report, suggestions = built.suggestions, exit_code~)
+}
+
+///|
+fn compat_violation_to_report(v : @elab.CompatViolation) -> @briar.Report {
+  let mut r = @briar.Report::error(v.rule, v.message)
+  if !v.help.is_empty() {
+    r = r.with_help(v.help)
+  } else if v.rule.has_prefix("M000") {
+    r = r.with_help(
+      "add `mbt_compat = \"off\"` in `graft.pkg` if this package is Graft-only",
+    )
+  }
+  if v.rule.has_prefix("M000") {
+    r = r.with_note(
+      "library packages default to `mbt_compat = \"strict\"`; add `mbt_compat = \"off\"` in `graft.pkg` to opt out",
+    )
+  }
+  if make_briar_span(v.span) is Some(bs) {
+    r = r.with_label(bs, "violates mbt_compat = \"strict\"")
+  }
+  r
+}
+
+///|
+fn wrap_single_report(
+  res : #(
+    report : @briar.Report,
+    suggestions : Array[@lsp.DiagnosticSuggestion],
+    exit_code : Int32,
+  ),
+) -> #(
+  reports : Array[@briar.Report],
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  #(
+    reports = [res.report],
+    suggestions = res.suggestions,
+    exit_code = res.exit_code,
+  )
+}
+
+///|
+/// Exhaustively matches `@elab.ElabError` (no wildcard) so adding a new variant
+/// triggers a compile-time non-exhaustive match error here.
+fn elab_error_variant_guard(ee : @elab.ElabError) -> Bool {
+  match ee {
+    TypeMismatch(..)
+    | OccursCheck(..)
+    | ScopeEscape(..)
+    | InvalidMeta(..)
+    | UnsolvedMetaError(..)
+    | UnboundIdent(..)
+    | UnknownField(..)
+    | MissingFields(..)
+    | UnknownVariant(..)
+    | ArityMismatch(..)
+    | UnknownLabel(..)
+    | DuplicateLabel(..)
+    | NotCallable(..)
+    | EffectMismatch(..)
+    | InvalidAssignTarget(..)
+    | UnsatisfiedTraitBound(..)
+    | AmbiguousTraitImpl(..)
+    | UnsatisfiedHktBound(..)
+    | AmbiguousHktImpl(..)
+    | UsingClosureMismatch(..)
+    | UsingNonRigidHead(..)
+    | UsingEmptyClause(..)
+    | UsingNamedInType(..)
+    | UsingDuplicateType(..)
+    | TrailingBlockTarget(..)
+    | TrailingBlockArity(..)
+    | AmbiguousImplicit(..)
+    | MissingImplicit(..)
+    | TopLevelGiven(..)
+    | StuckMeta(..)
+    | UnfilledHole(..)
+    | CyclicHole(..)
+    | UnsupportedSyntax(..)
+    | InvalidPipe(..)
+    | InvalidUsingAttr(..)
+    | OrPatternBinderMismatch(..)
+    | InvalidCheckpoint(..)
+    | MonoGrowthCycle(..)
+    | PubMonoRequired(..)
+    | TupleArityLimit(..)
+    | MonoInstanceLimit(..)
+    | MonoUnspecializedValue(..)
+    | MonoNotObjectSafe(..)
+    | CompileErrorDiag(..)
+    | ErasedBadTarget(..)
+    | ErasedDerive(..)
+    | ErasedOpenBound(..)
+    | ErasedKindMismatch(..)
+    | ErasedImpl(..)
+    | PhantomBadTarget(..)
+    | PhantomDuplicate(..)
+    | PhantomUnknownParam(..)
+    | PhantomParamUsed(..)
+    | UnusedTypeParam(..)
+    | SemaFailed(_)
+    | SynFailed(_)
+    | Custom(..) => true
+  }
+}
+
+///|
+/// Exhaustively matches `@lower.LowerError` (no wildcard) for compile-time coverage.
+fn lower_error_variant_guard(le : @lower.LowerError) -> Bool {
+  match le {
+    CompileErrorDiag(..)
+    | TupleLowerFailed(..)
+    | EmitFailed(..)
+    | ExportMbtFailed(..)
+    | UserSyntaxFailed(..)
+    | ValidationFailed(..) => true
+  }
+}
+
+///|
+/// Exhaustively matches `@sema.SemaError` (no wildcard) for compile-time coverage.
+fn sema_error_variant_guard(se : @sema.SemaError) -> Bool {
+  match se {
+    UnresolvedType(..)
+    | UnknownPackageAlias(..)
+    | AliasCycle(..)
+    | ArityMismatch(..)
+    | DuplicateType(..)
+    | AbstractIntrospect(..)
+    | RowDuplicateLabel(..)
+    | SealedTraitImpl(..)
+    | ImplOverlap(..)
+    | OrphanImpl(..)
+    | FromStructOpaque(..)
+    | FnArgsNotTuple(..)
+    | MatchTyOpenTrait(..)
+    | MatchTyNonlinear(..)
+    | MatchTyGrowthCycle(..)
+    | MatchTyBudget(..)
+    | MatchTyNoBranch(..)
+    | CompileErrorDiag(..)
+    | HktKindMismatch(..)
+    | HktImplOverlap(..)
+    | HktOrphanImpl(..) => true
+  }
+}
+
+///|
+fn sema_error_to_reports(se : @sema.SemaError) -> #(
+  reports : Array[@briar.Report],
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  ignore(sema_error_variant_guard(se))
+  let diag = @elab.ElabError::SemaFailed(se).to_diagnostic()
+  wrap_single_report(elab_diagnostic_to_report(diag))
+}
+
+///|
+fn collect_error_reports(err : Error) using (opts : DiagRenderOpts) -> #(
+  reports : Array[@briar.Report],
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let wrap_elab = fn(ee : @elab.ElabError) {
+    ignore(elab_error_variant_guard(ee))
+    wrap_single_report(
+      elab_error_to_report(ee, verbose_types=opts.verbose_types),
+    )
+  }
+  let wrap_lower = fn(le : @lower.LowerError) {
+    ignore(lower_error_variant_guard(le))
+    wrap_single_report(lower_error_to_report(le))
+  }
+  match err {
+    @manifest.ManifestError(..) as me =>
+      wrap_single_report(manifest_error_to_report(me))
+    @iface.ParseError(..) as ie => wrap_single_report(iface_error_to_report(ie))
+    @iface.InvalidVisibility(..) as ie =>
+      wrap_single_report(iface_error_to_report(ie))
+    @iface.ValidationError(..) as ie =>
+      wrap_single_report(iface_error_to_report(ie))
+    @elab.TypeMismatch(..) as ee => wrap_elab(ee)
+    @elab.ElabError::OccursCheck(..) as ee => wrap_elab(ee)
+    @elab.ElabError::ScopeEscape(..) as ee => wrap_elab(ee)
+    @elab.ElabError::InvalidMeta(..) as ee => wrap_elab(ee)
+    @elab.UnsolvedMetaError(..) as ee => wrap_elab(ee)
+    @elab.UnboundIdent(..) as ee => wrap_elab(ee)
+    @elab.UnknownField(..) as ee => wrap_elab(ee)
+    @elab.MissingFields(..) as ee => wrap_elab(ee)
+    @elab.UnknownVariant(..) as ee => wrap_elab(ee)
+    @elab.ArityMismatch(..) as ee => wrap_elab(ee)
+    @elab.UnknownLabel(..) as ee => wrap_elab(ee)
+    @elab.DuplicateLabel(..) as ee => wrap_elab(ee)
+    @elab.NotCallable(..) as ee => wrap_elab(ee)
+    @elab.EffectMismatch(..) as ee => wrap_elab(ee)
+    @elab.InvalidAssignTarget(..) as ee => wrap_elab(ee)
+    @elab.UnsatisfiedTraitBound(..) as ee => wrap_elab(ee)
+    @elab.AmbiguousTraitImpl(..) as ee => wrap_elab(ee)
+    @elab.UnsatisfiedHktBound(..) as ee => wrap_elab(ee)
+    @elab.AmbiguousHktImpl(..) as ee => wrap_elab(ee)
+    @elab.UsingClosureMismatch(..) as ee => wrap_elab(ee)
+    @elab.UsingNonRigidHead(..) as ee => wrap_elab(ee)
+    @elab.UsingEmptyClause(..) as ee => wrap_elab(ee)
+    @elab.UsingNamedInType(..) as ee => wrap_elab(ee)
+    @elab.UsingDuplicateType(..) as ee => wrap_elab(ee)
+    @elab.TrailingBlockTarget(..) as ee => wrap_elab(ee)
+    @elab.TrailingBlockArity(..) as ee => wrap_elab(ee)
+    @elab.AmbiguousImplicit(..) as ee => wrap_elab(ee)
+    @elab.MissingImplicit(..) as ee => wrap_elab(ee)
+    @elab.TopLevelGiven(..) as ee => wrap_elab(ee)
+    @elab.StuckMeta(..) as ee => wrap_elab(ee)
+    @elab.UnfilledHole(..) as ee => wrap_elab(ee)
+    @elab.CyclicHole(..) as ee => wrap_elab(ee)
+    @elab.UnsupportedSyntax(..) as ee => wrap_elab(ee)
+    @elab.InvalidPipe(..) as ee => wrap_elab(ee)
+    @elab.InvalidUsingAttr(..) as ee => wrap_elab(ee)
+    @elab.OrPatternBinderMismatch(..) as ee => wrap_elab(ee)
+    @elab.InvalidCheckpoint(..) as ee => wrap_elab(ee)
+    @elab.MonoGrowthCycle(..) as ee => wrap_elab(ee)
+    @elab.PubMonoRequired(..) as ee => wrap_elab(ee)
+    @elab.TupleArityLimit(..) as ee => wrap_elab(ee)
+    @elab.MonoInstanceLimit(..) as ee => wrap_elab(ee)
+    @elab.MonoUnspecializedValue(..) as ee => wrap_elab(ee)
+    @elab.MonoNotObjectSafe(..) as ee => wrap_elab(ee)
+    @elab.CompileErrorDiag(..) as ee => wrap_elab(ee)
+    @elab.ErasedBadTarget(..) as ee => wrap_elab(ee)
+    @elab.ErasedDerive(..) as ee => wrap_elab(ee)
+    @elab.ErasedOpenBound(..) as ee => wrap_elab(ee)
+    @elab.ErasedKindMismatch(..) as ee => wrap_elab(ee)
+    @elab.ErasedImpl(..) as ee => wrap_elab(ee)
+    @elab.PhantomBadTarget(..) as ee => wrap_elab(ee)
+    @elab.PhantomDuplicate(..) as ee => wrap_elab(ee)
+    @elab.PhantomUnknownParam(..) as ee => wrap_elab(ee)
+    @elab.PhantomParamUsed(..) as ee => wrap_elab(ee)
+    @elab.UnusedTypeParam(..) as ee => wrap_elab(ee)
+    @elab.SemaFailed(_) as ee => wrap_elab(ee)
+    @elab.SynFailed(_) as ee => wrap_elab(ee)
+    @elab.Custom(..) as ee => wrap_elab(ee)
+    @lower.CompileErrorDiag(..) as le => wrap_lower(le)
+    @lower.TupleLowerFailed(..) as le => wrap_lower(le)
+    @lower.EmitFailed(..) as le => wrap_lower(le)
+    @lower.ExportMbtFailed(..) as le => wrap_lower(le)
+    @lower.UserSyntaxFailed(..) as le => wrap_lower(le)
+    @lower.ValidationFailed(..) as le => wrap_lower(le)
+    @sema.UnresolvedType(..) as se => sema_error_to_reports(se)
+    @sema.UnknownPackageAlias(..) as se => sema_error_to_reports(se)
+    @sema.AliasCycle(..) as se => sema_error_to_reports(se)
+    @sema.ArityMismatch(..) as se => sema_error_to_reports(se)
+    @sema.DuplicateType(..) as se => sema_error_to_reports(se)
+    @sema.AbstractIntrospect(..) as se => sema_error_to_reports(se)
+    @sema.RowDuplicateLabel(..) as se => sema_error_to_reports(se)
+    @sema.SealedTraitImpl(..) as se => sema_error_to_reports(se)
+    @sema.ImplOverlap(..) as se => sema_error_to_reports(se)
+    @sema.OrphanImpl(..) as se => sema_error_to_reports(se)
+    @sema.FromStructOpaque(..) as se => sema_error_to_reports(se)
+    @sema.FnArgsNotTuple(..) as se => sema_error_to_reports(se)
+    @sema.MatchTyOpenTrait(..) as se => sema_error_to_reports(se)
+    @sema.MatchTyNonlinear(..) as se => sema_error_to_reports(se)
+    @sema.MatchTyGrowthCycle(..) as se => sema_error_to_reports(se)
+    @sema.MatchTyBudget(..) as se => sema_error_to_reports(se)
+    @sema.MatchTyNoBranch(..) as se => sema_error_to_reports(se)
+    @sema.CompileErrorDiag(..) as se => sema_error_to_reports(se)
+    @sema.HktKindMismatch(..) as se => sema_error_to_reports(se)
+    @sema.HktImplOverlap(..) as se => sema_error_to_reports(se)
+    @sema.HktOrphanImpl(..) as se => sema_error_to_reports(se)
+    ElabDiagnostics(diags) => {
+      let unique_diags = dedup_elab_diagnostics(diags)
+      let reports : Array[@briar.Report] = []
+      let suggestions : Array[@lsp.DiagnosticSuggestion] = []
+      for d in unique_diags {
+        let pack = elab_diagnostic_to_report(
+          d,
+          verbose_types=opts.verbose_types,
+        )
+        reports.push(pack.report)
+        for s in pack.suggestions {
+          suggestions.push(s)
+        }
+      }
+      let deduped = dedup_reports(reports)
+      if deduped.is_empty() {
+        #(
+          reports = [@briar.Report::error("G0299", "elaboration failed")],
+          suggestions = [],
+          exit_code = 1,
+        )
+      } else {
+        #(reports = deduped, suggestions~, exit_code = 1)
+      }
+    }
+    DepElabDiagnostics(pkg_name~, diags~) => {
+      let unique_diags = dedup_elab_diagnostics(diags)
+      let reports : Array[@briar.Report] = []
+      let suggestions : Array[@lsp.DiagnosticSuggestion] = []
+      for d in unique_diags {
+        let pack = elab_diagnostic_to_report(
+          d,
+          verbose_types=opts.verbose_types,
+        )
+        reports.push(
+          pack.report.with_note("in imported dependency '\{pkg_name}'"),
+        )
+        for s in pack.suggestions {
+          suggestions.push(s)
+        }
+      }
+      let deduped = dedup_reports(reports)
+      if deduped.is_empty() {
+        #(
+          reports = [
+            @briar.Report::error(
+              "G0299",
+              "elaboration failed in imported dependency '\{pkg_name}'",
+            ),
+          ],
+          suggestions = [],
+          exit_code = 1,
+        )
+      } else {
+        #(reports = deduped, suggestions~, exit_code = 1)
+      }
+    }
+    MbtCompatViolations(violations) => {
+      let reports = violations.map(compat_violation_to_report)
+      if reports.is_empty() {
+        #(
+          reports = [
+            @briar.Report::error("G0600", "mbt_compat strict audit failed"),
+          ],
+          suggestions = [],
+          exit_code = 1,
+        )
+      } else {
+        #(reports~, suggestions = [], exit_code = 1)
+      }
+    }
+    MacroCycleError(cycle~) =>
+      #(
+        reports = [
+          @briar.Report::error(
+            "G0504",
+            "macro dependency cycle detected: \{cycle.join(" -> ")}",
+          ),
+        ],
+        suggestions = [],
+        exit_code = 1,
+      )
+    DriverError::CheckFailed(paths) => {
+      let mut r = @briar.Report::error(
+        "G0505",
+        "generated .gmbt outputs are out of date or stale (\{paths.length()} file(s))",
+      ).with_help("run 'graft gen' to regenerate and clean stale outputs")
+      for p in paths {
+        r = r.with_note("out-of-date/stale: \{p}")
+      }
+      #(reports = [r], suggestions = [], exit_code = 1)
+    }
+    DriverError::Usage(msg) =>
+      #(
+        reports = [@briar.Report::error("G0500", msg)],
+        suggestions = [],
+        exit_code = 2,
+      )
+    DriverError::Io(msg) =>
+      #(
+        reports = [@briar.Report::error("G0503", msg)],
+        suggestions = [],
+        exit_code = 1,
+      )
+    _ =>
+      #(
+        reports = [@briar.Report::error("G0001", "\{err}")],
+        suggestions = [],
+        exit_code = 1,
+      )
+  }
+}
+
+///|
+/// Canonical multi-report error conversion used by CLI error rendering.
+fn error_to_reports(err : Error) -> #(
+  reports : Array[@briar.Report],
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  given opts : DiagRenderOpts = current_diag_render_opts()
+  collect_error_reports(err)
+}
+
+///|
+/// Canonical error-to-report conversion used by BOTH CLI and LSP error paths.
+fn error_to_report(err : Error) -> #(
+  report : @briar.Report,
+  suggestions : Array[@lsp.DiagnosticSuggestion],
+  exit_code : Int32,
+) {
+  let pack = error_to_reports(err)
+  if pack.reports.is_empty() {
+    #(
+      report = @briar.Report::error("G0001", "\{err}"),
+      suggestions = pack.suggestions,
+      exit_code = pack.exit_code,
+    )
+  } else {
+    #(
+      report = pack.reports[0],
+      suggestions = pack.suggestions,
+      exit_code = pack.exit_code,
+    )
+  }
+}
+
+///|
+fn briar_span_to_lsp_range_0(sp : @briar.SourceSpan) -> #(
+  start_line : Int32,
+  start_col : Int32,
+  end_line : Int32,
+  end_col : Int32,
+) {
+  let start_line = if sp.start_line > 0 { sp.start_line - 1 } else { 0 }
+  let start_col = if sp.start_col > 0 { sp.start_col - 1 } else { 0 }
+  let end_line = if sp.end_line > 0 { sp.end_line - 1 } else { start_line }
+  let raw_ec = if sp.end_col > 0 { sp.end_col - 1 } else { start_col + 1 }
+  let end_col = if end_line == start_line && raw_ec <= start_col {
+    start_col + 1
+  } else {
+    raw_ec
+  }
+  #(start_line~, start_col~, end_line~, end_col~)
+}
+
+///|
+fn encode_diag_range_for_client(
+  uri : String,
+  range : #(
+    start_line : Int32,
+    start_col : Int32,
+    end_line : Int32,
+    end_col : Int32,
+  ),
+) using (ctx : LspRangeCtx) -> Json {
+  let sl = range.start_line
+  let sc = range.start_col
+  let el = range.end_line
+  let ec = range.end_col
+  if ctx.encoding is Utf16 {
+    return @lsp.lsp_range_json(sl, sc, el, ec)
+  }
+  let txt_opt : String? = match ctx.db {
+    Some(d) =>
+      match d.get_doc_text(uri) {
+        Some(t) => Some(t)
+        None => if uri == ctx.default_uri { ctx.src_text } else { None }
+      }
+    None => if uri == ctx.default_uri { ctx.src_text } else { None }
+  }
+  match txt_opt {
+    Some(txt) => {
+      let li = @coppice.LineIndex::new(txt)
+      let c_sc = @lsp.col_utf16_to_client(txt, li, sl, sc, ctx.encoding)
+      let c_ec = @lsp.col_utf16_to_client(txt, li, el, ec, ctx.encoding)
+      @lsp.lsp_range_json(sl, c_sc, el, c_ec)
+    }
+    None => @lsp.lsp_range_json(sl, sc, el, ec)
+  }
+}
+
+///|
+/// Converts a canonical `@briar.Report` into an LSP `Diagnostic` JSON object,
+/// preserving exact error codes, notes/help hints, multi-span `relatedInformation`,
+/// and negotiated LSP 3.17 position encoding.
+fn report_to_lsp_diagnostic(
+  report : @briar.Report,
+  default_uri : String,
+  encoding~ : @lsp.PositionEncoding = Utf16,
+  src_text? : String,
+  db? : @lsp.LspDb,
+) -> Json {
+  given ctx : LspRangeCtx = { encoding, default_uri, src_text, db, }
+  let sev : Int32 = match report.severity {
+    Error => 1
+    Warning => 2
+    Note => 3
+    Help => 4
+  }
+  let mut primary_idx : Int32 = -1
+  for i in 0..<report.labels.length() {
+    if report.labels[i].primary {
+      primary_idx = i
+      break
+    }
+  }
+  if primary_idx < 0 && !report.labels.is_empty() {
+    primary_idx = 0
+  }
+  let primary : #(
+    primary_uri : String,
+    primary_range : #(
+      start_line : Int32,
+      start_col : Int32,
+      end_line : Int32,
+      end_col : Int32,
+    ),
+  ) = if primary_idx >= 0 {
+    let lbl = report.labels[primary_idx]
+    let p_uri = if lbl.span.file.is_empty() {
+      default_uri
+    } else {
+      @lsp.path_to_uri(lbl.span.file)
+    }
+    #(primary_uri = p_uri, primary_range = briar_span_to_lsp_range_0(lbl.span))
+  } else {
+    #(
+      primary_uri = default_uri,
+      primary_range = #(
+        start_line = 0,
+        start_col = 0,
+        end_line = 0,
+        end_col = 1,
+      ),
+    )
+  }
+  let msg_buf = StringBuilder()
+  msg_buf.write_string(report.message)
+  for note in report.notes {
+    msg_buf.write_string("\nnote: ")
+    msg_buf.write_string(note)
+  }
+  for help in report.helps {
+    msg_buf.write_string("\nhelp: ")
+    msg_buf.write_string(help)
+  }
+  let related : Array[Json] = []
+  for i in 0..<report.labels.length() {
+    if i == primary_idx {
+      continue
+    }
+    let lbl = report.labels[i]
+    let rel_range = briar_span_to_lsp_range_0(lbl.span)
+    let rel_uri = if lbl.span.file.is_empty() {
+      default_uri
+    } else {
+      @lsp.path_to_uri(lbl.span.file)
+    }
+    let rel_range_j = encode_diag_range_for_client(rel_uri, rel_range)
+    related.push(
+      Json::object(
+        {
+          "location": Json::object(
+            { "uri": Json::string(rel_uri), "range": rel_range_j },
+          ),
+          "message": Json::string(lbl.message),
+        },
+      ),
+    )
+  }
+  let range_j = encode_diag_range_for_client(
+    primary.primary_uri,
+    primary.primary_range,
+  )
+  let rel_opt : Array[Json]? = if related.is_empty() {
+    None
+  } else {
+    Some(related)
+  }
+  @lsp.lsp_diagnostic_json(
+    range_j,
+    sev,
+    "graft",
+    msg_buf.to_string(),
+    code=report.code,
+    related_information?=rel_opt,
+  )
+}
+
+///|
+fn render_reports_with_cache(
+  reports : Array[@briar.Report],
+  cache : @briar.SourceCache,
+) using (opts : DiagRenderOpts) -> String {
+  let unique = dedup_reports(reports)
+  if opts.json_format {
+    return ToJson::to_json(unique).stringify()
+  }
+  let cfg = resolve_briar_config_with()
+  unique.map(fn(rep) { @briar.render(rep, cache, config=cfg) }).join("\n\n")
+}
+
+///|
+async fn render_cli_error(err : Error, sources : Array[(String, String)]) -> (
+  String,
+  Int32,
+) noraise {
+  given opts : DiagRenderOpts = current_diag_render_opts()
+  let pack = collect_error_reports(err)
+  let reports = dedup_reports(pack.reports)
+  let exit_code = pack.exit_code
+  if opts.json_format {
+    return (ToJson::to_json(reports).stringify(), exit_code)
+  }
+  let cache = @briar.SourceCache::new()
+  for pair in sources {
+    cache.add_file(pair.0, pair.1)
+  }
+  for report in reports {
+    for lbl in report.labels {
+      if !lbl.span.file.is_empty() && !cache.has_file(lbl.span.file) {
+        let disk_src = @fs.read_text(lbl.span.file) catch {
+          _ => ""
+        }
+        if !disk_src.is_empty() {
+          cache.add_file(lbl.span.file, disk_src)
+        }
+      }
+    }
+  }
+  (render_reports_with_cache(reports, cache), exit_code)
+}
+
+///|
+/// Renders non-error elaboration/lowering diagnostics (e.g. `W-UNUSED-ERASED-TYPE`,
+/// `W-UNUSED-MATCH-TYPE`, `H-ERASED-CANDIDATE`) using canonical `@briar` human or
+/// JSON formatting. Returns an empty string when no non-error diagnostics exist.
+async fn render_cli_non_error_diagnostics(
+  diags : Array[@elab.Diagnostic],
+  sources : Array[(String, String)],
+) -> String noraise {
+  given opts : DiagRenderOpts = current_diag_render_opts()
+  let non_errors : Array[@elab.Diagnostic] = []
+  for d in diags {
+    if !(d.severity is Error) {
+      non_errors.push(d)
+    }
+  }
+  if non_errors.is_empty() {
+    return ""
+  }
+  let unique_diags = dedup_elab_diagnostics(non_errors)
+  let reports : Array[@briar.Report] = []
+  for d in unique_diags {
+    let pack = elab_diagnostic_to_report(d, verbose_types=opts.verbose_types)
+    reports.push(pack.report)
+  }
+  let deduped = dedup_reports(reports)
+  if deduped.is_empty() {
+    return ""
+  }
+  if opts.json_format {
+    return ToJson::to_json(deduped).stringify()
+  }
+  let cache = @briar.SourceCache::new()
+  for pair in sources {
+    cache.add_file(pair.0, pair.1)
+  }
+  for report in deduped {
+    for lbl in report.labels {
+      if !lbl.span.file.is_empty() && !cache.has_file(lbl.span.file) {
+        let disk_src = @fs.read_text(lbl.span.file) catch {
+          _ => ""
+        }
+        if !disk_src.is_empty() {
+          cache.add_file(lbl.span.file, disk_src)
+        }
+      }
+    }
+  }
+  render_reports_with_cache(deduped, cache)
+}
+
+///|
+/// Emits non-error warnings and hints (e.g. `W-UNUSED-ERASED-TYPE`,
+/// `W-UNUSED-MATCH-TYPE`, `H-ERASED-CANDIDATE`) to `stderr` unless quiet mode is active.
+async fn emit_cli_non_error_diagnostics(
+  diags : Array[@elab.Diagnostic],
+  sources : Array[(String, String)],
+  quiet~ : Bool = false,
+) -> Unit noraise {
+  if quiet || cli_quiet.val || diags.is_empty() {
+    return
+  }
+  let rendered = render_cli_non_error_diagnostics(diags, sources)
+  if !rendered.is_empty() {
+    eprintln(rendered)
+  }
+}

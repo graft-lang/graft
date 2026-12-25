@@ -1,0 +1,176 @@
+///|
+/// Incremental LSP `didChange` `contentChanges` application backed by
+/// `@coppice.LineIndex`, `@coppice.apply_edits`, and `@coppice.apply_sequential_edits`.
+
+///|
+fn span_pos_le(a : Pos[Src, Zero], b : Pos[Src, Zero]) -> Bool {
+  a.line < b.line || (a.line == b.line && a.col <= b.col)
+}
+
+///|
+fn span_pos_lt(a : Pos[Src, Zero], b : Pos[Src, Zero]) -> Bool {
+  a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+///|
+fn decode_content_change_edit(
+  cur : String,
+  idx : @coppice.LineIndex,
+  raw_span : SpanRange[Src, Zero],
+  text : String,
+  encoding : PositionEncoding,
+) -> @coppice.TextEdit {
+  let span : SpanRange[Src, Zero] = range_to_utf16(cur, idx, raw_span, encoding)
+  let raw_tr = coppice_span_range_to_text_range(idx, span)
+  let cur_len = cur.length()
+  let s = clamp_utf16_offset_no_split(cur, raw_tr.start().to_int(), 0, cur_len)
+  let e = clamp_utf16_offset_no_split(cur, raw_tr.end().to_int(), 0, cur_len)
+  let (lo, hi) = if e < s { (e, s) } else { (s, e) }
+  let tr = @coppice.TextRange::new(
+    @coppice.TextSize::from_int(lo),
+    @coppice.TextSize::from_int(hi),
+  )
+  @coppice.TextEdit::new(tr, text)
+}
+
+///|
+fn decode_content_change(chg : Json) -> (SpanRange[Src, Zero]?, String)? {
+  match decode_row[#(text : String, range : Json?)](chg) {
+    Some(#(text~, range~)) =>
+      match range {
+        Some(Null) | None => Some((None, text))
+        Some(r_j) =>
+          match range_from_lsp_json(r_j) {
+            Some(sp) => Some((Some(sp), text))
+            None => None
+          }
+      }
+    None => None
+  }
+}
+
+///|
+fn apply_changes_sequentially(
+  base_text : String,
+  decoded : Array[(SpanRange[Src, Zero]?, String)],
+  start_idx : Int32,
+  encoding : PositionEncoding,
+) -> String {
+  let mut cur = base_text
+  for i in start_idx..<decoded.length() {
+    match decoded[i].0 {
+      Some(raw_span) => {
+        let idx = @coppice.LineIndex::new(cur)
+        let edit = decode_content_change_edit(
+          cur,
+          idx,
+          raw_span,
+          decoded[i].1,
+          encoding,
+        )
+        cur = @coppice.apply_sequential_edits(cur, [edit]) catch {
+          _ => cur
+        }
+      }
+      None => cur = decoded[i].1
+    }
+  }
+  cur
+}
+
+///|
+/// Applies an LSP `contentChanges` array sequentially using `@coppice.LineIndex`
+/// and `@coppice.apply_edits` / `@coppice.apply_sequential_edits` (O(N + K) for
+/// full replacements, single edits, and strictly reverse-ordered non-overlapping
+/// multi-edits; same-offset zero-length insertions always run sequentially per
+/// LSP specification so `"A"` then `"B"` at `0..0` yields `"BA"`).
+pub fn apply_content_changes(
+  base_text : String,
+  changes : Array[Json],
+  encoding~ : PositionEncoding = Utf16,
+) -> String {
+  if changes.is_empty() {
+    return base_text
+  }
+  let mut cur = base_text
+  let mut start_idx = 0
+  let decoded : Array[(SpanRange[Src, Zero]?, String)] = Array(
+    capacity=changes.length(),
+  )
+  for chg in changes {
+    if decode_content_change(chg) is Some((span_opt, text)) {
+      if span_opt is None {
+        cur = text
+        start_idx = decoded.length() + 1
+      }
+      decoded.push((span_opt, text))
+    }
+  }
+  if start_idx >= decoded.length() {
+    return cur
+  }
+  let rem = decoded.length() - start_idx
+  if rem == 1 {
+    return apply_changes_sequentially(cur, decoded, start_idx, encoding)
+  }
+  // Fast path: reverse-ordered non-overlapping multi-edits (formatters and editors)
+  // apply in a single O(N + K) pass over one `@coppice.LineIndex`. Require strict
+  // `<` whenever either edit is zero-length so same-offset insertions preserve
+  // sequential LSP semantics.
+  let mut reverse_disjoint = true
+  let mut prev_start : Pos[Src, Zero]? = None
+  let mut prev_empty = false
+  for i in start_idx..<decoded.length() {
+    match decoded[i].0 {
+      Some(sp) => {
+        let (lo, hi) = if span_pos_le(sp.start, sp.end) {
+          (sp.start, sp.end)
+        } else {
+          (sp.end, sp.start)
+        }
+        let is_empty = lo == hi
+        if prev_start is Some(ps) {
+          let ok = if is_empty || prev_empty {
+            span_pos_lt(hi, ps)
+          } else {
+            span_pos_le(hi, ps)
+          }
+          if !ok {
+            reverse_disjoint = false
+            break
+          }
+        }
+        prev_start = Some(lo)
+        prev_empty = is_empty
+      }
+      None => {
+        reverse_disjoint = false
+        break
+      }
+    }
+  }
+  if reverse_disjoint {
+    let idx = @coppice.LineIndex::new(cur)
+    let edits : Array[@coppice.TextEdit] = Array(capacity=rem)
+    for i in start_idx..<decoded.length() {
+      if decoded[i].0 is Some(raw_span) {
+        edits.push(
+          decode_content_change_edit(
+            cur,
+            idx,
+            raw_span,
+            decoded[i].1,
+            encoding,
+          ),
+        )
+      }
+    }
+    let batch_res : String? = Some(@coppice.apply_edits(cur, edits)) catch {
+      _ => None
+    }
+    if batch_res is Some(next_text) {
+      return next_text
+    }
+  }
+  apply_changes_sequentially(cur, decoded, start_idx, encoding)
+}

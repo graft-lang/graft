@@ -1,0 +1,888 @@
+///|
+/// Targeted regression tests covering hover/signature formatting, macro/row
+/// completions, inlay hint precedence & sanitization, Body Macro symbols &
+/// ItemTree preservation, diagnostic gap recovery, and malformed-edit resilience.
+
+///|
+test "lsp: hover hides unsolved Meta/?0, formats anonymous _given, normalizes multiline using/given & deduplicates monomorph ExtensionEmit" {
+  let src =
+    #|pub fn run(x : Int) using (
+    #|  cfg : #(
+    #|    id : Int32,
+    #|    tag : String,
+    #|  ),
+    #|) -> Int {
+    #|  given _ : Int = 42
+    #|  x + cfg.id
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[T] mono_id(v : T) -> T {
+    #|  v
+    #|}
+    #|
+  let fx = compile_fixture(src, allow_errors=true)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let x_off = src.find("x + cfg.id").unwrap()
+  let idx = @coppice.LineIndex::new(src)
+  let x_lc = idx.line_col(@coppice.TextSize::from_int(x_off))
+  let mono_off = src.find("mono_id").unwrap()
+  let mono_lc = idx.line_col(@coppice.TextSize::from_int(mono_off))
+  let x_span = @syn.Span::new(st.path, x_lc.line + 1, x_lc.col + 1)
+  let mono_span = @syn.Span::new(st.path, mono_lc.line + 1, mono_lc.col + 1)
+  let meta_ty = @sema.Ty::Named(
+    def={ pkg: "pkg", name: "Box", },
+    args=[@sema.Ty::Meta(@sema.MetaId::from_raw(0))],
+  )
+  let extra_info : Array[@elab.InfoEntry] = [
+    { span: x_span, kind: TermTy(meta_ty), },
+    {
+      span: x_span,
+      kind: MatchTypeEval(orig=@sema.Ty::Prim(Int32), reduced=meta_ty),
+    },
+    { span: x_span, kind: ImplicitInject("_given", @sema.Ty::Prim(Int32)), },
+    {
+      span: x_span,
+      kind: ImplicitInject("__using_ctx", @sema.Ty::Prim(Int32)),
+    },
+    {
+      span: mono_span,
+      kind: ExtensionEmit(
+        ext="monomorph",
+        detail="fn[T] mono_id(v : Int32) -> Int32",
+      ),
+    },
+  ]
+  fx.db.update_analysis(
+    fx.active_uri,
+    st.segment_map,
+    extra_info,
+    [],
+    out_text=st.out_text,
+  )
+  fx.db.set_macro_defs(
+    fx.active_uri,
+    [
+      {
+        kind: "monomorph",
+        alias_: "",
+        name: "mono_id",
+        uri: fx.active_uri,
+        line: mono_lc.line,
+        col: mono_lc.col,
+        signature: "fn[T] mono_id(v : Int32) -> Int32",
+        doc: "Monomorphic identity",
+      },
+    ],
+  )
+  // Unsolved Meta(?0) never leaks in hover; anonymous `_given` formats cleanly; `__using_ctx` is hidden.
+  let h_x = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    x_lc.line,
+    x_lc.col,
+  ).stringify()
+  assert_false(h_x.contains("?0"))
+  assert_false(h_x.contains("_given"))
+  assert_false(h_x.contains("__using_ctx"))
+  assert_true(h_x.contains("*Implicit:* `Int` *(given)*"))
+
+  // Multiline `using` parameter hover collapses whitespace inline and normalizes `Int32` -> `Int`.
+  let cfg_off = src.find("cfg : #(").unwrap()
+  let cfg_lc = idx.line_col(@coppice.TextSize::from_int(cfg_off))
+  let h_cfg = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    cfg_lc.line,
+    cfg_lc.col,
+  ).stringify()
+  assert_true(h_cfg.contains("using cfg : #("))
+  assert_true(h_cfg.contains("id : Int"))
+  assert_true(h_cfg.contains("tag : String"))
+  assert_false(h_cfg.contains("Int32"))
+
+  // Monomorph hover normalizes signature and suppresses duplicate `*Lowered:*` ExtensionEmit.
+  let h_mono = handle_native_hover(
+    fx.db,
+    fx.active_uri,
+    mono_lc.line,
+    mono_lc.col,
+  ).stringify()
+  assert_true(h_mono.contains("fn[T] mono_id(v : Int) -> Int"))
+  assert_false(h_mono.contains("Int32"))
+  assert_false(h_mono.contains("*Lowered:*"))
+}
+
+///|
+test "lsp: signatureHelp strips leading dict + trailing using params simultaneously, resolves cross-file using & sanitizes _gmbt_ tokens" {
+  let ws =
+    #|//- /ws/defs.gmbt
+    #|pub struct Ctx {
+    #|  id : Int
+    #|}
+    #|
+    #|pub fn render[T : Show](v : T, width : Int) using (ctx : Ctx) -> String {
+    #|  "ok"
+    #|}
+    #|
+    #|//- /ws/caller.gmbt
+    #|pub fn call_site(c : Ctx) -> String {
+    #|  given ctx : Ctx = c
+    #|  render(1, 2$0)
+    #|}
+    #|
+  let fx = compile_fixture(ws, allow_errors=true)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let parsed = fx.db.cst_of(fx.active_uri)
+  let cur = fx.cursor.unwrap()
+  let pos = src_pos_zero(cur.line, cur.col)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  let fake_moon_sig = encode_row(
+    #(
+      signatures = [
+        encode_row(
+          #(
+            label = "fn render(__dict_0 : Show__Dict[T], v : T, width : Int, __using_ctx : Ctx) -> String",
+            documentation = lsp_markup_json(
+              "Defined in _gmbt_defs.mbt for rendering.",
+            ),
+            parameters = [
+              encode_row(#(label = "__dict_0 : Show__Dict[T]")),
+              encode_row(#(label = "v : T")),
+              encode_row(#(label = "width : Int")),
+              encode_row(#(label = "__using_ctx : Ctx")),
+            ],
+          ),
+        ),
+      ],
+      activeSignature = 0,
+      activeParameter = 2,
+    ),
+  )
+  given cur_db : LspDb = fx.db
+  let cleaned = strip_using_params_from_signature_help(
+    parsed,
+    st,
+    offset,
+    fake_moon_sig,
+  )
+  guard cleaned is Object(root) else { fail("expected object") }
+  // Leading dict param dropped -> activeParameter shifts 2 -> 1 (`width : Int`).
+  assert_eq(json_int_field(root, "activeParameter"), Some(1))
+  let s = cleaned.stringify()
+  assert_false(s.contains("__dict_0"))
+  assert_false(s.contains("Show__Dict"))
+  assert_false(s.contains("__using_ctx"))
+  assert_false(s.contains("_gmbt_defs.mbt"))
+  assert_true(s.contains("defs.gmbt"))
+  // Cross-file `using (ctx : Ctx)` clause is re-attached cleanly to the signature label.
+  assert_true(s.contains("using (ctx : Ctx)"))
+  guard root.get("signatures") is Some(Array([Object(sig0)])) &&
+    sig0.get("parameters") is Some(Array(ps)) else {
+    fail("expected 1 signature with parameters")
+  }
+  assert_eq(ps.length(), 2)
+}
+
+///|
+test "lsp: completion supports hyphenated macro namespaces, a-b. field access, and incomplete spread literals at EOF" {
+  let src_attr = "#@graft-contrib/sylquel.$0"
+  let fx_attr = compile_fixture(src_attr, allow_errors=true)
+  fx_attr.db.set_loaded_macros(
+    fx_attr.active_uri,
+    [
+      {
+        alias_: "graft-contrib/sylquel",
+        attrs: ["table", "query_fn"],
+        tags: ["sql"],
+        exprs: ["select"],
+      },
+    ],
+  )
+  let cur_a = fx_attr.cursor.unwrap()
+  ignore(
+    check_completions(
+      fx_attr.db,
+      fx_attr.active_uri,
+      cur_a.line,
+      cur_a.col,
+      ["table", "query_fn"],
+    ),
+  )
+
+  let src_ns =
+    #|pub fn f() -> Unit {
+    #|  @graft-contrib/sylquel.$0
+    #|}
+    #|
+  let fx_ns = compile_fixture(src_ns, allow_errors=true)
+  fx_ns.db.set_loaded_macros(
+    fx_ns.active_uri,
+    [
+      {
+        alias_: "graft-contrib/sylquel",
+        attrs: ["table"],
+        tags: ["sql"],
+        exprs: ["select"],
+      },
+    ],
+  )
+  let cur_n = fx_ns.cursor.unwrap()
+  ignore(
+    check_completions(
+      fx_ns.db,
+      fx_ns.active_uri,
+      cur_n.line,
+      cur_n.col,
+      ["sql", "select!"],
+    ),
+  )
+
+  // Subtraction without spaces (`a-b.`) still resolves named-tuple fields on `b`.
+  let src_sub =
+    #|pub fn calc(a : Int, b : #(count : Int, label : String)) -> Int {
+    #|  a-b.$0
+    #|}
+    #|
+  let fx_sub = compile_fixture(src_sub, allow_errors=true)
+  let cur_s = fx_sub.cursor.unwrap()
+  ignore(
+    check_completions(
+      fx_sub.db,
+      fx_sub.active_uri,
+      cur_s.line,
+      cur_s.col,
+      ["count", "label"],
+    ),
+  )
+
+  // Incomplete named-tuple spread literal at EOF still offers remaining spread fields.
+  let src_eof =
+    #|pub fn patch(base : #(id : Int, name : String, active : Bool)) {
+    #|  #(..base, id = 1, $0
+  let fx_eof = compile_fixture(src_eof, allow_errors=true)
+  let cur_e = fx_eof.cursor.unwrap()
+  ignore(
+    check_completions(
+      fx_eof.db,
+      fx_eof.active_uri,
+      cur_e.line,
+      cur_e.col,
+      ["name", "active"],
+      forbid_labels=["id"],
+    ),
+  )
+}
+
+///|
+test "lsp: inlay hints let Graft NamedTuple override upstream tuple, drop synthesized hints & truncate surrogate pairs safely" {
+  let src =
+    #|pub fn make() -> Int {
+    #|  let row = #(id = 1, tag = "ok")
+    #|  row.id
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let row_end = src.find("row =").unwrap() + 3
+  // Map `row` binding end offset to output position for simulated `moon lsp` inlay hints.
+  let out_pos = match st.segment_map.to_output_for_cap(
+    row_end,
+    @lower.CAP_HOVER,
+    src_file=st.path,
+  ) {
+    Some(hit) =>
+      coppice_offset_to_pos(st.out_coppice_index, out_off(hit.offset))
+    None => fail("expected output mapping for `row`")
+  }
+  let fake_upstream = Json::array(
+    [
+      // Lowered positional tuple at the exact `row` position: must be replaced by Graft `#(...)`.
+      encode_row(
+        #(
+          position = lsp_pos_json(out_pos.line, out_pos.col),
+          label = ": (Int, String)",
+          kind = 1,
+        ),
+      ),
+      // Synthesized witness/dict hints: must be dropped completely.
+      encode_row(
+        #(
+          position = lsp_pos_json(out_pos.line, out_pos.col),
+          label = "__using_ctx:",
+          kind = 2,
+        ),
+      ),
+      encode_row(
+        #(
+          position = lsp_pos_json(out_pos.line, out_pos.col),
+          label = [encode_row(#(value = "Show__Dict"))],
+          kind = 2,
+        ),
+      ),
+    ],
+  )
+  let merged = merge_inlay_hints_response(
+    fx.db,
+    st,
+    None,
+    fake_upstream,
+  ).stringify()
+  assert_true(merged.contains("#(id : Int, tag : String)"))
+  assert_false(merged.contains(": (Int, String)"))
+  assert_false(merged.contains("__using_ctx"))
+  assert_false(merged.contains("Show__Dict"))
+
+  // Surrogate-safe truncation never ends on an unpaired high surrogate (0xd800..0xdbff).
+  let emoji_label = "a".repeat(36) + "😀😀😀"
+  let capped = cap_hint_type_str(emoji_label)
+  let mut has_unpaired_high = false
+  let mut i : Int32 = 0
+  while i < capped.length() {
+    let cu = capped.code_unit_at(i).to_int()
+    if cu >= 0xd800 && cu <= 0xdbff {
+      if i + 1 >= capped.length() {
+        has_unpaired_high = true
+      } else {
+        let next = capped.code_unit_at(i + 1).to_int()
+        if next < 0xdc00 || next > 0xdfff {
+          has_unpaired_high = true
+        }
+      }
+    }
+    i += 1
+  }
+  assert_false(has_unpaired_high)
+}
+
+///|
+test "lsp: Body Macro #@pkg.attr preserves user fn signature in ItemTree and emits badge in documentSymbol" {
+  let src =
+    #|pub struct Ctx {
+    #|  id : Int
+    #|}
+    #|
+    #|#@trace.logged(level="info")
+    #|pub fn compute(x : Int) using (ctx : Ctx) -> Int {
+    #|  x + ctx.id
+    #|}
+    #|
+  let fx = compile_fixture(src, allow_errors=true)
+  let parsed = fx.db.cst_of(fx.active_uri)
+  let tree = extract_item_tree(parsed)
+  let fn_sigs = tree.pkg_signatures.filter(fn(s) { s.name == "compute" })
+  assert_eq(fn_sigs.length(), 1)
+  assert_true(fn_sigs[0].signature.contains("# @ trace . logged"))
+  assert_true(
+    fn_sigs[0].signature.contains(
+      "fn compute ( x : Int ) using ( ctx : Ctx ) -> Int",
+    ),
+  )
+  // Body edits on `#@pkg.*`-attributed functions invalidate `PkgSkeleton` (macros inspect body),
+  // whereas body edits on plain functions preserve `PkgSkeleton`.
+  let src2 = src.replace(old="x + ctx.id", new="x * 2 + ctx.id")
+  let tree2 = extract_item_tree(@cst.parse_cst(src2))
+  assert_true(tree.pkg_signatures != tree2.pkg_signatures)
+  let plain_v1 = "pub fn plain(x : Int) -> Int {\n  x + 1\n}\n"
+  let plain_v2 = "pub fn plain(x : Int) -> Int {\n  x * 2\n}\n"
+  assert_true(
+    extract_item_tree(@cst.parse_cst(plain_v1)).pkg_signatures ==
+      extract_item_tree(@cst.parse_cst(plain_v2)).pkg_signatures,
+  )
+
+  let syms = check_symbols(fx.db, fx.active_uri)
+  guard syms is Array(items) else { fail("expected document symbols") }
+  let compute_sym = items.filter(
+    fn(it) { it is Object(o) && get_str_field(o, "name") == Some("compute") },
+  )
+  assert_eq(compute_sym.length(), 1)
+  guard compute_sym[0] is Object(cobj) else { fail("expected object") }
+  assert_eq(json_int_field(cobj, "kind"), Some(12))
+  let detail = get_str_field(cobj, "detail").unwrap_or("")
+  assert_true(detail.contains("#@trace.logged"))
+  assert_true(detail.contains("using (ctx : Ctx)"))
+}
+
+///|
+test "lsp: diagnostic remapping recovers gap-spanning CAP_VERIFY ranges while dropping SegmentCaps::none()" {
+  let db = LspDb::new()
+  let uri = "file:///ws/gap.gmbt"
+  let out_uri = "file:///ws/_gmbt_gap.mbt"
+  let src = "pub fn f(x : Int) -> Int {\n  foo(x)\n}\n"
+  let out = "pub fn f(x : Int) -> Int {\n  foo(__dict_0, x)\n}\n"
+  let st = db.set_document(uri, src)
+  let foo_s = src.find("foo").unwrap()
+  let x_s = src.find("(x)").unwrap() + 1
+  let out_foo_s = out.find("foo").unwrap()
+  let out_dict_s = out.find("__dict_0").unwrap()
+  let out_x_s = out.find(", x)").unwrap() + 2
+  let seg_map = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file=st.path,
+        src_range=@lower.TextRange::new(foo_s, foo_s + 4),
+        out_range=@lower.TextRange::new(out_foo_s, out_foo_s + 4),
+        kind=@lower.SegmentKind::Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file=st.path,
+        src_range=@lower.TextRange::new(x_s, x_s + 2),
+        out_range=@lower.TextRange::new(out_x_s, out_x_s + 2),
+        kind=@lower.SegmentKind::Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file=st.path,
+        src_range=@lower.TextRange::new(foo_s, foo_s + 3),
+        out_range=@lower.TextRange::new(out_dict_s, out_dict_s + 8),
+        kind=@lower.SegmentKind::Synthesized(
+          origin=@lower.TextRange::new(foo_s, foo_s + 3),
+        ),
+        caps=@lower.SegmentCaps::none(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text=out)
+  db.register_segment_map(uri, out_uri, seg_map, src_text=src, out_text=out)
+  given cur_db : LspDb = db
+  let oidx = @coppice.LineIndex::new(out)
+  let start_lc = oidx.line_col(@coppice.TextSize::from_int(out_foo_s))
+  let end_lc = oidx.line_col(@coppice.TextSize::from_int(out_x_s + 2))
+  let gap_diag = encode_row(
+    #(
+      range = lsp_range_json(
+        start_lc.line,
+        start_lc.col,
+        end_lc.line,
+        end_lc.col,
+      ),
+      severity = 1,
+      message = "Type mismatch in foo(x)",
+    ),
+  )
+  let recovered = rewrite_single_gmbt_diag(out_uri, gap_diag)
+  assert_true(recovered is Some(_))
+  // Pure `SegmentCaps::none()` diagnostic stays dropped.
+  let d_start = oidx.line_col(@coppice.TextSize::from_int(out_dict_s))
+  let d_end = oidx.line_col(@coppice.TextSize::from_int(out_dict_s + 8))
+  let hidden_diag = encode_row(
+    #(
+      range = lsp_range_json(d_start.line, d_start.col, d_end.line, d_end.col),
+      severity = 1,
+      message = "Internal error on __dict_0",
+    ),
+  )
+  assert_true(rewrite_single_gmbt_diag(out_uri, hidden_diag) is None)
+}
+
+///|
+test "lsp: malformed edits, CRLF, and UTF-16 surrogate pairs never panic across LSP handlers or split surrogates" {
+  let samples : Array[String] = [
+    "#@pkg.",
+    "pub fn f() {\n  #(a = ",
+    "pub fn f() {\n  let s = \"unclosed 😀",
+    "pub fn f() {\n  if true {\n    let x = 1",
+    "pub fn f() -> String {\r\n  // 😀 comment\r\n  let s = \"🎉😀\"\r\n  #(a = s, \r\n}\r\n",
+    "pub fn emoji_err() {\r\n  let _ = \"😀\" +\r\n",
+  ]
+  let encodings : Array[PositionEncoding] = [Utf16, Utf8, Utf32]
+  for enc in encodings {
+    for idx_s in 0..<samples.length() {
+      let src = samples[idx_s]
+      let db = LspDb::new()
+      db.set_client_encoding(enc)
+      let uri = "file:///ws/stress_\{idx_s}.gmbt"
+      let st = db.set_document(uri, src)
+      let parsed = db.cst_of(uri)
+      let diags = cst_errors_to_diagnostics(parsed, encoding=enc)
+      for d in diags {
+        guard d is Object(dobj) && dobj.get("range") is Some(rj) else {
+          fail("expected diagnostic range")
+        }
+        guard range_from_lsp_json(rj) is Some(r) else {
+          fail("expected parseable range")
+        }
+        let s : Pos[Src, Zero] = r.start
+        let e : Pos[Src, Zero] = r.end
+        assert_true(s.line >= 0 && s.col >= 0)
+        assert_true(e.line > s.line || (e.line == s.line && e.col >= s.col))
+      }
+      // Run every native LSP handler across start, midpoint, and EOF without panicking.
+      ignore(handle_document_symbol(db, uri))
+      ignore(handle_folding_range(db, uri))
+      ignore(handle_native_semantic_tokens(db, uri))
+      ignore(handle_formatting(db, uri))
+      let line_cnt = st.src_coppice_index.line_count()
+      let last_line = if line_cnt > 0 { line_cnt - 1 } else { 0 }
+      let last_col = match st.src_coppice_index.line_range_trimmed(last_line) {
+        Some(lr) => lr.end().to_int() - lr.start().to_int()
+        None => 0
+      }
+      ignore(handle_selection_range(db, uri, [(0, 0), (last_line, last_col)]))
+      ignore(handle_native_hover(db, uri, last_line, last_col))
+      ignore(handle_native_definition(db, uri, last_line, last_col))
+      given cur_db : LspDb = db
+      given cur_st : DocState = st
+      ignore(build_graft_completions_at(src_pos_zero(last_line, last_col), []))
+      ignore(merge_inlay_hints_response(db, st, None, Json::array([])))
+    }
+  }
+
+  // CRLF + emoji mid-surrogate clamping keeps end column within trimmed line bounds.
+  let crlf_src = "let a = \"😀\"\r\nlet b = 1\r\n"
+  let crlf_idx = @coppice.LineIndex::new(crlf_src)
+  let clamped_past_eol = clamp_diag_col_utf16(crlf_src, crlf_idx, 0, 999)
+  guard clamped_past_eol is Some((c, _, _, line_len)) else {
+    fail("expected clamped col")
+  }
+  assert_eq(c, line_len)
+  // Mid-surrogate offset inside `😀` (index 10 = low surrogate) snaps back to high surrogate (index 9).
+  let clamped_mid = clamp_diag_col_utf16(crlf_src, crlf_idx, 0, 10)
+  guard clamped_mid is Some((cm, _, _, _)) else { fail("expected mid clamp") }
+  assert_eq(cm, 9)
+}
+
+///|
+test "lsp: shifted-output out_completion_dest_allowed enforces caps in output space" {
+  let db = LspDb::new()
+  let uri = "file:///ws/shift.gmbt"
+  let src = "let a = 1\n"
+  let out_text = "// Generated by graft\n\nlet a = 1\nlet _syn = 0\n"
+  let st = db.set_document(uri, src)
+  let exact_out_s = out_text.find("let a = 1").unwrap()
+  let syn_out_s = out_text.find("let _syn = 0").unwrap()
+  let seg_map = @lower.SegmentMap::new(
+    [
+      {
+        src_file: st.path,
+        src_range: @lower.TextRange::new(0, 9),
+        out_range: @lower.TextRange::new(exact_out_s, exact_out_s + 9),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: st.path,
+        src_range: @lower.TextRange::new(0, 9),
+        out_range: @lower.TextRange::new(syn_out_s, syn_out_s + 12),
+        kind: Projected,
+        caps: @lower.SegmentCaps::verify_only(),
+      },
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text~)
+  // Output offset inside shifted Exact FULL segment is allowed.
+  assert_true(out_completion_dest_allowed(st, exact_out_s + 2, @lower.CAP_COMPLETE))
+  // Output offset inside shifted Projected VERIFY_ONLY segment MUST be rejected
+  // even though out_pos > src_range.end.
+  assert_false(out_completion_dest_allowed(st, syn_out_s + 2, @lower.CAP_COMPLETE))
+}
+
+///|
+test "lsp: malformed incremental didChange range is ignored without wiping document" {
+  let base = "pub fn keep_me() -> Int {\n  42\n}\n"
+  let bad_change = Json::object(
+    {
+      "range": Json::object({ "start": Json::string("bad") }),
+      "text": Json::string("x"),
+    },
+  )
+  let after_bad = apply_content_changes(base, [bad_change])
+  assert_eq(after_bad, base)
+  // Explicit null range still acts as full-document replacement.
+  let null_range = Json::object(
+    { "range": Json::null(), "text": Json::string("pub fn replaced() -> Int { 1 }\n") },
+  )
+  assert_eq(
+    apply_content_changes(base, [null_range]),
+    "pub fn replaced() -> Int { 1 }\n",
+  )
+}
+
+///|
+test "lsp: semanticTokens full/delta and range refresh Priority-1 upstream tokens after edit" {
+  let src = "pub fn compute(n : Int) -> Int {\n  n + 1\n}\n"
+  let fx = compile_fixture(src)
+  let uri = fx.active_uri
+  let st = fx.db.get_by_uri(uri).unwrap()
+  let fn_out_off = st.out_text.find("compute").unwrap()
+  let fn_out_lc = st.out_coppice_index.line_col(
+    @coppice.TextSize::from_int(fn_out_off),
+  )
+  let upstream_full = lsp_semantic_tokens_json(
+    [fn_out_lc.line, fn_out_lc.col, 7, 1, 0],
+  )
+  // Initial full request caches resultId + upstream tokens.
+  let init_res = rewrite_semantic_tokens_response(fx.db, st, upstream_full)
+  guard init_res is Object(iobj) && iobj.get("resultId") is Some(String(rid1)) else {
+    fail("expected initial resultId")
+  }
+  assert_true(st.has_upstream_semantic_tokens())
+  // Simulated edit clears cached upstream tokens.
+  fx.db.update_analysis(
+    uri,
+    st.segment_map,
+    st.info_tree,
+    [],
+    out_text=st.out_text + "\n",
+  )
+  assert_false(st.has_upstream_semantic_tokens())
+  // Delta request strips previousResultId for upstream full query, then re-caches Priority-1 tokens.
+  let td = Json::object({ "uri": Json::string(uri) })
+  let delta_req = rewrite_client_request(
+    fx.db,
+    "textDocument/semanticTokens/full/delta",
+    Json::object(
+      { "textDocument": td, "previousResultId": Json::string(rid1) },
+    ),
+  )
+  guard delta_req is Forward(Object(dparams), dmeta) else {
+    fail("expected Forward for semanticTokens/full/delta")
+  }
+  assert_true(dparams.get("previousResultId") is None)
+  let delta_res = rewrite_server_response(
+    fx.db,
+    "textDocument/semanticTokens/full/delta",
+    dmeta,
+    upstream_full,
+  )
+  assert_true(st.has_upstream_semantic_tokens())
+  assert_true(delta_res is Object(drobj) && drobj.get("edits") is Some(Array(_)))
+  // Range request also strips range for upstream full query and populates cache.
+  fx.db.update_analysis(
+    uri,
+    st.segment_map,
+    st.info_tree,
+    [],
+    out_text=st.out_text + "\n",
+  )
+  assert_false(st.has_upstream_semantic_tokens())
+  let range_req = rewrite_client_request(
+    fx.db,
+    "textDocument/semanticTokens/range",
+    Json::object(
+      { "textDocument": td, "range": lsp_range_json(0, 0, 1, 0) },
+    ),
+  )
+  guard range_req is Forward(Object(rparams), rmeta) else {
+    fail("expected Forward for semanticTokens/range")
+  }
+  assert_true(rparams.get("range") is None)
+  let range_res = rewrite_server_response(
+    fx.db,
+    "textDocument/semanticTokens/range",
+    rmeta,
+    upstream_full,
+  )
+  assert_true(st.has_upstream_semantic_tokens())
+  assert_true(range_res is Object(rrobj) && rrobj.get("data") is Some(Array(_)))
+}
+
+///|
+test "lsp: local SymbolRef isolation and is_same_pkg_target package name match" {
+  let db = LspDb::new()
+  let pkg_dir = "/ws/app"
+  db.set_pkg_name(pkg_dir, "acme/app")
+  db.set_pkg_aliases(pkg_dir, [("dep", "acme/dep")])
+  db.set_pkg_item_locs(
+    pkg_dir,
+    [
+      {
+        pkg: "acme/dep",
+        item: "Shared",
+        member_name: "",
+        uri: "file:///ws/dep/lib.gmbt",
+        start_line: 0,
+        start_col: 0,
+        end_line: 0,
+        end_col: 6,
+      },
+      {
+        pkg: "acme/app",
+        item: "LocalOnly",
+        member_name: "",
+        uri: "file:///ws/app/main.gmbt",
+        start_line: 2,
+        start_col: 0,
+        end_line: 2,
+        end_col: 9,
+      },
+    ],
+  )
+  given cur_db : LspDb = db
+  // Local lookup (`target_pkg == ""`) MUST NOT leak into external dep `acme/dep`.
+  assert_true(lookup_pkg_item_location(pkg_dir, "", "Shared", "") is None)
+  // Qualified lookup finds the dep item; local lookup finds own-pkg item.
+  assert_true(lookup_pkg_item_location(pkg_dir, "dep", "Shared", "") is Some(_))
+  assert_true(lookup_pkg_item_location(pkg_dir, "", "LocalOnly", "") is Some(_))
+  // `is_same_pkg_target` matches registered package name, rejects external dep.
+  assert_true(is_same_pkg_target(db, pkg_dir, "acme/app"))
+  assert_false(is_same_pkg_target(db, pkg_dir, "acme/dep"))
+}
+
+///|
+test "lsp: resolve params, safe command stripping, server notifications, capabilities & Projected diag ranges" {
+  let db = LspDb::new()
+  let uri = "file:///ws/res.gmbt"
+  let src = "let alpha = 1\nlet beta = 2\n"
+  let st = db.set_document(uri, src)
+  let out_uri = st.out_uri
+  let seg_map = @lower.SegmentMap::new(
+    [
+      {
+        src_file: st.path,
+        src_range: @lower.TextRange::new(0, 13),
+        out_range: @lower.TextRange::new(0, 13),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: st.path,
+        src_range: @lower.TextRange::new(14, 26),
+        out_range: @lower.TextRange::new(14, 26),
+        kind: Projected,
+        caps: @lower.SegmentCaps::verify_only(),
+      },
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text=src)
+  given cur_db : LspDb = db
+
+  // `codeAction/resolve` uses `CAP_VERIFY` and rewrites `WorkspaceEdit.changes` keys.
+  let changes_map : Map[String, Json] = Map([])
+  changes_map[uri] = Json::array(
+    [lsp_text_edit_json(lsp_range_json(1, 0, 1, 5), "let gamma")],
+  )
+  let ca_resolve_params = Json::object(
+    {
+      "title": Json::string("Fix"),
+      "edit": Json::object({ "changes": Json::object(changes_map) }),
+    },
+  )
+  guard rewrite_resolve_params_to_upstream(
+    "codeAction/resolve",
+    ca_resolve_params,
+  ) is Some((Object(rw_ca), true, _)) else {
+    fail("expected codeAction/resolve to succeed on VERIFY_ONLY range")
+  }
+  guard rw_ca.get("edit") is Some(Object(rw_ed)) &&
+    rw_ed.get("changes") is Some(Object(rw_ch)) else {
+    fail("expected rewritten changes map")
+  }
+  assert_true(rw_ch.contains(out_uri))
+  assert_false(rw_ch.contains(uri))
+
+  // `completionItem/resolve` rewrites `InsertReplaceEdit` `insert` and `replace`.
+  let ire_params = Json::object(
+    {
+      "label": Json::string("alpha"),
+      "textEdit": Json::object(
+        {
+          "newText": Json::string("alpha"),
+          "insert": lsp_range_json(0, 4, 0, 9),
+          "replace": lsp_range_json(0, 4, 0, 9),
+        },
+      ),
+      "data": Json::object({ "uri": Json::string(uri) }),
+    },
+  )
+  assert_true(
+    rewrite_resolve_params_to_upstream("completionItem/resolve", ire_params) is Some(
+      _,
+    ),
+  )
+
+  // Plain `.mbt` `completionItem/resolve` drops invalid command without collapsing item to null.
+  let plain_uri = "file:///ws/plain.mbt"
+  db.set_plain_document(plain_uri, "let x = 1\n")
+  let bad_cmd = encode_row(
+    #(
+      title = "Run",
+      command = "demo.run",
+      arguments = [lsp_location_json(out_uri, lsp_range_json(99, 0, 99, 1))],
+    ),
+  )
+  let plain_ci = Json::object(
+    {
+      "label": Json::string("my_fn"),
+      "insertText": Json::string("my_fn()"),
+      "command": bad_cmd,
+    },
+  )
+  let plain_resolved = rewrite_server_response(
+    db,
+    "completionItem/resolve",
+    make_meta(plain_uri, 0, 0, is_gmbt=false),
+    plain_ci,
+  )
+  guard plain_resolved is Object(pro) else {
+    fail("plain completionItem/resolve must not collapse to null")
+  }
+  assert_eq(get_str_field(pro, "label"), Some("my_fn"))
+  assert_true(pro.get("command") is None)
+
+  // Unknown server notification preserves structure when nested location fails to remap.
+  let srv_notif = Json::object(
+    {
+      "token": Json::string("tok1"),
+      "value": Json::object(
+        {
+          "kind": Json::string("report"),
+          "loc": lsp_location_json(out_uri, lsp_range_json(99, 0, 99, 1)),
+        },
+      ),
+    },
+  )
+  guard rewrite_server_request(db, "$/progress", srv_notif) is Some(Object(po)) else {
+    fail("unknown server notification must not collapse to null")
+  }
+  assert_eq(get_str_field(po, "token"), Some("tok1"))
+
+  // `.gmbt` `rewrite_moon_completion_item` sanitizes `detail`/`documentation` and drops invalid command.
+  let dirty_ci = Json::object(
+    {
+      "label": Json::string("foo"),
+      "detail": Json::string("from _gmbt_res.mbt"),
+      "documentation": Json::string("defined in _gmbt_res.mbt"),
+      "command": bad_cmd,
+    },
+  )
+  let clean_ci = rewrite_moon_completion_item(st, dirty_ci)
+  guard clean_ci is Object(cco) else { fail("expected object") }
+  assert_false(get_str_field(cco, "detail").unwrap_or("").contains("_gmbt_"))
+  assert_false(
+    get_str_field(cco, "documentation").unwrap_or("").contains("_gmbt_"),
+  )
+  assert_true(cco.get("command") is None)
+
+  // `graft_inspect_code_actions` emits `kind = "source.graft"`, and `augment_code_action_provider` ensures `"quickfix"`.
+  let inspect_acts = graft_inspect_code_actions(
+    db,
+    uri,
+    src_range_zero(0, 0, 0, 5),
+    Some(["source.graft"]),
+  )
+  assert_true(!inspect_acts.is_empty())
+  for act in inspect_acts {
+    guard act is Object(aobj) else { fail("expected action object") }
+    assert_eq(get_str_field(aobj, "kind"), Some("source.graft"))
+  }
+  let aug_ca = augment_code_action_provider(
+    Some(Json::object({ "codeActionKinds": Json::array([Json::string("refactor")]) })),
+  )
+  assert_true(aug_ca.stringify().contains("\"quickfix\""))
+
+  // `recover_diag_range_endpoints_for_cap` preserves full Projected `hit.range` (not 1-char collapse).
+  let rec = recover_diag_range_endpoints_for_cap(
+    out_uri,
+    lsp_range_json(1, 0, 1, 2),
+    @lower.CAP_VERIFY,
+  )
+  guard rec is Some((_, r_proj)) else { fail("expected Projected recovery") }
+  assert_eq(r_proj.start.line, 1)
+  assert_eq(r_proj.start.col, 0)
+  assert_eq(r_proj.end.line, 1)
+  assert_eq(r_proj.end.col, 12)
+}

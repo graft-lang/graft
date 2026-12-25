@@ -1,0 +1,761 @@
+///|
+/// Hierarchical `textDocument/documentSymbol` handler built directly over
+/// `graft/cst` and `@coppice.LineIndex`, enforcing LSP invariants
+/// (`!name.is_empty()`, `selectionRange ⊆ range`, `child.range ⊆ parent.range`)
+/// and encoding ranges directly into `db.client_encoding()`.
+
+///|
+priv struct SymbolEmitCtx {
+  text : String
+  line_index : @coppice.LineIndex
+  encoding : PositionEncoding
+}
+
+///|
+fn resolve_parsed_source_text(
+  db : LspDb,
+  uri : String,
+  parsed : @cst.CstParseResult,
+) -> String {
+  match db.get_doc_text(uri) {
+    Some(t) if t.length() == parsed.line_index.text_len() => t
+    _ => parsed.root.text()
+  }
+}
+
+///|
+fn clamp_text_range_to_bounds(
+  inner : @coppice.TextRange,
+  bounds : @coppice.TextRange,
+) -> @coppice.TextRange {
+  let s = if inner.start() < bounds.start() {
+    bounds.start()
+  } else if inner.start() > bounds.end() { bounds.end() } else { inner.start() }
+  let e = if inner.end() > bounds.end() { bounds.end() } else if inner.end() <
+    s {
+    s
+  } else {
+    inner.end()
+  }
+  @coppice.TextRange::new(s, e)
+}
+
+///|
+fn text_range_to_client_lsp_json(
+  ctx : SymbolEmitCtx,
+  range : @coppice.TextRange,
+) -> Json {
+  let sr : SpanRange[Src, Zero] = coppice_range_to_span_range(
+    ctx.line_index,
+    range,
+  )
+  to_lsp_range_json(range_to_client(ctx.text, ctx.line_index, sr, ctx.encoding))
+}
+
+///|
+fn emit_doc_symbol(
+  ctx : SymbolEmitCtx,
+  name : String,
+  kind : Int32,
+  range : @coppice.TextRange,
+  selection_range : @coppice.TextRange,
+  parent_bounds? : @coppice.TextRange,
+  detail? : String,
+  children? : Array[Json],
+) -> Json? {
+  let clean = name.trim().to_owned()
+  if clean.is_empty() { return None }
+  let bounded = match parent_bounds {
+    Some(pb) => clamp_text_range_to_bounds(range, pb)
+    None => range
+  }
+  let bounded_sel = clamp_text_range_to_bounds(selection_range, bounded)
+  let detail_opt : String? = match detail {
+    Some(d) => {
+      let t = d.trim().to_owned()
+      if t.is_empty() { None } else { Some(t) }
+    }
+    None => None
+  }
+  let children_opt : Array[Json]? = match children {
+    Some(ch) if !ch.is_empty() => Some(ch)
+    _ => None
+  }
+  Some(
+    lsp_document_symbol_json(
+      clean,
+      kind,
+      text_range_to_client_lsp_json(ctx, bounded),
+      text_range_to_client_lsp_json(ctx, bounded_sel),
+      detail?=detail_opt,
+      children?=children_opt,
+    ),
+  )
+}
+
+///|
+fn extern_item_is_fn(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwFn { return true }
+      if tk == KwType { return false }
+    }
+  }
+  true
+}
+
+///|
+fn cst_item_symbol_kind(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+) -> Int32 {
+  match kind {
+    StructItem | SuberrorItem => 23
+    EnumItem => 10
+    TraitItem | ExtendItem => 11
+    ImplItem => 5
+    ExternItem => if extern_item_is_fn(node) { 12 } else { 5 }
+    FnItem | TestItem => 12
+    TypeAliasItem | MatchTypeItem => 26
+    ConstItem => 14
+    _ => 13
+  }
+}
+
+///|
+fn qualified_fn_pkg_prefix(node : @coppice.SyntaxNode) -> String {
+  let mut saw_fn = false
+  let mut in_pkg = false
+  let buf = StringBuilder()
+  for el in node.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk.is_trivia() || tk == DocComment { continue }
+      if !saw_fn {
+        if tk == KwFn { saw_fn = true }
+        continue
+      }
+      if !in_pkg {
+        if tk == At {
+          in_pkg = true
+          buf.write_string("@")
+        } else {
+          break
+        }
+      } else {
+        buf.write_string(tok.text())
+        if tk == Dot { return buf.to_string() }
+      }
+    }
+  }
+  ""
+}
+
+///|
+fn collect_graft_attr_badges(node : @coppice.SyntaxNode) -> Array[String] {
+  let badges : Array[String] = []
+  let allowed = builtin_graft_directives()
+  for attr in node.children_of_kind(@cst.Attr.to_raw()) {
+    if @cst.attr_view(attr) is Some(av) && av.is_graft_attr {
+      if av.pkg_alias == "graft" {
+        if allowed.any(fn(spec) { spec.name == av.attr_name }) {
+          let label = "#graft.\{av.attr_name}"
+          if !badges.contains(label) { badges.push(label) }
+        }
+      } else if !av.attr_name.is_empty() {
+        let label = if av.pkg_alias.is_empty() {
+          "#@\{av.attr_name}"
+        } else {
+          "#@\{av.pkg_alias}.\{av.attr_name}"
+        }
+        if !badges.contains(label) { badges.push(label) }
+      }
+    }
+  }
+  badges
+}
+
+///|
+fn collapse_inline_ws(s : String) -> String {
+  let trimmed = s.trim().to_owned()
+  if !trimmed.contains("\n") &&
+    !trimmed.contains("\r") &&
+    !trimmed.contains("\t") &&
+    !trimmed.contains("  ") {
+    return trimmed
+  }
+  let buf = StringBuilder()
+  let mut in_ws = false
+  let n = trimmed.length()
+  let mut i : Int32 = 0
+  while i < n {
+    let cu = trimmed.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d {
+      if !in_ws {
+        buf.write_char(' ')
+        in_ws = true
+      }
+    } else {
+      buf.write_view(trimmed.clamped_view(start=i, end=i + 1))
+      in_ws = false
+    }
+    i += 1
+  }
+  buf.to_string()
+}
+
+///|
+fn format_item_detail(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+) -> String? {
+  let parts = collect_graft_attr_badges(node)
+  match kind {
+    FnItem | TraitMethodDecl =>
+      if node.first_child_of_kind(@cst.UsingClause.to_raw()) is Some(unode) {
+        let txt = collapse_inline_ws(unode.text())
+        if !txt.is_empty() { parts.push(txt) }
+      }
+    ExternItem =>
+      parts.push(
+        if extern_item_is_fn(node) { "extern fn" } else { "extern type" },
+      )
+    MatchTypeItem => parts.push("match type")
+    ConstItem =>
+      if const_item_macro_badge(node) is Some(badge) { parts.push(badge) }
+    _ => ()
+  }
+  if parts.is_empty() { None } else { Some(parts.join(" ")) }
+}
+
+///|
+fn extract_macro_call_head(node : @coppice.SyntaxNode) -> String {
+  let buf = StringBuilder()
+  for mel in node.children_with_tokens() {
+    match mel {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk.is_trivia() { continue }
+        if tk == LParen || tk == LBracket || tk == LBrace { break }
+        buf.write_string(t.text())
+        if tk == Bang { break }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == BraceGroup ||
+          sk == ArgList ||
+          sk == ArrayExpr ||
+          sk == ParenGroup ||
+          sk == BracketGroup ||
+          sk == BlockExpr ||
+          sk == ErrorNode {
+          break
+        }
+        buf.write_string(collapse_inline_ws(sub.text()))
+      }
+    }
+  }
+  buf.to_string().trim().to_owned()
+}
+
+///|
+fn const_item_macro_badge(node : @coppice.SyntaxNode) -> String? {
+  let mut saw_eq = false
+  for el in node.children_with_tokens() {
+    match el {
+      Token(t) =>
+        if @cst.GKind::from_raw(t.kind()) == Eq {
+          saw_eq = true
+        }
+      Node(sub) if saw_eq => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TaggedStrNode && @cst.tagged_str_view(sub) is Some(tv) {
+          let sub_text = sub.text()
+          let sub_len = sub_text.length()
+          let base = sub.text_range().start().to_int()
+          let raw_s = tv.tag_range.start().to_int() - base
+          let raw_e = tv.tag_range.end().to_int() - base
+          let s = if raw_s < 0 { 0 } else if raw_s > sub_len {
+            sub_len
+          } else {
+            raw_s
+          }
+          let e = if raw_e < s { s } else if raw_e > sub_len {
+            sub_len
+          } else {
+            raw_e
+          }
+          let tag_txt = sub_text.clamped_view(
+            start=s,
+            end=e,
+          ).to_owned().trim().to_owned()
+          if !tag_txt.is_empty() {
+            let tail = sub_text.clamped_view(start=e).to_owned()
+            let clean = if tag_txt.has_suffix("$|") ||
+              tag_txt.has_suffix("#|") {
+              "\{tag_txt}...|"
+            } else if tail.has_prefix("$|") {
+              "\{tag_txt}$|...|"
+            } else if tail.has_prefix("#|") {
+              "\{tag_txt}#|...|"
+            } else if tail.has_prefix("$\"") {
+              "\{tag_txt}$\"...\""
+            } else if tail.has_prefix("\"") {
+              "\{tag_txt}\"...\""
+            } else {
+              "\{tag_txt}|...|"
+            }
+            return Some(clean)
+          }
+        } else if sk == MacroCallNode || sk == QuoteBlockNode {
+          let head = extract_macro_call_head(sub)
+          if !head.is_empty() {
+            return Some(head)
+          }
+        }
+        return None
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn first_decl_ident_token(
+  node : @coppice.SyntaxNode,
+  after_kw? : @cst.GKind,
+) -> @coppice.SyntaxToken? {
+  let mut ready = after_kw is None
+  for el in node.children_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk.is_trivia() || tk == DocComment || tk == KwAsync || tk == KwFn {
+        continue
+      }
+      if !ready {
+        if after_kw == Some(tk) { ready = true }
+        continue
+      }
+      if tk == Ident || tk == UpperIdent { return Some(tok) }
+      if tk == LParen || tk == LBrace || tk == Eq { break }
+    }
+  }
+  None
+}
+
+///|
+fn extract_field_symbol(
+  field : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Json? {
+  let mut name_tok : @coppice.SyntaxToken? = None
+  let mut saw_colon = false
+  let ty_buf = StringBuilder()
+  for el in field.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() || tk == DocComment {
+          if saw_colon && !ty_buf.is_empty() && tk == Whitespace {
+            ty_buf.write_string(tok.text())
+          }
+          continue
+        }
+        if name_tok is None {
+          if tk != KwMut && (tk == Ident || tk == UpperIdent) {
+            name_tok = Some(tok)
+          }
+        } else if !saw_colon {
+          if tk == Colon { saw_colon = true }
+        } else {
+          ty_buf.write_string(tok.text())
+        }
+      }
+      Node(sub) => if saw_colon { ty_buf.write_string(sub.text()) }
+    }
+  }
+  match name_tok {
+    Some(tok) =>
+      emit_doc_symbol(
+        ctx,
+        tok.text(),
+        8,
+        field.text_range(),
+        tok.text_range(),
+        parent_bounds~,
+        detail=ty_buf.to_string().trim().to_owned(),
+      )
+    None => None
+  }
+}
+
+///|
+fn extract_method_symbol(
+  meth : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Json? {
+  guard first_decl_ident_token(meth) is Some(tok) else { return None }
+  let meth_kind = @cst.GKind::from_raw(meth.kind())
+  let nested = if meth_kind == FnItem {
+    collect_body_children_symbols(meth, meth.text_range())
+  } else {
+    []
+  }
+  emit_doc_symbol(
+    ctx,
+    tok.text(),
+    6,
+    meth.text_range(),
+    tok.text_range(),
+    parent_bounds~,
+    detail?=format_item_detail(meth, meth_kind),
+    children=nested,
+  )
+}
+
+///|
+fn extract_match_ty_arm_symbol(
+  arm : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Json? {
+  let mut saw_arrow = false
+  let pat_buf = StringBuilder()
+  let rhs_buf = StringBuilder()
+  let mut pat_range : @coppice.TextRange? = None
+  for el in arm.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == FatArrow && !saw_arrow {
+          saw_arrow = true
+          continue
+        }
+        if tk.is_trivia() || tk == DocComment {
+          if !saw_arrow && !pat_buf.is_empty() && tk == Whitespace {
+            pat_buf.write_string(" ")
+          } else if saw_arrow && !rhs_buf.is_empty() && tk == Whitespace {
+            rhs_buf.write_string(" ")
+          }
+          continue
+        }
+        if !saw_arrow {
+          pat_buf.write_string(tok.text())
+          pat_range = match pat_range {
+            None => Some(tok.text_range())
+            Some(r) => Some(r.cover(tok.text_range()))
+          }
+        } else { rhs_buf.write_string(tok.text()) }
+      }
+      Node(sub) =>
+        if !saw_arrow {
+          pat_buf.write_string(sub.text().trim().to_owned())
+          pat_range = match pat_range {
+            None => Some(sub.text_range())
+            Some(r) => Some(r.cover(sub.text_range()))
+          }
+        } else { rhs_buf.write_string(sub.text().trim().to_owned()) }
+    }
+  }
+  let pat = collapse_inline_ws(pat_buf.to_string())
+  let rhs = collapse_inline_ws(rhs_buf.to_string())
+  let detail : String? = if rhs.is_empty() { None } else { Some("=> \{rhs}") }
+  emit_doc_symbol(
+    ctx,
+    if pat.is_empty() { "_" } else { pat },
+    26,
+    arm.text_range(),
+    pat_range.unwrap_or(arm.text_range()),
+    parent_bounds~,
+    detail?=detail,
+  )
+}
+
+///|
+fn extract_given_stmt_symbol(
+  stmt : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Json? {
+  let mut saw_given = false
+  let mut saw_colon = false
+  let mut binder_tok : @coppice.SyntaxToken? = None
+  let mut ty_node : @coppice.SyntaxNode? = None
+  for el in stmt.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() || tk == DocComment { continue }
+        if !saw_given {
+          if tk == KwGiven { saw_given = true }
+          continue
+        }
+        if tk == Eq { break }
+        if tk == Colon {
+          saw_colon = true
+          continue
+        }
+        if !saw_colon &&
+          binder_tok is None &&
+          (tk == Ident || tk == UpperIdent) {
+          binder_tok = Some(tok)
+        }
+      }
+      Node(sub) =>
+        if saw_given &&
+          ty_node is None &&
+          @cst.GKind::from_raw(sub.kind()) != ErrorNode {
+          ty_node = Some(sub)
+        }
+    }
+  }
+  let full = stmt.text_range()
+  match binder_tok {
+    Some(btok) =>
+      emit_doc_symbol(
+        ctx,
+        "given \{btok.text()}",
+        13,
+        full,
+        btok.text_range(),
+        parent_bounds~,
+        detail?=ty_node.map(fn(tn) { collapse_inline_ws(tn.text()) }),
+      )
+    None =>
+      match ty_node {
+        Some(tn) => {
+          let ty_txt = collapse_inline_ws(tn.text())
+          let name = if ty_txt.is_empty() { "given" } else { "given \{ty_txt}" }
+          emit_doc_symbol(ctx, name, 13, full, tn.text_range(), parent_bounds~)
+        }
+        None => None
+      }
+  }
+}
+
+///|
+fn is_nested_symbol_container(kind : @cst.GKind) -> Bool {
+  match kind {
+    BlockExpr
+    | IfExpr
+    | MatchExpr
+    | MatchArm
+    | InlineMatchExpr
+    | InlineMatchArm
+    | ForExpr
+    | WhileExpr
+    | LoopExpr
+    | TryExpr
+    | CatchClause => true
+    _ => false
+  }
+}
+
+///|
+fn collect_nested_block_symbols(
+  node : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+  out : Array[Json],
+) using (ctx : SymbolEmitCtx) -> Unit {
+  for child in node.children() {
+    let ck = @cst.GKind::from_raw(child.kind())
+    if ck == GivenStmt {
+      if extract_given_stmt_symbol(child, parent_bounds) is Some(sym) {
+        out.push(sym)
+      }
+    } else if ck == FnItem {
+      if first_decl_ident_token(child) is Some(tok) {
+        let fn_range = child.text_range()
+        let nested = collect_body_children_symbols(child, fn_range)
+        if emit_doc_symbol(
+          ctx,
+          tok.text(),
+          12,
+          fn_range,
+          tok.text_range(),
+          parent_bounds~,
+          detail?=format_item_detail(child, FnItem),
+          children=nested,
+        ) is Some(sym) {
+          out.push(sym)
+        }
+      }
+    } else if is_nested_symbol_container(ck) {
+      collect_nested_block_symbols(child, parent_bounds, out)
+    }
+  }
+}
+
+///|
+fn collect_body_children_symbols(
+  item_node : @coppice.SyntaxNode,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Array[Json] {
+  let out : Array[Json] = []
+  for child in item_node.children() {
+    let ck = @cst.GKind::from_raw(child.kind())
+    if ck == BlockExpr {
+      collect_nested_block_symbols(child, parent_bounds, out)
+    }
+  }
+  out
+}
+
+///|
+fn extract_item_children_symbols(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  parent_bounds : @coppice.TextRange,
+) using (ctx : SymbolEmitCtx) -> Array[Json] {
+  let children : Array[Json] = []
+  if kind == StructItem {
+    for field in node.children_of_kind(@cst.FieldDecl.to_raw()) {
+      if extract_field_symbol(field, parent_bounds) is Some(sym) {
+        children.push(sym)
+      }
+    }
+  } else if kind == EnumItem || kind == SuberrorItem {
+    for variant in node.children_of_kind(@cst.VariantDecl.to_raw()) {
+      if first_decl_ident_token(variant) is Some(tok) &&
+        emit_doc_symbol(
+          ctx,
+          tok.text(),
+          22,
+          variant.text_range(),
+          tok.text_range(),
+          parent_bounds~,
+        ) is Some(sym) {
+        children.push(sym)
+      }
+    }
+  } else if kind == TraitItem {
+    for sub in node.children() {
+      let sk = @cst.GKind::from_raw(sub.kind())
+      if sk == TraitMethodDecl {
+        if extract_method_symbol(sub, parent_bounds) is Some(sym) {
+          children.push(sym)
+        }
+      } else if sk == AssocTypeDecl &&
+        first_decl_ident_token(sub, after_kw=KwType) is Some(tok) &&
+        emit_doc_symbol(
+          ctx,
+          tok.text(),
+          26,
+          sub.text_range(),
+          tok.text_range(),
+          parent_bounds~,
+        ) is Some(sym) {
+        children.push(sym)
+      }
+    }
+  } else if kind == ImplItem {
+    for sub in node.children() {
+      let sk = @cst.GKind::from_raw(sub.kind())
+      if sk == FnItem {
+        if extract_method_symbol(sub, parent_bounds) is Some(sym) {
+          children.push(sym)
+        }
+      } else if sk == AssocTypeDef &&
+        first_decl_ident_token(sub, after_kw=KwType) is Some(tok) &&
+        emit_doc_symbol(
+          ctx,
+          tok.text(),
+          26,
+          sub.text_range(),
+          tok.text_range(),
+          parent_bounds~,
+        ) is Some(sym) {
+        children.push(sym)
+      }
+    }
+    if children.is_empty() &&
+      first_decl_ident_token(node, after_kw=KwWith) is Some(tok) {
+      let mrange = @coppice.TextRange::new(
+        tok.text_range().start(),
+        node.text_range().end(),
+      )
+      if emit_doc_symbol(
+        ctx,
+        tok.text(),
+        6,
+        mrange,
+        tok.text_range(),
+        parent_bounds~,
+      ) is Some(sym) {
+        children.push(sym)
+      }
+    }
+  } else if kind == MatchTypeItem {
+    if @cst.MatchTypeItemView::cast(node) is Some(view) {
+      for arm in view.arms() {
+        if extract_match_ty_arm_symbol(arm, parent_bounds) is Some(sym) {
+          children.push(sym)
+        }
+      }
+    }
+  } else if kind == FnItem || kind == TestItem {
+    for sym in collect_body_children_symbols(node, parent_bounds) {
+      children.push(sym)
+    }
+  }
+  children
+}
+
+///|
+/// Handles `textDocument/documentSymbol` directly via `graft/cst` + Cambium memoization,
+/// emitting hierarchical children for structs, enums, traits, impls, match types,
+/// and nested `given`/local `fn` bindings while strictly enforcing LSP range invariants.
+pub fn handle_document_symbol(db : LspDb, uri : String) -> Json {
+  let parsed = db.cst_of(uri)
+  let syms = @cst.outline_symbols(parsed.root)
+  given ctx : SymbolEmitCtx = {
+    text: resolve_parsed_source_text(db, uri, parsed),
+    line_index: parsed.line_index,
+    encoding: db.client_encoding(),
+  }
+  let nodes_by_range : Map[@coppice.TextRange, @coppice.SyntaxNode] = Map([])
+  for child in parsed.root.children() {
+    nodes_by_range[child.text_range()] = child
+  }
+  let out : Array[Json] = []
+  let empty_detail : String? = None
+  let empty_children : Array[Json] = []
+  for sym in syms {
+    let #(name~, detail~, children~, kind~) = match nodes_by_range.get(
+      sym.range,
+    ) {
+      Some(node) => {
+        let pkg_pref = if sym.kind == FnItem && !sym.name.has_prefix("@") {
+          qualified_fn_pkg_prefix(node)
+        } else {
+          ""
+        }
+        #(
+          name = "\{pkg_pref}\{sym.name}",
+          detail = format_item_detail(node, sym.kind),
+          children = extract_item_children_symbols(node, sym.kind, sym.range),
+          kind = cst_item_symbol_kind(node, sym.kind),
+        )
+      }
+      None =>
+        #(
+          name = sym.name,
+          detail = empty_detail,
+          children = empty_children,
+          kind = cst_item_symbol_kind(parsed.root, sym.kind),
+        )
+    }
+    if emit_doc_symbol(
+      ctx,
+      name,
+      kind,
+      sym.range,
+      sym.selection_range,
+      detail?=detail,
+      children~,
+    ) is Some(item_json) {
+      out.push(item_json)
+    }
+  }
+  Json::array(out)
+}

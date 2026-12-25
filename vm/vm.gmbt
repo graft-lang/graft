@@ -1,0 +1,2070 @@
+///|
+/// Maximum VM call frame stack depth to prevent host OOM on unbounded recursion.
+const MAX_CALL_DEPTH : Int32 = 1024
+
+///|
+/// Maximum total register slots across the active VM call stack.
+const MAX_VM_TOTAL_REGS : Int32 = 1_048_576
+
+///|
+/// Maximum nested host-callback re-entrancy depth (`Vm::call_value`) to prevent
+/// native/Wasm/JS call stack overflow from recursive higher-order callbacks.
+const MAX_HOST_REENTRANCY : Int32 = 64
+
+///|
+/// Maximum active try-handler stack depth to prevent unbounded handler growth.
+const MAX_TRY_DEPTH : Int32 = 4096
+
+///|
+/// Shared immutable empty capture array for non-closure calls.
+let empty_captures : Array[Value] = []
+
+///|
+/// Shared or isolated instruction fuel budget for VM execution.
+///
+/// When `shared` is `true`, nested macro VMs share `remaining` across host
+/// re-entry boundaries and `Vm::call_fn` never refills `remaining`.
+pub(all) struct FuelBudget {
+  mut remaining : Int32
+  limit : Int32
+  shared : Bool
+}
+
+///|
+/// Creates an isolated per-VM fuel budget (`shared = false`).
+pub fn FuelBudget::new(limit~ : Int32 = 20_000_000) -> FuelBudget {
+  { remaining: limit, limit, shared: false, }
+}
+
+///|
+/// Creates a shared fuel budget (`shared = true`) across nested macro VMs.
+pub fn FuelBudget::shared(limit~ : Int32 = 20_000_000) -> FuelBudget {
+  { remaining: limit, limit, shared: true, }
+}
+
+///|
+/// Active host capability session bound to a single elaborator invocation.
+///
+/// Every `Value::HostFn(session_id~, op_id~)` checks `session_id` against the
+/// active `HostSession` before dispatching `op_id`; mismatched or detached
+/// handles raise uncatchable `VmError::HostStaleHandle`.
+pub(all) struct HostSession {
+  session_id : Int64
+  call : (Int32, Array[Value]) -> Value raise VmError
+}
+
+///|
+/// Constructs a `Value::HostFn` bound to this session and `op_id`.
+pub fn HostSession::fn_value(self : HostSession, op_id : Int32) -> Value {
+  HostFn(session_id=self.session_id, op_id~)
+}
+
+///|
+/// Constructs an unforgeable host context record (`QueryView`, `DeclCtx`, `TermCtx`, `IdeCtx`)
+/// backed by an opaque `Value::HostCtxToken(session_id~, kind=type_name)` that guest bytecode
+/// cannot read, synthesize, or escalate across context kinds.
+pub fn Vm::make_host_ctx_record(
+  type_name : String,
+  session_id : Int64,
+) -> Value {
+  Record(
+    type_name~,
+    fields=Map([("__host_ctx", HostCtxToken(session_id~, kind=type_name))]),
+  )
+}
+
+///|
+/// Constructs an unforgeable host context record bound to this `HostSession`.
+pub fn HostSession::ctx_record(self : HostSession, type_name : String) -> Value {
+  Vm::make_host_ctx_record(type_name, self.session_id)
+}
+
+///|
+/// Virtual field resolution for host elaborator context records
+/// (`graft-lang/std/elab::{QueryView,DeclCtx,TermCtx,IdeCtx}`).
+/// Pure-MoonBit `mock()` contexts already populate concrete `*_fn` fields and
+/// hit `fields.get(field)` directly before reaching this fallback.
+fn resolve_host_ctx_field(
+  type_name : String,
+  fields : Map[String, Value],
+  field : String,
+) -> Value? {
+  let sid : Int64 = match fields.get("__host_ctx") {
+    Some(HostCtxToken(session_id~, kind~)) =>
+      if kind == type_name {
+        session_id
+      } else {
+        return None
+      }
+    _ => return None
+  }
+  let op_opt : Int32? = match type_name {
+    "graft-lang/std/elab::QueryView" =>
+      match field {
+        "pkg_name_fn" => Some(HOST_OP_PKG_NAME)
+        "lookup_decl_fn" => Some(HOST_OP_LOOKUP_DECL)
+        "pkg_decls_fn" => Some(HOST_OP_PKG_DECLS)
+        "resolve_type_fn" => Some(HOST_OP_RESOLVE_TYPE)
+        "inspect_adt_fn" => Some(HOST_OP_INSPECT_ADT)
+        "lookup_adt_def_fn" => Some(HOST_OP_LOOKUP_ADT_DEF)
+        "get_meta_fn" => Some(HOST_OP_GET_META)
+        _ => None
+      }
+    "graft-lang/std/elab::DeclCtx" =>
+      match field {
+        "query_view" =>
+          return Some(
+            Vm::make_host_ctx_record("graft-lang/std/elab::QueryView", sid),
+          )
+        "fresh_scope_fn" => Some(HOST_OP_FRESH_SCOPE)
+        "emit_diag_fn" => Some(HOST_OP_EMIT_DIAG)
+        "record_hover_fn" => Some(HOST_OP_RECORD_HOVER)
+        "record_symref_fn" => Some(HOST_OP_RECORD_SYMREF)
+        "record_semtok_fn" => Some(HOST_OP_RECORD_SEMTOK)
+        "postpone_on_type_fn" => Some(HOST_OP_POSTPONE_ON_TYPE)
+        "put_meta_fn" => Some(HOST_OP_PUT_META)
+        "postpone_on_meta_fn" => Some(HOST_OP_POSTPONE_ON_META)
+        _ => None
+      }
+    "graft-lang/std/elab::IdeCtx" =>
+      match field {
+        "query_view" =>
+          return Some(
+            Vm::make_host_ctx_record("graft-lang/std/elab::QueryView", sid),
+          )
+        _ => None
+      }
+    "graft-lang/std/elab::TermCtx" =>
+      match field {
+        "query_view" =>
+          return Some(
+            Vm::make_host_ctx_record("graft-lang/std/elab::QueryView", sid),
+          )
+        "expected_ty_fn" => Some(HOST_OP_EXPECTED_TY)
+        "result_meta_fn" => Some(HOST_OP_RESULT_META)
+        "elab_expr_fn" => Some(HOST_OP_ELAB_EXPR)
+        "elab_type_fn" => Some(HOST_OP_ELAB_TYPE)
+        "fresh_meta_fn" => Some(HOST_OP_FRESH_META)
+        "zonk_fn" => Some(HOST_OP_ZONK)
+        "unify_fn" => Some(HOST_OP_UNIFY)
+        "try_unify_fn" => Some(HOST_OP_TRY_UNIFY)
+        "checkpoint_fn" => Some(HOST_OP_CHECKPOINT)
+        "commit_fn" => Some(HOST_OP_COMMIT)
+        "rollback_fn" => Some(HOST_OP_ROLLBACK)
+        "postpone_fn" => Some(HOST_OP_POSTPONE)
+        "postpone_on_meta_fn" => Some(HOST_OP_POSTPONE_ON_META)
+        "locals_fn" => Some(HOST_OP_LOCALS)
+        "lookup_given_fn" => Some(HOST_OP_LOOKUP_GIVEN)
+        "has_impl_fn" => Some(HOST_OP_HAS_IMPL)
+        "error_expr_fn" => Some(HOST_OP_ERROR_EXPR)
+        "discard_expr_fn" => Some(HOST_OP_DISCARD_EXPR)
+        "fresh_scope_fn" => Some(HOST_OP_FRESH_SCOPE)
+        "emit_diag_fn" => Some(HOST_OP_EMIT_DIAG)
+        "record_hover_fn" => Some(HOST_OP_RECORD_HOVER)
+        "record_symref_fn" => Some(HOST_OP_RECORD_SYMREF)
+        "record_semtok_fn" => Some(HOST_OP_RECORD_SEMTOK)
+        "inspect_expr_fn" => Some(HOST_OP_INSPECT_EXPR)
+        "free_vars_fn" => Some(HOST_OP_FREE_VARS)
+        "expr_effects_fn" => Some(HOST_OP_EXPR_EFFECTS)
+        "expr_info_fn" => Some(HOST_OP_EXPR_INFO)
+        "inspect_pat_fn" => Some(HOST_OP_INSPECT_PAT)
+        _ => None
+      }
+    _ => None
+  }
+  match op_opt {
+    Some(op_id) => Some(HostFn(session_id=sid, op_id~))
+    None => None
+  }
+}
+
+///|
+priv struct CallFrame {
+  fn_id : Int32
+  base : Int32
+  mut pc : Int32
+  ret_dst : Int32
+  captures : Array[Value]
+  is_root : Bool
+}
+
+///|
+priv struct TryHandler {
+  frame_idx : Int32
+  handler_pc : Int32
+  err_reg : Int32
+}
+
+///|
+/// Pure register-based bytecode VM with a flat reusable register window and instruction fuel budget.
+struct Vm {
+  module_ : Module
+  regs : Array[Value]
+  frames : Array[CallFrame]
+  handlers : Array[TryHandler]
+  globals : Map[String, Value]
+  snapshot_globals : Map[String, Value]?
+  snapshot_immutable : Map[String, Bool]?
+  mut snapshot_clone_memo : CloneMemo?
+  fuel : FuelBudget
+  mut reentrancy_depth : Int32
+  mut next_strbuf_id : Int64
+  mut host : HostSession?
+}
+
+///|
+fn Vm::new_strbuf(self : Vm) -> VmStrBuf {
+  let id = self.next_strbuf_id
+  self.next_strbuf_id += 1L
+  VmStrBuf::with_id(id)
+}
+
+///|
+fn Vm::ensure_regs(self : Vm, needed : Int32) -> Unit raise VmError {
+  if needed < 0 || needed > MAX_VM_TOTAL_REGS {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "VM register stack overflow (requested {}, limit {})",
+        needed,
+        MAX_VM_TOTAL_REGS,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  while self.regs.length() < needed {
+    self.regs.push(Unit)
+  }
+}
+
+///|
+fn Vm::current_trace(self : Vm) -> Array[TraceFrame] {
+  let trace : Array[TraceFrame] = []
+  let mut i = self.frames.length() - 1
+  while i >= 0 {
+    let f = self.frames[i]
+    let cfn = self.module_.funcs[f.fn_id]
+    let sp_idx = if f.pc > 0 && f.pc - 1 < cfn.spans.length() {
+      f.pc - 1
+    } else {
+      0
+    }
+    let sp = if sp_idx < cfn.spans.length() {
+      cfn.spans[sp_idx]
+    } else {
+      @syn.Span::empty()
+    }
+    let full_name = if cfn.owner_type.is_empty() {
+      cfn.name
+    } else {
+      @graft_macros.fmt_str!("{:s}::{:s}", cfn.owner_type, cfn.name)
+    }
+    trace.push({ func_name: full_name, span: sp, })
+    i -= 1
+  }
+  trace
+}
+
+///|
+fn vm_runtime_err(message : String) using (vm : Vm) -> VmError {
+  .RuntimeError(message~, trace=vm.current_trace())
+}
+
+///|
+fn Vm::sb_grow(
+  self : Vm,
+  sb : VmStrBuf,
+  add_len : Int32,
+  op_name : String,
+) -> Unit raise VmError {
+  if add_len <= 0 {
+    return
+  }
+  if add_len > MAX_VM_STRING_ALLOC - sb.len {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "{:s} length exceeds VM limit ({})",
+        op_name,
+        MAX_VM_STRING_ALLOC,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  sb.len += add_len
+}
+
+///|
+fn Vm::consume_fuel_n(self : Vm, n : Int32) -> Unit raise VmError {
+  if n <= 0 {
+    return
+  }
+  if n >= self.fuel.remaining {
+    self.fuel.remaining = 0
+    raise FuelExhausted(limit=self.fuel.limit, trace=self.current_trace())
+  }
+  self.fuel.remaining -= n
+}
+
+///|
+fn Vm::invoke_host_fn(
+  self : Vm,
+  session_id : Int64,
+  op_id : Int32,
+  args : Array[Value],
+) -> Value raise VmError {
+  guard self.host is Some(session) else {
+    raise HostStaleHandle(
+      message=@graft_macros.fmt_str!(
+        "host function (session={}, op={}) invoked with no active HostSession",
+        session_id,
+        op_id,
+      ),
+    )
+  }
+  if session.session_id != session_id {
+    raise HostStaleHandle(
+      message=@graft_macros.fmt_str!(
+        "stale host function handle: expected session {}, got {} (op={})",
+        session.session_id,
+        session_id,
+        op_id,
+      ),
+    )
+  }
+  for a in args {
+    if a is Ctor(name="__arg_lbl" | "__arg_opt", ..) {
+      raise RuntimeError(
+        message=@graft_macros.fmt_str!(
+          "host function op {} requires strictly positional arguments",
+          op_id,
+        ),
+        trace=self.current_trace(),
+      )
+    }
+  }
+  self.consume_fuel_n(4 + args.length())
+  let res = (session.call)(op_id, args) catch {
+    RuntimeError(message~, trace~) =>
+      if trace.is_empty() {
+        raise RuntimeError(message~, trace=self.current_trace())
+      } else {
+        raise RuntimeError(message~, trace~)
+      }
+    e => raise e
+  }
+  match res {
+    Str(s) => self.consume_fuel_n(s.length() / 4)
+    Bytes(bs) => self.consume_fuel_n(bs.length() / 4)
+    Arr(xs) => self.consume_fuel_n(xs.length())
+    Record(fields~, ..) => self.consume_fuel_n(fields.length())
+    Ctor(pos~, named~, ..) => self.consume_fuel_n(pos.length() + named.length())
+    _ => ()
+  }
+  res
+}
+
+///|
+fn Vm::resolve_global(self : Vm, name : String) -> Value? {
+  if name == "@math.PI" || name == "moonbitlang/core/math::PI" {
+    return Some(Double(@math.PI))
+  }
+  if self.globals.get(name) is Some(v) {
+    return Some(v)
+  }
+  if self.snapshot_globals is Some(sg) && sg.get(name) is Some(sv) {
+    if self.snapshot_immutable is Some(im) && im.get(name) is Some(true) {
+      self.globals[name] = sv
+      return Some(sv)
+    }
+    let memo = match self.snapshot_clone_memo {
+      Some(m) => m
+      None => {
+        let m = CloneMemo::new()
+        self.snapshot_clone_memo = Some(m)
+        m
+      }
+    }
+    let cloned = sv.deep_clone_with(memo)
+    self.globals[name] = cloned
+    return Some(cloned)
+  }
+  None
+}
+
+///|
+fn eval_binary(op : BinOp, lhs : Value, rhs : Value) using (
+  vm : Vm,
+) -> Value raise VmError {
+  match op {
+    Eq => .Bool(vm_value_equals(lhs, rhs))
+    Ne => .Bool(!vm_value_equals(lhs, rhs))
+    Add =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a + b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a + b))
+        (Int32(a), Int32(b)) => .Int32(a + b)
+        (Int64(a), Int64(b)) => .Int64(a + b)
+        (UInt32(a), UInt32(b)) => .UInt32(a + b)
+        (UInt64(a), UInt64(b)) => .UInt64(a + b)
+        (Byte(a), Byte(b)) => .Byte(a + b)
+        (Float(a), Float(b)) => .Float(a + b)
+        (Double(a), Double(b)) => .Double(a + b)
+        (Str(a), Str(b)) => {
+          if b.length() > MAX_VM_STRING_ALLOC - a.length() {
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "string concatenation length exceeds VM limit ({})",
+                MAX_VM_STRING_ALLOC,
+              ),
+            )
+          }
+          Str(a + b)
+        }
+        (Bytes(a), Bytes(b)) => {
+          if b.length() > MAX_VM_STRING_ALLOC - a.length() {
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "bytes concatenation length exceeds VM limit ({})",
+                MAX_VM_STRING_ALLOC,
+              ),
+            )
+          }
+          Bytes(a + b)
+        }
+        (Arr(a), Arr(b)) => {
+          check_array_grow(a.length(), b.length(), "Array concatenation")
+          let out = a.copy()
+          for x in b {
+            out.push(x)
+          }
+          let res : Value = .Arr(out)
+          res
+        }
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot add {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Sub =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a - b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a - b))
+        (Int32(a), Int32(b)) => .Int32(a - b)
+        (Int64(a), Int64(b)) => .Int64(a - b)
+        (UInt32(a), UInt32(b)) => .UInt32(a - b)
+        (UInt64(a), UInt64(b)) => .UInt64(a - b)
+        (Byte(a), Byte(b)) => .Byte(a - b)
+        (Float(a), Float(b)) => .Float(a - b)
+        (Double(a), Double(b)) => .Double(a - b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot sub {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Mul =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a * b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a * b))
+        (Int32(a), Int32(b)) => .Int32(a * b)
+        (Int64(a), Int64(b)) => .Int64(a * b)
+        (UInt32(a), UInt32(b)) => .UInt32(a * b)
+        (UInt64(a), UInt64(b)) => .UInt64(a * b)
+        (Byte(a), Byte(b)) => .Byte(a * b)
+        (Float(a), Float(b)) => .Float(a * b)
+        (Double(a), Double(b)) => .Double(a * b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot mul {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Div =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("int16 division by zero")
+          } else {
+            .Int16(mask_int16(a / b))
+          }
+        (UInt16(a), UInt16(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("uint16 division by zero")
+          } else {
+            .UInt16(mask_uint16(a / b))
+          }
+        (Int32(a), Int32(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("integer division by zero")
+          } else if a == -2147483648 && b == -1 {
+            .Int32(-2147483648)
+          } else {
+            .Int32(a / b)
+          }
+        (Int64(a), Int64(b)) =>
+          if b == 0L {
+            raise vm_runtime_err("int64 division by zero")
+          } else if a == -9223372036854775808L && b == -1L {
+            .Int64(-9223372036854775808L)
+          } else {
+            .Int64(a / b)
+          }
+        (UInt32(a), UInt32(b)) =>
+          if b == 0U {
+            raise vm_runtime_err("uint division by zero")
+          } else {
+            .UInt32(a / b)
+          }
+        (UInt64(a), UInt64(b)) =>
+          if b == 0UL {
+            raise vm_runtime_err("uint64 division by zero")
+          } else {
+            .UInt64(a / b)
+          }
+        (Byte(a), Byte(b)) =>
+          if b == b'\x00' {
+            raise vm_runtime_err("byte division by zero")
+          } else {
+            .Byte(a / b)
+          }
+        (Float(a), Float(b)) => .Float(a / b)
+        (Double(a), Double(b)) => .Double(a / b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot div {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Mod =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("int16 modulo by zero")
+          } else if a == -32768 && b == -1 {
+            .Int16(0)
+          } else {
+            .Int16(mask_int16(a % b))
+          }
+        (UInt16(a), UInt16(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("uint16 modulo by zero")
+          } else {
+            .UInt16(mask_uint16(a % b))
+          }
+        (Int32(a), Int32(b)) =>
+          if b == 0 {
+            raise vm_runtime_err("integer modulo by zero")
+          } else if a == -2147483648 && b == -1 {
+            .Int32(0)
+          } else {
+            .Int32(a % b)
+          }
+        (Int64(a), Int64(b)) =>
+          if b == 0L {
+            raise vm_runtime_err("int64 modulo by zero")
+          } else if a == -9223372036854775808L && b == -1L {
+            .Int64(0L)
+          } else {
+            .Int64(a % b)
+          }
+        (UInt32(a), UInt32(b)) =>
+          if b == 0U {
+            raise vm_runtime_err("uint modulo by zero")
+          } else {
+            .UInt32(a % b)
+          }
+        (UInt64(a), UInt64(b)) =>
+          if b == 0UL {
+            raise vm_runtime_err("uint64 modulo by zero")
+          } else {
+            .UInt64(a % b)
+          }
+        (Byte(a), Byte(b)) =>
+          if b == b'\x00' {
+            raise vm_runtime_err("byte modulo by zero")
+          } else {
+            .Byte(a % b)
+          }
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot mod {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Lt =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Bool(a < b)
+        (UInt16(a), UInt16(b)) => .Bool(a < b)
+        (Int32(a), Int32(b)) => .Bool(a < b)
+        (Int64(a), Int64(b)) => .Bool(a < b)
+        (UInt32(a), UInt32(b)) => .Bool(a < b)
+        (UInt64(a), UInt64(b)) => .Bool(a < b)
+        (Byte(a), Byte(b)) => .Bool(a < b)
+        (Float(a), Float(b)) => .Bool(a < b)
+        (Double(a), Double(b)) => .Bool(a < b)
+        (Char(a), Char(b)) => .Bool(a < b)
+        (Str(a), Str(b)) => .Bool(a < b)
+        (Bytes(a), Bytes(b)) => .Bool(a < b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot compare < {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Le =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Bool(a <= b)
+        (UInt16(a), UInt16(b)) => .Bool(a <= b)
+        (Int32(a), Int32(b)) => .Bool(a <= b)
+        (Int64(a), Int64(b)) => .Bool(a <= b)
+        (UInt32(a), UInt32(b)) => .Bool(a <= b)
+        (UInt64(a), UInt64(b)) => .Bool(a <= b)
+        (Byte(a), Byte(b)) => .Bool(a <= b)
+        (Float(a), Float(b)) => .Bool(a <= b)
+        (Double(a), Double(b)) => .Bool(a <= b)
+        (Char(a), Char(b)) => .Bool(a <= b)
+        (Str(a), Str(b)) => .Bool(a <= b)
+        (Bytes(a), Bytes(b)) => .Bool(a <= b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot compare <= {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Gt =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Bool(a > b)
+        (UInt16(a), UInt16(b)) => .Bool(a > b)
+        (Int32(a), Int32(b)) => .Bool(a > b)
+        (Int64(a), Int64(b)) => .Bool(a > b)
+        (UInt32(a), UInt32(b)) => .Bool(a > b)
+        (UInt64(a), UInt64(b)) => .Bool(a > b)
+        (Byte(a), Byte(b)) => .Bool(a > b)
+        (Float(a), Float(b)) => .Bool(a > b)
+        (Double(a), Double(b)) => .Bool(a > b)
+        (Char(a), Char(b)) => .Bool(a > b)
+        (Str(a), Str(b)) => .Bool(a > b)
+        (Bytes(a), Bytes(b)) => .Bool(a > b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot compare > {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    Ge =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Bool(a >= b)
+        (UInt16(a), UInt16(b)) => .Bool(a >= b)
+        (Int32(a), Int32(b)) => .Bool(a >= b)
+        (Int64(a), Int64(b)) => .Bool(a >= b)
+        (UInt32(a), UInt32(b)) => .Bool(a >= b)
+        (UInt64(a), UInt64(b)) => .Bool(a >= b)
+        (Byte(a), Byte(b)) => .Bool(a >= b)
+        (Float(a), Float(b)) => .Bool(a >= b)
+        (Double(a), Double(b)) => .Bool(a >= b)
+        (Char(a), Char(b)) => .Bool(a >= b)
+        (Str(a), Str(b)) => .Bool(a >= b)
+        (Bytes(a), Bytes(b)) => .Bool(a >= b)
+        _ =>
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "cannot compare >= {:s} and {:s}",
+              lhs.kind_name(),
+              rhs.kind_name(),
+            ),
+          )
+      }
+    BitAnd =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a & b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a & b))
+        (Int32(a), Int32(b)) => .Int32(a & b)
+        (Int64(a), Int64(b)) => .Int64(a & b)
+        (UInt32(a), UInt32(b)) => .UInt32(a & b)
+        (UInt64(a), UInt64(b)) => .UInt64(a & b)
+        (Byte(a), Byte(b)) => .Byte(a & b)
+        _ => raise vm_runtime_err("invalid operands for &")
+      }
+    BitOr =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a | b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a | b))
+        (Int32(a), Int32(b)) => .Int32(a | b)
+        (Int64(a), Int64(b)) => .Int64(a | b)
+        (UInt32(a), UInt32(b)) => .UInt32(a | b)
+        (UInt64(a), UInt64(b)) => .UInt64(a | b)
+        (Byte(a), Byte(b)) => .Byte(a | b)
+        _ => raise vm_runtime_err("invalid operands for |")
+      }
+    BitXor =>
+      match (lhs, rhs) {
+        (Int16(a), Int16(b)) => .Int16(mask_int16(a ^ b))
+        (UInt16(a), UInt16(b)) => .UInt16(mask_uint16(a ^ b))
+        (Int32(a), Int32(b)) => .Int32(a ^ b)
+        (Int64(a), Int64(b)) => .Int64(a ^ b)
+        (UInt32(a), UInt32(b)) => .UInt32(a ^ b)
+        (UInt64(a), UInt64(b)) => .UInt64(a ^ b)
+        (Byte(a), Byte(b)) => .Byte(a ^ b)
+        _ => raise vm_runtime_err("invalid operands for ^")
+      }
+    Shl =>
+      match (lhs, rhs) {
+        (Int16(a), Int32(b)) => .Int16(mask_int16(a << b))
+        (UInt16(a), Int32(b)) => .UInt16(mask_uint16(a << b))
+        (Int32(a), Int32(b)) => .Int32(a << b)
+        (Int64(a), Int32(b)) => .Int64(a << b)
+        (UInt32(a), Int32(b)) => .UInt32(a << b)
+        (UInt64(a), Int32(b)) => .UInt64(a << b)
+        (Byte(a), Int32(b)) => .Byte(a << b)
+        _ => raise vm_runtime_err("invalid operands for <<")
+      }
+    Shr =>
+      match (lhs, rhs) {
+        (Int16(a), Int32(b)) => .Int16(mask_int16(a >> b))
+        (UInt16(a), Int32(b)) => .UInt16(mask_uint16(a >> b))
+        (Int32(a), Int32(b)) => .Int32(a >> b)
+        (Int64(a), Int32(b)) => .Int64(a >> b)
+        (UInt32(a), Int32(b)) => .UInt32(a >> b)
+        (UInt64(a), Int32(b)) => .UInt64(a >> b)
+        (Byte(a), Int32(b)) => .Byte(a >> b)
+        _ => raise vm_runtime_err("invalid operands for >>")
+      }
+  }
+}
+
+///|
+fn Vm::raise_value(
+  self : Vm,
+  err_val : Value,
+  min_depth : Int32,
+) -> Bool raise VmError {
+  if self.handlers.is_empty() ||
+    self.handlers[self.handlers.length() - 1].frame_idx < min_depth {
+    raise UnhandledRaise(value=err_val, trace=self.current_trace())
+  }
+  let h = self.handlers.pop().unwrap()
+  while self.frames.length() - 1 > h.frame_idx {
+    ignore(self.frames.pop())
+  }
+  let frame = self.frames[h.frame_idx]
+  self.regs[frame.base + h.err_reg] = err_val
+  frame.pc = h.handler_pc
+  true
+}
+
+///|
+fn Vm::bind_runtime_args(
+  self : Vm,
+  params : Array[ParamDesc],
+  raw_args : Array[Value],
+) -> Array[Value] raise VmError {
+  let count = params.length()
+  if count == 0 {
+    return raw_args
+  }
+  self.consume_fuel_n(raw_args.length() / 4)
+  let mut has_tagged = false
+  for a in raw_args {
+    if a is Ctor(name="__arg_lbl" | "__arg_opt", ..) {
+      has_tagged = true
+      break
+    }
+  }
+  let mut has_labelled = false
+  for pd in params {
+    if pd.is_labelled {
+      has_labelled = true
+      break
+    }
+  }
+  if !has_tagged && !has_labelled {
+    return raw_args
+  }
+  self.consume_fuel_n(raw_args.length() + (if count > 8 { count } else { 0 }))
+  let param_idx : Map[String, Int32]? = if count > 8 {
+    let m : Map[String, Int32] = Map([])
+    for pi, pd in params {
+      if !m.contains(pd.name) {
+        m[pd.name] = pi
+      }
+    }
+    Some(m)
+  } else {
+    None
+  }
+  let find_param = fn(lname : String) -> Int32 {
+    match param_idx {
+      Some(m) =>
+        match m.get(lname) {
+          Some(pi) => pi
+          None => -1
+        }
+      None => {
+        for pi, pd in params {
+          if pd.name == lname {
+            return pi
+          }
+        }
+        -1
+      }
+    }
+  }
+  let bound : Array[Value] = Array::make(count, Missing)
+  let filled : Array[Bool] = Array::make(count, false)
+  let mut pos_cursor : Int32 = 0
+  for a in raw_args {
+    match a {
+      Ctor(name="__arg_lbl", pos=[Str(lname), val], ..) => {
+        let pi = find_param(lname)
+        if pi >= 0 {
+          let pd = params[pi]
+          bound[pi] = if pd.is_question_opt { make_some(val) } else { val }
+          filled[pi] = true
+        }
+      }
+      Ctor(name="__arg_opt", pos=[Str(lname), val], ..) => {
+        let pi = find_param(lname)
+        if pi >= 0 {
+          let pd = params[pi]
+          bound[pi] = if pd.is_question_opt {
+            val
+          } else {
+            match val {
+              Ctor(name="Some", pos=[inner], ..) => inner
+              _ => Missing
+            }
+          }
+          filled[pi] = true
+        }
+      }
+      _ => {
+        while pos_cursor < count &&
+          (filled[pos_cursor] || params[pos_cursor].is_labelled) {
+          pos_cursor += 1
+        }
+        if pos_cursor < count {
+          bound[pos_cursor] = a
+          filled[pos_cursor] = true
+          pos_cursor += 1
+        }
+      }
+    }
+  }
+  for pi in 0..<count {
+    if !filled[pi] && params[pi].is_question_opt {
+      bound[pi] = make_none()
+    }
+  }
+  bound
+}
+
+///|
+fn Vm::push_call_frame(
+  self : Vm,
+  fn_id : Int32,
+  captures : Array[Value],
+  args : Array[Value],
+  ret_dst : Int32,
+  is_root : Bool,
+  preordered~ : Bool = false,
+) -> Unit raise VmError {
+  if self.frames.length() >= MAX_CALL_DEPTH {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "VM call stack overflow (depth limit {})",
+        MAX_CALL_DEPTH,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  if fn_id < 0 || fn_id >= self.module_.funcs.length() {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "invalid function id {} (count={})",
+        fn_id,
+        self.module_.funcs.length(),
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  let cfn = self.module_.funcs[fn_id]
+  if captures.length() < cfn.upval_descs.length() {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "function '{:s}' requires {} capture(s), got {}",
+        cfn.name,
+        cfn.upval_descs.length(),
+        captures.length(),
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  let base = if self.frames.is_empty() {
+    0
+  } else {
+    let top = self.frames[self.frames.length() - 1]
+    let top_fn = self.module_.funcs[top.fn_id]
+    let top_slots = if top_fn.frame_size < top_fn.params.length() {
+      top_fn.params.length()
+    } else {
+      top_fn.frame_size
+    }
+    top.base + top_slots
+  }
+  let frame_slots = if cfn.frame_size < cfn.params.length() {
+    cfn.params.length()
+  } else {
+    cfn.frame_size
+  }
+  if frame_slots < 0 ||
+    frame_slots > MAX_VM_FRAME_SIZE ||
+    base > MAX_VM_TOTAL_REGS - frame_slots {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "VM register stack overflow (frame_slots={}, base={}, limit={})",
+        frame_slots,
+        base,
+        MAX_VM_TOTAL_REGS,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  self.consume_fuel_n(frame_slots)
+  let bound_args = if preordered {
+    args
+  } else {
+    self.bind_runtime_args(cfn.params, args)
+  }
+  let needed = base + frame_slots
+  self.ensure_regs(needed)
+  for i in 0..<cfn.params.length() {
+    self.regs[base + i] = if i < bound_args.length() {
+      bound_args[i]
+    } else {
+      Missing
+    }
+  }
+  for i in cfn.params.length()..<frame_slots {
+    self.regs[base + i] = Unit
+  }
+  self.frames.push({ fn_id, base, pc: 0, ret_dst, captures, is_root, })
+}
+
+///|
+/// Zero-allocation fast path for `Op::CallDirect`: copies arguments directly from
+/// the caller's register window into the callee's register window with no intermediate arrays.
+fn Vm::push_call_frame_direct(
+  self : Vm,
+  fn_id : Int32,
+  caller_base : Int32,
+  caller_frame_size : Int32,
+  arg_start : Int32,
+  arg_count : Int32,
+  ret_dst : Int32,
+) -> Unit raise VmError {
+  if self.frames.length() >= MAX_CALL_DEPTH {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "VM call stack overflow (depth limit {})",
+        MAX_CALL_DEPTH,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  if fn_id < 0 || fn_id >= self.module_.funcs.length() {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "invalid function id {} (count={})",
+        fn_id,
+        self.module_.funcs.length(),
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  let cfn = self.module_.funcs[fn_id]
+  if !cfn.upval_descs.is_empty() {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "direct call to closure '{:s}' requires {} capture(s)",
+        cfn.name,
+        cfn.upval_descs.length(),
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  let base = caller_base + caller_frame_size
+  let param_count = cfn.params.length()
+  let frame_slots = if cfn.frame_size < param_count {
+    param_count
+  } else {
+    cfn.frame_size
+  }
+  if frame_slots < 0 ||
+    frame_slots > MAX_VM_FRAME_SIZE ||
+    base > MAX_VM_TOTAL_REGS - frame_slots {
+    raise RuntimeError(
+      message=@graft_macros.fmt_str!(
+        "VM register stack overflow (frame_slots={}, base={}, limit={})",
+        frame_slots,
+        base,
+        MAX_VM_TOTAL_REGS,
+      ),
+      trace=self.current_trace(),
+    )
+  }
+  self.consume_fuel_n(frame_slots)
+  self.ensure_regs(base + frame_slots)
+  let src_base = caller_base + arg_start
+  let copy_n = if arg_count < param_count { arg_count } else { param_count }
+  for i in 0..<copy_n {
+    self.regs[base + i] = self.regs[src_base + i]
+  }
+  for i in copy_n..<param_count {
+    self.regs[base + i] = Missing
+  }
+  for i in param_count..<frame_slots {
+    self.regs[base + i] = Unit
+  }
+  self.frames.push(
+    { fn_id, base, pc: 0, ret_dst, captures: empty_captures, is_root: false, },
+  )
+}
+
+///|
+fn Vm::run_until_root_return(
+  self : Vm,
+  min_depth : Int32,
+) -> Value raise VmError {
+  if self.frames.length() <= min_depth {
+    return Unit
+  }
+  given vm : Vm = self
+  let mut fidx = self.frames.length() - 1
+  let mut frame = self.frames[fidx]
+  let mut cfn = self.module_.funcs[frame.fn_id]
+  let mut code = cfn.code
+  let mut base = frame.base
+  let mut fuel = self.fuel.remaining
+  while true {
+    fuel -= 1
+    if fuel <= 0 {
+      self.fuel.remaining = 0
+      raise FuelExhausted(limit=self.fuel.limit, trace=self.current_trace())
+    }
+    if frame.pc >= code.length() {
+      let popped = self.frames.pop().unwrap()
+      while !self.handlers.is_empty() &&
+        self.handlers[self.handlers.length() - 1].frame_idx >= fidx {
+        ignore(self.handlers.pop())
+      }
+      if popped.is_root {
+        self.fuel.remaining = fuel
+        return Unit
+      }
+      fidx = self.frames.length() - 1
+      frame = self.frames[fidx]
+      cfn = self.module_.funcs[frame.fn_id]
+      code = cfn.code
+      base = frame.base
+      self.regs[base + popped.ret_dst] = Unit
+      if self.frames.length() <= min_depth {
+        self.fuel.remaining = fuel
+        return Unit
+      }
+      continue
+    }
+    let op = code[frame.pc]
+    frame.pc += 1
+    match op {
+      LoadConst(dst~, idx~) => self.regs[base + dst] = cfn.consts[idx]
+      LoadUnit(dst~) => self.regs[base + dst] = Unit
+      LoadBool(dst~, val~) => self.regs[base + dst] = Bool(val)
+      LoadInt32(dst~, val~) => self.regs[base + dst] = Int32(val)
+      LoadMissing(dst~) => self.regs[base + dst] = Missing
+      Move(dst~, src~) => self.regs[base + dst] = self.regs[base + src]
+      LoadGlobal(dst~, name~) =>
+        match self.resolve_global(name) {
+          Some(v) => self.regs[base + dst] = v
+          None => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!("unbound global '{:s}'", name),
+            )
+          }
+        }
+      StoreGlobal(name~, src~) => self.globals[name] = self.regs[base + src]
+      LoadUpval(dst~, idx~) => {
+        if idx < 0 || idx >= frame.captures.length() {
+          self.fuel.remaining = fuel
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "upvalue index {} out of bounds (captures={})",
+              idx,
+              frame.captures.length(),
+            ),
+          )
+        }
+        let uv = frame.captures[idx]
+        self.regs[base + dst] = match uv {
+          SelfRec => Closure(fn_id=frame.fn_id, captures=frame.captures)
+          _ => uv
+        }
+      }
+      Unary(dst~, op=uop, src~) => {
+        let v = self.regs[base + src]
+        self.regs[base + dst] = match (uop, v) {
+          (Neg, Int16(n)) => Int16(mask_int16(-n))
+          (Neg, Int32(n)) => Int32(-n)
+          (Neg, Int64(n)) => Int64(-n)
+          (Neg, Float(f)) => Float(-f)
+          (Neg, Double(d)) => Double(-d)
+          (Not, Bool(b)) => Bool(!b)
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "invalid unary operand {:s}",
+                v.kind_name(),
+              ),
+            )
+          }
+        }
+      }
+      Binary(dst~, op=bop, lhs~, rhs~) => {
+        let lv = self.regs[base + lhs]
+        let rv = self.regs[base + rhs]
+        if bop is Add {
+          match (lv, rv) {
+            (Str(a), Str(b)) => {
+              let extra = (a.length() + b.length()) / 4
+              if extra > 0 {
+                if extra >= fuel {
+                  self.fuel.remaining = 0
+                  raise FuelExhausted(
+                    limit=self.fuel.limit,
+                    trace=self.current_trace(),
+                  )
+                }
+                fuel -= extra
+              }
+            }
+            (Bytes(a), Bytes(b)) => {
+              let extra = (a.length() + b.length()) / 4
+              if extra > 0 {
+                if extra >= fuel {
+                  self.fuel.remaining = 0
+                  raise FuelExhausted(
+                    limit=self.fuel.limit,
+                    trace=self.current_trace(),
+                  )
+                }
+                fuel -= extra
+              }
+            }
+            (Arr(a), Arr(b)) => {
+              if b.length() > MAX_VM_ARRAY_ALLOC - a.length() {
+                self.fuel.remaining = fuel
+                raise vm_runtime_err(
+                  @graft_macros.fmt_str!(
+                    "Array concatenation length exceeds VM limit ({})",
+                    MAX_VM_ARRAY_ALLOC,
+                  ),
+                )
+              }
+              let extra = a.length() + b.length()
+              if extra > 0 {
+                if extra >= fuel {
+                  self.fuel.remaining = 0
+                  raise FuelExhausted(
+                    limit=self.fuel.limit,
+                    trace=self.current_trace(),
+                  )
+                }
+                fuel -= extra
+              }
+            }
+            _ => ()
+          }
+        } else {
+          match bop {
+            Lt | Le | Gt | Ge =>
+              match (lv, rv) {
+                (Str(a), Str(b)) => {
+                  let min_len = if a.length() < b.length() {
+                    a.length()
+                  } else {
+                    b.length()
+                  }
+                  let extra = min_len / 4
+                  if extra > 0 {
+                    if extra >= fuel {
+                      self.fuel.remaining = 0
+                      raise FuelExhausted(
+                        limit=self.fuel.limit,
+                        trace=self.current_trace(),
+                      )
+                    }
+                    fuel -= extra
+                  }
+                }
+                (Bytes(a), Bytes(b)) => {
+                  let min_len = if a.length() < b.length() {
+                    a.length()
+                  } else {
+                    b.length()
+                  }
+                  let extra = min_len / 4
+                  if extra > 0 {
+                    if extra >= fuel {
+                      self.fuel.remaining = 0
+                      raise FuelExhausted(
+                        limit=self.fuel.limit,
+                        trace=self.current_trace(),
+                      )
+                    }
+                    fuel -= extra
+                  }
+                }
+                _ => ()
+              }
+            _ => ()
+          }
+        }
+        self.fuel.remaining = fuel
+        self.regs[base + dst] = eval_binary(bop, lv, rv)
+        fuel = self.fuel.remaining
+      }
+      StrConcat(dst~, start~, count~) => {
+        self.fuel.remaining = fuel
+        if count > 0 {
+          self.consume_fuel_n((count + 3) / 4)
+        }
+        let buf = StringBuilder()
+        let mut total_len : Int32 = 0
+        for i in 0..<count {
+          let part = self.regs[base + start + i].display_metered()
+          if part.length() > MAX_VM_STRING_ALLOC - total_len {
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "string interpolation length exceeds VM limit ({})",
+                MAX_VM_STRING_ALLOC,
+              ),
+            )
+          }
+          total_len += part.length()
+          self.consume_fuel_n(part.length() / 4)
+          buf.write_string(part)
+        }
+        fuel = self.fuel.remaining
+        self.regs[base + dst] = Str(buf.to_string())
+      }
+      Jump(target~) => frame.pc = target
+      JumpIfFalse(cond~, target~) =>
+        if !(self.regs[base + cond] is Bool(true)) {
+          frame.pc = target
+        }
+      JumpIfTrue(cond~, target~) =>
+        if self.regs[base + cond] is Bool(true) {
+          frame.pc = target
+        }
+      JumpIfNotMissing(src~, target~) =>
+        if !(self.regs[base + src] is Missing) {
+          frame.pc = target
+        }
+      MakeTuple(dst~, start~, count~) => {
+        if count > 0 {
+          let extra = (count + 3) / 4
+          if extra >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= extra
+        }
+        let elems : Array[Value] = if count == 0 {
+          empty_value_arr
+        } else {
+          let arr : Array[Value] = []
+          for i in 0..<count {
+            arr.push(self.regs[base + start + i])
+          }
+          arr
+        }
+        self.regs[base + dst] = Tuple(elems)
+      }
+      MakeArr(dst~, start~, count~) => {
+        if count > 0 {
+          if count >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= count
+        }
+        let elems : Array[Value] = []
+        for i in 0..<count {
+          elems.push(self.regs[base + start + i])
+        }
+        self.regs[base + dst] = Arr(elems)
+      }
+      MakeMap(dst~, start~, pair_count~) => {
+        self.fuel.remaining = fuel
+        self.consume_fuel_n(pair_count)
+        let m = VmMap::new()
+        for i in 0..<pair_count {
+          let k = self.regs[base + start + i * 2]
+          let v = self.regs[base + start + i * 2 + 1]
+          m.set_metered(k, v)
+        }
+        fuel = self.fuel.remaining
+        self.regs[base + dst] = MapVal(m)
+      }
+      MakeRecord(dst~, type_name~, field_names~, start~) => {
+        let fcount = field_names.length()
+        if fcount > 0 {
+          if fcount >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= fcount
+        }
+        let fields : Map[String, Value] = Map([])
+        for i, fname in field_names {
+          let fv = self.regs[base + start + i]
+          if fname == "__host_ctx" ||
+            fv is HostCtxToken(..) ||
+            (is_host_ctx_type(type_name) && fname == "session_id") {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              "cannot forge host context capability record",
+            )
+          }
+          fields[fname] = fv
+        }
+        self.regs[base + dst] = Record(type_name~, fields~)
+      }
+      UpdateRecord(dst~, base=brec, field_names~, start~) => {
+        guard self.regs[base + brec] is Record(
+          type_name~,
+          fields=old_fields
+        ) else {
+          self.fuel.remaining = fuel
+          raise vm_runtime_err("record update target is not a record")
+        }
+        if is_host_ctx_type(type_name) &&
+          (old_fields.contains("__host_ctx") || old_fields.contains("session_id")) {
+          self.fuel.remaining = fuel
+          raise vm_runtime_err(
+            "cannot clone or mutate host context capability record",
+          )
+        }
+        let extra = old_fields.length() + field_names.length()
+        if extra > 0 {
+          if extra >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= extra
+        }
+        let next : Map[String, Value] = Map([])
+        for k, v in old_fields {
+          next[k] = v
+        }
+        for i, fname in field_names {
+          let fv = self.regs[base + start + i]
+          if fname == "__host_ctx" ||
+            fv is HostCtxToken(..) ||
+            (is_host_ctx_type(type_name) && fname == "session_id") {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              "cannot forge host context capability record",
+            )
+          }
+          next[fname] = fv
+        }
+        self.regs[base + dst] = Record(type_name~, fields=next)
+      }
+      MakeCtor(
+        dst~,
+        type_key~,
+        name~,
+        pos_start~,
+        pos_count~,
+        named_names~,
+        named_start~
+      ) =>
+        if pos_count == 0 &&
+          named_names.is_empty() &&
+          name == "None" &&
+          (type_key.is_empty() || type_key == "Option") {
+          self.regs[base + dst] = value_none
+        } else {
+          let extra = (if pos_count > 0 { (pos_count + 3) / 4 } else { 0 }) +
+            named_names.length()
+          if extra > 0 {
+            if extra >= fuel {
+              self.fuel.remaining = 0
+              raise FuelExhausted(
+                limit=self.fuel.limit,
+                trace=self.current_trace(),
+              )
+            }
+            fuel -= extra
+          }
+          let pos : Array[Value] = if pos_count == 0 {
+            empty_value_arr
+          } else {
+            let arr : Array[Value] = []
+            for i in 0..<pos_count {
+              arr.push(self.regs[base + pos_start + i])
+            }
+            arr
+          }
+          let named : Map[String, Value] = if named_names.is_empty() {
+            empty_named_map
+          } else {
+            let nm : Map[String, Value] = Map([])
+            for i, nname in named_names {
+              nm[nname] = self.regs[base + named_start + i]
+            }
+            nm
+          }
+          self.regs[base + dst] = Ctor(type_key~, name~, pos~, named~)
+        }
+      GetField(dst~, target~, field~) =>
+        match self.regs[base + target] {
+          Record(type_name~, fields~) => {
+            if field == "__host_ctx" ||
+              (is_host_ctx_type(type_name) && field == "session_id") {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                "cannot read opaque host context token field",
+              )
+            }
+            match fields.get(field) {
+              Some(HostCtxToken(..)) => {
+                self.fuel.remaining = fuel
+                raise vm_runtime_err(
+                  "cannot read opaque host context token field",
+                )
+              }
+              Some(v) => self.regs[base + dst] = v
+              None =>
+                match resolve_host_ctx_field(type_name, fields, field) {
+                  Some(v) => self.regs[base + dst] = v
+                  None => {
+                    self.fuel.remaining = fuel
+                    raise vm_runtime_err(
+                      @graft_macros.fmt_str!(
+                        "missing field '{:s}' on record",
+                        field,
+                      ),
+                    )
+                  }
+                }
+            }
+          }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "cannot read field '{:s}' from {:s}",
+                field,
+                self.regs[base + target].kind_name(),
+              ),
+            )
+          }
+        }
+      SetField(target~, field~, val~) =>
+        match self.regs[base + target] {
+          Record(type_name~, fields~) => {
+            let vv = self.regs[base + val]
+            if field == "__host_ctx" ||
+              vv is HostCtxToken(..) ||
+              (is_host_ctx_type(type_name) &&
+                (field == "session_id" ||
+                  fields.contains("__host_ctx") ||
+                  fields.contains("session_id"))) {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                "cannot mutate host context capability record",
+              )
+            }
+            fields[field] = vv
+          }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "cannot mutate field '{:s}' on {:s}",
+                field,
+                self.regs[base + target].kind_name(),
+              ),
+            )
+          }
+        }
+      GetTupleIdx(dst~, target~, index~) =>
+        match self.regs[base + target] {
+          Tuple(xs) | Arr(xs) | Ctor(pos=xs, ..) =>
+            if index >= 0 && index < xs.length() {
+              self.regs[base + dst] = xs[index]
+            } else {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "tuple index {} out of bounds (len={})",
+                  index,
+                  xs.length(),
+                ),
+              )
+            }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "cannot tuple-index {:s}",
+                self.regs[base + target].kind_name(),
+              ),
+            )
+          }
+        }
+      GetIndex(dst~, target~, index~) => {
+        let tv = self.regs[base + target]
+        let iv = self.regs[base + index]
+        match tv {
+          Arr(xs) => {
+            self.fuel.remaining = fuel
+            let idx = as_int32(iv, "Array index")
+            if idx < 0 || idx >= xs.length() {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "array index {} out of bounds (len={})",
+                  idx,
+                  xs.length(),
+                ),
+              )
+            }
+            self.regs[base + dst] = xs[idx]
+          }
+          MapVal(m) => {
+            self.fuel.remaining = fuel
+            let got = m.get_metered(iv)
+            fuel = self.fuel.remaining
+            match got {
+              Some(v) => self.regs[base + dst] = v
+              None => {
+                self.fuel.remaining = fuel
+                let key_str = iv.display_metered()
+                raise vm_runtime_err(
+                  @graft_macros.fmt_str!("missing map key '{:s}'", key_str),
+                )
+              }
+            }
+          }
+          Str(s) => {
+            self.fuel.remaining = fuel
+            let idx = as_int32(iv, "String index")
+            if idx < 0 || idx >= s.length() {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!("string index {} out of bounds", idx),
+              )
+            }
+            self.regs[base + dst] = Int32(s.code_unit_at(idx).to_int())
+          }
+          Bytes(bs) => {
+            self.fuel.remaining = fuel
+            let idx = as_int32(iv, "Bytes index")
+            if idx < 0 || idx >= bs.length() {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "bytes index {} out of bounds (len={})",
+                  idx,
+                  bs.length(),
+                ),
+              )
+            }
+            self.regs[base + dst] = Byte(bs[idx])
+          }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!("cannot index {:s}", tv.kind_name()),
+            )
+          }
+        }
+      }
+      SetIndex(target~, index~, val~) => {
+        let tv = self.regs[base + target]
+        let iv = self.regs[base + index]
+        let vv = self.regs[base + val]
+        match tv {
+          Arr(xs) => {
+            self.fuel.remaining = fuel
+            let idx = as_int32(iv, "Array set index")
+            if idx < 0 || idx >= xs.length() {
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!("array set index {} out of bounds", idx),
+              )
+            }
+            xs[idx] = vv
+          }
+          MapVal(m) => {
+            self.fuel.remaining = fuel
+            m.set_metered(iv, vv)
+            fuel = self.fuel.remaining
+          }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "cannot index-assign {:s}",
+                tv.kind_name(),
+              ),
+            )
+          }
+        }
+      }
+      TestCtor(dst~, target~, type_key~, name~) =>
+        self.regs[base + dst] = match self.regs[base + target] {
+          Ctor(type_key=actual_tk, name=actual, ..) =>
+            Bool(
+              actual == name &&
+              (type_key.is_empty() ||
+                actual_tk.is_empty() ||
+                actual_tk == type_key),
+            )
+          _ => Bool(false)
+        }
+      GetCtorPos(dst~, target~, index~) =>
+        match self.regs[base + target] {
+          Ctor(pos~, ..) if index >= 0 && index < pos.length() =>
+            self.regs[base + dst] = pos[index]
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!("invalid ctor positional field {}", index),
+            )
+          }
+        }
+      GetCtorNamed(dst~, target~, name~) =>
+        match self.regs[base + target] {
+          Ctor(named~, ..) =>
+            match named.get(name) {
+              Some(v) => self.regs[base + dst] = v
+              None => {
+                self.fuel.remaining = fuel
+                raise vm_runtime_err(
+                  @graft_macros.fmt_str!(
+                    "missing ctor named field '{:s}'",
+                    name,
+                  ),
+                )
+              }
+            }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err("target is not a ctor")
+          }
+        }
+      TestTupleLen(dst~, target~, len~) =>
+        self.regs[base + dst] = match self.regs[base + target] {
+          Tuple(xs) => Bool(xs.length() == len)
+          _ => Bool(false)
+        }
+      TestArrLen(dst~, target~, len~, is_open~) =>
+        self.regs[base + dst] = match self.regs[base + target] {
+          Arr(xs) =>
+            Bool(if is_open { xs.length() >= len } else { xs.length() == len })
+          Str(s) =>
+            Bool(if is_open { s.length() >= len } else { s.length() == len })
+          Bytes(bs) =>
+            Bool(if is_open { bs.length() >= len } else { bs.length() == len })
+          _ => Bool(false)
+        }
+      SliceArr(dst~, target~, head~, tail~) =>
+        match self.regs[base + target] {
+          Arr(xs) => {
+            let end_i = xs.length() - tail
+            if head < 0 || tail < 0 || head > end_i {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "slice bounds out of range (head={}, tail={}, len={})",
+                  head,
+                  tail,
+                  xs.length(),
+                ),
+              )
+            }
+            self.fuel.remaining = fuel
+            self.consume_fuel_n(end_i - head)
+            fuel = self.fuel.remaining
+            let out : Array[Value] = []
+            for i in head..<end_i {
+              out.push(xs[i])
+            }
+            self.regs[base + dst] = Arr(out)
+          }
+          Str(s) => {
+            let end_i = s.length() - tail
+            if head < 0 || tail < 0 || head > end_i {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "string slice bounds out of range (head={}, tail={}, len={})",
+                  head,
+                  tail,
+                  s.length(),
+                ),
+              )
+            }
+            self.fuel.remaining = fuel
+            self.consume_fuel_n((end_i - head) / 4)
+            fuel = self.fuel.remaining
+            self.regs[base + dst] = Str(
+              s.clamped_view(start=head, end=end_i).to_owned(),
+            )
+          }
+          Bytes(bs) => {
+            let end_i = bs.length() - tail
+            if head < 0 || tail < 0 || head > end_i {
+              self.fuel.remaining = fuel
+              raise vm_runtime_err(
+                @graft_macros.fmt_str!(
+                  "bytes slice bounds out of range (head={}, tail={}, len={})",
+                  head,
+                  tail,
+                  bs.length(),
+                ),
+              )
+            }
+            self.fuel.remaining = fuel
+            self.consume_fuel_n((end_i - head) / 4)
+            fuel = self.fuel.remaining
+            self.regs[base + dst] = Bytes(bytes_slice(bs, head, end_i))
+          }
+          _ => {
+            self.fuel.remaining = fuel
+            raise vm_runtime_err("slice target is not an array, string, or bytes")
+          }
+        }
+      MakeClosure(dst~, fn_id~) => {
+        if fn_id < 0 || fn_id >= self.module_.funcs.length() {
+          self.fuel.remaining = fuel
+          raise vm_runtime_err(
+            @graft_macros.fmt_str!(
+              "invalid closure function id {} (count={})",
+              fn_id,
+              self.module_.funcs.length(),
+            ),
+          )
+        }
+        let target_fn = self.module_.funcs[fn_id]
+        let cap_count = target_fn.upval_descs.length()
+        if cap_count > 0 {
+          let extra = (cap_count + 3) / 4
+          if extra >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= extra
+        }
+        let caps : Array[Value] = if cap_count == 0 {
+          empty_captures
+        } else {
+          let arr : Array[Value] = []
+          for ud in target_fn.upval_descs {
+            match ud.src {
+              Upval => {
+                if ud.src_idx < 0 || ud.src_idx >= frame.captures.length() {
+                  self.fuel.remaining = fuel
+                  raise vm_runtime_err(
+                    @graft_macros.fmt_str!(
+                      "closure upvalue index {} out of bounds (captures={})",
+                      ud.src_idx,
+                      frame.captures.length(),
+                    ),
+                  )
+                }
+                let uv = frame.captures[ud.src_idx]
+                arr.push(
+                  match uv {
+                    SelfRec =>
+                      Closure(fn_id=frame.fn_id, captures=frame.captures)
+                    _ => uv
+                  },
+                )
+              }
+              SelfRec => arr.push(SelfRec)
+              Local => arr.push(self.regs[base + ud.src_idx])
+            }
+          }
+          arr
+        }
+        self.regs[base + dst] = Closure(fn_id~, captures=caps)
+      }
+      CallDirect(dst~, fn_id~, arg_start~, arg_count~) => {
+        self.fuel.remaining = fuel
+        let caller_slots = if cfn.frame_size < cfn.params.length() {
+          cfn.params.length()
+        } else {
+          cfn.frame_size
+        }
+        self.push_call_frame_direct(
+          fn_id,
+          base,
+          caller_slots,
+          arg_start,
+          arg_count,
+          dst,
+        )
+        fuel = self.fuel.remaining
+        fidx = self.frames.length() - 1
+        frame = self.frames[fidx]
+        cfn = self.module_.funcs[frame.fn_id]
+        code = cfn.code
+        base = frame.base
+      }
+      Call(dst~, callee~, arg_start~, arg_count~) => {
+        if arg_count > 0 {
+          let extra = (arg_count + 3) / 4
+          if extra >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= extra
+        }
+        let cv = self.regs[base + callee]
+        let args : Array[Value] = if arg_count == 0 {
+          empty_value_arr
+        } else {
+          let arr : Array[Value] = []
+          for i in 0..<arg_count {
+            arr.push(self.regs[base + arg_start + i])
+          }
+          arr
+        }
+        self.fuel.remaining = fuel
+        match cv {
+          FnRef(fn_id~) => {
+            self.push_call_frame(fn_id, empty_captures, args, dst, false)
+            fuel = self.fuel.remaining
+            fidx = self.frames.length() - 1
+            frame = self.frames[fidx]
+            cfn = self.module_.funcs[frame.fn_id]
+            code = cfn.code
+            base = frame.base
+          }
+          Closure(fn_id~, captures~) => {
+            self.push_call_frame(fn_id, captures, args, dst, false)
+            fuel = self.fuel.remaining
+            fidx = self.frames.length() - 1
+            frame = self.frames[fidx]
+            cfn = self.module_.funcs[frame.fn_id]
+            code = cfn.code
+            base = frame.base
+          }
+          HostFn(session_id~, op_id~) => {
+            let mut handled_err = false
+            let res = self.invoke_host_fn(session_id, op_id, args) catch {
+              UnhandledRaise(value=ev, ..) => {
+                ignore(self.raise_value(ev, min_depth))
+                handled_err = true
+                Unit
+              }
+              e => raise e
+            }
+            fuel = self.fuel.remaining
+            if handled_err {
+              fidx = self.frames.length() - 1
+              frame = self.frames[fidx]
+              cfn = self.module_.funcs[frame.fn_id]
+              code = cfn.code
+              base = frame.base
+            } else {
+              self.regs[base + dst] = res
+            }
+          }
+          _ =>
+            raise vm_runtime_err(
+              @graft_macros.fmt_str!(
+                "attempted to call non-function {:s}",
+                cv.kind_name(),
+              ),
+            )
+        }
+      }
+      CallMethod(dst~, recv~, name~, arg_start~, arg_count~) => {
+        if arg_count > 0 {
+          let extra = (arg_count + 3) / 4
+          if extra >= fuel {
+            self.fuel.remaining = 0
+            raise FuelExhausted(
+              limit=self.fuel.limit,
+              trace=self.current_trace(),
+            )
+          }
+          fuel -= extra
+        }
+        let rv = self.regs[base + recv]
+        let args : Array[Value] = if arg_count == 0 {
+          empty_value_arr
+        } else {
+          let arr : Array[Value] = []
+          for i in 0..<arg_count {
+            arr.push(self.regs[base + arg_start + i])
+          }
+          arr
+        }
+        self.fuel.remaining = fuel
+        match find_user_method(rv, name, cfn.pkg) {
+          Some(fid) => {
+            let full_args : Array[Value] = [rv]
+            for a in args {
+              full_args.push(a)
+            }
+            self.push_call_frame(fid, empty_captures, full_args, dst, false)
+            fuel = self.fuel.remaining
+            fidx = self.frames.length() - 1
+            frame = self.frames[fidx]
+            cfn = self.module_.funcs[frame.fn_id]
+            code = cfn.code
+            base = frame.base
+          }
+          None => {
+            let mut handled_err = false
+            let res = dispatch_builtin_method(rv, name, args) catch {
+              UnhandledRaise(value=ev, ..) => {
+                ignore(self.raise_value(ev, min_depth))
+                handled_err = true
+                Unit
+              }
+              e => raise e
+            }
+            fuel = self.fuel.remaining
+            if handled_err {
+              fidx = self.frames.length() - 1
+              frame = self.frames[fidx]
+              cfn = self.module_.funcs[frame.fn_id]
+              code = cfn.code
+              base = frame.base
+            } else {
+              self.regs[base + dst] = res
+            }
+          }
+        }
+      }
+      TryPush(handler_pc~, err_reg~) => {
+        if self.handlers.length() >= MAX_TRY_DEPTH {
+          self.fuel.remaining = fuel
+          raise RuntimeError(
+            message=@graft_macros.fmt_str!(
+              "VM try-handler stack overflow (limit {})",
+              MAX_TRY_DEPTH,
+            ),
+            trace=self.current_trace(),
+          )
+        }
+        self.handlers.push({ frame_idx: fidx, handler_pc, err_reg, })
+      }
+      TryPop =>
+        if !self.handlers.is_empty() &&
+          self.handlers[self.handlers.length() - 1].frame_idx == fidx {
+          ignore(self.handlers.pop())
+        } else {
+          self.fuel.remaining = fuel
+          raise RuntimeError(
+            message="unbalanced TryPop",
+            trace=self.current_trace(),
+          )
+        }
+      Raise(val~) => {
+        let ev = self.regs[base + val]
+        self.fuel.remaining = fuel
+        ignore(self.raise_value(ev, min_depth))
+        fidx = self.frames.length() - 1
+        frame = self.frames[fidx]
+        cfn = self.module_.funcs[frame.fn_id]
+        code = cfn.code
+        base = frame.base
+      }
+      Return(src~) => {
+        let ret_val = self.regs[base + src]
+        let popped = self.frames.pop().unwrap()
+        while !self.handlers.is_empty() &&
+          self.handlers[self.handlers.length() - 1].frame_idx >= fidx {
+          ignore(self.handlers.pop())
+        }
+        if popped.is_root {
+          self.fuel.remaining = fuel
+          return ret_val
+        }
+        fidx = self.frames.length() - 1
+        frame = self.frames[fidx]
+        cfn = self.module_.funcs[frame.fn_id]
+        code = cfn.code
+        base = frame.base
+        self.regs[base + popped.ret_dst] = ret_val
+      }
+    }
+  }
+  let res : Value = .Unit
+  res
+}
+
+///|
+fn Vm::run_inits(self : Vm) -> Unit raise VmError {
+  let mut rem = self.fuel.remaining
+  for fid in self.module_.init_fns {
+    if self.fuel.shared {
+      ignore(self.call_fn(fid, []))
+    } else {
+      if rem <= 0 {
+        self.fuel.remaining = 0
+        raise FuelExhausted(limit=self.fuel.limit, trace=self.current_trace())
+      }
+      ignore(self.call_fn(fid, [], fuel=rem))
+      rem = self.fuel.remaining
+    }
+  }
+}

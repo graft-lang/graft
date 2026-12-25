@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run bootstrap and publish preflight without uploading to mooncakes or GitHub Release"
+        type: boolean
+        required: true
+        default: true
+      tag:
+        description: "Optional GitHub Release tag for Stage 0 pure-.mbt snapshot (e.g. v0.2.1)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install Stage 0 graft from Mooncakes
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE0_DIR="$RUNNER_TEMP/stage0"
+          mkdir -p "$STAGE0_DIR"
+          moon install graft-lang/graft_cli --bin "$STAGE0_DIR"
+          echo "STAGE0_BIN=$STAGE0_DIR/graft_cli" >> "$GITHUB_ENV"
+
+      - name: 3-stage bootstrap, tests, and pure-.mbt Stage 0 snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > moon.work <<'EOF'
+          members = [
+            ".",
+            "cli",
+          ]
+          EOF
+          trap 'rm -f moon.work' EXIT
+          moon update
+          moon check --no-mbti --target native >/dev/null 2>&1 || true
+          moon run --deny-warn scripts/bootstrap.mbtx -- \
+            --stage0 "$STAGE0_BIN" \
+            --test \
+            --snapshot "$RUNNER_TEMP/graft-stage0-mbt.tar.gz"
+          cp _build/bootstrap/stage2/graft "$RUNNER_TEMP/graft"
+          chmod +x "$RUNNER_TEMP/graft"
+
+      - name: Configure Mooncakes credentials
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          MOONCAKES_TOKEN: ${{ secrets.MOONCAKES_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$MOONCAKES_TOKEN"
+          mkdir -p "$HOME/.moon"
+          printf '{"token":"%s"}\n' "$MOONCAKES_TOKEN" > "$HOME/.moon/credentials.json"
+          chmod 600 "$HOME/.moon/credentials.json"
+
+      - name: Publish graft and graft_cli to Mooncakes
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRAFT="$RUNNER_TEMP/graft"
+          REPO_ROOT="$PWD"
+          CLI_STAGE="$RUNNER_TEMP/graft_cli_publish"
+          # Stage cli/ outside the repo root so root .moonignore's `cli/` rule
+          # does not exclude cli/'s files when `moon publish` / dry-run walks parent dirs.
+          stage_cli() {
+            rm -rf "$CLI_STAGE"
+            mkdir -p "$CLI_STAGE"
+            tar -C cli \
+              --exclude='_build' \
+              --exclude='.mooncakes' \
+              --exclude='_gmbt_*.mbt' \
+              --exclude='pkg.generated.gmbti' \
+              -cf - . | tar -C "$CLI_STAGE" -xf -
+          }
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            "$GRAFT" publish --dry-run --target native
+            stage_cli
+            REPO_REL=$(realpath --relative-to="$RUNNER_TEMP" "$REPO_ROOT")
+            cat > "$RUNNER_TEMP/moon.work" <<EOF
+          members = [
+            "graft_cli_publish",
+            "$REPO_REL",
+          ]
+          EOF
+            trap 'rm -f "$RUNNER_TEMP/moon.work"' EXIT
+            (
+              cd "$CLI_STAGE"
+              moon check --no-mbti --target native >/dev/null 2>&1 || true
+              "$GRAFT" publish --dry-run --target native
+            )
+          else
+            GRAFT_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' moon.mod)
+            CLI_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' cli/moon.mod)
+            GRAFT_IDX="$HOME/.moon/registry/index/user/graft-lang/graft.index"
+            CLI_IDX="$HOME/.moon/registry/index/user/graft-lang/graft_cli.index"
+
+            moon update
+            if [ -f "$GRAFT_IDX" ] && grep -q "\"version\":\"$GRAFT_VER\"" "$GRAFT_IDX"; then
+              echo "graft-lang/graft@$GRAFT_VER is already published on Mooncakes; skipping."
+            else
+              "$GRAFT" publish --target native
+              PUBLISHED=false
+              for i in 1 2 3 4 5 6 7 8 9 10; do
+                moon update || true
+                if [ -f "$GRAFT_IDX" ] && grep -q "\"version\":\"$GRAFT_VER\"" "$GRAFT_IDX"; then
+                  PUBLISHED=true
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$PUBLISHED" != "true" ]; then
+                echo "Error: graft-lang/graft@$GRAFT_VER not found in $GRAFT_IDX after polling." >&2
+                exit 1
+              fi
+            fi
+
+            if [ -f "$CLI_IDX" ] && grep -q "\"version\":\"$CLI_VER\"" "$CLI_IDX"; then
+              echo "graft-lang/graft_cli@$CLI_VER is already published on Mooncakes; skipping."
+            else
+              stage_cli
+              (
+                cd "$CLI_STAGE"
+                moon check --no-mbti --target native >/dev/null 2>&1 || true
+                test -d .mooncakes/graft-lang/graft/internal/macros
+                "$GRAFT" publish --target native
+              )
+            fi
+          fi
+
+      - name: Upload Stage 0 pure-.mbt snapshot to GitHub Release
+        if: ${{ !inputs.dry_run && inputs.tag != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          GRAFT_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' moon.mod)
+          if [ -z "$GRAFT_VER" ] || [ "$TAG" != "v$GRAFT_VER" ]; then
+            echo "Error: release tag '$TAG' does not match moon.mod version 'v$GRAFT_VER'." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/graft-stage0-mbt.tar.gz" --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/graft-stage0-mbt.tar.gz" \
+              --target "${{ github.sha }}" \
+              --title "Graft $TAG" \
+              --notes "Stage 0 pure-.mbt offline bootstrap snapshot for Graft $TAG."
+          fi

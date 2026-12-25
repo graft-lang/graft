@@ -1,0 +1,400 @@
+///|
+/// Lossless CST `textDocument/selectionRange` handler producing strictly nested
+/// (`r[i] ⊂ r[i+1]`) 1:1 `SelectionRange` chains from token interior -> token ->
+/// comment/block interior -> CST ancestors -> root in `db.client_encoding()`.
+
+///|
+priv struct SelectionCtx {
+  text : String
+  line_index : @coppice.LineIndex
+  encoding : PositionEncoding
+}
+
+///|
+fn pick_selection_anchor_token(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+) -> @coppice.SyntaxToken? {
+  match root.token_at_offset(offset) {
+    None => None
+    Single(tok) => Some(tok)
+    Between(left, right) => {
+      let lk = @cst.GKind::from_raw(left.kind())
+      let rk = @cst.GKind::from_raw(right.kind())
+      if rk.is_trivia() && !lk.is_trivia() {
+        Some(left)
+      } else if lk.is_trivia() && !rk.is_trivia() {
+        Some(right)
+      } else if lk == Ident || lk == UpperIdent {
+        Some(left)
+      } else if rk == Ident || rk == UpperIdent {
+        Some(right)
+      } else {
+        Some(right)
+      }
+    }
+  }
+}
+
+///|
+fn string_token_interior_range(
+  tok : @coppice.SyntaxToken,
+) -> @coppice.TextRange? {
+  let tk = @cst.GKind::from_raw(tok.kind())
+  let raw = tok.text()
+  let len = raw.length()
+  let tr = tok.text_range()
+  let start_i = tr.start().to_int()
+  let end_i = tr.end().to_int()
+  match tk {
+    StringLit | InterpStringLit =>
+      if len > 2 &&
+        raw.code_unit_at(0) == 0x22 &&
+        raw.code_unit_at(len - 1) == 0x22 {
+        Some(
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(start_i + 1),
+            @coppice.TextSize::from_int(end_i - 1),
+          ),
+        )
+      } else {
+        None
+      }
+    BytesLit =>
+      if len > 3 &&
+        raw.code_unit_at(0) == 0x62 &&
+        raw.code_unit_at(1) == 0x22 &&
+        raw.code_unit_at(len - 1) == 0x22 {
+        Some(
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(start_i + 2),
+            @coppice.TextSize::from_int(end_i - 1),
+          ),
+        )
+      } else {
+        None
+      }
+    CharLit =>
+      if len > 2 &&
+        raw.code_unit_at(0) == 0x27 &&
+        raw.code_unit_at(len - 1) == 0x27 {
+        Some(
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(start_i + 1),
+            @coppice.TextSize::from_int(end_i - 1),
+          ),
+        )
+      } else {
+        None
+      }
+    ByteCharLit =>
+      if len > 3 &&
+        raw.code_unit_at(0) == 0x62 &&
+        raw.code_unit_at(1) == 0x27 &&
+        raw.code_unit_at(len - 1) == 0x27 {
+        Some(
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(start_i + 2),
+            @coppice.TextSize::from_int(end_i - 1),
+          ),
+        )
+      } else {
+        None
+      }
+    MultilineStrLine =>
+      if len > 2 &&
+        (raw.code_unit_at(0) == 0x23 || raw.code_unit_at(0) == 0x24) &&
+        raw.code_unit_at(1) == 0x7c {
+        Some(
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(start_i + 2),
+            @coppice.TextSize::from_int(end_i),
+          ),
+        )
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn contiguous_comment_block_range(
+  idx : @coppice.LineIndex,
+  tok : @coppice.SyntaxToken,
+) -> @coppice.TextRange? {
+  let target = @cst.GKind::from_raw(tok.kind())
+  if target != DocComment && target != LineComment {
+    return None
+  }
+  let parent = tok.parent()
+  let mut range = tok.text_range()
+  let mut top_line = idx.line_col(range.start()).line
+  let init_end_probe = if range.end() > range.start() {
+    @coppice.TextSize::from_int(range.end().to_int() - 1)
+  } else {
+    range.start()
+  }
+  let mut bot_line = idx.line_col(init_end_probe).line
+
+  let mut prev = tok.prev_token()
+  while prev is Some(pt) {
+    if pt.parent() != parent {
+      break
+    }
+    let pk = @cst.GKind::from_raw(pt.kind())
+    if pk == Whitespace || pk == Newline {
+      prev = pt.prev_token()
+      continue
+    }
+    if pk == target {
+      let pl = idx.line_col(pt.text_range().start()).line
+      if pl >= top_line - 1 {
+        range = range.cover(pt.text_range())
+        top_line = pl
+        prev = pt.prev_token()
+        continue
+      }
+    }
+    break
+  }
+
+  let mut next = tok.next_token()
+  while next is Some(nt) {
+    if nt.parent() != parent {
+      break
+    }
+    let nk = @cst.GKind::from_raw(nt.kind())
+    if nk == Whitespace || nk == Newline {
+      next = nt.next_token()
+      continue
+    }
+    if nk == target {
+      let nl = idx.line_col(nt.text_range().start()).line
+      if nl <= bot_line + 1 {
+        range = range.cover(nt.text_range())
+        let end_probe = if nt.text_range().end() > nt.text_range().start() {
+          @coppice.TextSize::from_int(nt.text_range().end().to_int() - 1)
+        } else {
+          nt.text_range().start()
+        }
+        bot_line = idx.line_col(end_probe).line
+        next = nt.next_token()
+        continue
+      }
+    }
+    break
+  }
+  if range != tok.text_range() {
+    Some(range)
+  } else {
+    None
+  }
+}
+
+///|
+fn delimiter_pair_for_node(kind : @cst.GKind) -> #(
+  open : @cst.GKind,
+  close : @cst.GKind,
+)? {
+  match kind {
+    BlockExpr => Some(#(open = @cst.LBrace, close = @cst.RBrace))
+    TrailingBlock => Some(#(open = @cst.LBrace, close = @cst.RBrace))
+    BraceGroup => Some(#(open = @cst.LBrace, close = @cst.RBrace))
+    RecordExpr => Some(#(open = @cst.LBrace, close = @cst.RBrace))
+    MapExpr => Some(#(open = @cst.LBrace, close = @cst.RBrace))
+    ParenGroup => Some(#(open = @cst.LParen, close = @cst.RParen))
+    ParenExpr => Some(#(open = @cst.LParen, close = @cst.RParen))
+    ArgList => Some(#(open = @cst.LParen, close = @cst.RParen))
+    ParamList => Some(#(open = @cst.LParen, close = @cst.RParen))
+    TupleExpr => Some(#(open = @cst.LParen, close = @cst.RParen))
+    NamedTupleExpr => Some(#(open = @cst.LParen, close = @cst.RParen))
+    NamedTupleType => Some(#(open = @cst.LParen, close = @cst.RParen))
+    NamedTuplePat => Some(#(open = @cst.LParen, close = @cst.RParen))
+    ArrayExpr => Some(#(open = @cst.LBracket, close = @cst.RBracket))
+    BracketGroup => Some(#(open = @cst.LBracket, close = @cst.RBracket))
+    TypeParamList => Some(#(open = @cst.LBracket, close = @cst.RBracket))
+    _ => None
+  }
+}
+
+///|
+fn delimited_node_interior_range(
+  node : @coppice.SyntaxNode,
+) -> @coppice.TextRange? {
+  let kind = @cst.GKind::from_raw(node.kind())
+  if kind == TaggedStrNode {
+    return match @cst.tagged_str_view(node) {
+      Some(tv) =>
+        if !tv.body_range.is_empty() && tv.body_range != node.text_range() {
+          Some(tv.body_range)
+        } else {
+          None
+        }
+      None => None
+    }
+  }
+  guard delimiter_pair_for_node(kind) is Some(#(open~, close~)) else {
+    return None
+  }
+  let mut open_end : @coppice.TextSize? = None
+  let mut close_start : @coppice.TextSize? = None
+  let mut first_inner : @coppice.TextSize? = None
+  let mut last_inner : @coppice.TextSize? = None
+  for el in node.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if open_end is None {
+          if tk == open {
+            open_end = Some(t.text_range().end())
+          }
+          continue
+        }
+        if tk == close {
+          close_start = Some(t.text_range().start())
+          break
+        }
+        if tk != Whitespace && tk != Newline {
+          if first_inner is None {
+            first_inner = Some(t.text_range().start())
+          }
+          last_inner = Some(t.text_range().end())
+        }
+      }
+      Node(sub) =>
+        if open_end is Some(_) {
+          if first_inner is None {
+            first_inner = Some(sub.text_range().start())
+          }
+          last_inner = Some(sub.text_range().end())
+        }
+    }
+  }
+  guard open_end is Some(oe) && close_start is Some(cs) && oe < cs else {
+    return None
+  }
+  if first_inner is Some(fs) && last_inner is Some(le) && fs < le {
+    Some(@coppice.TextRange::new(fs, le))
+  } else {
+    Some(@coppice.TextRange::new(oe, cs))
+  }
+}
+
+///|
+fn strictly_contains(
+  outer : @coppice.TextRange,
+  inner : @coppice.TextRange,
+) -> Bool {
+  outer != inner && outer.contains_range(inner)
+}
+
+///|
+fn push_monotonic_range(
+  ranges : Array[@coppice.TextRange],
+  cand : @coppice.TextRange,
+) -> Unit {
+  if ranges.is_empty() {
+    ranges.push(cand)
+  } else if strictly_contains(cand, ranges[ranges.length() - 1]) {
+    ranges.push(cand)
+  }
+}
+
+///|
+fn span_range_strictly_contains(
+  outer : SpanRange[Src, Zero],
+  inner : SpanRange[Src, Zero],
+) -> Bool {
+  outer != inner &&
+  span_pos_le(outer.start, inner.start) &&
+  span_pos_le(inner.end, outer.end)
+}
+
+///|
+fn build_selection_chain_json(ranges : Array[@coppice.TextRange]) using (
+  ctx : SelectionCtx,
+) -> Json {
+  let mut cur : Json? = None
+  let mut outer_encoded : SpanRange[Src, Zero]? = None
+  let mut i = ranges.length() - 1
+  while i >= 0 {
+    let sr : SpanRange[Src, Zero] = coppice_range_to_span_range(
+      ctx.line_index,
+      ranges[i],
+    )
+    let encoded = range_to_client(ctx.text, ctx.line_index, sr, ctx.encoding)
+    let ok = match outer_encoded {
+      Some(oe) => span_range_strictly_contains(oe, encoded)
+      None => true
+    }
+    if ok {
+      cur = Some(
+        lsp_selection_range_json(to_lsp_range_json(encoded), parent?=cur),
+      )
+      outer_encoded = Some(encoded)
+    }
+    i -= 1
+  }
+  match cur {
+    Some(sr) => sr
+    None =>
+      lsp_selection_range_json(to_lsp_range_json(src_range_zero(0, 0, 0, 0)))
+  }
+}
+
+///|
+/// Handles `textDocument/selectionRange` natively over `coppice` CST ancestors
+/// plus smart string/comment/block interior ranges, guaranteeing strict monotonic
+/// containment (`r[i] ⊂ r[i+1]`) and exact 1:1 output length matching `positions`.
+pub fn handle_selection_range(
+  db : LspDb,
+  uri : String,
+  positions : Array[(Int32, Int32)],
+) -> Json {
+  let parsed = db.cst_of(uri)
+  let text = resolve_parsed_source_text(db, uri, parsed)
+  given ctx : SelectionCtx = {
+    text,
+    line_index: parsed.line_index,
+    encoding: db.client_encoding(),
+  }
+  let root_range = parsed.root.text_range()
+  let results : Array[Json] = Array(capacity=positions.length())
+  for pos in positions {
+    let src_p : Pos[Src, Zero] = pos_to_utf16(
+      ctx.text,
+      ctx.line_index,
+      src_pos_zero(pos.0, pos.1),
+      ctx.encoding,
+    )
+    let off = ctx.line_index.offset_clamped(
+      @coppice.LineCol::new(src_p.line, src_p.col),
+    )
+    let ranges : Array[@coppice.TextRange] = []
+    match pick_selection_anchor_token(parsed.root, off) {
+      Some(tok) => {
+        if string_token_interior_range(tok) is Some(inner) &&
+          inner.contains_inclusive(off) {
+          push_monotonic_range(ranges, inner)
+        }
+        push_monotonic_range(ranges, tok.text_range())
+        if contiguous_comment_block_range(ctx.line_index, tok) is Some(cblock) {
+          push_monotonic_range(ranges, cblock)
+        }
+        for anc in tok.ancestors() {
+          if delimited_node_interior_range(anc) is Some(inner) &&
+            inner.contains_inclusive(off) &&
+            strictly_contains(anc.text_range(), inner) {
+            push_monotonic_range(ranges, inner)
+          }
+          push_monotonic_range(ranges, anc.text_range())
+        }
+      }
+      None => push_monotonic_range(ranges, root_range)
+    }
+    push_monotonic_range(ranges, root_range)
+    results.push(build_selection_chain_json(ranges))
+  }
+  Json::array(results)
+}

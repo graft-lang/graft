@@ -1,0 +1,529 @@
+///|
+priv struct VtCheckCtx {
+  src : String
+  vmap : VirtualTextMap
+}
+
+///|
+type ExpectedSite = #(
+  kind : MacroSiteKind,
+  alias_ : String,
+  name : String,
+  delim : String,
+  item_name : String,
+  item_pub : Bool,
+)
+
+///|
+fn assert_site(expected : ExpectedSite) using (ctx : VtCheckCtx) -> Unit raise {
+  let #(kind~, alias_~, name~, delim~, item_name~, item_pub~) = expected
+  assert_eq(ctx.vmap.kind, kind)
+  assert_eq(ctx.vmap.alias_, alias_)
+  assert_eq(ctx.vmap.name, name)
+  assert_eq(ctx.vmap.delim, delim)
+  assert_eq(ctx.vmap.item_name, item_name)
+  assert_eq(ctx.vmap.item_pub, item_pub)
+}
+
+///|
+fn assert_partition_eq(offset : Int32, expected : CursorPartition) using (
+  ctx : VtCheckCtx,
+) -> Unit raise {
+  assert_eq(ctx.vmap.partition_at(offset), expected)
+}
+
+///|
+fn assert_mapped_slice(
+  part_idx : Int32,
+  start : Int32,
+  len : Int32,
+  expected : String,
+) using (ctx : VtCheckCtx) -> Unit raise {
+  let mapped = ctx.vmap.to_file_range(part_idx, start, start + len)
+  assert_eq(
+    ctx.src.clamped_view(
+      start=mapped.start().to_int(),
+      end=mapped.end().to_int(),
+    ).to_owned(),
+    expected,
+  )
+}
+
+///|
+test "virtual_text: tagged multiline $| with CJK, emoji surrogate pairs, CRLF, and host splices" {
+  let src = "pub const Details = sqlite$|SELECT p.name, '😀联表'\r\n  $|FROM (\\{Ranking}) p\r\n  $|WHERE p.age >= \\{min_age} AND p.tag = \\{|}\r\n"
+  let parsed = parse_cst(src)
+  let select_off = src.find("SELECT").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, select_off) is Some(
+    vmap
+  ) else {
+    fail("expected enclosing VirtualTextMap")
+  }
+  given ctx : VtCheckCtx = { src, vmap, }
+  let expected_kind : MacroSiteKind =.ConstTag
+  assert_site(
+    #(
+      kind = expected_kind,
+      alias_ = "",
+      name = "sqlite",
+      delim = "$|",
+      item_name = "Details",
+      item_pub = true,
+    ),
+  )
+  // Surrogate pairs + CJK preserved intact, CRLF normalized to LF, `$|` stripped.
+  assert_true(vmap.body.contains("'😀联表'\nFROM ("))
+  assert_eq(vmap.body_offsets.length(), vmap.body.length() + 1)
+  assert_eq(vmap.splices.length(), 3)
+  assert_eq(vmap.splices[0].expr_src, "Ranking")
+  assert_true(vmap.splices[0].closed)
+  assert_eq(vmap.splices[1].expr_src, "min_age")
+  assert_true(vmap.splices[1].closed)
+  assert_eq(vmap.splices[2].expr_src, "|")
+  // Check strict monotonicity of every part's file_offsets.
+  for part in vmap.parts {
+    assert_eq(part.file_offsets.length(), part.text.length() + 1)
+    for k in 1..<part.file_offsets.length() {
+      assert_true(part.file_offsets[k] >= part.file_offsets[k - 1])
+    }
+  }
+  // Cursor on macro head `sqlite`.
+  let head_off = src.find("sqlite").unwrap() + 2
+  assert_partition_eq(head_off, .InMacroHead)
+  // Cursor on `p.name` maps and round-trips via `to_file_range`.
+  let pname_off = src.find("p.name").unwrap()
+  guard vmap.partition_at(pname_off) is InStaticPart(
+    part_idx=0,
+    part_offset=po,
+    ..
+  ) else {
+    fail("expected InStaticPart for p.name")
+  }
+  assert_mapped_slice(0, po, 6, "p.name")
+  // Cursor inside CRLF `\r` and `\n` both map to logical `\n` (not Outside / not PrefixTrivia).
+  let cr_off = src.find("\r\n").unwrap()
+  assert_true(vmap.partition_at(cr_off) is InStaticPart(part_idx=0, ..))
+  assert_true(vmap.partition_at(cr_off + 1) is InStaticPart(part_idx=0, ..))
+  // Cursor on `  $|` prefix trivia on line 2 -> InPrefixTrivia; cursor on `FROM` -> InStaticPart.
+  let line2_ws = cr_off + 2
+  assert_true(vmap.partition_at(line2_ws) is InPrefixTrivia(part_idx=0, ..))
+  assert_true(vmap.partition_at(line2_ws + 2) is InPrefixTrivia(part_idx=0, ..))
+  let from_off = src.find("FROM").unwrap()
+  assert_true(vmap.partition_at(from_off) is InStaticPart(part_idx=0, ..))
+  // Cursor inside `\{Ranking}` splice (including right before `}`).
+  let rank_off = src.find("Ranking").unwrap()
+  assert_partition_eq(rank_off, .InHostSplice(splice_idx=0, rel_offset=0))
+  assert_partition_eq(rank_off + 7, .InHostSplice(splice_idx=0, rel_offset=7))
+}
+
+///|
+test "virtual_text: empty splice \\{} and unclosed splice \\{min at EOL never swallow next $| line" {
+  let src =
+    #|fn f(min_age : Int) {
+    #|  let _ = @sylquel.sqlite$|SELECT id FROM person
+    #|    $|WHERE id >= \{min_
+    #|    $|AND active = \{}
+    #|}
+  let parsed = parse_cst(src)
+  let where_off = src.find("WHERE").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, where_off) is Some(
+    vmap
+  ) else {
+    fail("expected enclosing VirtualTextMap")
+  }
+  given ctx : VtCheckCtx = { src, vmap, }
+  let expected_kind : MacroSiteKind =.MacroTag
+  assert_site(
+    #(
+      kind = expected_kind,
+      alias_ = "sylquel",
+      name = "sqlite",
+      delim = "$|",
+      item_name = "",
+      item_pub = false,
+    ),
+  )
+  assert_eq(vmap.splices.length(), 2)
+  // First splice is unclosed at EOL and does NOT swallow `AND active =`.
+  assert_eq(vmap.splices[0].expr_src, "min_")
+  assert_true(!vmap.splices[0].closed)
+  assert_true(vmap.parts[1].text.contains("AND active = "))
+  // Second splice is empty `\{}` with inner_range.start == inner_range.end.
+  assert_eq(vmap.splices[1].expr_src, "")
+  assert_true(vmap.splices[1].closed)
+  let empty_pos = vmap.splices[1].inner_range.start().to_int()
+  assert_eq(empty_pos, vmap.splices[1].inner_range.end().to_int())
+  assert_partition_eq(empty_pos, .InHostSplice(splice_idx=1, rel_offset=0))
+}
+
+///|
+test "virtual_text: MacroCallNode (select! and ConstExpr) and Attr (#@sylquel.table)" {
+  let src =
+    #|#@sylquel.table("person")
+    #|pub struct Person {
+    #|  id : Int64
+    #|}
+    #|
+    #|pub const Q = select! {
+    #|  from: person as p,
+    #|  select: [p.id]
+    #|}
+  let parsed = parse_cst(src)
+  // Attr macro
+  let tbl_arg_off = src.find("\"person\"").unwrap() + 1
+  guard VirtualTextMap::enclosing_at(parsed.root, tbl_arg_off) is Some(
+    amap
+  ) else {
+    fail("expected Attr VirtualTextMap")
+  }
+  {
+    given ctx : VtCheckCtx = { src, vmap: amap, }
+    let attr_kind : MacroSiteKind =.MacroAttr
+    assert_site(
+      #(
+        kind = attr_kind,
+        alias_ = "sylquel",
+        name = "table",
+        delim = "paren",
+        item_name = "Person",
+        item_pub = true,
+      ),
+    )
+    assert_eq(amap.body, "\"person\"")
+    assert_true(amap.partition_at(tbl_arg_off) is InStaticPart(part_idx=0, ..))
+    let attr_head = src.find("table").unwrap()
+    assert_partition_eq(attr_head, .InMacroHead)
+  }
+
+  // ConstExpr macro (`select! { ... }`) with untrimmed inner offsets
+  let pid_off = src.find("p.id").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, pid_off) is Some(smap) else {
+    fail("expected ConstExpr VirtualTextMap")
+  }
+  {
+    given ctx : VtCheckCtx = { src, vmap: smap, }
+    let const_expr_kind : MacroSiteKind =.ConstExpr
+    assert_site(
+      #(
+        kind = const_expr_kind,
+        alias_ = "",
+        name = "select",
+        delim = "brace",
+        item_name = "Q",
+        item_pub = true,
+      ),
+    )
+    guard smap.partition_at(pid_off) is InStaticPart(
+      part_idx=0,
+      part_offset=po,
+      ..
+    ) else {
+      fail("expected InStaticPart for p.id")
+    }
+    assert_mapped_slice(0, po, 4, "p.id")
+  }
+}
+
+///|
+test "enum_meta macro generates exact predicates and variant names for internal CST enums" {
+  let delim_p : MacroDelimKind =.Paren
+  let delim_b : MacroDelimKind =.Bracket
+  let delim_c : MacroDelimKind =.Brace
+  assert_eq(delim_p.variant_name(), "Paren")
+  assert_true(delim_p.is_paren())
+  assert_eq(delim_b.variant_name(), "Bracket")
+  assert_true(delim_b.is_bracket())
+  assert_eq(delim_c.variant_name(), "Brace")
+  assert_true(delim_c.is_brace())
+  let mode_none : PipeMode =.NoPipe
+  let mode_fwd : PipeMode =.ForwardPipe
+  let mode_bwd : PipeMode =.BackwardPipe
+  assert_eq(mode_none.variant_name(), "NoPipe")
+  assert_true(mode_none.is_no_pipe())
+  assert_eq(mode_fwd.variant_name(), "ForwardPipe")
+  assert_true(mode_fwd.is_forward_pipe())
+  assert_eq(mode_bwd.variant_name(), "BackwardPipe")
+  assert_true(mode_bwd.is_backward_pipe())
+}
+
+///|
+test "virtual_text: preserves trailing spaces on #|/|$| lines and unescapes \\\\{ to \\{" {
+  let src =
+    #|fn q() -> String {
+    #|  sqlite#|SELECT * FROM 
+    #|}
+  let parsed = parse_cst(src)
+  let from_end = src.find("FROM ").unwrap() + 5
+  guard VirtualTextMap::enclosing_at(parsed.root, from_end) is Some(vmap) else {
+    fail("expected VirtualTextMap at trailing space after FROM ")
+  }
+  assert_eq(vmap.body, "SELECT * FROM ")
+  assert_true(
+    vmap.partition_at(from_end) is InStaticPart(part_idx=0, part_offset=14, ..),
+  )
+
+  let esc_src = "fn e() -> String {\n  sqlite$|prefix \\\\{literal} tail\n}\n"
+  let esc_parsed = parse_cst(esc_src)
+  let lit_off = esc_src.find("literal").unwrap()
+  guard VirtualTextMap::enclosing_at(esc_parsed.root, lit_off) is Some(
+    emap
+  ) else {
+    fail("expected VirtualTextMap for escaped brace")
+  }
+  assert_eq(emap.splices.length(), 0)
+  assert_eq(emap.parts.length(), 1)
+  assert_eq(emap.parts[0].text, "prefix \\{literal} tail")
+  assert_eq(
+    emap.parts[0].file_offsets.length(),
+    emap.parts[0].text.length() + 1,
+  )
+  guard emap.partition_at(lit_off) is InStaticPart(
+    part_idx=0,
+    part_offset=po,
+    ..
+  ) else {
+    fail("expected InStaticPart for literal inside \\\\{literal}")
+  }
+  let mapped = emap.to_file_range(0, po, po + 7)
+  assert_eq(
+    esc_src.clamped_view(
+      start=mapped.start().to_int(),
+      end=mapped.end().to_int(),
+    ).to_owned(),
+    "literal",
+  )
+}
+
+///|
+test "virtual_text: odd trailing backslash before quote stays unclosed, even closes, emoji safe" {
+  // Note: lexer emits ErrorTok for unclosed `sql"SELECT \"`, so test the quote predicate directly
+  // alongside full `parse_cst` round-trips for valid even-backslash and emoji literals.
+  assert_false(vt_has_closing_quote(""))
+  assert_true(vt_has_closing_quote("\""))
+  assert_false(vt_has_closing_quote("\\\""))
+  assert_true(vt_has_closing_quote("\\\\\""))
+  assert_false(vt_has_closing_quote("SELECT \\\""))
+  assert_true(vt_has_closing_quote("SELECT \\\\\""))
+  assert_false(vt_has_closing_quote("SELECT \\\\\\\""))
+  assert_true(vt_has_closing_quote("🚀\""))
+
+  let even_src = "fn q() -> String {\n  sql\"SELECT \\\\\"\n}\n"
+  let even_parsed = parse_cst(even_src)
+  let esel_off = even_src.find("SELECT").unwrap()
+  guard VirtualTextMap::enclosing_at(even_parsed.root, esel_off) is Some(
+    emap
+  ) else {
+    fail("expected VirtualTextMap for closed sql\"SELECT \\\\\"")
+  }
+  assert_eq(emap.body, "SELECT \\\\")
+
+  let emoji_src = "fn q() -> String {\n  sql\"🚀\"\n}\n"
+  let emoji_parsed = parse_cst(emoji_src)
+  let emoji_off = emoji_src.find("🚀").unwrap()
+  guard VirtualTextMap::enclosing_at(emoji_parsed.root, emoji_off) is Some(
+    emj_map
+  ) else {
+    fail("expected VirtualTextMap for sql\"🚀\"")
+  }
+  assert_eq(emj_map.body, "🚀")
+}
+
+///|
+test "virtual_text: odd backslash runs before splice unescape pairs consistently" {
+  let src3 = "fn e(x : Int) -> String {\n  sqlite$|a \\\\\\{x} b\n}\n"
+  let parsed3 = parse_cst(src3)
+  let a_off = src3.find("a ").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed3.root, a_off) is Some(m3) else {
+    fail("expected VirtualTextMap for \\\\\\{x}")
+  }
+  assert_eq(m3.splices.length(), 1)
+  assert_eq(m3.splices[0].expr_src, "x")
+  assert_eq(m3.parts[0].text, "a \\")
+  assert_eq(m3.parts[0].file_offsets.length(), m3.parts[0].text.length() + 1)
+  assert_eq(m3.parts[1].text, " b")
+
+  let src5 = "fn e(x : Int) -> String {\n  sqlite$|a \\\\\\\\\\{x}\n}\n"
+  let parsed5 = parse_cst(src5)
+  let a5_off = src5.find("a ").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed5.root, a5_off) is Some(m5) else {
+    fail("expected VirtualTextMap for \\\\\\\\\\{x}")
+  }
+  assert_eq(m5.splices.length(), 1)
+  assert_eq(m5.splices[0].expr_src, "x")
+  assert_eq(m5.parts[0].text, "a \\\\")
+  assert_eq(m5.parts[0].file_offsets.length(), m5.parts[0].text.length() + 1)
+}
+
+///|
+test "virtual_text: vt_strip_multiline_body strips mixed $|/#| prefixes and handles bare CR" {
+  let #(
+    body = dollar_body,
+    offsets = dollar_offs,
+    trivia = dollar_triv,
+  ) = vt_strip_multiline_body(
+    "SELECT '🚀'\r\n  #|hash_line\r\n  $|dollar_line\r\n",
+    "$|",
+    0,
+  )
+  assert_eq(dollar_body, "SELECT '🚀'\nhash_line\ndollar_line\n")
+  assert_eq(dollar_offs.length(), dollar_body.length() + 1)
+  assert_eq(dollar_triv.length(), 2)
+
+  let #(
+    body = hash_body,
+    offsets = hash_offs,
+    trivia = hash_triv,
+  ) = vt_strip_multiline_body(
+    "SELECT 1\r\n  $|dollar_line\r\n  #|hash_line\r\n",
+    "#|",
+    0,
+  )
+  assert_eq(hash_body, "SELECT 1\ndollar_line\nhash_line\n")
+  assert_eq(hash_offs.length(), hash_body.length() + 1)
+  assert_eq(hash_triv.length(), 2)
+
+  let #(
+    body = cr_body,
+    offsets = cr_offs,
+    trivia = cr_triv,
+  ) = vt_strip_multiline_body("line1\r  $|line2\r", "$|", 0)
+  assert_eq(cr_body, "line1\nline2\n")
+  assert_eq(cr_offs.length(), cr_body.length() + 1)
+  assert_eq(cr_triv.length(), 1)
+}
+
+///|
+test "virtual_text: nested interp in nested strings, bytes interp, @pkg. whitespace, and all enclosing item kinds" {
+  let nested_src = "fn f(ok : Bool) -> String {\n  sql$|SELECT \\{\"a \\{if ok { \"b\" } else { \"c\" }}\"} tail\n}\n"
+  let p_nested = parse_cst(nested_src)
+  let sel_off = nested_src.find("SELECT").unwrap()
+  guard VirtualTextMap::enclosing_at(p_nested.root, sel_off) is Some(nmap) else {
+    fail("expected VirtualTextMap for nested interp string")
+  }
+  assert_eq(nmap.splices.length(), 1)
+  assert_eq(nmap.splices[0].expr_src, "\"a \\{if ok { \"b\" } else { \"c\" }}\"")
+  assert_eq(nmap.parts.length(), 2)
+  assert_eq(nmap.parts[1].text, " tail")
+
+  let bytes_src = "fn f() -> String {\n  sql$|SELECT \\{b\"\\{x}\"} tail\n}\n"
+  let p_bytes = parse_cst(bytes_src)
+  let bsel_off = bytes_src.find("SELECT").unwrap()
+  guard VirtualTextMap::enclosing_at(p_bytes.root, bsel_off) is Some(bmap) else {
+    fail("expected VirtualTextMap for bytes literal in interp")
+  }
+  assert_eq(bmap.splices.length(), 1)
+  assert_eq(bmap.splices[0].expr_src, "b\"\\{x}\"")
+  assert_eq(bmap.parts[1].text, " tail")
+
+  let ws_pkg_src = "fn f() -> String {\n  @pkg. sql$|SELECT 1\n}\n"
+  let p_ws = parse_cst(ws_pkg_src)
+  let ws_off = ws_pkg_src.find("SELECT").unwrap()
+  guard VirtualTextMap::enclosing_at(p_ws.root, ws_off) is Some(wmap) else {
+    fail("expected VirtualTextMap for @pkg. sql$|")
+  }
+  assert_eq(wmap.alias_, "pkg")
+  assert_eq(wmap.name, "sql")
+  assert_eq(wmap.body, "SELECT 1")
+
+  let items_src =
+    #|#@p.a(1)
+    #|pub trait MyTrait {
+    #|  fn m(self) -> Unit
+    #|}
+    #|
+    #|#@p.a(2)
+    #|pub impl MyTrait for Int {
+    #|  fn m(self) { () }
+    #|}
+    #|
+    #|#@p.a(3)
+    #|extern "c" fn ext_fn() -> Unit = "ext"
+    #|
+    #|#@p.a(4)
+    #|test "my_test" { () }
+    #|
+    #|#@p.a(5)
+    #|pub extend Int with Eq::{equal}
+    #|
+  let p_items = parse_cst(items_src)
+  for case in [
+    ("#@p.a(1)", "MyTrait"),
+    ("#@p.a(2)", "impl MyTrait for Int"),
+    ("#@p.a(3)", "ext_fn"),
+    ("#@p.a(4)", "my_test"),
+    ("#@p.a(5)", "extend Int with Eq"),
+  ] {
+    let off = items_src.find(case.0).unwrap() + 1
+    guard VirtualTextMap::enclosing_at(p_items.root, off) is Some(im) else {
+      fail("expected enclosing VirtualTextMap for " + case.0)
+    }
+    assert_eq(im.item_name, case.1)
+  }
+}
+
+///|
+test "virtual_text: ItemMacroItem wired into VirtualTextMap::from_node and enclosing_at" {
+  let src =
+    #|pub(all) @dsl.language! L0 {
+    #|  enum Expr { Int(Int) }
+    #|}
+    #|
+    #|///|
+    #|@plug.parens!(a, b)
+    #|
+    #|///|
+    #|@plug.brackets![1, 2]
+    #|
+  let parsed = parse_cst(src)
+  assert_eq(parsed.errors, [])
+
+  let head_off = src.find("@dsl.language!").unwrap() + 3
+  guard VirtualTextMap::enclosing_at(parsed.root, head_off) is Some(vmap) else {
+    fail("expected VirtualTextMap for ItemMacroItem head")
+  }
+  assert_eq(vmap.alias_, "dsl")
+  assert_eq(vmap.name, "language")
+  assert_eq(vmap.delim, "brace")
+  assert_true(vmap.item_pub)
+  assert_eq(vmap.body, "L0 {\n  enum Expr { Int(Int) }\n}")
+  assert_eq(vmap.partition_at(head_off), InMacroHead)
+
+  let expr_off = src.find("Expr").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, expr_off) is Some(body_vmap) else {
+    fail("expected VirtualTextMap inside ItemMacroItem body")
+  }
+  assert_eq(body_vmap.name, "language")
+  guard body_vmap.partition_at(expr_off) is InStaticPart(
+    part_idx=0,
+    part_offset~,
+    ..
+  ) else {
+    fail("expected InStaticPart for Expr inside ItemMacroItem")
+  }
+  assert_eq(
+    body_vmap.body.clamped_view(start=part_offset, end=part_offset + 4).to_owned(),
+    "Expr",
+  )
+
+  let pub_off = src.find("pub(all)").unwrap()
+  assert_eq(vmap.partition_at(pub_off), Outside)
+
+  let parens_off = src.find("a, b").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, parens_off) is Some(pv) else {
+    fail("expected VirtualTextMap for parens ItemMacroItem")
+  }
+  assert_eq(pv.alias_, "plug")
+  assert_eq(pv.name, "parens")
+  assert_eq(pv.delim, "paren")
+  assert_eq(pv.body, "(a, b)")
+
+  let brackets_off = src.find("1, 2").unwrap()
+  guard VirtualTextMap::enclosing_at(parsed.root, brackets_off) is Some(bv) else {
+    fail("expected VirtualTextMap for brackets ItemMacroItem")
+  }
+  assert_eq(bv.alias_, "plug")
+  assert_eq(bv.name, "brackets")
+  assert_eq(bv.delim, "bracket")
+  assert_eq(bv.body, "[1, 2]")
+}
+
