@@ -1,0 +1,1151 @@
+///|
+/// Whitebox tests for bidirectional `moon lsp` proxy remapping, `MappedSpan`
+/// classification over REAL `@cst -> @elab -> @lower` `SegmentMap`s (Pretty &
+/// Compact), `RewriteDecision::ShortCircuit`, atomic `WorkspaceEdit`,
+/// `prepareRename`, `codeAction`, `LocationLink`, `typeHierarchy/*`, `*/resolve`,
+/// pull diagnostics, `rewrite_server_request`, and zero-drift error recovery.
+
+///|
+test "remap: real @lower SegmentMap classification (Exact/Projected/Synthesized/Unmapped) in Pretty & Compact" {
+  let src =
+    #|pub trait Origin { origin_x(Self) -> Int }
+    #|
+    #|pub fn add_pair(x : Int, y : Int) -> Int {
+    #|  let row = #(a = x, b = y)
+    #|  row.a + row.b
+    #|}
+    #|
+  let styles : Array[@emit.EmitStyle] = [
+    @emit.EmitStyle::pretty(max_width=100),
+    @emit.EmitStyle::compact(),
+  ]
+  for style in styles {
+    let fx = compile_fixture(src, style~)
+    let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+    let sm = st.segment_map
+    assert_true(sm.length() > 0)
+    assert_false(st.out_text.is_empty())
+    given db : LspDb = fx.db
+
+    // Out-of-bounds offset MUST classify as Unmapped (zero silent raw `Out` fallback)
+    let oob = map_out_range_classified_for_cap(
+      st.out_uri,
+      lsp_range_json(999, 0, 999, 5),
+      @lower.CAP_VERIFY,
+    )
+    assert_true(oob is Unmapped)
+
+    // Every Exact entry in the real SegmentMap maps via `map_out_range_exact`.
+    let mut exact_checked : Int32 = 0
+    for entry in sm.entries() {
+      if entry.kind is @lower.SegmentKind::Exact &&
+        entry.out_range.length() > 0 {
+        let out_sr : SpanRange[Out, Zero] = coppice_range_to_span_range(
+          st.out_coppice_index,
+          @coppice.TextRange::new(
+            @coppice.TextSize::from_int(entry.out_range.start),
+            @coppice.TextSize::from_int(entry.out_range.end),
+          ),
+        )
+        let mapped = map_out_range_exact(st.out_uri, to_lsp_range_json(out_sr))
+        assert_true(mapped is Some(_))
+        exact_checked += 1
+        if exact_checked >= 5 {
+          break
+        }
+      }
+    }
+    assert_true(exact_checked > 0)
+  }
+}
+
+///|
+test "remap: RewriteDecision::ShortCircuit on onTypeFormatting, willSaveWaitUntil & unmapped erased positions" {
+  let src =
+    #|pub type OnlyType[T] = match T {
+    #|  Int => String
+    #|  _ => Int
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[T] erased_id(x : T) -> T {
+    #|  x
+    #|}
+    #|
+    #|pub fn normal(a : Int) -> Int {
+    #|  a + 1
+    #|}
+    #|
+  let fx = compile_fixture(src)
+
+  // Destructive formatting hooks on `.gmbt` MUST ShortCircuit to `[]` (never forward to `moon lsp`!)
+  let active_u = fx.active_uri
+  let td_j : Json = Json::object({ "uri": Json::string(active_u) })
+  let on_type = rewrite_client_request(
+    fx.db,
+    "textDocument/onTypeFormatting",
+    encode_row(
+      #(textDocument = td_j, position = lsp_pos_json(10, 2), ch = "\n"),
+    ),
+  )
+  assert_true(on_type is ShortCircuit(Array([])))
+
+  let will_save = rewrite_client_request(
+    fx.db,
+    "textDocument/willSaveWaitUntil",
+    encode_row(#(textDocument = td_j, reason = 1)),
+  )
+  assert_true(will_save is ShortCircuit(Array([])))
+
+  // Cursor inside erased `MatchTypeItem` (line 1) has NO output mapping -> ShortCircuit.
+  let erased_hover = rewrite_client_request(
+    fx.db,
+    "textDocument/hover",
+    encode_row(#(textDocument = td_j, position = lsp_pos_json(1, 3))),
+  )
+  assert_true(erased_hover is ShortCircuit(_))
+
+  // Normal exact position inside `normal` forwards to `moon lsp` with `_gmbt_*.mbt` URI.
+  let normal_hover = rewrite_client_request(
+    fx.db,
+    "textDocument/hover",
+    encode_row(#(textDocument = td_j, position = lsp_pos_json(11, 2))),
+  )
+  match normal_hover {
+    Forward(params, meta) => {
+      assert_true(meta.is_gmbt)
+      assert_true(params.stringify().contains("_gmbt_main.mbt"))
+    }
+    ShortCircuit(_) => fail("expected Forward on exact mapped expression")
+  }
+}
+
+///|
+test "remap: prepareRename ({ defaultBehavior: true } + native), atomic WorkspaceEdit & linkedEditingRange Exact-only" {
+  let db = LspDb::new()
+  let uri = "file:///repo/ren/r.gmbt"
+  let out_uri = gmbt_uri_to_mbt_uri(uri)
+  let src =
+    #|pub type BoxRow = #(val : Int, tag : String)
+    #|
+    #|pub fn bump(r : BoxRow) -> Int {
+    #|  let x = r.val
+    #|  x + 1
+    #|}
+    #|
+  let out = "pub fn bump(r : (Int, String)) -> Int {\n  let x = r.0\n  x + 1\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  let sidx = @coppice.LineIndex::new(src)
+  let oidx = @coppice.LineIndex::new(out)
+  // Line 4 (`  x + 1`) is Exact; line 3 (`  let x = r.val` -> `  let x = r.0`) is Projected
+  let s_l4 = sidx.line_range_trimmed(4).unwrap()
+  let o_l2 = oidx.line_range_trimmed(2).unwrap()
+  let s_l3 = sidx.line_range_trimmed(3).unwrap()
+  let o_l1 = oidx.line_range_trimmed(1).unwrap()
+  let sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: "/repo/ren/r.gmbt",
+        src_range: @lower.TextRange::new(
+          s_l3.start().to_int(),
+          s_l3.end().to_int(),
+        ),
+        out_range: @lower.TextRange::new(
+          o_l1.start().to_int(),
+          o_l1.end().to_int(),
+        ),
+        kind: Projected,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: "/repo/ren/r.gmbt",
+        src_range: @lower.TextRange::new(
+          s_l4.start().to_int(),
+          s_l4.end().to_int(),
+        ),
+        out_range: @lower.TextRange::new(
+          o_l2.start().to_int(),
+          o_l2.end().to_int(),
+        ),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=out)
+  let st = db.get_by_uri(uri).unwrap()
+
+  // `prepareRename` `{ defaultBehavior: true }` passes through instead of turning into null.
+  let default_behavior = encode_row(#(defaultBehavior = true))
+  let prep_ok = remap_prepare_rename_response(db, st, 4, 2, default_behavior)
+  assert_true(prep_ok.stringify().contains("\"defaultBehavior\":true"))
+
+  // Native NamedTuple field prepareRename & rename on `r.val` (line 3, col 12)
+  let native_prep = handle_native_prepare_rename(db, uri, 3, 12)
+  assert_true(native_prep is Some(_))
+  let native_ren = handle_native_rename(db, uri, 3, 12, "amount")
+  assert_true(native_ren is Some(_))
+  if native_ren is Some(edit_json) {
+    assert_no_internal_leaks(edit_json)
+    assert_true(edit_json.stringify().contains("amount"))
+  }
+
+  // Atomic `rewrite_workspace_edit`: all-Exact succeeds, mixed Exact + Projected REJECTS entire edit (`None`).
+  let exact_edit = make_changes_edit_json(
+    out_uri,
+    [lsp_text_edit_json(lsp_range_json(2, 2, 2, 3), "y")],
+  )
+  assert_true(rewrite_workspace_edit(db, exact_edit) is Some(_))
+
+  let mixed_edit = make_changes_edit_json(
+    out_uri,
+    [
+      lsp_text_edit_json(lsp_range_json(2, 2, 2, 3), "y"),
+      lsp_text_edit_json(lsp_range_json(1, 10, 1, 13), "y"),
+    ],
+  )
+  assert_true(rewrite_workspace_edit(db, mixed_edit) is None)
+
+  // `linkedEditingRange`: atomic Exact-only; mixed [Exact, Projected] rejects with `null`,
+  // while all-Exact (>= 2 ranges) succeeds and remaps all ranges accurately.
+  let linked_mixed = rewrite_server_response(
+    db,
+    "textDocument/linkedEditingRange",
+    make_meta(uri, 4, 2),
+    encode_row(
+      #(ranges = [lsp_range_json(2, 2, 2, 3), lsp_range_json(1, 6, 1, 7)]),
+    ),
+  )
+  assert_eq(linked_mixed, Json::null())
+
+  let linked_exact = rewrite_server_response(
+    db,
+    "textDocument/linkedEditingRange",
+    make_meta(uri, 4, 2),
+    encode_row(
+      #(ranges = [lsp_range_json(2, 2, 2, 3), lsp_range_json(2, 6, 2, 7)]),
+    ),
+  )
+  guard linked_exact is Object(lobj) &&
+    lobj.get("ranges") is Some(Array(lranges)) else {
+    fail(
+      "expected all-Exact linkedEditingRange object, got \{linked_exact.stringify()}",
+    )
+  }
+  assert_eq(lranges.length(), 2)
+}
+
+///|
+test "remap: codeAction (request-scoped orig_range, context.only, drop null edit, shorthand toggle)" {
+  let src =
+    #|pub fn build(alpha : Int) -> #(alpha : Int) {
+    #|  #(alpha = alpha)
+    #|}
+    #|
+  let fx = compile_fixture(src)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+
+  // Concurrent request-scoped `orig_range` & `context_only` captured directly onto `RewriteMeta`
+  let ca_u = fx.active_uri
+  let ca_td : Json = Json::object({ "uri": Json::string(ca_u) })
+  let empty_d : Array[Json] = []
+  let ca_ctx : Json = encode_row(#(diagnostics = empty_d, only = ["quickfix"]))
+  let req_params = encode_row(
+    #(
+      textDocument = ca_td,
+      range = lsp_range_json(1, 4, 1, 16),
+      context = ca_ctx,
+    ),
+  )
+  let meta = match rewrite_client_request(
+    fx.db,
+    "textDocument/codeAction",
+    req_params,
+  ) {
+    Forward(_, m) => m
+    ShortCircuit(_) =>
+      fail("expected Forward for codeAction on exact NamedTuple")
+  }
+  assert_eq(meta.orig_range, Some(src_range_zero(1, 4, 1, 16)))
+  assert_eq(meta.context_only, Some(["quickfix"]))
+
+  // `context.only = ["quickfix"]` MUST NOT inject `"source"` inspect actions,
+  // AND MUST drop upstream CodeAction whose `edit` failed atomic Exact remapping.
+  let bad_changes : Map[String, Json] = Map([])
+  bad_changes[st.out_uri] = Json::array(
+    [lsp_text_edit_json(lsp_range_json(99, 0, 99, 1), "x")],
+  )
+  let bad_changes_j : Json = Json::object(bad_changes)
+  let bad_edit_j : Json = encode_row(#(changes = bad_changes_j))
+  let bad_upstream_action = encode_row(
+    #(title = "Broken edit", kind = "quickfix", edit = bad_edit_j),
+  )
+  let quickfix_res = rewrite_server_response(
+    fx.db,
+    "textDocument/codeAction",
+    meta,
+    Json::array([bad_upstream_action]),
+  )
+  assert_no_internal_leaks(quickfix_res)
+  assert_false(quickfix_res.stringify().contains("Broken edit"))
+  assert_false(quickfix_res.stringify().contains("\"source\""))
+
+  // Refactor request on `#(alpha = alpha)` offers `#(alpha~)` shorthand toggle assist
+  let refactor_meta = make_meta(
+    fx.active_uri,
+    1,
+    4,
+    orig_range=src_range_zero(1, 4, 1, 16),
+    context_only=["refactor"],
+  )
+  let ref_res = rewrite_server_response(
+    fx.db,
+    "textDocument/codeAction",
+    refactor_meta,
+    Json::array([]),
+  )
+  assert_no_internal_leaks(ref_res)
+  assert_true(ref_res.stringify().contains("alpha~"))
+}
+
+///|
+test "remap: SegmentCaps & VirtualTextMap gate blocks macro prelude leakage while preserving host splices" {
+  let db = LspDb::new()
+  let uri = "file:///repo/app/queries.gmbt"
+  let src =
+    #|pub const Details = sqlite$|SELECT * FROM (\{})
+    #|
+    #|pub fn run(min_id : Int64) -> Int64 {
+    #|  let _ = sqlite$|SELECT p. FROM person p WHERE id >= \{min_id}
+    #|  let _ = sqlite$|SELECT 1 WHERE id >= \{}
+    #|  min_id
+    #|}
+    #|
+  let out = "pub const Details : Int = 0\npub fn run(min_id : Int64) -> Int64 {\n  let _ = min_id\n  let _ = 0\n  min_id\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  let sidx = @coppice.LineIndex::new(src)
+  let oidx = @coppice.LineIndex::new(out)
+  let fn_start = src.find("pub fn run").unwrap()
+  let fn_end = src.length()
+  let sql1_start = src.find("sqlite$|SELECT p.").unwrap()
+  let sql1_end = src.find("\n  let _ = sqlite$|SELECT 1").unwrap()
+  let sp1_start = src.find("\\{min_id}").unwrap() + 2
+  let sp1_end = sp1_start + 6
+  let out_fn_start = out.find("pub fn run").unwrap()
+  let out_sp1_start = out.find("let _ = min_id").unwrap() + 8
+  let out_sp1_end = out_sp1_start + 6
+  let sm = @lower.SegmentMap::new(
+    [
+      // Outer host function is Exact + FULL
+      @lower.SegmentEntry::new(
+        src_file="/repo/app/queries.gmbt",
+        src_range=@lower.TextRange::new(fn_start, fn_end),
+        out_range=@lower.TextRange::new(out_fn_start, out.length()),
+        kind=Projected,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      // Opaque SQL macro body is Projected + verify_only()
+      @lower.SegmentEntry::new(
+        src_file="/repo/app/queries.gmbt",
+        src_range=@lower.TextRange::new(sql1_start, sql1_end),
+        out_range=@lower.TextRange::new(out_fn_start, out_sp1_end),
+        kind=Projected,
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+      // Inner host splice `\{min_id}` is Exact + FULL
+      @lower.SegmentEntry::new(
+        src_file="/repo/app/queries.gmbt",
+        src_range=@lower.TextRange::new(sp1_start, sp1_end),
+        out_range=@lower.TextRange::new(out_sp1_start, out_sp1_end),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=out)
+  let st = db.get_by_uri(uri).unwrap()
+  let td_j : Json = Json::object({ "uri": Json::string(uri) })
+
+  // Inside opaque SQL body `SELECT p.|`: completion MUST ShortCircuit (0 prelude items)
+  let dot_lc = sidx.line_col(
+    @coppice.TextSize::from_int(src.find("SELECT p.").unwrap() + 9),
+  )
+  let sql_comp = rewrite_client_request(
+    db,
+    "textDocument/completion",
+    encode_row(
+      #(textDocument = td_j, position = lsp_pos_json(dot_lc.line, dot_lc.col)),
+    ),
+  )
+  assert_true(sql_comp is ShortCircuit(Array([])))
+
+  // Even if an upstream completion payload with 185 prelude items arrives, merge drops ALL of them.
+  let prelude_leak = Json::array(
+    [
+      encode_row(#(label = "println", kind = 3)),
+      encode_row(#(label = "abort", kind = 3)),
+      encode_row(#(label = "Array", kind = 7)),
+    ],
+  )
+  let merged_sql = merge_completion_response(
+    db,
+    st,
+    dot_lc.line,
+    dot_lc.col,
+    prelude_leak,
+  )
+  assert_eq(merged_sql, Json::array([]))
+
+  // Inside `InPrefixTrivia` (`$|`): hover -> ShortCircuit(null), completion -> ShortCircuit([])
+  let pref_lc = sidx.line_col(
+    @coppice.TextSize::from_int(src.find("$|SELECT p.").unwrap() + 1),
+  )
+  let pref_hov = rewrite_client_request(
+    db,
+    "textDocument/hover",
+    encode_row(
+      #(
+        textDocument = td_j,
+        position = lsp_pos_json(pref_lc.line, pref_lc.col),
+      ),
+    ),
+  )
+  assert_true(pref_hov is ShortCircuit(Null))
+
+  // Inside expression host splice `\{min_id|}` (right at `}` boundary): MUST Forward to moon lsp.
+  let sp1_end_lc = sidx.line_col(@coppice.TextSize::from_int(sp1_end))
+  let sp1_comp = rewrite_client_request(
+    db,
+    "textDocument/completion",
+    encode_row(
+      #(
+        textDocument = td_j,
+        position = lsp_pos_json(sp1_end_lc.line, sp1_end_lc.col),
+      ),
+    ),
+  )
+  assert_true(sp1_comp is Forward(_, _))
+
+  // Inside const-decl splice `FROM (\{|})`: MUST ShortCircuit (never leak moon lsp prelude)
+  let const_sp_lc = sidx.line_col(
+    @coppice.TextSize::from_int(src.find("FROM (\\{})").unwrap() + 8),
+  )
+  let const_comp = rewrite_client_request(
+    db,
+    "textDocument/completion",
+    encode_row(
+      #(
+        textDocument = td_j,
+        position = lsp_pos_json(const_sp_lc.line, const_sp_lc.col),
+      ),
+    ),
+  )
+  assert_true(const_comp is ShortCircuit(Array([])))
+
+  // Reverse `inlayHint` and `semanticTokens` drop `verify_only()` segments while `diagnostics` (`CAP_VERIFY`) maps them.
+  let out_fn_lc = oidx.line_col(@coppice.TextSize::from_int(out_fn_start))
+  let verify_only_hint = encode_row(
+    #(position = lsp_pos_json(out_fn_lc.line, out_fn_lc.col), label = ": Int"),
+  )
+  let hints_out = merge_inlay_hints_response(
+    db,
+    st,
+    None,
+    Json::array([verify_only_hint]),
+  )
+  assert_eq(hints_out, Json::array([]))
+}
+
+///|
+test "lsp: strict multi-segment SegmentCaps, codeAction unmappable diag drop & completionItem/resolve CAP_COMPLETE" {
+  let db = LspDb::new()
+  let uri = "file:///repo/caps_strict.gmbt"
+  let out_uri = "file:///repo/_gmbt_caps_strict.mbt"
+  let src = "pub fn f(x : Int) -> Int {\n  x + 1\n}\n"
+  let out = "pub fn f(x : Int) -> Int {\n  x + 1\n}\npub fn synth() -> Int { 0 }\n"
+  let seg_full_s : Int32 = 0
+  let seg_full_e : Int32 = 36
+  let seg_ver_s : Int32 = 37
+  let seg_ver_e : Int32 = out.length()
+  let seg_map = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/repo/caps_strict.gmbt",
+        src_range=@lower.TextRange::new(0, 36),
+        out_range=@lower.TextRange::new(seg_full_s, seg_full_e),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="/repo/caps_strict.gmbt",
+        src_range=@lower.TextRange::new(0, 10),
+        out_range=@lower.TextRange::new(seg_ver_s, seg_ver_e),
+        kind=Synthesized(origin=@lower.TextRange::new(0, 10)),
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+    ],
+  )
+  ignore(db.set_document(uri, src))
+  db.update_analysis(uri, seg_map, [], [], out_text=out)
+  db.register_segment_map(uri, out_uri, seg_map, src_text=src, out_text=out)
+
+  // Multi-segment range spanning FULL + VERIFY_ONLY MUST fail CAP_NAVIGATE/HOVER/COMPLETE, pass CAP_VERIFY
+  let cross_tr = @lower.TextRange::new(0, seg_ver_e)
+  assert_true(
+    map_out_range_to_source_for_cap_strict(
+      seg_map,
+      cross_tr,
+      @lower.CAP_NAVIGATE,
+    ) is None,
+  )
+  assert_true(
+    map_out_range_to_source_for_cap_strict(
+      seg_map,
+      cross_tr,
+      @lower.CAP_HOVER,
+    ) is None,
+  )
+  assert_true(
+    map_out_range_to_source_for_cap_strict(
+      seg_map,
+      cross_tr,
+      @lower.CAP_COMPLETE,
+    ) is None,
+  )
+  assert_true(
+    map_out_range_to_source_for_cap_strict(
+      seg_map,
+      cross_tr,
+      @lower.CAP_VERIFY,
+    ) is Some(_),
+  )
+
+  // codeAction drops unmappable client diagnostics instead of leaking raw .gmbt coords to moon lsp
+  let ca_req = Json::object(
+    {
+      "textDocument": Json::object({ "uri": Json::string(uri) }),
+      "range": lsp_range_json(0, 0, 1, 5),
+      "context": Json::object(
+        {
+          "diagnostics": Json::array(
+            [
+              Json::object(
+                {
+                  "range": lsp_range_json(99, 0, 99, 4),
+                  "message": Json::string("unmapped"),
+                },
+              ),
+            ],
+          ),
+        },
+      ),
+    },
+  )
+  match rewrite_client_request(db, "textDocument/codeAction", ca_req) {
+    Forward(rewritten, _) => {
+      let s = rewritten.stringify()
+      assert_true(!s.contains("\"line\":99"))
+    }
+    ShortCircuit(_) => fail("expected Forward for codeAction")
+  }
+
+  // completionItem/resolve respects CAP_COMPLETE and drops edits in verify_only segment
+  let meta = match rewrite_client_request(
+    db,
+    "textDocument/completion",
+    Json::object(
+      {
+        "textDocument": Json::object({ "uri": Json::string(uri) }),
+        "position": lsp_pos_json(1, 3),
+      },
+    ),
+  ) {
+    Forward(_, m) => m
+    ShortCircuit(_) => fail("expected Forward")
+  }
+  let resolved_item = Json::object(
+    {
+      "label": Json::string("synth"),
+      "textEdit": Json::object(
+        { "range": lsp_range_json(3, 0, 3, 5), "newText": Json::string("foo") },
+      ),
+      "additionalTextEdits": Json::array(
+        [
+          Json::object(
+            {
+              "range": lsp_range_json(3, 0, 3, 5),
+              "newText": Json::string("bar"),
+            },
+          ),
+        ],
+      ),
+    },
+  )
+  let remapped_item = rewrite_server_response(
+    db,
+    "completionItem/resolve",
+    meta,
+    resolved_item,
+  )
+  let rs = remapped_item.stringify()
+  assert_true(!rs.contains("foo"))
+  assert_true(!rs.contains("bar"))
+}
+
+///|
+test "remap: tightest-enclosing VERIFY_ONLY, lookbehind bounds, no [0,EOF) widening, destructive ops & command omission" {
+  let db = LspDb::new()
+  let uri = "file:///repo/sec/s.gmbt"
+  let out_uri = gmbt_uri_to_mbt_uri(uri)
+  let src = "pub fn f(x : Int) -> Int {\n  let y = x.abs()\n  y\n}\n"
+  let out = "pub fn f(x : Int) -> Int {\n  let y = x.abs()\n  y\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  let sidx = @coppice.LineIndex::new(src)
+  let x_off = src.find("x.abs()").unwrap()
+  let dot_off = x_off + 1
+  // Coarser Exact FULL span enclosing a tighter Projected VERIFY_ONLY span (`x.abs()`).
+  let seg_map = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/repo/sec/s.gmbt",
+        src_range=@lower.TextRange::new(0, src.length()),
+        out_range=@lower.TextRange::new(0, out.length()),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="/repo/sec/s.gmbt",
+        src_range=@lower.TextRange::new(x_off, x_off + 7),
+        out_range=@lower.TextRange::new(x_off, x_off + 7),
+        kind=Projected,
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text=out)
+  let st = db.get_by_uri(uri).unwrap()
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+
+  // Tightest-enclosing VERIFY_ONLY inside coarser Exact FULL MUST block HOVER/COMPLETE/NAVIGATE, allow VERIFY.
+  let inner_lc = sidx.line_col(@coppice.TextSize::from_int(dot_off + 1))
+  let inner_pos = src_pos_zero(inner_lc.line, inner_lc.col)
+  assert_true(
+    map_src_pos_to_out_for_cap(inner_pos, @lower.CAP_HOVER, false) is None,
+  )
+  assert_true(
+    map_src_pos_to_out_for_cap(inner_pos, @lower.CAP_COMPLETE, true) is None,
+  )
+  assert_true(
+    map_src_pos_to_out_for_cap(inner_pos, @lower.CAP_NAVIGATE, false) is None,
+  )
+  assert_true(
+    map_src_pos_to_out_for_cap(inner_pos, @lower.CAP_VERIFY, false) is Some(_),
+  )
+
+  // Completion lookbehind on Exact char immediately before VERIFY_ONLY MUST NOT step into VERIFY_ONLY.
+  let boundary_lc = sidx.line_col(@coppice.TextSize::from_int(x_off))
+  assert_true(
+    out_completion_dest_allowed(st, x_off + 1, @lower.CAP_COMPLETE) == false,
+  )
+  ignore(boundary_lc)
+
+  // Fully opaque range for inlayHint MUST ShortCircuit (never widen to [0, EOF)),
+  // while `codeAction` reads with `CAP_VERIFY` (edits still require `Exact && CAP_NAVIGATE`).
+  let td_j : Json = Json::object({ "uri": Json::string(uri) })
+  let empty_d : Array[Json] = []
+  let inner_end_lc = sidx.line_col(@coppice.TextSize::from_int(x_off + 5))
+  let ih_opaque = rewrite_client_request(
+    db,
+    "textDocument/inlayHint",
+    encode_row(
+      #(
+        textDocument = td_j,
+        range = lsp_range_json(
+          inner_lc.line,
+          inner_lc.col,
+          inner_end_lc.line,
+          inner_end_lc.col,
+        ),
+      ),
+    ),
+  )
+  assert_true(ih_opaque is ShortCircuit(_))
+  let ca_res = rewrite_client_request(
+    db,
+    "textDocument/codeAction",
+    encode_row(
+      #(
+        textDocument = td_j,
+        range = lsp_range_json(
+          inner_lc.line,
+          inner_lc.col,
+          inner_end_lc.line,
+          inner_end_lc.col,
+        ),
+        context = encode_row(#(diagnostics = empty_d)),
+      ),
+    ),
+  )
+  assert_true(ca_res is Forward(_, _))
+
+  // Destructive `documentChanges` resource ops targeting `_gmbt_*.mbt` MUST be rejected (`None`).
+  for kind in ["delete", "create"] {
+    let edit = encode_row(
+      #(documentChanges = [encode_row(#(kind = kind, uri = out_uri))]),
+    )
+    assert_true(rewrite_workspace_edit(db, edit) is None)
+  }
+  let rename_op = encode_row(
+    #(
+      documentChanges = [
+        encode_row(
+          #(
+            kind = "rename",
+            oldUri = out_uri,
+            newUri = "file:///repo/sec/renamed.mbt",
+          ),
+        ),
+      ],
+    ),
+  )
+  assert_true(rewrite_workspace_edit(db, rename_op) is None)
+
+  // `codeAction/resolve` with non-Exact edit and no command returns `null`.
+  let dead_resolved = rewrite_server_response(
+    db,
+    "codeAction/resolve",
+    make_meta(uri, 1, 2),
+    encode_row(
+      #(
+        title = "Bad quickfix",
+        edit = make_changes_edit_json(
+          out_uri,
+          [lsp_text_edit_json(lsp_range_json(99, 0, 99, 1), "x")],
+        ),
+      ),
+    ),
+  )
+  assert_eq(dead_resolved, Json::null())
+
+  // `rewrite_command_args_strict` & `rewrite_command_json_opt` reject atomically instead of shifting arity
+  let cmd_obj = encode_row(
+    #(
+      ok = "keep",
+      bad_loc = lsp_location_json(out_uri, lsp_range_json(99, 0, 99, 1)),
+    ),
+  )
+  assert_true(rewrite_command_args_strict(cmd_obj) is None)
+  let bad_cmd = encode_row(
+    #(
+      title = "Run",
+      command = "demo.run",
+      arguments = [
+        lsp_location_json(out_uri, lsp_range_json(99, 0, 99, 1)),
+        Json::string("second"),
+      ],
+    ),
+  )
+  assert_true(rewrite_command_json_opt(db, bad_cmd) is None)
+
+  // `codeAction/resolve` with `command: null` and non-Exact edit returns `null`
+  let null_cmd_ca = rewrite_server_response(
+    db,
+    "codeAction/resolve",
+    make_meta(uri, 1, 2),
+    Json::object(
+      {
+        "title": Json::string("Bad quickfix"),
+        "command": Json::null(),
+        "edit": make_changes_edit_json(
+          out_uri,
+          [lsp_text_edit_json(lsp_range_json(99, 0, 99, 1), "x")],
+        ),
+      },
+    ),
+  )
+  assert_eq(null_cmd_ca, Json::null())
+
+  // `rewrite_resolve_params_to_upstream` aborts on unmapped `.gmbt` position (never sends raw src_pos under out_uri)
+  let bad_resolve = rewrite_client_request(
+    db,
+    "inlayHint/resolve",
+    encode_row(
+      #(
+        label = "x",
+        data = encode_row(
+          #(uri = uri, position = lsp_pos_json(inner_lc.line, inner_lc.col)),
+        ),
+      ),
+    ),
+  )
+  assert_true(bad_resolve is ShortCircuit(Null))
+
+  // `.gmbt` `textDocument/selectionRange` short-circuits natively via lossless CST (never forwards to `moon lsp`)
+  let sr_req = rewrite_client_request(
+    db,
+    "textDocument/selectionRange",
+    encode_row(
+      #(
+        textDocument = td_j,
+        positions = [lsp_pos_json(0, 0), lsp_pos_json(1, 2)],
+      ),
+    ),
+  )
+  guard sr_req is ShortCircuit(Array(sr_arr)) else {
+    fail("expected native selectionRange ShortCircuit array")
+  }
+  assert_eq(sr_arr.length(), 2)
+  assert_true(sr_arr[1].stringify().contains("\"line\":1"))
+
+  // Multi-line viewport overlapping valid code AND an opaque span forwards clamped output range (not ShortCircuit)
+  let mixed_vp = rewrite_client_request(
+    db,
+    "textDocument/inlayHint",
+    encode_row(
+      #(
+        textDocument = td_j,
+        range = lsp_range_json(0, 0, inner_lc.line, inner_lc.col),
+      ),
+    ),
+  )
+  assert_true(mixed_vp is Forward(_, _))
+
+  // `completionItem/resolve` sanitizes `detail` and `documentation` on `.gmbt` items
+  let comp_meta = make_meta(uri, 1, 2)
+  let comp_resolved = rewrite_server_response(
+    db,
+    "completionItem/resolve",
+    comp_meta,
+    encode_row(
+      #(
+        label = "ok",
+        detail = "from __monomorph_pick_1",
+        documentation = lsp_markup_json(
+          "Use `#doc(hidden)` carefully. See _gmbt_s.mbt.",
+        ),
+      ),
+    ),
+  )
+  let cr_s = comp_resolved.stringify()
+  assert_false(cr_s.contains("__monomorph_"))
+  assert_true(cr_s.contains("#doc(hidden)"))
+  assert_true(cr_s.contains("s.gmbt."))
+}
+
+///|
+test "map_src_range_to_out rejects collapsed empty range for non-empty Projected src range" {
+  let db = LspDb::new()
+  let path = "/ws/proj_ih.gmbt"
+  let uri = path_to_uri(path)
+  let src = "fn main {\n  let x = 1\n  let y = 2\n}\n"
+  let out = "fn main {\n  let x : Int = 1\n  let y : Int = 2\n}\n"
+  ignore(db.set_document(uri, src))
+  let seg_map = @lower.SegmentMap::new(
+    [
+      {
+        src_file: path,
+        src_range: @lower.TextRange::new(0, src.length() - 1),
+        out_range: @lower.TextRange::new(0, out.length() - 1),
+        kind: @lower.SegmentKind::Projected,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text=out)
+  let st = db.get_by_uri(uri).unwrap()
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  // Distinct source positions inside a Projected block that snap to the same out offset
+  // must return None so `remap.gmbt` computes the true bounding box instead of an empty range.
+  assert_true(
+    map_src_range_to_out(
+      src_range_zero(1, 0, 3, 0),
+      cap_bit=@lower.CAP_HOVER,
+    ) is None,
+  )
+  let ih_req = rewrite_client_request(
+    db,
+    "textDocument/inlayHint",
+    Json::object(
+      {
+        "textDocument": Json::object({ "uri": Json::string(uri) }),
+        "range": lsp_range_json(1, 0, 3, 0),
+      },
+    ),
+  )
+  guard ih_req is Forward(params, _) else {
+    fail("expected Forward inlayHint request")
+  }
+  let s = params.stringify()
+  assert_true(s.contains("\"end\":{\"line\":3"))
+}
+
+///|
+test "lsp: rewrite_resolve_val textDocument.uri, Exact MacroSpanMapping in MacroCallNode, and bg relatedInformation" {
+  let db = LspDb::new()
+  let path = "/ws/macro_remap.gmbt"
+  let uri = path_to_uri(path)
+  let src = "pub fn f(my_val : Int) -> Int {\n  @pkg.mac!(opaque, my_val)\n}\n"
+  let out = "pub fn f(my_val : Int) -> Int {\n  __expanded(my_val)\n}\n"
+  ignore(db.set_document(uri, src))
+  let mac_start = src.find("@pkg.mac!").unwrap()
+  let mac_end = src.find(")\n").unwrap() + 1
+  let src_val_start = src.find("my_val)").unwrap()
+  let src_val_end = src_val_start + 6
+  let out_mac_start = out.find("__expanded").unwrap()
+  let out_mac_end = out.find(")\n").unwrap() + 1
+  let out_val_start = out.find("my_val)").unwrap()
+  let out_val_end = out_val_start + 6
+  let seg_map = @lower.SegmentMap::new(
+    [
+      {
+        src_file: path,
+        src_range: @lower.TextRange::new(0, mac_start),
+        out_range: @lower.TextRange::new(0, out_mac_start),
+        kind: @lower.SegmentKind::Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: path,
+        src_range: @lower.TextRange::new(mac_start, mac_end),
+        out_range: @lower.TextRange::new(out_mac_start, out_mac_end),
+        kind: @lower.SegmentKind::Projected,
+        caps: @lower.SegmentCaps::verify_only(),
+      },
+      {
+        src_file: path,
+        src_range: @lower.TextRange::new(src_val_start, src_val_end),
+        out_range: @lower.TextRange::new(out_val_start, out_val_end),
+        kind: @lower.SegmentKind::Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  db.update_analysis(uri, seg_map, [], [], out_text=out)
+  let st = db.get_by_uri(uri).unwrap()
+
+  // 1. Exact MacroSpanMapping inside MacroCallNode is reachable for hover/navigate/complete
+  {
+    given cur_db : LspDb = db
+    given cur_st : DocState = st
+    let val_lc = st.src_coppice_index.line_col(@coppice.TextSize::from_int(src_val_start + 1))
+    let opq_lc = st.src_coppice_index.line_col(@coppice.TextSize::from_int(src.find("opaque").unwrap() + 1))
+    let val_pos = src_pos_zero(val_lc.line, val_lc.col)
+    let opq_pos = src_pos_zero(opq_lc.line, opq_lc.col)
+    assert_true(map_src_pos_to_out_for_cap(val_pos, @lower.CAP_HOVER, false) is Some(_))
+    assert_true(map_src_pos_to_out_for_cap(val_pos, @lower.CAP_NAVIGATE, false) is Some(_))
+    assert_true(map_src_pos_to_out_for_cap(val_pos, @lower.CAP_COMPLETE, true) is Some(_))
+    // Opaque token inside the same MacroCallNode stays blocked
+    assert_true(map_src_pos_to_out_for_cap(opq_pos, @lower.CAP_HOVER, false) is None)
+    assert_true(map_src_pos_to_out_for_cap(opq_pos, @lower.CAP_COMPLETE, true) is None)
+    // Hover merge preserves upstream hover on Exact MacroSpanMapping
+    let merged_hover = merge_hover_response(
+      db,
+      st,
+      val_lc.line,
+      val_lc.col,
+      lsp_hover_json(lsp_markup_json("```moonbit\nInt\n```")),
+    )
+    assert_true(merged_hover.stringify().contains("Int"))
+    // Completion merge preserves upstream completion on Exact MacroSpanMapping
+    let merged_comp = merge_completion_response(
+      db,
+      st,
+      val_lc.line,
+      val_lc.col,
+      Json::array([Json::object({ "label": Json::string("upstream_item") })]),
+    )
+    assert_true(merged_comp.stringify().contains("upstream_item"))
+  }
+
+  // 2. rewrite_resolve_val inspects textDocument.uri even when ctx_uri is empty
+  {
+    given cur_db : LspDb = db
+    let val_lc = st.src_coppice_index.line_col(@coppice.TextSize::from_int(src_val_start))
+    let payload = Json::object(
+      {
+        "textDocument": Json::object({ "uri": Json::string(uri) }),
+        "position": Json::object(
+          {
+            "line": Json::number(val_lc.line.to_double()),
+            "character": Json::number(val_lc.col.to_double()),
+          },
+        ),
+        "edits": Json::array(
+          [
+            Json::object(
+              {
+                "range": lsp_range_json(val_lc.line, val_lc.col, val_lc.line, val_lc.col + 6),
+                "newText": Json::string("renamed"),
+              },
+            ),
+          ],
+        ),
+      },
+    )
+    guard rewrite_resolve_val(payload, "", @lower.CAP_NAVIGATE) is Some(Object(res)) else {
+      fail("expected rewrite_resolve_val to succeed using textDocument.uri")
+    }
+    let out_val_lc = st.out_coppice_index.line_col(@coppice.TextSize::from_int(out_val_start))
+    assert_eq(
+      res.get("position").unwrap().stringify(),
+      Json::object(
+        {
+          "line": Json::number(out_val_lc.line.to_double()),
+          "character": Json::number(out_val_lc.col.to_double()),
+        },
+      ).stringify(),
+    )
+    assert_true(
+      res.get("edits").unwrap().stringify().contains(
+        "\"character\":" + out_val_lc.col.to_string(),
+      ),
+    )
+  }
+
+  // 3. remap_incoming_code_action_diag remaps unopened .gmbt relatedInformation via bg_segment_map
+  //    and omits entries without a bg_segment_map instead of pairing _gmbt_*.mbt with .gmbt coords
+  {
+    let bg_path = "/ws/bg_mod.gmbt"
+    let bg_uri = path_to_uri(bg_path)
+    let bg_out_uri = gmbt_uri_to_mbt_uri(bg_uri)
+    let bg_src = "pub fn helper() -> Int {\n  42\n}\n"
+    let bg_out = "// emitted header\n\npub fn helper() -> Int {\n  42\n}\n"
+    let bg_hdr_len = "// emitted header\n\n".length()
+    let bg_seg = @lower.SegmentMap::new(
+      [
+        {
+          src_file: bg_path,
+          src_range: @lower.TextRange::new(0, bg_src.length()),
+          out_range: @lower.TextRange::new(bg_hdr_len, bg_hdr_len + bg_src.length()),
+          kind: @lower.SegmentKind::Exact,
+          caps: @lower.SegmentCaps::full(),
+        },
+      ],
+    )
+    db.register_segment_map(
+      bg_uri,
+      bg_out_uri,
+      bg_seg,
+      src_text=bg_src,
+      out_text=bg_out,
+    )
+    let unmapped_uri = path_to_uri("/ws/never_compiled.gmbt")
+    let diag = Json::object(
+      {
+        "range": lsp_range_json(0, 0, 0, 3),
+        "message": Json::string("err"),
+        "relatedInformation": Json::array(
+          [
+            Json::object(
+              {
+                "location": Json::object(
+                  {
+                    "uri": Json::string(bg_uri),
+                    "range": lsp_range_json(1, 2, 1, 4),
+                  },
+                ),
+                "message": Json::string("mapped bg"),
+              },
+            ),
+            Json::object(
+              {
+                "location": Json::object(
+                  {
+                    "uri": Json::string(unmapped_uri),
+                    "range": lsp_range_json(0, 0, 0, 5),
+                  },
+                ),
+                "message": Json::string("unmapped bg"),
+              },
+            ),
+          ],
+        ),
+      },
+    )
+    given cur_db : LspDb = db
+    guard remap_incoming_code_action_diag(uri, Some(st), diag) is Some(Object(remapped)) else {
+      fail("expected remapped code action diag")
+    }
+    guard remapped.get("relatedInformation") is Some(Array(rels)) else {
+      fail("expected relatedInformation array")
+    }
+    // Unmapped entry omitted; bg_segment_map entry remapped from line 1 -> line 3
+    assert_eq(rels.length(), 1)
+    let r0 = rels[0].stringify()
+    assert_true(r0.contains("_gmbt_bg_mod.mbt"))
+    assert_true(r0.contains("\"line\":3"))
+    assert_false(r0.contains("never_compiled"))
+  }
+
+  // Missing bg_out_texts fallback only returns out_r when oidx is ASCII-only.
+  {
+    let non_ascii_path = "/ws/bg_emoji.gmbt"
+    let non_ascii_uri = path_to_uri(non_ascii_path)
+    let non_ascii_out_uri = path_to_uri("/ws/_gmbt_bg_emoji.mbt")
+    let non_ascii_src = "let s = \"🚀\"\nlet x = 1\n"
+    let non_ascii_out = "let s = \"🚀\"\nlet x = 1\n"
+    let x_off = non_ascii_src.find("x").unwrap()
+    let seg_na = @lower.SegmentMap::new(
+      [
+        {
+          src_file: non_ascii_path,
+          src_range: @lower.TextRange::new(x_off, x_off + 1),
+          out_range: @lower.TextRange::new(x_off, x_off + 1),
+          kind: @lower.SegmentKind::Exact,
+          caps: @lower.SegmentCaps::full(),
+        },
+      ],
+    )
+    let na_db = LspDb::new()
+    na_db.register_segment_map(
+      non_ascii_uri,
+      non_ascii_out_uri,
+      seg_na,
+      src_text=non_ascii_src,
+      out_text=non_ascii_out,
+    )
+    na_db.bg_out_texts.remove(normalize_uri(non_ascii_out_uri))
+    // Without bg_out_texts, non-ASCII oidx must return None instead of wrong UTF-16 cols.
+    given cur_db : LspDb = na_db
+    assert_true(
+      remap_bg_src_range_to_upstream_json(
+        non_ascii_out_uri,
+        lsp_range_json(1, 4, 1, 5),
+      ) is None,
+    )
+    // With ASCII-only oidx and missing bg_out_texts, returning out_r is safe.
+    let ascii_path = "/ws/bg_ascii.gmbt"
+    let ascii_uri = path_to_uri(ascii_path)
+    let ascii_out_uri = path_to_uri("/ws/_gmbt_bg_ascii.mbt")
+    let ascii_src = "let s = \"ok\"\nlet x = 1\n"
+    let ax_off = ascii_src.find("x").unwrap()
+    let seg_asc = @lower.SegmentMap::new(
+      [
+        {
+          src_file: ascii_path,
+          src_range: @lower.TextRange::new(ax_off, ax_off + 1),
+          out_range: @lower.TextRange::new(ax_off, ax_off + 1),
+          kind: @lower.SegmentKind::Exact,
+          caps: @lower.SegmentCaps::full(),
+        },
+      ],
+    )
+    na_db.register_segment_map(
+      ascii_uri,
+      ascii_out_uri,
+      seg_asc,
+      src_text=ascii_src,
+      out_text=ascii_src,
+    )
+    na_db.bg_out_texts.remove(normalize_uri(ascii_out_uri))
+    assert_true(
+      remap_bg_src_range_to_upstream_json(
+        ascii_out_uri,
+        lsp_range_json(1, 4, 1, 5),
+      ) is Some(_),
+    )
+  }
+}
+

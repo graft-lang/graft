@@ -1,0 +1,1782 @@
+///|
+/// Backend `moon` invocation, structured `moonc` diagnostic parsing & sanitization,
+/// UTF-16 `SegmentMap` attribution, and structured JSON reporting.
+
+///|
+priv enum MoonErrorOrigin {
+  UserExact
+  UserProjected
+  PluginExpanded
+  GraftSynthesized
+}
+
+///|
+/// Ambient `moon` passthrough execution context threaded via `using`/`given`.
+priv struct MoonExecCtx {
+  json_format : Bool
+}
+
+///|
+/// Parsed backend `moonc` diagnostic entry with error code, primary span, secondary
+/// spans from the same `moonc` block, and concise summary.
+priv struct MooncDiag {
+  moon_code : String
+  path : String
+  line : Int32
+  col : Int32
+  end_line : Int32
+  end_col : Int32
+  summary : String
+  secondary_locs : Array[#(
+    path : String,
+    line : Int32,
+    col : Int32,
+    end_line : Int32,
+    end_col : Int32,
+  )]
+}
+
+///|
+/// Mapped `.gmbt` diagnostic entry awaiting origin-grouped report assembly.
+priv struct MappedMoonEntry {
+  gen_line : Int32
+  gen_col : Int32
+  origin : @syn.Span?
+  secondary_spans : Array[@syn.Span]
+  plugins : Array[String]
+  label_msg : String
+}
+
+///|
+fn parse_leading_pos_int(s : String, start : Int32) -> (Int32, Int32)? {
+  let mut i = start
+  let len = s.length()
+  let mut val : Int64 = 0L
+  let mut saw_digit = false
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      let digit = (cu - 0x30).to_int64()
+      if val > (2147483647L - digit) / 10L {
+        return None
+      }
+      val = val * 10L + digit
+      saw_digit = true
+      i += 1
+    } else {
+      break
+    }
+  }
+  if saw_digit && val > 0L {
+    Some((val.to_int(), i))
+  } else {
+    None
+  }
+}
+
+///|
+fn parse_optional_span_end(s : String, pos : Int32, start_line : Int32) -> (
+  Int32,
+  Int32,
+) {
+  let len = s.length()
+  if pos >= len || s.code_unit_at(pos) != 0x2d {
+    return (0, 0)
+  }
+  match parse_leading_pos_int(s, pos + 1) {
+    Some((first, after_first)) =>
+      if after_first < len && s.code_unit_at(after_first) == 0x3a {
+        match parse_leading_pos_int(s, after_first + 1) {
+          Some((ec, _)) => (first, ec)
+          None => (0, 0)
+        }
+      } else {
+        (start_line, first)
+      }
+    None => (0, 0)
+  }
+}
+
+///|
+fn find_from(haystack : String, needle : String, start : Int32) -> Int32? {
+  let hlen = haystack.length()
+  let nlen = needle.length()
+  if nlen == 0 || start + nlen > hlen {
+    return None
+  }
+  let mut i = start
+  while i + nlen <= hlen {
+    let mut ok = true
+    for j in 0..<nlen {
+      if haystack.code_unit_at(i + j) != needle.code_unit_at(j) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+fn is_path_boundary(ch : UInt16) -> Bool {
+  ch == 0x20 ||
+  ch == 0x09 ||
+  ch == 0x0a ||
+  ch == 0x0d ||
+  ch == 0x5b ||
+  ch == 0x28 ||
+  ch == 0x22 ||
+  ch == 0x27
+}
+
+///|
+fn strip_ansi_escapes(s : String) -> String {
+  let buf = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if cu == 0x1b && i + 1 < n {
+      let next = s.code_unit_at(i + 1)
+      if next == 0x5b {
+        // CSI sequence: ESC [ ... final byte 0x40..0x7e
+        i += 2
+        while i < n {
+          let c = s.code_unit_at(i)
+          i += 1
+          if c >= 0x40 && c <= 0x7e {
+            break
+          }
+        }
+        continue
+      }
+      if next == 0x5d {
+        // OSC sequence (e.g. OSC 8 hyperlinks): ESC ] ... BEL (0x07) or ST (ESC \)
+        i += 2
+        while i < n {
+          let c = s.code_unit_at(i)
+          if c == 0x07 {
+            i += 1
+            break
+          }
+          if c == 0x1b && i + 1 < n && s.code_unit_at(i + 1) == 0x5c {
+            i += 2
+            break
+          }
+          i += 1
+        }
+        continue
+      }
+    }
+    if cu >= 0xd800 && cu <= 0xdbff && i + 1 < n {
+      let lo = s.code_unit_at(i + 1)
+      if lo >= 0xdc00 && lo <= 0xdfff {
+        let cp = 0x10000 +
+          ((cu.to_int() - 0xd800) << 10) +
+          (lo.to_int() - 0xdc00)
+        if cp.to_char() is Some(ch) {
+          buf.write_char(ch)
+        }
+        i += 2
+        continue
+      }
+    }
+    if cu.to_int().to_char() is Some(ch) {
+      buf.write_char(ch)
+    }
+    i += 1
+  }
+  buf.to_string()
+}
+
+///|
+fn is_error_diag_header(trimmed : String) -> Bool {
+  trimmed.has_prefix("Error:") ||
+  trimmed.has_prefix("Error[") ||
+  trimmed.has_prefix("Error [") ||
+  trimmed.has_prefix("error:") ||
+  trimmed.has_prefix("error[") ||
+  trimmed.has_prefix("Fatal:")
+}
+
+///|
+fn is_non_error_diag_header(trimmed : String) -> Bool {
+  trimmed.has_prefix("Warning:") ||
+  trimmed.has_prefix("Warning[") ||
+  trimmed.has_prefix("Warning [") ||
+  trimmed.has_prefix("warning:") ||
+  trimmed.has_prefix("warning[") ||
+  trimmed.has_prefix("Note:") ||
+  trimmed.has_prefix("Info:")
+}
+
+///|
+fn strip_trailing_cr(line : String) -> String {
+  if line.length() > 0 && line.code_unit_at(line.length() - 1) == 0x0d {
+    line.clamped_view(start=0, end=line.length() - 1).to_owned()
+  } else {
+    line
+  }
+}
+
+///|
+/// Splits ANSI-stripped `moonc` output into individual `Error:` diagnostic blocks,
+/// excluding `Warning:` / `Note:` / `Info:` blocks and trailing summary lines.
+fn split_moonc_error_blocks(raw_text : String) -> Array[Array[String]] {
+  let clean = strip_ansi_escapes(raw_text)
+  let lines : Array[String] = []
+  let mut saw_any_header = false
+  for raw_line in clean.split("\n") {
+    let line = strip_trailing_cr(raw_line.to_owned())
+    let trimmed = line.trim().to_owned()
+    if is_error_diag_header(trimmed) || is_non_error_diag_header(trimmed) {
+      saw_any_header = true
+    }
+    lines.push(line)
+  }
+  if !saw_any_header {
+    return []
+  }
+  let blocks : Array[Array[String]] = []
+  let mut cur : Array[String]? = None
+  for line in lines {
+    let trimmed = line.trim().to_owned()
+    if is_error_diag_header(trimmed) {
+      if cur is Some(prev) && !prev.is_empty() {
+        blocks.push(prev)
+      }
+      cur = Some([line])
+    } else if is_non_error_diag_header(trimmed) ||
+      trimmed.has_prefix("Failed with ") {
+      if cur is Some(prev) && !prev.is_empty() {
+        blocks.push(prev)
+      }
+      cur = None
+    } else if cur is Some(active) {
+      active.push(line)
+    }
+  }
+  if cur is Some(last) && !last.is_empty() {
+    blocks.push(last)
+  }
+  blocks
+}
+
+///|
+/// Extracts ONLY `Error:` diagnostic blocks from `moonc` output so `Warning:` spans
+/// are never misclassified as `G0901` internal compiler errors.
+fn filter_error_diag_blocks(text : String) -> String {
+  let blocks = split_moonc_error_blocks(text)
+  if blocks.is_empty() {
+    return ""
+  }
+  let buf = StringBuilder()
+  for blk in blocks {
+    for line in blk {
+      buf.write_string(line)
+      buf.write_char('\n')
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Parses a MoonBit diagnostic code `[DDDD]` or `[EDDDD]` strictly immediately
+/// following a diagnostic header prefix (`Error:` / `Error` / `Warning:` / `Warning` / `Fatal:`),
+/// never matching bracketed expressions such as `array[0]`.
+fn parse_moonc_error_code(header_line : String) -> String {
+  let trimmed = header_line.trim().to_owned()
+  let mut rest_opt : String? = None
+  for p in [
+    "Error:",
+    "error:",
+    "Warning:",
+    "warning:",
+    "Fatal:",
+    "Error",
+    "error",
+    "Warning",
+    "warning",
+  ] {
+    if trimmed.has_prefix(p) {
+      rest_opt = Some(trimmed.clamped_view(start=p.length()).trim().to_owned())
+      break
+    }
+  }
+  guard rest_opt is Some(rest) && rest.has_prefix("[") else { return "" }
+  let len = rest.length()
+  let mut j : Int32 = 1
+  if j < len && (rest.code_unit_at(j) == 0x45 || rest.code_unit_at(j) == 0x65) {
+    j += 1
+  }
+  let digits_start = j
+  while j < len {
+    let cu = rest.code_unit_at(j).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      j += 1
+    } else {
+      break
+    }
+  }
+  if j > digits_start && j < len && rest.code_unit_at(j) == 0x5d {
+    rest.clamped_view(start=1, end=j).to_owned()
+  } else {
+    ""
+  }
+}
+
+///|
+fn collapse_inline_spaces(s : String) -> String {
+  let trimmed = s.trim().to_owned()
+  if trimmed.is_empty() {
+    return ""
+  }
+  let buf = StringBuilder()
+  let mut prev_ws = false
+  let mut verbatim_start : Int32 = 0
+  let len = trimmed.length()
+  for i in 0..<len {
+    let cu = trimmed.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 {
+      if verbatim_start < i {
+        buf.write_view(trimmed.clamped_view(start=verbatim_start, end=i))
+      }
+      if !prev_ws {
+        buf.write_char(' ')
+        prev_ws = true
+      }
+      verbatim_start = i + 1
+    } else {
+      prev_ws = false
+    }
+  }
+  if verbatim_start < len {
+    buf.write_view(trimmed.clamped_view(start=verbatim_start, end=len))
+  }
+  buf.to_string()
+}
+
+///|
+fn normalize_moonc_detail_line(raw : String) -> String {
+  let collapsed = collapse_inline_spaces(raw)
+  let prefixes = ["has type : ", "wanted : ", "expected : ", "found : "]
+  let repls = ["has type ", "wanted ", "expected ", "found "]
+  for i in 0..<prefixes.length() {
+    let p = prefixes[i]
+    if collapsed.has_prefix(p) {
+      let rest = collapsed.clamped_view(start=p.length()).to_owned()
+      return "\{repls[i]}\{rest}"
+    }
+  }
+  collapsed
+}
+
+///|
+fn extract_header_inline_message(header_line : String) -> String {
+  let trimmed = header_line.trim().to_owned()
+  let mut rest = trimmed
+  for p in ["Error:", "error:", "Fatal:", "Error", "error"] {
+    if rest.has_prefix(p) {
+      rest = rest.clamped_view(start=p.length()).trim().to_owned()
+      break
+    }
+  }
+  if rest.has_prefix("[") {
+    if rest.find("]") is Some(close_i) {
+      rest = rest.clamped_view(start=close_i + 1).trim().to_owned()
+    }
+  }
+  if rest.is_empty() || rest.contains(".mbt:") {
+    return ""
+  }
+  collapse_inline_spaces(rest)
+}
+
+///|
+fn strip_box_gutter(line : String) -> String {
+  let trimmed = line.trim().to_owned()
+  if trimmed.has_prefix("│") {
+    return trimmed.clamped_view(start=1).trim().to_owned()
+  }
+  if trimmed.has_prefix("|") {
+    return trimmed.clamped_view(start=1).trim().to_owned()
+  }
+  trimmed
+}
+
+///|
+/// Matches `moonc` snippet box open/close borders regardless of line-number gutter width
+/// (e.g. `╭─[...]`, `,-[...]`, `──╯`, `───╯`, `────╯`, `─────╯`, `╰──...`, `` `---... ``).
+fn is_moonc_frame_border(trimmed : String) -> Bool {
+  if trimmed.has_prefix("╭─[") || trimmed.has_prefix(",-[") {
+    return true
+  }
+  let len = trimmed.length()
+  if len < 2 {
+    return false
+  }
+  // Box close `─+╯` for any gutter width (1, 10, 100, 1000+ lines).
+  if trimmed.code_unit_at(len - 1) == 0x256f {
+    let mut all_hbar = true
+    for i in 0..<(len - 1) {
+      if trimmed.code_unit_at(i) != 0x2500 {
+        all_hbar = false
+        break
+      }
+    }
+    if all_hbar {
+      return true
+    }
+  }
+  // Pure `╰─+` close border (without trailing pointer label text).
+  if trimmed.code_unit_at(0) == 0x2570 {
+    let mut all_hbar = true
+    for i in 1..<len {
+      if trimmed.code_unit_at(i) != 0x2500 {
+        all_hbar = false
+        break
+      }
+    }
+    if all_hbar {
+      return true
+    }
+  }
+  // Pure ASCII `` `---+ `` border (without trailing pointer label text).
+  if trimmed.code_unit_at(0) == 0x60 && len >= 3 {
+    let mut all_dash = true
+    for i in 1..<len {
+      if trimmed.code_unit_at(i) != 0x2d {
+        all_dash = false
+        break
+      }
+    }
+    if all_dash {
+      return true
+    }
+  }
+  // Pure ASCII `---'` / `---/` box close border.
+  let last = trimmed.code_unit_at(len - 1)
+  if len >= 3 && (last == 0x27 || last == 0x2f) {
+    let mut all_dash = true
+    for i in 0..<(len - 1) {
+      if trimmed.code_unit_at(i) != 0x2d {
+        all_dash = false
+        break
+      }
+    }
+    if all_dash {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_moonc_numbered_source_line(line : String) -> Bool {
+  let trimmed = line.trim().to_owned()
+  if trimmed.is_empty() {
+    return false
+  }
+  let mut i : Int32 = 0
+  let len = trimmed.length()
+  while i < len {
+    let cu = trimmed.code_unit_at(i).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i == 0 {
+    return false
+  }
+  while i < len && trimmed.code_unit_at(i) == 0x20 {
+    i += 1
+  }
+  i < len &&
+  (trimmed.clamped_view(start=i).has_prefix("│") ||
+    trimmed.code_unit_at(i) == 0x7c)
+}
+
+///|
+fn is_moonc_underline_only(s : String) -> Bool {
+  if s.is_empty() {
+    return true
+  }
+  for ch in s {
+    if ch != ' ' &&
+      ch != '\t' &&
+      ch != '─' &&
+      ch != '┬' &&
+      ch != '┴' &&
+      ch != '│' &&
+      ch != '|' &&
+      ch != '^' &&
+      ch != '~' &&
+      ch != '-' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn extract_pointer_message(line : String) -> String? {
+  match line.find("╰─") {
+    Some(idx) => {
+      let mut i = idx + 2
+      let len = line.length()
+      while i < len && line.clamped_view(start=i).has_prefix("─") {
+        i += 1
+      }
+      let msg = line.clamped_view(start=i).trim().to_owned()
+      if msg.is_empty() { None } else { Some(collapse_inline_spaces(msg)) }
+    }
+    None =>
+      match line.find("`-") {
+        Some(idx) => {
+          let mut i = idx + 2
+          let len = line.length()
+          while i < len && line.code_unit_at(i) == 0x2d {
+            i += 1
+          }
+          let msg = line.clamped_view(start=i).trim().to_owned()
+          if msg.is_empty() { None } else { Some(collapse_inline_spaces(msg)) }
+        }
+        None => None
+      }
+  }
+}
+
+///|
+fn cap_summary_length(s : String, max_len : Int32) -> String {
+  if s.length() <= max_len {
+    return s
+  }
+  let cut = if max_len > 3 { max_len - 3 } else { 0 }
+  @sema.slice_utf16_safe(s, cut).trim().to_owned() + "..."
+}
+
+///|
+/// Extracts a crisp, single-line summary (e.g. `[4014] Expr Type Mismatch: has type String, wanted Int`)
+/// from a parsed `moonc` error block.
+fn extract_moonc_block_summary(
+  block : Array[String],
+  moon_code : String,
+) -> String {
+  if block.is_empty() {
+    return ""
+  }
+  let header_msg = extract_header_inline_message(block[0])
+  let primary_parts : Array[String] = []
+  let detail_parts : Array[String] = []
+  let mut in_detail = false
+  for idx in 1..<block.length() {
+    let line = block[idx]
+    let trimmed = line.trim().to_owned()
+    if is_moonc_frame_border(trimmed) {
+      in_detail = false
+      continue
+    }
+    if extract_pointer_message(line) is Some(pmsg) {
+      if !primary_parts.contains(pmsg) {
+        primary_parts.push(pmsg)
+      }
+      in_detail = true
+      continue
+    }
+    if in_detail {
+      if is_moonc_numbered_source_line(line) {
+        in_detail = false
+        continue
+      }
+      let stripped = strip_box_gutter(line)
+      if stripped.is_empty() || is_moonc_underline_only(stripped) {
+        continue
+      }
+      let norm = normalize_moonc_detail_line(stripped)
+      if !norm.is_empty() && !detail_parts.contains(norm) {
+        detail_parts.push(norm)
+      }
+    }
+  }
+  if primary_parts.is_empty() && detail_parts.is_empty() {
+    for idx in 1..<block.length() {
+      let line = block[idx]
+      let trimmed = line.trim().to_owned()
+      if trimmed.is_empty() ||
+        is_moonc_frame_border(trimmed) ||
+        is_moonc_numbered_source_line(line) {
+        continue
+      }
+      let stripped = strip_box_gutter(line)
+      if stripped.is_empty() || is_moonc_underline_only(stripped) {
+        continue
+      }
+      let norm = normalize_moonc_detail_line(stripped)
+      if norm.is_empty() {
+        continue
+      }
+      if primary_parts.is_empty() {
+        primary_parts.push(norm)
+      } else if !detail_parts.contains(norm) {
+        detail_parts.push(norm)
+      }
+    }
+  }
+  let head = if !header_msg.is_empty() && !primary_parts.is_empty() {
+    if primary_parts[0].contains(header_msg) {
+      primary_parts.join("; ")
+    } else {
+      "\{header_msg}: \{primary_parts.join("; ")}"
+    }
+  } else if !primary_parts.is_empty() {
+    primary_parts.join("; ")
+  } else {
+    header_msg
+  }
+  let body = if detail_parts.is_empty() {
+    head
+  } else if head.is_empty() {
+    detail_parts.join(", ")
+  } else {
+    "\{head}: \{detail_parts.join(", ")}"
+  }
+  let with_code = if body.is_empty() {
+    ""
+  } else if !moon_code.is_empty() && !body.has_prefix("[\{moon_code}]") {
+    "[\{moon_code}] \{body}"
+  } else {
+    body
+  }
+  cap_summary_length(with_code, 220)
+}
+
+///|
+/// Sanitizes a backend `moonc` message via the canonical `@lower.sanitize_emitted_text`
+/// helper so `_gmbt_<stem>.mbt` filenames, `_gmbt_<base>__<hex_hash>` manglings,
+/// synthetic temporaries, internal `__graft*` / `__mt_*` names, `?mN` placeholders,
+/// and known trait dicts never leak while user `*Dict` types (`ZstdDict`, `CustomDict`)
+/// are preserved verbatim.
+fn sanitize_moonc_summary(msg : String, user_src~ : String = "") -> String {
+  ignore(user_src)
+  if msg.is_empty() {
+    return ""
+  }
+  @lower.sanitize_emitted_text(msg)
+}
+
+///|
+fn build_gen_path_candidates(gen_paths : Array[String]) -> Array[#(
+  needle : String,
+  full_path : String,
+)] {
+  // Sort longest-needle-first so `dsl/_gmbt_expr.mbt` always wins over bare `_gmbt_expr.mbt`.
+  let cands : Array[#(needle : String, full_path : String)] = []
+  for gp in gen_paths {
+    cands.push(#(needle = gp, full_path = gp))
+    let parent = parent_dir(gp)
+    let base = last_segment(gp)
+    let parent_name = last_segment(parent)
+    if !parent_name.is_empty() && parent_name != "." && !base.is_empty() {
+      cands.push(#(needle = "\{parent_name}/\{base}", full_path = gp))
+    }
+    if !base.is_empty() && base != gp {
+      cands.push(#(needle = base, full_path = gp))
+    }
+  }
+  cands.sort_by(
+    fn(
+      a : #(needle : String, full_path : String),
+      b : #(needle : String, full_path : String),
+    ) { b.needle.length() - a.needle.length() },
+  )
+  cands
+}
+
+///|
+/// Extracts structured `MooncDiag` entries matching `gen_paths` from `Error:` blocks
+/// in `moonc` stderr output. Emits at most 1 `MooncDiag` per `moonc` error block,
+/// placing the earliest matched location in the block as primary and attaching any
+/// secondary `_gmbt_*.mbt:L:C` mentions from the same block onto `secondary_locs`.
+fn extract_generated_diags(
+  raw_text : String,
+  gen_paths : Array[String],
+) -> Array[MooncDiag] {
+  let blocks = split_moonc_error_blocks(raw_text)
+  if blocks.is_empty() || gen_paths.is_empty() {
+    return []
+  }
+  let cands = build_gen_path_candidates(gen_paths)
+  let out : Array[MooncDiag] = []
+  let seen : Map[String, Bool] = Map([])
+  for blk in blocks {
+    let blk_text = blk.join("\n")
+    let moon_code = parse_moonc_error_code(blk[0])
+    let summary = extract_moonc_block_summary(blk, moon_code)
+    let claimed_offsets : Map[Int32, Bool] = Map([])
+    let blk_matches : Array[#(
+      offset : Int32,
+      path : String,
+      line : Int32,
+      col : Int32,
+      end_line : Int32,
+      end_col : Int32,
+    )] = []
+    for cand in cands {
+      let needle = cand.needle
+      let gp = cand.full_path
+      let mut pos : Int32 = 0
+      while find_from(blk_text, needle, pos) is Some(idx) {
+        let after = idx + needle.length()
+        let ok_left = idx == 0 ||
+          is_path_boundary(blk_text.code_unit_at(idx - 1)) ||
+          blk_text.code_unit_at(idx - 1) == 0x2f
+        let colon_pos = after
+        if ok_left &&
+          !claimed_offsets.contains(colon_pos) &&
+          after < blk_text.length() &&
+          blk_text.code_unit_at(after) == 0x3a {
+          if parse_leading_pos_int(blk_text, after + 1) is Some(
+            (line, after_l)
+          ) {
+            let (col, after_c) : (Int32, Int32) = if after_l <
+              blk_text.length() &&
+              blk_text.code_unit_at(after_l) == 0x3a {
+              match parse_leading_pos_int(blk_text, after_l + 1) {
+                Some((c, ac)) => (c, ac)
+                None => (1, after_l)
+              }
+            } else {
+              (1, after_l)
+            }
+            let (end_line, end_col) = parse_optional_span_end(
+              blk_text,
+              after_c,
+              line,
+            )
+            claimed_offsets[colon_pos] = true
+            blk_matches.push(
+              #(offset = idx, path = gp, line~, col~, end_line~, end_col~),
+            )
+          }
+        }
+        pos = after
+      }
+    }
+    if blk_matches.is_empty() {
+      continue
+    }
+    // Sort by appearance offset in the block so the primary `╭─[ ... ]` span comes first.
+    blk_matches.sort_by(
+      fn(
+        a : #(
+          offset : Int32,
+          path : String,
+          line : Int32,
+          col : Int32,
+          end_line : Int32,
+          end_col : Int32,
+        ),
+        b : #(
+          offset : Int32,
+          path : String,
+          line : Int32,
+          col : Int32,
+          end_line : Int32,
+          end_col : Int32,
+        ),
+      ) { a.offset - b.offset },
+    )
+    let primary = blk_matches[0]
+    let secondary_locs : Array[#(
+      path : String,
+      line : Int32,
+      col : Int32,
+      end_line : Int32,
+      end_col : Int32,
+    )] = []
+    let seen_blk_loc : Map[String, Bool] = Map([
+      ("\{primary.path}\u{0}\{primary.line}\u{0}\{primary.col}", true),
+    ])
+    for i in 1..<blk_matches.length() {
+      let m = blk_matches[i]
+      let lk = "\{m.path}\u{0}\{m.line}\u{0}\{m.col}"
+      if !seen_blk_loc.contains(lk) {
+        seen_blk_loc[lk] = true
+        secondary_locs.push(
+          #(
+            path = m.path,
+            line = m.line,
+            col = m.col,
+            end_line = m.end_line,
+            end_col = m.end_col,
+          ),
+        )
+      }
+    }
+    let key = "\{primary.path}\u{0}\{primary.line}\u{0}\{primary.col}\u{0}\{summary}"
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(
+        {
+          moon_code,
+          path: primary.path,
+          line: primary.line,
+          col: primary.col,
+          end_line: primary.end_line,
+          end_col: primary.end_col,
+          summary,
+          secondary_locs,
+        },
+      )
+    }
+  }
+  out
+}
+
+///|
+/// Extracts structured `.mbt:line:col` diagnostics from `moonc` error output.
+fn extract_pure_mbt_diags(raw_text : String) -> Array[MooncDiag] {
+  let blocks = split_moonc_error_blocks(raw_text)
+  let out : Array[MooncDiag] = []
+  let seen : Map[String, Bool] = Map([])
+  for blk in blocks {
+    let blk_text = blk.join("\n")
+    let moon_code = parse_moonc_error_code(blk[0])
+    let summary = extract_moonc_block_summary(blk, moon_code)
+    let mut pos : Int32 = 0
+    while find_from(blk_text, ".mbt:", pos) is Some(idx) {
+      let mut start = idx
+      while start > 0 && !is_path_boundary(blk_text.code_unit_at(start - 1)) {
+        start -= 1
+      }
+      let path_end = idx + 4
+      let path = blk_text.clamped_view(start~, end=path_end).to_owned()
+      if !path.is_empty() &&
+        parse_leading_pos_int(blk_text, path_end + 1) is Some((line, after_l)) {
+        let (col, after_c) : (Int32, Int32) = if after_l < blk_text.length() &&
+          blk_text.code_unit_at(after_l) == 0x3a {
+          match parse_leading_pos_int(blk_text, after_l + 1) {
+            Some((c, ac)) => (c, ac)
+            None => (1, after_l)
+          }
+        } else {
+          (1, after_l)
+        }
+        let (end_line, end_col) = parse_optional_span_end(
+          blk_text,
+          after_c,
+          line,
+        )
+        let key = "\{path}\u{0}\{line}\u{0}\{col}\u{0}\{summary}"
+        if !seen.contains(key) {
+          seen[key] = true
+          out.push(
+            {
+              moon_code,
+              path,
+              line,
+              col,
+              end_line,
+              end_col,
+              summary,
+              secondary_locs: [],
+            },
+          )
+        }
+      }
+      pos = path_end + 1
+    }
+  }
+  out
+}
+
+///|
+/// Returns `true` when `raw_text` contains any `Error:` block pointing at a `.mbt`
+/// location that does NOT match any generated `_gmbt_*.mbt` path in `gen_paths`.
+fn has_unmapped_mbt_errors(
+  raw_text : String,
+  gen_paths : Array[String],
+) -> Bool {
+  let cands = build_gen_path_candidates(gen_paths)
+  for d in extract_pure_mbt_diags(raw_text) {
+    let mut matched = false
+    for cand in cands {
+      if d.path == cand.full_path ||
+        d.path == cand.needle ||
+        d.path.has_suffix("/" + cand.needle) {
+        matched = true
+        break
+      }
+    }
+    if !matched {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Remaps `_gmbt_*.mbt` paths in runtime `moon test` output lines back to `.gmbt`
+/// without altering unrelated stdout/stderr lines or wrapping in `[G0403]`.
+fn remap_gmbt_paths_in_output(s : String) -> String {
+  if !s.contains("_gmbt_") {
+    return s
+  }
+  let buf = StringBuilder()
+  let mut first = true
+  for raw_line in s.split("\n") {
+    if !first {
+      buf.write_char('\n')
+    }
+    first = false
+    let line = raw_line.to_owned()
+    if line.contains("_gmbt_") {
+      buf.write_string(@lower.sanitize_emitted_text(line))
+    } else {
+      buf.write_string(line)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Builds a structured `@briar.Report` when `moon <subcmd>` fails on pure `.mbt`
+/// files under `--format json` so JSON consumers never receive raw text or silence.
+fn build_pure_mbt_moon_failure_report(
+  subcmd : String,
+  out_txt : String,
+  err_txt : String,
+) -> @briar.Report {
+  let filtered = filter_error_diag_blocks(err_txt).trim().to_owned()
+  let detail = if !filtered.is_empty() {
+    @lower.sanitize_emitted_text(filtered)
+  } else {
+    let fallback = if !err_txt.trim().is_empty() { err_txt } else { out_txt }
+    remap_gmbt_paths_in_output(strip_ansi_escapes(fallback).trim().to_owned())
+  }
+  let mut rep = @briar.Report::error("G0404", "backend `moon \{subcmd}` failed")
+  for diag in extract_pure_mbt_diags(err_txt) {
+    let col = if diag.col > 0 { diag.col } else { 1 }
+    let has_end = diag.end_line > 0 &&
+      diag.end_col > 0 &&
+      (diag.end_line > diag.line ||
+        (diag.end_line == diag.line && diag.end_col > col))
+    let bs = if has_end {
+      @briar.SourceSpan::new(
+        diag.path,
+        diag.line,
+        col,
+        end_line=diag.end_line,
+        end_col=diag.end_col,
+      )
+    } else {
+      @briar.SourceSpan::new(diag.path, diag.line, col)
+    }
+    let lbl = if !diag.summary.is_empty() {
+      @lower.sanitize_emitted_text(diag.summary)
+    } else {
+      ""
+    }
+    rep = rep.with_label(bs, lbl)
+  }
+  if !detail.is_empty() {
+    rep = rep.with_note(detail)
+  }
+  rep
+}
+
+///|
+/// Checks whether `origin` inside `src_text` actually originates from a loaded macro/plugin
+/// invocation (`#@alias.*` attribute above/on the item, or `@alias.*` expression/tag macro
+/// at `origin`), while keeping user `lhs` expressions in `lhs |> @alias.macro!(...)` and
+/// unrelated statements in the same file classified as user code / `G0901`.
+fn origin_is_plugin_site(
+  plugins : Array[String],
+  src_text : String,
+  origin : @lower.TextRange,
+) -> Bool {
+  if plugins.is_empty() {
+    return false
+  }
+  if src_text.is_empty() {
+    return true
+  }
+  let sidx = @lower.LineIndex::new(src_text)
+  let (start_l, _) = sidx.offset_to_line_col(origin.start)
+  let (end_l, _) = sidx.offset_to_line_col(origin.end)
+  // Check attribute macros (`#@alias.`) on the preceding lines of the same item (up to 5 lines
+  // above `start_l`, stopping at `///|` or blank lines so earlier items never taint later ones).
+  let mut attr_start_line = start_l
+  let min_attr_line = if start_l > 5 { start_l - 5 } else { 1 }
+  let mut cur_l = start_l - 1
+  while cur_l >= min_attr_line {
+    let ls = sidx.line_col_to_offset(cur_l, 1)
+    let le = sidx.line_col_to_offset(cur_l + 1, 1)
+    let line_txt = src_text.clamped_view(
+      start=ls,
+      end=le,
+    ).to_owned().trim().to_owned()
+    if line_txt.is_empty() || line_txt.has_prefix("///|") {
+      break
+    }
+    attr_start_line = cur_l
+    cur_l -= 1
+  }
+  let attr_s = sidx.line_col_to_offset(attr_start_line, 1)
+  let line_s = sidx.line_col_to_offset(start_l, 1)
+  let line_e = sidx.line_col_to_offset(end_l + 1, 1)
+  let attr_slice = src_text.clamped_view(start=attr_s, end=line_e).to_owned()
+  for al in plugins {
+    if attr_slice.contains("#@\{al}.") {
+      return true
+    }
+  }
+  // Check inline expression/tag macros (`@alias.`) on the origin span/line.
+  let clamped_s = if origin.start < line_s { line_s } else { origin.start }
+  let raw_e = if origin.end > clamped_s && origin.end <= line_e {
+    origin.end
+  } else {
+    line_e
+  }
+  if raw_e <= clamped_s {
+    return false
+  }
+  let expr_slice = src_text.clamped_view(start=clamped_s, end=raw_e).to_owned()
+  for al in plugins {
+    if expr_slice.contains("@\{al}.") {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Returns `true` when UTF-16 offset `out_off` inside `out_text` lies inside a hoisted
+/// `let __pipe_lhs_N ... = <user_lhs>` binding (delimited by `\n`, `;`, or `{`),
+/// working identically under both `Pretty` (multi-line) and `Compact` (single-line `;`) modes.
+fn is_hoisted_pipe_lhs_at_offset(out_text : String, out_off : Int32) -> Bool {
+  let n = out_text.length()
+  if n == 0 || out_off < 0 {
+    return false
+  }
+  let mut s = if out_off >= n { n - 1 } else { out_off }
+  while s > 0 {
+    let prev = out_text.code_unit_at(s - 1)
+    if prev == 0x0a || prev == 0x0d || prev == 0x3b || prev == 0x7b {
+      break
+    }
+    s -= 1
+  }
+  while s < n {
+    let cu = out_text.code_unit_at(s)
+    if cu == 0x20 || cu == 0x09 {
+      s += 1
+    } else {
+      break
+    }
+  }
+  let prefix = "let __pipe_lhs_"
+  let plen = prefix.length()
+  if s + plen > n {
+    return false
+  }
+  out_text.clamped_view(start=s, end=s + plen) ==
+    prefix.clamped_view(start=0, end=plen)
+}
+
+///|
+fn find_nearest_segment_span(
+  meta : SyncedFileMeta,
+  out_off : Int32,
+  src_text : String,
+) -> @syn.Span? {
+  if !src_text.is_empty() && !meta.segment_map.is_empty() {
+    let entries = meta.segment_map.entries_view()
+    let mut best_dist : Int32 = 2147483647
+    let mut best_entry : @lower.SegmentEntry? = None
+    for e in entries {
+      if e.src_file.is_empty() {
+        continue
+      }
+      let dist = if out_off < e.out_range.start {
+        e.out_range.start - out_off
+      } else if out_off > e.out_range.end {
+        out_off - e.out_range.end
+      } else {
+        0
+      }
+      if dist < best_dist {
+        best_dist = dist
+        best_entry = Some(e)
+        if dist == 0 {
+          break
+        }
+      }
+    }
+    if best_entry is Some(e) {
+      let sidx = @lower.LineIndex::new(src_text)
+      let range = match e.kind {
+        Synthesized(origin~) => origin
+        _ => e.src_range
+      }
+      let (sl, sc) = sidx.offset_to_line_col(range.start)
+      if range.end > range.start {
+        let (el, ec) = sidx.offset_to_line_col(range.end)
+        if el > sl || (el == sl && ec > sc) {
+          return Some(@syn.Span::new(e.src_file, sl, sc, end_line=el, end_col=ec))
+        }
+      }
+      return Some(@syn.Span::point(e.src_file, sl, sc))
+    }
+  }
+  if !meta.src_path.is_empty() {
+    Some(@syn.Span::point(meta.src_path, 1, 1))
+  } else {
+    None
+  }
+}
+
+///|
+fn classify_segment_hit(
+  hit : @lower.SegmentHit,
+  out_off : Int32,
+  out_end_off : Int32,
+  src_text : String,
+) using (meta : SyncedFileMeta) -> #(
+  origin : MoonErrorOrigin,
+  span : @syn.Span?,
+) {
+  let has_plugins = !meta.plugins.is_empty()
+  let span : @syn.Span? = if !hit.src_file.is_empty() && !src_text.is_empty() {
+    let sidx = @lower.LineIndex::new(src_text)
+    let mut span_file = hit.src_file
+    let (init_sl, init_sc) = sidx.offset_to_line_col(hit.offset)
+    let mut sl = init_sl
+    let mut sc = init_sc
+    let mut end_l : Int32 = 0
+    let mut end_c : Int32 = 0
+    match hit.kind {
+      Exact | Projected =>
+        if out_end_off > out_off {
+          if meta.segment_map.map_out_range_to_source(
+              @lower.TextRange::new(out_off, out_end_off),
+            )
+            is Some((rfile, rrange, _)) &&
+            !rfile.is_empty() &&
+            rrange.end > rrange.start {
+            let (rsl, rsc) = sidx.offset_to_line_col(rrange.start)
+            let (rel, rec) = sidx.offset_to_line_col(rrange.end)
+            if rel > rsl || (rel == rsl && rec > rsc) {
+              span_file = rfile
+              sl = rsl
+              sc = rsc
+              end_l = rel
+              end_c = rec
+            }
+          }
+        } else if hit.kind is Projected && hit.range.end > hit.range.start {
+          let (pl, pc) = sidx.offset_to_line_col(hit.range.start)
+          let (el, ec) = sidx.offset_to_line_col(hit.range.end)
+          if el > pl || (el == pl && ec > pc) {
+            sl = pl
+            sc = pc
+            end_l = el
+            end_c = ec
+          }
+        }
+      Synthesized(origin=syn_origin) if syn_origin.end > syn_origin.start => {
+        let (ol, oc) = sidx.offset_to_line_col(syn_origin.start)
+        let (el, ec) = sidx.offset_to_line_col(syn_origin.end)
+        if el > ol || (el == ol && ec > oc) {
+          return #(
+            origin = if has_plugins &&
+              origin_is_plugin_site(meta.plugins, src_text, syn_origin) {
+              .PluginExpanded
+            } else {
+              .GraftSynthesized
+            },
+            span = Some(
+              @syn.Span::new(hit.src_file, ol, oc, end_line=el, end_col=ec),
+            ),
+          )
+        }
+      }
+      _ => ()
+    }
+    if end_l > sl || (end_l == sl && end_c > sc) {
+      Some(@syn.Span::new(span_file, sl, sc, end_line=end_l, end_col=end_c))
+    } else {
+      Some(@syn.Span::point(span_file, sl, sc))
+    }
+  } else if !meta.src_path.is_empty() {
+    Some(@syn.Span::point(meta.src_path, 1, 1))
+  } else {
+    None
+  }
+  let origin : MoonErrorOrigin = match hit.kind {
+    Exact => .UserExact
+    Projected =>
+      if is_hoisted_pipe_lhs_at_offset(meta.out_text, out_off) {
+        .UserProjected
+      } else if has_plugins &&
+        origin_is_plugin_site(meta.plugins, src_text, hit.range) {
+        .PluginExpanded
+      } else {
+        .UserProjected
+      }
+    Synthesized(origin=syn_origin) =>
+      if has_plugins &&
+        origin_is_plugin_site(meta.plugins, src_text, syn_origin) {
+        .PluginExpanded
+      } else {
+        .GraftSynthesized
+      }
+  }
+  #(origin~, span~)
+}
+
+///|
+/// Classifies a `moon` error location `(gl, gc)` (and optional end `(end_line, end_col)`)
+/// inside a Graft-emitted `_gmbt_*.mbt` file using its UTF-16 `SegmentMap`.
+///
+/// Converts `moonc`'s 1-based UTF-32 columns to 1-based UTF-16 columns before indexing
+/// `SegmentMap`. Only non-plugin `Synthesized` regions are classified as `GraftSynthesized`
+/// (`G0901` ICE); normal user errors in `Exact` or `Projected` `.gmbt` code stay user
+/// diagnostics with `moon`'s exit code.
+fn classify_moon_error_loc(
+  meta : SyncedFileMeta,
+  gl : Int32,
+  gc : Int32,
+  end_line~ : Int32 = 0,
+  end_col~ : Int32 = 0,
+  src_text~ : String = "",
+) -> #(origin : MoonErrorOrigin, span : @syn.Span?) {
+  given file_meta : SyncedFileMeta = meta
+  let mut out_off : Int32 = 0
+  if !file_meta.segment_map.is_empty() && !file_meta.out_text.is_empty() {
+    let coppice_idx = @coppice.LineIndex::new(file_meta.out_text)
+    let gl_0 = if gl > 0 { gl - 1 } else { 0 }
+    let gc_u16 = if gc > 1 {
+      @lsp.col_client_to_utf16(
+        file_meta.out_text,
+        coppice_idx,
+        gl_0,
+        gc - 1,
+        .Utf32,
+      ) +
+      1
+    } else {
+      1
+    }
+    let oidx = @lower.LineIndex::new(file_meta.out_text)
+    out_off = oidx.line_col_to_offset(gl, gc_u16)
+    let out_end_off = if end_line > gl || (end_line == gl && end_col > gc) {
+      let el_0 = if end_line > 0 { end_line - 1 } else { 0 }
+      let ec_u16 = if end_col > 1 {
+        @lsp.col_client_to_utf16(
+          file_meta.out_text,
+          coppice_idx,
+          el_0,
+          end_col - 1,
+          .Utf32,
+        ) +
+        1
+      } else {
+        1
+      }
+      oidx.line_col_to_offset(end_line, ec_u16)
+    } else {
+      0
+    }
+    if file_meta.segment_map.to_source(out_off) is Some(hit) {
+      return classify_segment_hit(hit, out_off, out_end_off, src_text)
+    }
+  }
+  let fallback_origin : MoonErrorOrigin = if !file_meta.plugins.is_empty() {
+    .PluginExpanded
+  } else {
+    .UserProjected
+  }
+  let fallback_span = find_nearest_segment_span(file_meta, out_off, src_text)
+  #(origin = fallback_origin, span = fallback_span)
+}
+
+///|
+fn dedup_mapped_entries(
+  entries : Array[MappedMoonEntry],
+) -> Array[MappedMoonEntry] {
+  let out : Array[MappedMoonEntry] = []
+  let seen : Map[String, Bool] = Map([])
+  for e in entries {
+    let key = match e.origin {
+      Some(orig) => {
+        let col = if orig.col > 0 { orig.col } else { 1 }
+        "\{orig.file}\u{0}\{orig.line}\u{0}\{col}\u{0}\{e.label_msg}"
+      }
+      None => "\u{0}0\u{0}0\u{0}\{e.label_msg}"
+    }
+    if !seen.contains(key) {
+      seen[key] = true
+      out.push(e)
+    }
+  }
+  out
+}
+
+///|
+fn attach_mapped_labels(
+  base : @briar.Report,
+  entries : Array[MappedMoonEntry],
+) -> @briar.Report {
+  let mut rep = base
+  for entry in entries {
+    if entry.origin is Some(orig) && make_briar_span(orig) is Some(bs) {
+      rep = rep.with_label(bs, entry.label_msg)
+    }
+  }
+  rep
+}
+
+///|
+fn format_capped_synth_provenance(entries : Array[MappedMoonEntry]) -> String {
+  if entries.is_empty() {
+    return ""
+  }
+  let max_shown : Int32 = 3
+  let shown : Array[String] = []
+  let limit = if entries.length() < max_shown {
+    entries.length()
+  } else {
+    max_shown
+  }
+  for i in 0..<limit {
+    shown.push("\{entries[i].gen_line}:\{entries[i].gen_col}")
+  }
+  let extra = entries.length() - limit
+  if entries.length() == 1 {
+    "synthesized output location: line \{shown[0]}"
+  } else if extra > 0 {
+    "synthesized output lines: \{shown.join(", ")} (+\{extra} more)"
+  } else {
+    "synthesized output lines: \{shown.join(", ")}"
+  }
+}
+
+///|
+/// Builds origin-separated, deduplicated `@briar.Report`s attributing `moonc` errors
+/// from `_gmbt_*.mbt` back to `.gmbt` source spans with sanitized `moonc` summaries:
+/// - `G0403`: 1 focused report per distinct user `.gmbt` error (`UserExact` / `UserProjected`)
+/// - `G0405`: 1 focused report per distinct plugin expansion error (`PluginExpanded`)
+/// - `G0901`: grouped non-plugin synthesized Graft ICE (`GraftSynthesized`, exit code 101)
+fn build_attributed_moon_reports(
+  subcmd : String,
+  raw_output : String,
+  gen_paths : Array[String],
+  files : Map[String, SyncedFileMeta],
+  src_by_path : Map[String, String],
+  printed_raw~ : Bool = false,
+) -> #(
+  reports : Array[@briar.Report],
+  override_code : Int32?,
+  all_mapped : Bool,
+  all_have_summary : Bool,
+) {
+  ignore(printed_raw)
+  let diags = extract_generated_diags(raw_output, gen_paths)
+  if diags.is_empty() {
+    return #(
+      reports = [],
+      override_code = None,
+      all_mapped = false,
+      all_have_summary = false,
+    )
+  }
+  let user_raw : Array[MappedMoonEntry] = []
+  let plugin_raw : Array[MappedMoonEntry] = []
+  let synth_raw : Array[MappedMoonEntry] = []
+  let mut all_mapped = true
+  let mut all_have_summary = true
+  for diag in diags {
+    guard files.get(diag.path) is Some(meta) else {
+      all_mapped = false
+      continue
+    }
+    let stxt = src_by_path.get(meta.src_path).unwrap_or("")
+    let classified = classify_moon_error_loc(
+      meta,
+      diag.line,
+      diag.col,
+      end_line=diag.end_line,
+      end_col=diag.end_col,
+      src_text=stxt,
+    )
+    if classified.span is None || meta.segment_map.is_empty() {
+      all_mapped = false
+    }
+    let clean_summary = sanitize_moonc_summary(diag.summary, user_src=stxt)
+    if clean_summary.is_empty() {
+      all_have_summary = false
+    }
+    let label_msg = if !clean_summary.is_empty() {
+      clean_summary
+    } else if !diag.moon_code.is_empty() {
+      "[\{diag.moon_code}] backend error in `.gmbt` source"
+    } else {
+      "backend error in `.gmbt` source"
+    }
+    let secondary_spans : Array[@syn.Span] = []
+    for sec in diag.secondary_locs {
+      if files.get(sec.path) is Some(sec_meta) {
+        let sec_txt = src_by_path.get(sec_meta.src_path).unwrap_or("")
+        let sec_cls = classify_moon_error_loc(
+          sec_meta,
+          sec.line,
+          sec.col,
+          end_line=sec.end_line,
+          end_col=sec.end_col,
+          src_text=sec_txt,
+        )
+        if sec_cls.span is Some(sec_sp) &&
+          classified.span != Some(sec_sp) &&
+          !secondary_spans.contains(sec_sp) {
+          secondary_spans.push(sec_sp)
+        }
+      }
+    }
+    let entry : MappedMoonEntry = {
+      gen_line: diag.line,
+      gen_col: diag.col,
+      origin: classified.span,
+      secondary_spans,
+      plugins: meta.plugins,
+      label_msg,
+    }
+    match classified.origin {
+      PluginExpanded => plugin_raw.push(entry)
+      GraftSynthesized => synth_raw.push(entry)
+      UserExact | UserProjected => user_raw.push(entry)
+    }
+  }
+  let user_entries = dedup_mapped_entries(user_raw)
+  let plugin_entries = dedup_mapped_entries(plugin_raw)
+  let synth_entries = dedup_mapped_entries(synth_raw)
+  let reports : Array[@briar.Report] = []
+  let mut override_code : Int32? = None
+  for entry in user_entries {
+    let mut rep = @briar.Report::error("G0403", entry.label_msg)
+    if entry.origin is Some(orig) && make_briar_span(orig) is Some(bs) {
+      rep = rep.with_label(bs, "")
+    }
+    for sec_sp in entry.secondary_spans {
+      if make_briar_span(sec_sp) is Some(sec_bs) {
+        rep = rep.with_secondary(sec_bs, "")
+      }
+    }
+    reports.push(rep)
+  }
+  for entry in plugin_entries {
+    let mut rep = @briar.Report::error("G0405", entry.label_msg)
+    if entry.origin is Some(orig) && make_briar_span(orig) is Some(bs) {
+      rep = rep.with_label(bs, "")
+    }
+    for sec_sp in entry.secondary_spans {
+      if make_briar_span(sec_sp) is Some(sec_bs) {
+        rep = rep.with_secondary(sec_bs, "")
+      }
+    }
+    let plug_note = if entry.plugins.is_empty() {
+      "in expanded macro plugin output"
+    } else {
+      "in expansion of macro plugin `@\{entry.plugins.join(", @")}`"
+    }
+    rep = rep.with_note(plug_note)
+    reports.push(rep)
+  }
+  if !synth_entries.is_empty() {
+    let mut rep = attach_mapped_labels(
+      @briar.Report::error(
+        "G0901",
+        "internal compiler error: backend `moon \{subcmd}` rejected synthesized Graft output",
+      ),
+      synth_entries,
+    ).with_note(
+      "this is a bug in Graft (synthesized non-plugin `.gmbt` code should always pass `moon \{subcmd}`)",
+    ).with_help(
+      "report this internal compiler error with a minimal `.gmbt` reproducer",
+    )
+    let prov = format_capped_synth_provenance(synth_entries)
+    if !prov.is_empty() {
+      rep = rep.with_note(prov)
+    }
+    reports.push(rep)
+    override_code = Some(101)
+  }
+  #(reports~, override_code~, all_mapped~, all_have_summary~)
+}
+
+///|
+async fn emit_moon_failure_reports(
+  reports : Array[@briar.Report],
+  cache : @briar.SourceCache,
+) using (ctx : MoonExecCtx) -> Bool noraise {
+  let unique = dedup_reports(reports)
+  if ctx.json_format {
+    let combined = take_pending_json_reports_with(unique)
+    eprintln(ToJson::to_json(combined).stringify())
+    true
+  } else {
+    given diag_opts : DiagRenderOpts = current_diag_render_opts()
+    let rendered = render_reports_with_cache(unique, cache)
+    if !rendered.is_empty() {
+      eprintln(rendered)
+    }
+    false
+  }
+}
+
+///|
+/// Writes text to stdout without duplicating a trailing newline already present in `s`.
+fn print_exact_stdout(s : String) -> Unit {
+  if s.has_suffix("\n") {
+    println(s.clamped_view(start=0, end=s.length() - 1).to_owned())
+  } else {
+    println(s)
+  }
+}
+
+///|
+/// Writes text to stderr without duplicating a trailing newline already present in `s`.
+async fn eprint_exact_stderr(s : String) -> Unit noraise {
+  if s.has_suffix("\n") {
+    eprintln(s.clamped_view(start=0, end=s.length() - 1).to_owned())
+  } else {
+    eprintln(s)
+  }
+}
+
+///|
+async fn run_moon_passthrough(
+  subcmd : String,
+  args : Array[String],
+  sync_report? : SyncReport,
+) -> Unit {
+  clear_tty_progress_if_active()
+  given ctx : MoonExecCtx = { json_format: cli_json_format.val, }
+  let is_build_check_test = subcmd == "check" ||
+    subcmd == "build" ||
+    subcmd == "test"
+  let argv : Array[String] = [subcmd]
+  if is_build_check_test && cli_jobs.val > 0 {
+    let mut has_jobs_flag = false
+    for a in args {
+      if a == "--" {
+        break
+      }
+      if a == "-j" ||
+        a == "--jobs" ||
+        a.has_prefix("--jobs=") ||
+        (a.has_prefix("-j") && a.length() > 2) {
+        has_jobs_flag = true
+        break
+      }
+    }
+    if !has_jobs_flag {
+      argv.push("-j")
+      argv.push(cli_jobs.val.to_string())
+    }
+  }
+  let supports_quiet = is_build_check_test ||
+    subcmd == "info" ||
+    subcmd == "doc" ||
+    subcmd == "fmt"
+  if supports_quiet && cli_quiet.val {
+    let mut has_quiet_flag = false
+    for a in args {
+      if a == "--" {
+        break
+      }
+      if a == "-q" || a == "--quiet" {
+        has_quiet_flag = true
+        break
+      }
+    }
+    if !has_quiet_flag {
+      argv.push("-q")
+    }
+  }
+  for a in args {
+    argv.push(a)
+  }
+  let report_opt : SyncReport? = match sync_report {
+    Some(sr) if sr.pkg_count > 0 || !sr.files.is_empty() => Some(sr)
+    _ => None
+  }
+  let is_json_capturable = is_build_check_test ||
+    subcmd == "doc" ||
+    subcmd == "bench" ||
+    subcmd == "coverage" ||
+    subcmd == "info" ||
+    subcmd == "run"
+  let capture_output = (is_build_check_test && report_opt is Some(_)) ||
+    (is_json_capturable && ctx.json_format)
+  let proc_res = if capture_output {
+    @process.run(
+      "moon",
+      argv,
+      stdin=Inherit,
+      stdout=Collect,
+      stderr=Collect,
+      accepted_exit_code=_ => true,
+    )
+  } else {
+    @process.run(
+      "moon",
+      argv,
+      stdin=Inherit,
+      stdout=Inherit,
+      stderr=Inherit,
+      accepted_exit_code=_ => true,
+    )
+  }
+  let out_txt = if capture_output {
+    proc_res.stdout_text() catch {
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  let err_txt = if capture_output {
+    proc_res.stderr_text() catch {
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  if proc_res.exit_code == 0 {
+    if capture_output && !ctx.json_format {
+      if !out_txt.is_empty() {
+        print_exact_stdout(out_txt)
+      }
+      if !err_txt.is_empty() {
+        eprint_exact_stderr(err_txt)
+      }
+    }
+    flush_pending_json_reports()
+    return
+  }
+  let mut out_code = proc_res.exit_code
+  let mut emitted_json = false
+  let mut emitted_attributed = false
+  if is_build_check_test && report_opt is Some(sr) {
+    // Parse `moonc` diagnostics strictly from `stderr` so `moon test` stdout/benchmarks
+    // are never stamped onto `[G0403]` error spans.
+    if err_txt.contains("_gmbt_") {
+      hydrate_sync_report_smaps_for_error(sr, err_txt)
+    }
+    let gen_paths : Array[String] = []
+    for gp, _ in sr.files {
+      gen_paths.push(gp)
+    }
+    gen_paths.sort()
+    let raw_diags = extract_generated_diags(err_txt, gen_paths)
+    if !raw_diags.is_empty() {
+      let src_by_path : Map[String, String] = Map([])
+      let cache = @briar.SourceCache::new()
+      for pair in sr.sources {
+        src_by_path[pair.0] = pair.1
+        cache.add_file(pair.0, pair.1)
+      }
+      for d in raw_diags {
+        if sr.files.get(d.path) is Some(meta) &&
+          !meta.src_path.is_empty() &&
+          !src_by_path.contains(meta.src_path) {
+          let disk_t = @fs.read_text(meta.src_path) catch {
+            _ => ""
+          }
+          if !disk_t.is_empty() {
+            src_by_path[meta.src_path] = disk_t
+            cache.add_file(meta.src_path, disk_t)
+          }
+        }
+        for sec in d.secondary_locs {
+          if sr.files.get(sec.path) is Some(sec_meta) &&
+            !sec_meta.src_path.is_empty() &&
+            !src_by_path.contains(sec_meta.src_path) {
+            let disk_t = @fs.read_text(sec_meta.src_path) catch {
+              _ => ""
+            }
+            if !disk_t.is_empty() {
+              src_by_path[sec_meta.src_path] = disk_t
+              cache.add_file(sec_meta.src_path, disk_t)
+            }
+          }
+        }
+      }
+      let unmapped_mbt = has_unmapped_mbt_errors(err_txt, gen_paths)
+      let probe = build_attributed_moon_reports(
+        subcmd,
+        err_txt,
+        gen_paths,
+        sr.files,
+        src_by_path,
+        printed_raw=false,
+      )
+      let suppress_raw = !ctx.json_format &&
+        !probe.reports.is_empty() &&
+        probe.all_mapped &&
+        probe.all_have_summary &&
+        !unmapped_mbt
+      if capture_output && !ctx.json_format {
+        if !suppress_raw {
+          if !out_txt.is_empty() {
+            print_exact_stdout(remap_gmbt_paths_in_output(out_txt))
+          }
+          if !err_txt.is_empty() {
+            eprint_exact_stderr(err_txt)
+          }
+        } else if !out_txt.is_empty() && !out_txt.contains("_gmbt_") {
+          print_exact_stdout(out_txt)
+        }
+      }
+      let final_built = probe
+      if final_built.override_code is Some(code) {
+        out_code = code
+      }
+      for rep in final_built.reports {
+        for lbl in rep.labels {
+          if !lbl.span.file.is_empty() &&
+            cache.line_at(lbl.span.file, lbl.span.start_line) is None {
+            let disk_src = @fs.read_text(lbl.span.file) catch {
+              _ => ""
+            }
+            if !disk_src.is_empty() {
+              cache.add_file(lbl.span.file, disk_src)
+            }
+          }
+        }
+      }
+      emitted_json = emit_moon_failure_reports(final_built.reports, cache)
+      emitted_attributed = true
+    }
+  }
+  if !emitted_attributed && capture_output && !ctx.json_format {
+    if !out_txt.is_empty() {
+      print_exact_stdout(remap_gmbt_paths_in_output(out_txt))
+    }
+    if !err_txt.is_empty() {
+      eprint_exact_stderr(remap_gmbt_paths_in_output(err_txt))
+    }
+  }
+  if ctx.json_format && !emitted_json {
+    let rep = build_pure_mbt_moon_failure_report(subcmd, out_txt, err_txt)
+    let combined = take_pending_json_reports_with([rep])
+    eprintln(ToJson::to_json(combined).stringify())
+  }
+  @env.exit(out_code)
+}

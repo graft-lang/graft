@@ -1,0 +1,677 @@
+///|
+fn MetaCtx::ty_needs_unify_norm(
+  self : MetaCtx,
+  ty : @sema.Ty,
+  uenv : UnifyEnv,
+) -> Bool {
+  match ty {
+    Prim(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Error => false
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(fn(p) { self.ty_needs_unify_norm(p, uenv) }) ||
+      using_tys.any(fn(u) { self.ty_needs_unify_norm(u, uenv) }) ||
+      self.ty_needs_unify_norm(ret, uenv) ||
+      (match err {
+        Typed(t) | MaybeError(t) => self.ty_needs_unify_norm(t, uenv)
+        _ => false
+      })
+    Meta(_) => self.resolve_head(ty) != ty
+    Option(inner) => self.ty_needs_unify_norm(inner, uenv)
+    Tuple(items) => items.any(fn(it) { self.ty_needs_unify_norm(it, uenv) })
+    Named(def~, args~) => {
+      if uenv.match_env is Some(me) && me.lookup(def) is Some(_) {
+        return true
+      }
+      if uenv.sema_env is Some(env) && env.is_alias(def) {
+        return true
+      }
+      args.any(fn(a) { self.ty_needs_unify_norm(a, uenv) })
+    }
+    CompileError(_)
+    | NamedTuple(_)
+    | TupleSpine(_)
+    | RowSpine(_)
+    | MatchTypeApp(..)
+    | AssocProj(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | FnFromTuple(..) => true
+  }
+}
+
+///|
+fn MetaCtx::normalize_mapped_elem(
+  self : MetaCtx,
+  ty : @sema.Ty,
+  uenv : UnifyEnv,
+  depth : Int32,
+) -> @sema.Ty raise UnifyError {
+  let ne = self.normalize_for_unify(ty, UnknownHint, uenv, depth~)
+  match (ne, uenv.match_env) {
+    (Arrow(..), Some(me)) =>
+      me.eval(
+        ne,
+        sema_env?=uenv.sema_env,
+        local_apart=uenv.local_apart,
+        local_bounds=uenv.local_bounds,
+        from_pkg=uenv.from_pkg,
+      ) catch {
+        se => raise SemaErr(se)
+      }
+    _ => ne
+  }
+}
+
+///|
+fn MetaCtx::finish_tuple_spine_norm(
+  self : MetaCtx,
+  norm_segs : Array[@sema.TupleSeg],
+  has_mapped : Bool,
+  uenv : UnifyEnv,
+  depth : Int32,
+) -> @sema.Ty raise UnifyError {
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  let out = normalize_tuple_spine_checked(norm_segs)
+  if !has_mapped {
+    return out
+  }
+  match out {
+    Tuple(elems) => {
+      let ev_elems : Array[@sema.Ty] = []
+      for e in elems {
+        ev_elems.push(self.normalize_mapped_elem(e, uenv, depth))
+      }
+      let res : @sema.Ty =.Tuple(ev_elems)
+      res
+    }
+    _ => out
+  }
+}
+
+///|
+fn MetaCtx::finish_row_spine_norm(
+  self : MetaCtx,
+  norm_segs : Array[@sema.RowSeg],
+  has_mapped : Bool,
+  uenv : UnifyEnv,
+  depth : Int32,
+) -> @sema.Ty raise UnifyError {
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  let out = normalize_row_spine_checked(norm_segs)
+  if !has_mapped {
+    return out
+  }
+  match out {
+    NamedTuple(fields) => {
+      let ev_fields : Array[(String, @sema.Ty)] = []
+      for f in fields {
+        ev_fields.push((f.0, self.normalize_mapped_elem(f.1, uenv, depth)))
+      }
+      let res : @sema.Ty =.NamedTuple(ev_fields)
+      res
+    }
+    _ => out
+  }
+}
+
+///|
+fn MetaCtx::normalize_ty_array(
+  self : MetaCtx,
+  items : Array[@sema.Ty],
+  uenv : UnifyEnv,
+  depth : Int32,
+) -> (Array[@sema.Ty], Bool, @sema.Ty?) raise UnifyError {
+  let mut out : Array[@sema.Ty]? = None
+  for i in 0..<items.length() {
+    let it = items[i]
+    let nit = self.normalize_for_unify(it, UnknownHint, uenv, depth~)
+    if nit is CompileError(_) {
+      return (items, true, Some(nit))
+    }
+    match out {
+      Some(arr) => arr.push(nit)
+      None =>
+        if nit != it {
+          let arr : Array[@sema.Ty] = []
+          for j in 0..<i {
+            arr.push(items[j])
+          }
+          arr.push(nit)
+          out = Some(arr)
+        }
+    }
+  }
+  match out {
+    Some(arr) => (arr, true, None)
+    None => (items, false, None)
+  }
+}
+
+///|
+fn MetaCtx::normalize_for_unify(
+  self : MetaCtx,
+  ty : @sema.Ty,
+  hint : SpineFamilyHint,
+  uenv : UnifyEnv,
+  depth~ : Int32 = 0,
+) -> @sema.Ty raise UnifyError {
+  if depth >= MAX_ELAB_DEPTH {
+    raise CompileErrorTy(
+      message="type normalization depth limit (256) exceeded",
+    )
+  }
+  let head = self.resolve_head(ty)
+  if !self.ty_needs_unify_norm(head, uenv) {
+    return head
+  }
+  let next_depth = depth + 1
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  match head {
+    Option(inner) => {
+      let ni = self.normalize_for_unify(
+        inner,
+        UnknownHint,
+        uenv,
+        depth=next_depth,
+      )
+      if ni is CompileError(_) {
+        ni
+      } else if ni == inner {
+        head
+      } else {
+        @sema.Ty::Option(ni)
+      }
+    }
+    Tuple(items) => {
+      let (nitems, changed, cerr) = self.normalize_ty_array(
+        items,
+        uenv,
+        next_depth,
+      )
+      if cerr is Some(ce) {
+        return ce
+      }
+      if !changed {
+        head
+      } else {
+        @sema.Ty::Tuple(nitems)
+      }
+    }
+    Named(def~, args~) => {
+      let (nargs, changed, cerr) = self.normalize_ty_array(
+        args,
+        uenv,
+        next_depth,
+      )
+      if cerr is Some(ce) {
+        return ce
+      }
+      if uenv.match_env is Some(me) && me.lookup(def) is Some(_) {
+        let app : @sema.Ty =.MatchTypeApp(def~, args=nargs)
+        let reduced = me.eval(
+          app,
+          sema_env?=uenv.sema_env,
+          from_pkg=uenv.from_pkg,
+          local_apart=uenv.local_apart,
+          local_bounds=uenv.local_bounds,
+        ) catch {
+          se => raise SemaErr(se)
+        }
+        if reduced != app {
+          if self.ty_needs_unify_norm(reduced, uenv) {
+            return self.normalize_for_unify(
+              reduced,
+              hint,
+              uenv,
+              depth=next_depth,
+            )
+          }
+          return reduced
+        }
+      }
+      if uenv.sema_env is Some(env) &&
+        env.expand_alias_app(def, nargs) is Some(exp) &&
+        exp != @sema.Ty::Named(def~, args=nargs) {
+        if self.ty_needs_unify_norm(exp, uenv) {
+          return self.normalize_for_unify(exp, hint, uenv, depth=next_depth)
+        }
+        return exp
+      }
+      if !changed {
+        head
+      } else {
+        @sema.Ty::Named(def~, args=nargs)
+      }
+    }
+    LabelEqApp(a, b) => {
+      let na = self.normalize_for_unify(a, UnknownHint, uenv, depth=next_depth)
+      let nb = self.normalize_for_unify(b, UnknownHint, uenv, depth=next_depth)
+      @sema.eval_label_eq(na, nb, local_bounds=uenv.local_bounds)
+    }
+    LabelLtApp(a, b) => {
+      let na = self.normalize_for_unify(a, UnknownHint, uenv, depth=next_depth)
+      let nb = self.normalize_for_unify(b, UnknownHint, uenv, depth=next_depth)
+      @sema.eval_label_lt(na, nb, local_bounds=uenv.local_bounds)
+    }
+    LabelConcatApp(a, b) => {
+      let na = self.normalize_for_unify(a, UnknownHint, uenv, depth=next_depth)
+      let nb = self.normalize_for_unify(b, UnknownHint, uenv, depth=next_depth)
+      @sema.eval_label_concat(na, nb, local_bounds=uenv.local_bounds)
+    }
+    LabelStripPrefixApp(s, p) => {
+      let ns = self.normalize_for_unify(s, UnknownHint, uenv, depth=next_depth)
+      let np = self.normalize_for_unify(p, UnknownHint, uenv, depth=next_depth)
+      @sema.eval_label_strip_prefix(ns, np, local_bounds=uenv.local_bounds)
+    }
+    LabelSplitOnceApp(s, d) => {
+      let ns = self.normalize_for_unify(s, UnknownHint, uenv, depth=next_depth)
+      let nd = self.normalize_for_unify(d, UnknownHint, uenv, depth=next_depth)
+      @sema.eval_label_split_once(ns, nd, local_bounds=uenv.local_bounds)
+    }
+    FromStructApp(inner) => {
+      let ni = self.normalize_for_unify(
+        inner,
+        UnknownHint,
+        uenv,
+        depth=next_depth,
+      )
+      match uenv.sema_env {
+        Some(env) =>
+          env.resolve_from_struct(ni, from_pkg=uenv.from_pkg) catch {
+            e => raise SemaErr(e)
+          }
+        None => @sema.Ty::FromStructApp(ni)
+      }
+    }
+    TupleSpine(segs) => {
+      let norm_segs : Array[@sema.TupleSeg] = []
+      let mut has_mapped = false
+      for s in segs {
+        match s {
+          Elem(t) =>
+            norm_segs.push(
+              Elem(
+                self.normalize_for_unify(
+                  t,
+                  UnknownHint,
+                  uenv,
+                  depth=next_depth,
+                ),
+              ),
+            )
+          Splice(t) =>
+            norm_segs.push(
+              Splice(
+                self.normalize_for_unify(t, TupleHint, uenv, depth=next_depth),
+              ),
+            )
+          Mapped(r, f) => {
+            has_mapped = true
+            let nr = self.normalize_for_unify(
+              r,
+              TupleHint,
+              uenv,
+              depth=next_depth,
+            )
+            let nf = self.resolve_head(f)
+            norm_segs.push(Mapped(nr, nf))
+          }
+        }
+      }
+      self.finish_tuple_spine_norm(norm_segs, has_mapped, uenv, next_depth)
+    }
+    RowSpine(segs) => {
+      let norm_segs : Array[@sema.RowSeg] = []
+      let mut has_mapped = false
+      for s in segs {
+        match s {
+          Field(k, t) =>
+            norm_segs.push(
+              Field(
+                self.normalize_for_unify(
+                  k,
+                  UnknownHint,
+                  uenv,
+                  depth=next_depth,
+                ),
+                self.normalize_for_unify(
+                  t,
+                  UnknownHint,
+                  uenv,
+                  depth=next_depth,
+                ),
+              ),
+            )
+          Splice(t) =>
+            norm_segs.push(
+              Splice(
+                self.normalize_for_unify(t, RowHint, uenv, depth=next_depth),
+              ),
+            )
+          Mapped(r, f) => {
+            has_mapped = true
+            let nr = self.normalize_for_unify(
+              r,
+              RowHint,
+              uenv,
+              depth=next_depth,
+            )
+            let nf = self.resolve_head(f)
+            norm_segs.push(Mapped(nr, nf))
+          }
+        }
+      }
+      self.finish_row_spine_norm(norm_segs, has_mapped, uenv, next_depth)
+    }
+    NamedTuple(fields) => {
+      let nfields : Array[(String, @sema.Ty)] = []
+      for f in fields {
+        let nf = self.normalize_for_unify(
+          f.1,
+          UnknownHint,
+          uenv,
+          depth=next_depth,
+        )
+        if nf is CompileError(_) {
+          return nf
+        }
+        nfields.push((f.0, nf))
+      }
+      @sema.validate_named_tuple_fields(nfields) catch {
+        RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+        se => raise SemaErr(se)
+      }
+      let res : @sema.Ty =.NamedTuple(nfields)
+      res
+    }
+    MatchTypeApp(def~, args~) =>
+      if @sema.is_concat_type_id(def) && args.length() == 2 {
+        let na = self.normalize_for_unify(args[0], hint, uenv, depth=next_depth)
+        let nb = self.normalize_for_unify(args[1], hint, uenv, depth=next_depth)
+        let ha = infer_spine_hint(na, uenv.local_bounds)
+        let hb = infer_spine_hint(nb, uenv.local_bounds)
+        let eff = merge_spine_hints(merge_spine_hints(ha, hb), hint)
+        match eff {
+          Conflict =>
+            raise Mismatch(expected=self.zonk(na), actual=self.zonk(nb))
+          RowHint => {
+            require_not_refuted_row(na)
+            require_not_refuted_row(nb)
+            let na2 = if hint is UnknownHint && ha is UnknownHint {
+              self.normalize_for_unify(na, RowHint, uenv, depth=next_depth)
+            } else {
+              na
+            }
+            let nb2 = if hint is UnknownHint && hb is UnknownHint {
+              self.normalize_for_unify(nb, RowHint, uenv, depth=next_depth)
+            } else {
+              nb
+            }
+            self.finish_row_spine_norm(
+              [Splice(na2), Splice(nb2)],
+              false,
+              uenv,
+              next_depth,
+            )
+          }
+          TupleHint => {
+            require_not_refuted_tuple(na)
+            require_not_refuted_tuple(nb)
+            let na2 = if hint is UnknownHint && ha is UnknownHint {
+              self.normalize_for_unify(na, TupleHint, uenv, depth=next_depth)
+            } else {
+              na
+            }
+            let nb2 = if hint is UnknownHint && hb is UnknownHint {
+              self.normalize_for_unify(nb, TupleHint, uenv, depth=next_depth)
+            } else {
+              nb
+            }
+            self.finish_tuple_spine_norm(
+              [Splice(na2), Splice(nb2)],
+              false,
+              uenv,
+              next_depth,
+            )
+          }
+          UnknownHint => {
+            if is_refuted_for_both_spines(na, uenv.local_bounds) {
+              raise Mismatch(
+                expected=TupleSpine([Splice(Param("Tuple"))]),
+                actual=self.zonk(na),
+              )
+            }
+            if is_refuted_for_both_spines(nb, uenv.local_bounds) {
+              raise Mismatch(
+                expected=TupleSpine([Splice(Param("Tuple"))]),
+                actual=self.zonk(nb),
+              )
+            }
+            let res : @sema.Ty =.MatchTypeApp(def~, args=[na, nb])
+            res
+          }
+        }
+      } else if @sema.is_map_type_id(def) && args.length() == 2 {
+        let nr = self.normalize_for_unify(args[0], hint, uenv, depth=next_depth)
+        let nf = self.resolve_head(args[1])
+        let inferred_r = infer_spine_hint(nr, uenv.local_bounds)
+        let hr = merge_spine_hints(inferred_r, hint)
+        match hr {
+          Conflict =>
+            raise Mismatch(
+              expected=self.zonk(nr),
+              actual=MatchTypeApp(def~, args=[nr, nf]),
+            )
+          RowHint => {
+            require_not_refuted_row(nr)
+            let nr2 = if hint is UnknownHint && inferred_r is UnknownHint {
+              self.normalize_for_unify(nr, RowHint, uenv, depth=next_depth)
+            } else {
+              nr
+            }
+            self.finish_row_spine_norm(
+              [Mapped(nr2, nf)],
+              true,
+              uenv,
+              next_depth,
+            )
+          }
+          TupleHint => {
+            require_not_refuted_tuple(nr)
+            let nr2 = if hint is UnknownHint && inferred_r is UnknownHint {
+              self.normalize_for_unify(nr, TupleHint, uenv, depth=next_depth)
+            } else {
+              nr
+            }
+            self.finish_tuple_spine_norm(
+              [Mapped(nr2, nf)],
+              true,
+              uenv,
+              next_depth,
+            )
+          }
+          UnknownHint => {
+            if is_refuted_for_both_spines(nr, uenv.local_bounds) {
+              raise Mismatch(
+                expected=TupleSpine([Splice(Param("Tuple"))]),
+                actual=self.zonk(nr),
+              )
+            }
+            let res : @sema.Ty =.MatchTypeApp(def~, args=[nr, nf])
+            res
+          }
+        }
+      } else if uenv.match_env is Some(me) {
+        let zargs : Array[@sema.Ty] = []
+        for a in args {
+          zargs.push(
+            self.normalize_for_unify(a, UnknownHint, uenv, depth=next_depth),
+          )
+        }
+        let app : @sema.Ty =.MatchTypeApp(def~, args=zargs)
+        let reduced = me.eval(
+          app,
+          sema_env?=uenv.sema_env,
+          from_pkg=uenv.from_pkg,
+          local_apart=uenv.local_apart,
+          local_bounds=uenv.local_bounds,
+        ) catch {
+          se => raise SemaErr(se)
+        }
+        if reduced == app || !self.ty_needs_unify_norm(reduced, uenv) {
+          reduced
+        } else {
+          self.normalize_for_unify(reduced, hint, uenv, depth=next_depth)
+        }
+      } else {
+        head
+      }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) => {
+      let nargs = self.normalize_for_unify(
+        args,
+        TupleHint,
+        uenv,
+        depth=next_depth,
+      )
+      let nret = self.normalize_for_unify(
+        ret,
+        UnknownHint,
+        uenv,
+        depth=next_depth,
+      )
+      let nerr : @sema.ErrTy = match err {
+        Typed(t) =>
+          .Typed(
+            self.normalize_for_unify(t, UnknownHint, uenv, depth=next_depth),
+          )
+        MaybeError(t) =>
+          .MaybeError(
+            self.normalize_for_unify(t, UnknownHint, uenv, depth=next_depth),
+          )
+        _ => err
+      }
+      let res : @sema.Ty =.FnFromTuple(
+        args=nargs,
+        ret=nret,
+        err=nerr,
+        is_async~,
+        is_nocancel~,
+      )
+      res
+    }
+    AssocProj(base~, trait_id~, assoc~, args~) => {
+      let nbase = self.normalize_for_unify(
+        base,
+        UnknownHint,
+        uenv,
+        depth=next_depth,
+      )
+      let nargs : Array[@sema.Ty] = []
+      for a in args {
+        nargs.push(
+          self.normalize_for_unify(a, UnknownHint, uenv, depth=next_depth),
+        )
+      }
+      let rebuilt : @sema.Ty =.AssocProj(
+        base=nbase,
+        trait_id~,
+        assoc~,
+        args=nargs,
+      )
+      if uenv.match_env is Some(me) {
+        let reduced = me.eval(
+          rebuilt,
+          sema_env?=uenv.sema_env,
+          from_pkg=uenv.from_pkg,
+          local_apart=uenv.local_apart,
+          local_bounds=uenv.local_bounds,
+        ) catch {
+          se => raise SemaErr(se)
+        }
+        if reduced != rebuilt {
+          if self.ty_needs_unify_norm(reduced, uenv) {
+            return self.normalize_for_unify(
+              reduced,
+              hint,
+              uenv,
+              depth=next_depth,
+            )
+          }
+          return reduced
+        }
+      }
+      rebuilt
+    }
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let (nparams, p_changed, pcerr) = self.normalize_ty_array(
+        params,
+        uenv,
+        next_depth,
+      )
+      if pcerr is Some(ce) {
+        return ce
+      }
+      let (nusing, u_changed, ucerr) = self.normalize_ty_array(
+        using_tys,
+        uenv,
+        next_depth,
+      )
+      if ucerr is Some(ce) {
+        return ce
+      }
+      let nret = self.normalize_for_unify(
+        ret,
+        UnknownHint,
+        uenv,
+        depth=next_depth,
+      )
+      if nret is CompileError(_) {
+        return nret
+      }
+      let nerr : @sema.ErrTy = match err {
+        Typed(t) => {
+          let nt = self.normalize_for_unify(t, UnknownHint, uenv, depth=next_depth)
+          if nt is CompileError(_) {
+            return nt
+          }
+          if nt == t { err } else { .Typed(nt) }
+        }
+        MaybeError(t) => {
+          let nt = self.normalize_for_unify(t, UnknownHint, uenv, depth=next_depth)
+          if nt is CompileError(_) {
+            return nt
+          }
+          if nt == t { err } else { .MaybeError(nt) }
+        }
+        _ => err
+      }
+      if !p_changed && !u_changed && nret == ret && nerr == err {
+        head
+      } else {
+        .Arrow(
+          params=nparams,
+          using_tys=nusing,
+          ret=nret,
+          err=nerr,
+          is_async~,
+          is_nocancel~,
+        )
+      }
+    }
+    _ => head
+  }
+}

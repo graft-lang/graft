@@ -1,0 +1,2715 @@
+///|
+/// Unified `.gmbt` compilation driver (`cst -> sema -> elab -> lower -> emit`).
+///
+/// Compiles `.gmbt` packages end-to-end through `@elab.elaborate_gmbt_package`
+/// and `@lower.lower_gmbt_package`, emitting deterministic 1:1 `_gmbt_<stem>.mbt`
+/// files paired with exact UTF-16 `SegmentMap`s and `pkg.generated.gmbti`.
+priv struct UnifiedCompileOutput {
+  elab : @elab.ElabPackageResult
+  lowered : @lower.LowerPackageResult
+}
+
+///|
+/// Ambient per-package sync configuration threaded through output recording & logging via `using`/`given`.
+priv struct SyncCtx {
+  out_dir : String
+  label : String
+  plugin_aliases : Array[String]
+  quiet : Bool
+}
+
+///|
+async fn sync_log_line(
+  action : String,
+  path : String,
+  cwd_abs~ : String = "",
+) using (sctx : SyncCtx) -> Unit noraise {
+  if sctx.quiet || cli_quiet.val {
+    return
+  }
+  let is_drift_diag = action == "out-of-date" ||
+    action == "missing" ||
+    action == "stale"
+  if !is_drift_diag && !cli_verbose.val {
+    return
+  }
+  let shown = if cwd_abs.is_empty() {
+    path
+  } else {
+    display_rel_path(path, cwd_abs)
+  }
+  eprintln(
+    @graft_macros.fmt_str!(
+      "graft: [{:s}] {:s} {:s}",
+      sctx.label,
+      action,
+      shown,
+    ),
+  )
+}
+
+///|
+fn record_lowered_file(
+  lf : @lower.LoweredFile,
+  active_out_names : Map[String, Bool],
+  cache_records : Array[(String, String, String, @lower.SegmentMap?)],
+  report : SyncReport,
+  outputs : Array[OutputFile],
+) using (sctx : SyncCtx) -> Unit {
+  let out_name = last_segment(lf.mbt_path)
+  let gen_path = join_path(sctx.out_dir, out_name)
+  active_out_names[out_name] = true
+  cache_records.push((out_name, lf.path, lf.code, Some(lf.segment_map)))
+  report.files[gen_path] = {
+    src_path: lf.path,
+    plugins: sctx.plugin_aliases,
+    segment_map: lf.segment_map,
+    out_text: lf.code,
+  }
+  outputs.push({ path: gen_path, content: lf.code, })
+}
+
+///|
+fn render_elab_diagnostics(diags : Array[@elab.Diagnostic]) -> String {
+  let lines : Array[String] = []
+  for d in diags {
+    lines.push(d.render(verbose_types=cli_verbose_types.val))
+  }
+  lines.join("\n\n")
+}
+
+///|
+/// Checks an already-elaborated `@elab.ElabPackageResult` (with macros & imports expanded)
+/// and its emitted `_gmbt_*.mbt` files against `mbt_compat = "strict"` rules M0001-M0006
+/// and `#doc(hidden)` invariants. Includes declarations from `sibling_mbt` so user-authored
+/// types/values in plain `.mbt` files (e.g. `ZstdDict`) are not flagged as synthesized.
+fn audit_compiled_mbt_compat(
+  pkg : @elab.ElabPackageResult,
+  emitted_files : Array[(String, String)],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  sibling_mbt~ : Array[(String, String)] = [],
+  strict~ : Bool = true,
+) -> Array[@elab.CompatViolation] {
+  let violations = @elab.audit_mbt_compat_pkg(pkg, deps_gmbti~, strict~)
+  let user_types : Map[String, Bool] = Map([])
+  let user_vals : Map[String, Bool] = Map([])
+  let syn_dicts : Map[String, Bool] = Map([])
+  for g in deps_gmbti {
+    for at in g.assoc_traits {
+      syn_dicts["\{at.name}Dict"] = true
+    }
+    for ht in g.hkt_traits {
+      syn_dicts["\{ht.name}Dict"] = true
+    }
+  }
+  for f in pkg.files {
+    if f.is_test_file {
+      continue
+    }
+    for d in f.decls {
+      match d {
+        Struct(name~, ..)
+        | TupleStruct(name~, ..)
+        | Enum(name~, ..)
+        | TypeAlias(name~, ..) => user_types[name] = true
+        AssocTrait(name~, ..) | HktTrait(name~, ..) => {
+          user_types[name] = true
+          syn_dicts["\{name}Dict"] = true
+        }
+        Func(owner=None, name~, ..) | Const(name~, ..) => user_vals[name] = true
+        _ => ()
+      }
+    }
+  }
+  for sib in sibling_mbt {
+    let toks = lex_non_trivia(sib.1)
+    let n = toks.length()
+    for i in 0..<n {
+      if i + 1 < n && tok_is(toks[i + 1], .UpperIdent) {
+        match toks[i].0 {
+          KwStruct | KwEnum | KwType | KwSuberror | KwTrait =>
+            user_types[toks[i + 1].1] = true
+          _ => ()
+        }
+      } else if i + 1 < n &&
+        (tok_is(toks[i], .KwFn) ||
+          tok_is(toks[i], .KwLet) ||
+          tok_is(toks[i], .KwConst)) &&
+        tok_is(toks[i + 1], .Ident) {
+        user_vals[toks[i + 1].1] = true
+      }
+    }
+  }
+  for ef in emitted_files {
+    for v in @elab.audit_emitted_doc_hidden(
+      ef.0,
+      ef.1,
+      user_types~,
+      user_vals~,
+      synthesized_dicts=syn_dicts,
+    ) {
+      violations.push(v)
+    }
+  }
+  violations
+}
+
+///|
+/// Returns `true` when `moon.pkg` marks the package as an executable (`pkgtype(kind: "executable")` or `is-main: true`).
+fn moon_pkg_is_executable(mpkg_src : String) -> Bool {
+  @manifest.moon_pkg_is_executable(mpkg_src)
+}
+
+///|
+fn has_elab_errors(diags : Array[@elab.Diagnostic]) -> Bool {
+  for d in diags {
+    if d.severity is Error {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Runs the pure `cst -> sema -> elab -> lower` pipeline on in-memory `.gmbt` files,
+/// propagating structured `@elab.ElabError`, `@lower.LowerError`, and `ElabDiagnostics`.
+fn compile_pkg_unified(
+  pkg_name~ : String,
+  files~ : Array[(String, String)],
+  imports~ : Array[@sema.PkgImport] = [],
+  deps_mbti~ : Array[@syn.MbtiFile] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  imported_mono~ : Array[@elab.CoreDecl] = [],
+  imported_match_env? : @sema.MatchTypeEnv,
+  imported_pkg_aliases~ : Array[String] = [],
+  sibling_mbt~ : Array[(String, String)] = [],
+  wbtest_sources~ : Array[(String, String)] = [],
+  macro_expander? : @elab.MacroExpander,
+  mbt_compat~ : @manifest.MbtCompatMode = Off,
+  active_target~ : String = "native",
+  max_match_ty_steps? : Int32,
+  extra_mono_fns~ : Map[String, @lower.MonoFnTemplate] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  validate~ : Bool = true,
+  collect_info~ : Bool = true,
+  elab_timings? : @elab.ElabTimings,
+  lower_timings? : @lower.LowerTimings,
+  now_ns? : () -> Int64,
+  body_filter? : Map[String, Bool],
+  already_emitted_specs? : Map[String, Bool],
+) -> UnifiedCompileOutput raise {
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name~,
+    files~,
+    sibling_mbt~,
+    wbtest_sources~,
+    imports~,
+    deps_mbti~,
+    deps_gmbti~,
+    imported_mono~,
+    imported_match_env?,
+    imported_pkg_aliases~,
+    macro_expander?,
+    mbt_compat~,
+    active_target~,
+    max_match_ty_steps?,
+    collect_info~,
+    timings?=elab_timings,
+    now_ns?,
+    body_filter?,
+  )
+  if has_elab_errors(elab.diagnostics) {
+    raise ElabDiagnostics(elab.diagnostics)
+  }
+  let combined_mono = @lower.mono_templates_map(imported_mono)
+  for k, v in extra_mono_fns {
+    combined_mono[k] = v
+  }
+  let lowered = @lower.lower_gmbt_package(
+    elab,
+    extra_mono_fns=combined_mono,
+    header~,
+    style~,
+    validate~,
+    timings?=lower_timings,
+    now_ns?,
+    body_filter?,
+    already_emitted_specs?,
+  )
+  let lower_errors : Array[@elab.Diagnostic] = []
+  for lf in lowered.files {
+    for d in lf.diagnostics {
+      if d.severity is Error {
+        lower_errors.push(d)
+      }
+    }
+  }
+  if !lower_errors.is_empty() {
+    raise ElabDiagnostics(lower_errors)
+  }
+  { elab, lowered, }
+}
+
+///|
+fn collect_compiled_non_error_diags(
+  compiled : UnifiedCompileOutput,
+  file_suffix? : String,
+) -> Array[@elab.Diagnostic] {
+  let out : Array[@elab.Diagnostic] = []
+  let keep = fn(d : @elab.Diagnostic) -> Bool {
+    if d.severity is Error {
+      return false
+    }
+    match file_suffix {
+      Some(sfx) => d.span.file.has_suffix(sfx)
+      None => true
+    }
+  }
+  for d in compiled.elab.diagnostics {
+    if keep(d) {
+      out.push(d)
+    }
+  }
+  for lf in compiled.lowered.files {
+    for d in lf.diagnostics {
+      if keep(d) {
+        out.push(d)
+      }
+    }
+  }
+  out
+}
+
+///|
+fn merge_match_envs(
+  base : @sema.MatchTypeEnv?,
+  added : @sema.MatchTypeEnv,
+) -> @sema.MatchTypeEnv {
+  let out = @sema.MatchTypeEnv::new()
+  if base is Some(b) {
+    out.merge_from(b)
+  }
+  out.merge_from(added)
+  out
+}
+
+///|
+/// Returns `true` when `src` contains a `#graft.monomorph`
+/// attribute or a Match Type declaration (`type Foo[...] = match ...`), skipping
+/// comments, strings, and value-level `match` expressions via lossless `@cst.lex_cst`.
+fn gmbt_has_monomorph_or_match_type(src : String) -> Bool {
+  if !src.contains("monomorph") && !src.contains("match") {
+    return false
+  }
+  let toks = lex_non_trivia(src)
+  let n = toks.length()
+  for i in 0..<n {
+    if i + 3 < n &&
+      tok_is(toks[i], .Hash) &&
+      tok_is(toks[i + 1], .Ident) &&
+      toks[i + 1].1 == "graft" &&
+      tok_is(toks[i + 2], .Dot) &&
+      tok_is(toks[i + 3], .Ident) &&
+      toks[i + 3].1 == "monomorph" {
+      return true
+    }
+    if tok_is(toks[i], .KwType) &&
+      (i == 0 ||
+        (!tok_is(toks[i - 1], .Dot) && !tok_is(toks[i - 1], .ColonColon))) &&
+      i + 2 < n &&
+      tok_is(toks[i + 1], .UpperIdent) {
+      let mut j = i + 2
+      if tok_is(toks[j], .LBracket) {
+        let mut depth = 1
+        j += 1
+        while j < n && depth > 0 {
+          if tok_is(toks[j], .LBracket) {
+            depth += 1
+          } else if tok_is(toks[j], .RBracket) {
+            depth -= 1
+          }
+          j += 1
+        }
+      }
+      if j + 1 < n && tok_is(toks[j], .Eq) && tok_is(toks[j + 1], .KwMatch) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn dep_gmbt_needs_elaboration(dep_gmbt : Array[(String, String)]) -> Bool {
+  for pair in dep_gmbt {
+    if gmbt_has_monomorph_or_match_type(pair.1) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Recursively elaborates imported `.gmbt` dependency packages (across workspace
+/// members and `.mooncakes`, e.g. `graft-lang/std/tuple` and `graft-lang/std/elab/derive`)
+/// in-memory so downstream packages receive their `#graft.monomorph` templates and
+/// Match Type definitions automatically.
+async fn load_imported_gmbt_deps(
+  imports : Array[@sema.PkgImport],
+  mod_dir : String?,
+  work_dir : String?,
+  member_dirs : Map[String, String],
+  active_target~ : String = "native",
+  cache : Map[String, @elab.ElabPackageResult],
+  visiting : Map[String, Bool],
+  consumer_dir~ : String = "",
+  dep_edges? : Array[(String, String)],
+  loaded_snaps? : Map[String, @vm.ModuleSnapshot],
+) -> (Array[@elab.CoreDecl], @sema.MatchTypeEnv, Array[String]) {
+  let shared_snaps = match loaded_snaps {
+    Some(s) => s
+    None => Map([])
+  }
+  let acc : #(
+    mono : Array[@elab.CoreDecl],
+    match_env : @sema.MatchTypeEnv,
+    aliases : Array[String],
+  ) = #(mono = [], match_env = @sema.MatchTypeEnv::new(), aliases = [])
+  for imp in imports {
+    if imp.package_name.has_prefix("moonbitlang/") {
+      continue
+    }
+    guard resolve_pkg_dir(
+      imp.package_name,
+      mod_dir,
+      work_dir,
+      member_dirs,
+    ) is Some(raw_dep_dir) else {
+      continue
+    }
+    let abs_dep = @fs.realpath(raw_dep_dir) catch {
+      _ => raw_dep_dir
+    }
+    if dep_edges is Some(edges) &&
+      !consumer_dir.is_empty() &&
+      consumer_dir != abs_dep {
+      edges.push((consumer_dir, abs_dep))
+    }
+    let dep_elab_opt : @elab.ElabPackageResult? = match cache.get(abs_dep) {
+      Some(cached) => Some(cached)
+      None =>
+        if visiting.contains(abs_dep) {
+          None
+        } else {
+          visiting[abs_dep] = true
+          defer visiting.remove(abs_dep)
+          let dep_pkg_mf = load_pkg_manifest(abs_dep)
+          let dep_mpkg_src = @fs.read_text(join_path(abs_dep, "moon.pkg")) catch {
+            _ => ""
+          }
+          let dep_eff_mf = @manifest.resolve_effective_manifest(
+            dep_pkg_mf,
+            moon_pkg_src=dep_mpkg_src,
+          )
+          if dep_eff_mf.mbt_compat is Strict {
+            None
+          } else {
+            let (dep_all, _) = scan_sources(
+              abs_dep,
+              include_tests=false,
+              active_target~,
+            )
+            let dep_gmbt : Array[(String, String)] = []
+            let gmbt_stems : Map[String, Bool] = Map([])
+            for pair in dep_all {
+              if pair.0.has_suffix(".gmbt") {
+                dep_gmbt.push(pair)
+                let stem = pair.0.clamped_view(
+                  start=0,
+                  end=pair.0.length() - 5,
+                ).to_owned()
+                gmbt_stems[stem] = true
+              }
+            }
+            let dep_mbt : Array[(String, String)] = []
+            for pair in dep_all {
+              if pair.0.has_suffix(".mbt") {
+                let stem = pair.0.clamped_view(
+                  start=0,
+                  end=pair.0.length() - 4,
+                ).to_owned()
+                if !gmbt_stems.contains(stem) {
+                  dep_mbt.push(pair)
+                }
+              }
+            }
+            if dep_gmbt.is_empty() ||
+              (dep_eff_mf.uses.is_empty() &&
+                !dep_gmbt_needs_elaboration(dep_gmbt)) {
+              None
+            } else {
+              let dep_deps = discover_pkg_deps(
+                abs_dep,
+                imp.package_name,
+                active_target~,
+              )
+              let (sub_mono, sub_match, sub_aliases) = load_imported_gmbt_deps(
+                dep_deps.imports,
+                dep_deps.mod_dir,
+                dep_deps.work_dir,
+                dep_deps.member_dirs,
+                active_target~,
+                cache,
+                visiting,
+                consumer_dir=abs_dep,
+                dep_edges?,
+                loaded_snaps=shared_snaps,
+              )
+              let dep_avail = discover_available_macros(
+                dep_eff_mf,
+                abs_dep,
+                dep_deps,
+                scope=.Default,
+              )
+              let dep_used_macros : Array[(String, String)] = []
+              let dep_max_steps = resolve_max_match_ty_steps()
+              let el = compile_with_lazy_macros(
+                dep_avail,
+                dep_gmbt,
+                dep_deps,
+                shared_snaps,
+                dep_used_macros,
+                visiting~,
+                fn(macro_expander) {
+                  @elab.elaborate_pkg(
+                    @elab.ElabPkgInput::new(
+                      pkg_name=dep_deps.pkg_name,
+                      files=dep_gmbt,
+                      imports=dep_deps.imports,
+                      deps_mbti=dep_deps.deps_mbti,
+                      deps_gmbti=dep_deps.deps_gmbti,
+                      imported_mono=sub_mono,
+                      imported_match_env=sub_match,
+                      imported_pkg_aliases=sub_aliases,
+                      sibling_mbt=dep_mbt,
+                      macro_expander?,
+                      active_target~,
+                      max_match_ty_steps?=dep_max_steps,
+                      collect_info=false,
+                    ),
+                  ) catch {
+                    e =>
+                      raise DepElabDiagnostics(
+                        pkg_name=dep_deps.pkg_name,
+                        diags=[e.to_diagnostic()],
+                      )
+                  }
+                },
+              )
+              if has_elab_errors(el.diagnostics) {
+                raise DepElabDiagnostics(
+                  pkg_name=dep_deps.pkg_name,
+                  diags=el.diagnostics,
+                )
+              }
+              cache[abs_dep] = el
+              Some(el)
+            }
+          }
+        }
+    }
+    if dep_elab_opt is Some(dep_elab) {
+      for d in dep_elab.mono_templates {
+        acc.mono.push(d)
+      }
+      acc.match_env.merge_from(dep_elab.match_env)
+      if !imp.alias_.is_empty() && !acc.aliases.contains(imp.alias_) {
+        acc.aliases.push(imp.alias_)
+      }
+      let seg = last_segment(imp.package_name)
+      if !seg.is_empty() && !acc.aliases.contains(seg) {
+        acc.aliases.push(seg)
+      }
+    }
+  }
+  (acc.mono, acc.match_env, acc.aliases)
+}
+
+///|
+fn replace_pkg_gmbti_entry(
+  entries : Array[@iface.GmbtiFile],
+  pkg_name : String,
+  replacement : @iface.GmbtiFile?,
+) -> Array[@iface.GmbtiFile] {
+  let out : Array[@iface.GmbtiFile] = []
+  for existing in entries {
+    if pkg_name.is_empty() || existing.pkg != pkg_name {
+      out.push(existing)
+    }
+  }
+  if replacement is Some(gf) && !gf.is_empty() {
+    out.push(gf)
+  }
+  out
+}
+
+///|
+/// Atomically writes `content` to `path` via a unique sibling temp file and rename.
+async fn write_text_atomic_raise(
+  path : String,
+  content : String,
+) -> Unit raise DriverError {
+  let seed = blake3_hex_prefix_u64(blake3_str_hex(path))
+  let mut tmp_path = ""
+  let mut created = false
+  let mut last_err = ""
+  for attempt in 0..<16 {
+    let tag = next_atomic_tmp_tag(seed, attempt)
+    let cand = @graft_macros.fmt_str!("{:s}.tmp.{:s}", path, tag)
+    let ok = try {
+      @fs.write_text(cand, content, create_mode=CreateNew)
+      true
+    } catch {
+      e => {
+        last_err = "\{e}"
+        false
+      }
+    }
+    if ok {
+      tmp_path = cand
+      created = true
+      break
+    }
+  }
+  if !created {
+    raise DriverError::Io("failed to write '\{path}': \{last_err}")
+  }
+  @fs.rename(tmp_path, path, replace=true) catch {
+    e => {
+      @fs.remove(tmp_path, allow_missing=true) catch {
+        _ => ()
+      }
+      raise DriverError::Io("failed to write '\{path}': \{e}")
+    }
+  }
+}
+
+///|
+/// Applies generated output files idempotently using native async `@fs` I/O,
+/// or verifies them in `check` mode without blocking the `@async` event loop.
+/// Identical files are never rewritten (preserving mtimes for incremental builds),
+/// missing parent directories are created automatically, and `check=true` raises
+/// `DriverError::CheckFailed` with exact drift descriptions.
+async fn apply_outputs_async(
+  outputs : Array[OutputFile],
+  check~ : Bool = false,
+) -> Array[WriteOutcome] raise DriverError {
+  let outcomes : Array[WriteOutcome] = []
+  let failures : Array[String] = []
+  for out in outputs {
+    let exists = @fs.exists(out.path) catch {
+      _ => false
+    }
+    if exists {
+      let existing = @fs.read_text(out.path) catch {
+        e => raise DriverError::Io("failed to read '\{out.path}': \{e}")
+      }
+      if existing == out.content {
+        outcomes.push(
+          if check {
+            WriteOutcome::UpToDate(out.path)
+          } else {
+            WriteOutcome::Unchanged(out.path)
+          },
+        )
+      } else if check {
+        outcomes.push(WriteOutcome::OutOfDate(out.path))
+        failures.push("\{out.path} (out of date)")
+      } else {
+        write_text_atomic_raise(out.path, out.content)
+        outcomes.push(WriteOutcome::Written(out.path))
+      }
+    } else if check {
+      outcomes.push(WriteOutcome::Missing(out.path))
+      failures.push("\{out.path} (missing)")
+    } else {
+      let parent = parent_dir(out.path)
+      if !parent.is_empty() && parent != "." && parent != "/" {
+        @fs.mkdir(parent, recursive=true, allow_existing=true) catch {
+          e =>
+            raise DriverError::Io(
+              "failed to create directory '\{parent}': \{e}",
+            )
+        }
+      }
+      write_text_atomic_raise(out.path, out.content)
+      outcomes.push(WriteOutcome::Written(out.path))
+    }
+  }
+  if check && !failures.is_empty() {
+    raise DriverError::CheckFailed(failures)
+  }
+  outcomes
+}
+
+///|
+/// Compilation scope within a `.gmbt` package.
+priv enum PkgCompileScope {
+  Main
+  BlackboxTest
+  WhiteboxTest
+}
+
+///|
+/// Resolved cross-package elaboration inputs (`#graft.monomorph` templates,
+/// `MatchTypeEnv`, and package aliases) for a single compilation scope.
+priv struct ScopeElabEnv {
+  mono : Array[@elab.CoreDecl]
+  match_env : @sema.MatchTypeEnv
+  aliases : Array[String]
+}
+
+///|
+/// Resolves transitive `.gmbt` dependency elaboration inputs for `imports`,
+/// merging them on top of an optional `base` environment and optionally
+/// registering `self_pkg_name`'s short alias (for blackbox tests).
+async fn resolve_scope_elab_env(
+  imports : Array[@sema.PkgImport],
+  pkg_deps : PkgDeps,
+  active_target~ : String = "native",
+  shared_dep_cache : Map[String, @elab.ElabPackageResult],
+  visiting : Map[String, Bool],
+  base? : ScopeElabEnv,
+  self_pkg_name~ : String = "",
+) -> ScopeElabEnv {
+  let (dep_mono, dep_match, dep_aliases) = load_imported_gmbt_deps(
+    imports,
+    pkg_deps.mod_dir,
+    pkg_deps.work_dir,
+    pkg_deps.member_dirs,
+    active_target~,
+    shared_dep_cache,
+    visiting,
+  )
+  let mono : Array[@elab.CoreDecl] = match base {
+    Some(b) => {
+      let merged = b.mono.copy()
+      for d in dep_mono {
+        merged.push(d)
+      }
+      merged
+    }
+    None => dep_mono
+  }
+  let match_env = match base {
+    Some(b) => merge_match_envs(Some(b.match_env), dep_match)
+    None => dep_match
+  }
+  let aliases : Array[String] = match base {
+    Some(b) => {
+      let merged = b.aliases.copy()
+      for a in dep_aliases {
+        if !merged.contains(a) {
+          merged.push(a)
+        }
+      }
+      merged
+    }
+    None => dep_aliases
+  }
+  if !self_pkg_name.is_empty() {
+    let self_alias = last_segment(self_pkg_name)
+    if !self_alias.is_empty() && !aliases.contains(self_alias) {
+      aliases.push(self_alias)
+    }
+  }
+  { mono, match_env, aliases, }
+}
+
+///|
+/// Compiles a single package scope (`Main`, `BlackboxTest`, or `WhiteboxTest`)
+/// through `resolve_scope_elab_env` and `compile_pkg_unified`, unifying the
+/// scope-specific wiring shared by `sync_pkg_dir_unified`, `run_direct_cli`,
+/// and `prepare_doctest_job_from_loaded`.
+async fn compile_pkg_scope_unified(
+  scope : PkgCompileScope,
+  pkg_name~ : String,
+  files~ : Array[(String, String)],
+  sibling_mbt~ : Array[(String, String)] = [],
+  main_gmbt~ : Array[(String, String)] = [],
+  main_mbt~ : Array[(String, String)] = [],
+  wbtest_sources~ : Array[(String, String)] = [],
+  imports~ : Array[@sema.PkgImport] = [],
+  deps_mbti~ : Array[@syn.MbtiFile] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  pkg_deps~ : PkgDeps,
+  active_target~ : String = "native",
+  shared_dep_cache : Map[String, @elab.ElabPackageResult],
+  visiting : Map[String, Bool],
+  base_env? : ScopeElabEnv,
+  own_gmbti? : @iface.GmbtiFile,
+  replace_own_gmbti~ : Bool = false,
+  include_self_alias~ : Bool = false,
+  macro_expander? : @elab.MacroExpander,
+  mbt_compat~ : @manifest.MbtCompatMode = Off,
+  max_match_ty_steps? : Int32,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  collect_info~ : Bool = true,
+  elab_timings? : @elab.ElabTimings,
+  lower_timings? : @lower.LowerTimings,
+  now_ns? : () -> Int64,
+  body_filter? : Map[String, Bool],
+  already_emitted_specs? : Map[String, Bool],
+) -> UnifiedCompileOutput {
+  let eff_files : Array[(String, String)] = match scope {
+    WhiteboxTest => {
+      let combined = main_gmbt.copy()
+      for p in files {
+        combined.push(p)
+      }
+      combined
+    }
+    Main | BlackboxTest => files
+  }
+  let eff_sib_mbt : Array[(String, String)] = match scope {
+    WhiteboxTest => {
+      let combined = main_mbt.copy()
+      for p in sibling_mbt {
+        combined.push(p)
+      }
+      combined
+    }
+    Main | BlackboxTest => sibling_mbt
+  }
+  let eff_gmbti = match scope {
+    BlackboxTest if replace_own_gmbti => {
+      let target_pkg = match own_gmbti {
+        Some(gf) if !gf.pkg.is_empty() => gf.pkg
+        _ => pkg_name
+      }
+      replace_pkg_gmbti_entry(deps_gmbti, target_pkg, own_gmbti)
+    }
+    _ => deps_gmbti
+  }
+  let self_pkg_name = match scope {
+    BlackboxTest if include_self_alias => pkg_name
+    _ => ""
+  }
+  let elab_env = resolve_scope_elab_env(
+    imports,
+    pkg_deps,
+    active_target~,
+    shared_dep_cache,
+    visiting,
+    base?=base_env,
+    self_pkg_name~,
+  )
+  compile_pkg_unified(
+    pkg_name~,
+    files=eff_files,
+    imports~,
+    deps_mbti~,
+    deps_gmbti=eff_gmbti,
+    imported_mono=elab_env.mono,
+    imported_match_env=elab_env.match_env,
+    imported_pkg_aliases=elab_env.aliases,
+    sibling_mbt=eff_sib_mbt,
+    wbtest_sources=if scope is Main { wbtest_sources } else { [] },
+    macro_expander?,
+    mbt_compat~,
+    active_target~,
+    max_match_ty_steps?,
+    style~,
+    collect_info~,
+    elab_timings?,
+    lower_timings?,
+    now_ns?,
+    body_filter?,
+    already_emitted_specs?,
+  )
+}
+
+///|
+/// Evicts `dep_fp_cache` entries belonging to `abs_dir` (`abs_dir + "::*"`) and
+/// transitively evicts any cached ancestor directories that depend on `abs_dir`
+/// (tracked via `dep_fp_parents`), while preserving unaffected sibling/upstream caches.
+fn invalidate_dep_fp_cache_for_dir(
+  dep_fp_cache : Map[String, String]?,
+  abs_dir : String,
+  dep_fp_parents? : Map[String, Array[String]],
+) -> Unit {
+  if dep_fp_cache is Some(dfpc) {
+    let queue : Array[String] = [abs_dir]
+    let visited : Map[String, Bool] = Map([(abs_dir, true)])
+    let mut head : Int32 = 0
+    while head < queue.length() {
+      let cur_dir = queue[head]
+      head += 1
+      let prefix = cur_dir + "::"
+      let to_remove : Array[String] = []
+      for k, _ in dfpc {
+        if k.has_prefix(prefix) {
+          to_remove.push(k)
+        }
+      }
+      for k in to_remove {
+        dfpc.remove(k)
+      }
+      if dep_fp_parents is Some(parents_map) {
+        if parents_map.get(cur_dir) is Some(parents) {
+          for p in parents {
+            if !visited.contains(p) {
+              visited[p] = true
+              queue.push(p)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Preloaded per-package disk inputs read once per `sync_pkg_dir_unified` invocation
+/// (eliminating redundant `moon.pkg`, `graft.pkg`, and directory listing reads).
+priv struct PackageBuildInputs {
+  abs_dir : String
+  moon_pkg_src : String?
+  preloaded_cfg : PreloadedPkgConfig
+  fp_preloaded_cfg : PreloadedPkgConfig?
+  targets_map : Map[String, Array[String]]
+  pkg_deps : PkgDeps
+  pkg_mf : @manifest.PkgManifest?
+  eff_mf : @manifest.PkgManifest
+  main_all : Array[(String, String)]
+  main_gmbt : Array[(String, String)]
+  main_mbt : Array[(String, String)]
+  bb_tests : Array[(String, String)]
+  bb_mbt : Array[(String, String)]
+  scanned_wb_tests : Array[(String, String)]
+  wb_tests : Array[(String, String)]
+  wb_mbt : Array[(String, String)]
+}
+
+///|
+priv enum SourceBucket {
+  MainGmbt
+  MainMbt
+  BbGmbt
+  BbMbt
+  WbGmbt
+  WbMbt
+}
+
+///|
+/// Reads `moon.pkg`, `graft.pkg`, the package directory listing, dependencies,
+/// manifests, and active-target source files ONCE for `pkg_dir`.
+async fn load_package_build_inputs(
+  pkg_dir : String,
+  pkg_name~ : String = "",
+  active_target~ : String = "native",
+  include_tests~ : Bool = true,
+) -> PackageBuildInputs {
+  let abs_dir = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  let mut moon_pkg_src : String? = None
+  let mut moon_pkg_readable = true
+  let mut graft_pkg_src : String? = None
+  let mut entries : Array[String] = []
+  @async.with_task_group(
+    group => {
+      group.spawn_bg(
+        () => {
+          let moon_pkg_path = join_path(abs_dir, "moon.pkg")
+          let exists = @fs.exists(moon_pkg_path) catch {
+            _ => {
+              moon_pkg_readable = false
+              false
+            }
+          }
+          if exists {
+            let txt_opt : String? = Some(@fs.read_text(moon_pkg_path)) catch {
+              _ => {
+                moon_pkg_readable = false
+                None
+              }
+            }
+            moon_pkg_src = Some(txt_opt.unwrap_or(""))
+          }
+        },
+      )
+      group.spawn_bg(
+        () => {
+          let manifest_path = join_path(abs_dir, "graft.pkg")
+          let exists = @fs.exists(manifest_path) catch {
+            _ => false
+          }
+          if exists {
+            let msrc = @fs.read_text(manifest_path) catch {
+              e =>
+                raise DriverError::Io(
+                  "cannot read '\{manifest_path}': \{e}",
+                )
+            }
+            graft_pkg_src = Some(msrc)
+          }
+        },
+      )
+      group.spawn_bg(
+        () => {
+          entries = @fs.readdir(abs_dir, sort=true) catch {
+            e =>
+              raise DriverError::Io("cannot read dir '\{abs_dir}': \{e}")
+          }
+        },
+      )
+    },
+  )
+  let pkg_mf : @manifest.PkgManifest? = match graft_pkg_src {
+    Some(gsrc) =>
+      Some(
+        @manifest.parse_pkg_manifest(gsrc, path=join_path(abs_dir, "graft.pkg")),
+      )
+    None => None
+  }
+  let targets_map = match moon_pkg_src {
+    Some(psrc) => parse_moon_pkg_targets(psrc)
+    None => Map([])
+  }
+  let preloaded_cfg : PreloadedPkgConfig = {
+    moon_pkg_src,
+    graft_pkg_src,
+    pkg_mf,
+  }
+  let fp_preloaded_cfg : PreloadedPkgConfig? = if moon_pkg_readable {
+    Some(preloaded_cfg)
+  } else {
+    None
+  }
+  let mut has_main_gmbt_cand = false
+  let mut has_bb_gmbt_cand = false
+  let mut has_wb_gmbt_cand = false
+  let classified : Array[(String, SourceBucket)] = []
+  for name in entries {
+    if is_graft_emitted_mbt(name) {
+      continue
+    }
+    let is_gmbt = name.has_suffix(".gmbt")
+    let is_mbt = name.has_suffix(".mbt")
+    if !is_gmbt && !is_mbt {
+      continue
+    }
+    if !file_matches_target(name, targets_map, active_target) {
+      continue
+    }
+    let bucket : SourceBucket = if name.has_suffix("_wbtest.gmbt") {
+      has_wb_gmbt_cand = true
+      SourceBucket::WbGmbt
+    } else if name.has_suffix("_wbtest.mbt") {
+      SourceBucket::WbMbt
+    } else if name.has_suffix("_test.gmbt") {
+      has_bb_gmbt_cand = true
+      SourceBucket::BbGmbt
+    } else if name.has_suffix("_test.mbt") {
+      SourceBucket::BbMbt
+    } else if is_gmbt {
+      has_main_gmbt_cand = true
+      SourceBucket::MainGmbt
+    } else {
+      SourceBucket::MainMbt
+    }
+    classified.push((name, bucket))
+  }
+  let to_read : Array[(String, SourceBucket)] = []
+  for item in classified {
+    let (name, bucket) = item
+    let should_read = match bucket {
+      MainGmbt | MainMbt => true
+      BbGmbt => include_tests
+      BbMbt => include_tests && has_bb_gmbt_cand
+      WbGmbt => include_tests || has_main_gmbt_cand
+      WbMbt => include_tests && has_wb_gmbt_cand
+    }
+    if should_read {
+      to_read.push((join_path(abs_dir, name), bucket))
+    }
+  }
+  let mut pkg_deps_opt : PkgDeps? = None
+  let mut loaded_sources : Array[(String, String, SourceBucket)?] = []
+  @async.with_task_group(
+    group => {
+      group.spawn_bg(
+        () => {
+          pkg_deps_opt = Some(
+            discover_pkg_deps(
+              abs_dir,
+              pkg_name,
+              active_target~,
+              preloaded_cfg~,
+            ),
+          )
+        },
+      )
+      group.spawn_bg(
+        () => {
+          loaded_sources = map_bounded_ordered(
+            to_read,
+            WORKSPACE_IO_CONCURRENCY,
+            async fn(item) {
+              let (full, bucket) = item
+              if is_dir(full) {
+                return None
+              }
+              let content = @fs.read_text(full) catch {
+                e =>
+                  raise DriverError::Io(
+                    "cannot read file '\{full}': \{e}",
+                  )
+              }
+              Some((full, content, bucket))
+            },
+          )
+        },
+      )
+    },
+  )
+  let pkg_deps = match pkg_deps_opt {
+    Some(d) => d
+    None =>
+      discover_pkg_deps(abs_dir, pkg_name, active_target~, preloaded_cfg~)
+  }
+  let eff_mf = @manifest.resolve_effective_manifest(
+    pkg_mf,
+    moon_pkg_src=moon_pkg_src.unwrap_or(""),
+  )
+  let main_all : Array[(String, String)] = []
+  let main_gmbt : Array[(String, String)] = []
+  let main_mbt : Array[(String, String)] = []
+  let bb_tests : Array[(String, String)] = []
+  let bb_mbt : Array[(String, String)] = []
+  let scanned_wb_tests : Array[(String, String)] = []
+  let wb_mbt : Array[(String, String)] = []
+  for item_opt in loaded_sources {
+    if item_opt is Some((full, content, bucket)) {
+      let pair = (full, content)
+      match bucket {
+        MainGmbt => {
+          main_all.push(pair)
+          main_gmbt.push(pair)
+        }
+        MainMbt => {
+          main_all.push(pair)
+          main_mbt.push(pair)
+        }
+        BbGmbt => bb_tests.push(pair)
+        BbMbt => bb_mbt.push(pair)
+        WbGmbt => scanned_wb_tests.push(pair)
+        WbMbt => wb_mbt.push(pair)
+      }
+    }
+  }
+  main_all.sort_by(fn(a, b) { a.0.compare(b.0) })
+  main_gmbt.sort_by(fn(a, b) { a.0.compare(b.0) })
+  main_mbt.sort_by(fn(a, b) { a.0.compare(b.0) })
+  bb_tests.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let eff_bb_mbt : Array[(String, String)] = if bb_tests.is_empty() {
+    []
+  } else {
+    bb_mbt.sort_by(fn(a, b) { a.0.compare(b.0) })
+    bb_mbt
+  }
+  let eff_scanned_wb : Array[(String, String)] = if include_tests ||
+    !main_gmbt.is_empty() {
+    scanned_wb_tests.sort_by(fn(a, b) { a.0.compare(b.0) })
+    scanned_wb_tests
+  } else {
+    []
+  }
+  let wb_tests : Array[(String, String)] = if include_tests {
+    eff_scanned_wb
+  } else {
+    []
+  }
+  let eff_wb_mbt : Array[(String, String)] = if wb_tests.is_empty() {
+    []
+  } else {
+    wb_mbt.sort_by(fn(a, b) { a.0.compare(b.0) })
+    wb_mbt
+  }
+  {
+    abs_dir,
+    moon_pkg_src,
+    preloaded_cfg,
+    fp_preloaded_cfg,
+    targets_map,
+    pkg_deps,
+    pkg_mf,
+    eff_mf,
+    main_all,
+    main_gmbt,
+    main_mbt,
+    bb_tests,
+    bb_mbt: eff_bb_mbt,
+    scanned_wb_tests: eff_scanned_wb,
+    wb_tests,
+    wb_mbt: eff_wb_mbt,
+  }
+}
+
+///|
+fn record_used_macro_pair(
+  used_macros : Array[(String, String)],
+  alias_ : String,
+  abs_dir : String,
+) -> Unit {
+  let pair = (alias_, abs_dir)
+  if !used_macros.contains(pair) {
+    used_macros.push(pair)
+  }
+}
+
+///|
+/// Runs `run` with lazy on-demand macro VM materialization over `avail`:
+/// 1. Pre-compiles only candidate aliases directly invoked in `sources` (0 retries for
+///    direct macro calls, 0 VM compiles for pure runtime consumers).
+/// 2. Installs `@vm.ModuleSnapshot::deferred(alias_, requested)` for remaining available
+///    macros so Wave-2 / nested macro expansions and unqualified calls trigger async
+///    materialization and a clean retry automatically.
+/// 3. Appends every actually materialized `(alias_, abs_dir)` into `used_macros`.
+async fn[T] compile_with_lazy_macros(
+  avail : Array[AvailableMacro],
+  sources : Array[(String, String)],
+  deps : PkgDeps,
+  loaded_snaps : Map[String, @vm.ModuleSnapshot],
+  used_macros : Array[(String, String)],
+  visiting? : Map[String, Bool],
+  run : async (@elab.MacroExpander?) -> T,
+) -> T {
+  if avail.is_empty() {
+    return run(None)
+  }
+  let avail_by_alias : Map[String, AvailableMacro] = Map([])
+  let cand_aliases : Map[String, Bool] = Map([])
+  for m in avail {
+    avail_by_alias[m.alias_] = m
+    cand_aliases[m.alias_] = true
+  }
+  let direct_aliases = scan_direct_macro_aliases_in_sources(
+    sources,
+    cand_aliases,
+  )
+  let eager_targets : Array[AvailableMacro] = []
+  for al in direct_aliases {
+    if avail_by_alias.get(al) is Some(m) {
+      if !loaded_snaps.contains(m.abs_dir) {
+        if !eager_targets.any(fn(x) { x.abs_dir == m.abs_dir }) {
+          eager_targets.push(m)
+        }
+      } else {
+        record_used_macro_pair(used_macros, m.alias_, m.abs_dir)
+      }
+    }
+  }
+  if !eager_targets.is_empty() {
+    for loaded in compile_available_macros_subset(
+      eager_targets,
+      deps,
+      visiting?,
+    ) {
+      let (al, abs_dir, snap, _, _) = loaded
+      loaded_snaps[abs_dir] = snap
+      record_used_macro_pair(used_macros, al, abs_dir)
+    }
+  }
+  let requested : Array[String] = []
+  let scope_snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+  for m in avail {
+    match loaded_snaps.get(m.abs_dir) {
+      Some(real_snap) => scope_snaps[m.alias_] = real_snap
+      None => scope_snaps[m.alias_] = @vm.ModuleSnapshot::deferred(
+        m.alias_,
+        requested,
+      )
+    }
+  }
+  let max_attempts = avail.length() + 1
+  for _ in 0..<max_attempts {
+    requested.clear()
+    let expander = macro_expander_from_snapshots(scope_snaps)
+    let res : Result[T, Error] = try {
+      Ok(run(expander))
+    } catch {
+      e => Err(e)
+    }
+    if !requested.is_empty() {
+      let to_load : Array[AvailableMacro] = []
+      for req_al in requested {
+        if avail_by_alias.get(req_al) is Some(m) &&
+          !loaded_snaps.contains(m.abs_dir) &&
+          !to_load.any(fn(x) { x.abs_dir == m.abs_dir }) {
+          to_load.push(m)
+        }
+      }
+      if !to_load.is_empty() {
+        for loaded in compile_available_macros_subset(to_load, deps, visiting?) {
+          let (al, abs_dir, snap, _, _) = loaded
+          loaded_snaps[abs_dir] = snap
+          scope_snaps[al] = snap
+          record_used_macro_pair(used_macros, al, abs_dir)
+        }
+        // Populate any sibling alias in this scope pointing at the same `abs_dir`.
+        for m in avail {
+          if loaded_snaps.get(m.abs_dir) is Some(real_snap) {
+            scope_snaps[m.alias_] = real_snap
+          }
+        }
+        continue
+      }
+    }
+    match res {
+      Ok(v) => return v
+      Err(e) => raise e
+    }
+  }
+  let final_expander = macro_expander_from_snapshots(scope_snaps)
+  run(final_expander)
+}
+
+///|
+fn fidx_compiled_pkg_sound(
+  compiled : UnifiedCompileOutput,
+  base_mono_count : Int32,
+  base_match_count : Int32,
+) -> Bool {
+  if compiled.elab.mono_templates.length() != base_mono_count ||
+    compiled.elab.match_env.decl_ids().length() != base_match_count ||
+    !compiled.lowered.emitted_specs.is_empty() {
+    return false
+  }
+  !compiled.elab.files.any(
+    fn(f) {
+      f.decls.any(
+        fn(d) {
+          match d {
+            AssocTrait(..)
+            | AssocImpl(..)
+            | HktTrait(..)
+            | HktImpl(..)
+            | Using(..) => true
+            _ => false
+          }
+        },
+      )
+    },
+  )
+}
+
+///|
+/// Compiles a `.gmbt` package directory (main + blackbox `_test.gmbt` + whitebox `_wbtest.gmbt`)
+/// — or a pure `.mbt` package declaring `export_macros` — through the single unified
+/// `cst -> sema -> elab -> lower -> emit` pipeline, writing deterministic 1:1 `_gmbt_*.mbt`
+/// files and `pkg.generated.gmbti`.
+async fn sync_pkg_dir_unified(
+  pkg_dir : String,
+  pkg_name~ : String = "",
+  out_dir? : String,
+  active_target~ : String = "native",
+  include_tests~ : Bool = true,
+  imported_mono~ : Array[@elab.CoreDecl] = [],
+  imported_match_env? : @sema.MatchTypeEnv,
+  imported_pkg_aliases~ : Array[String] = [],
+  dep_cache? : Map[String, @elab.ElabPackageResult],
+  dep_fp_cache? : Map[String, String],
+  dep_fp_parents? : Map[String, Array[String]],
+  check_drift~ : Bool = false,
+  quiet~ : Bool = false,
+  force_mbt_compat~ : Bool = false,
+  honor_explicit_off~ : Bool = false,
+  emit_style? : @emit.EmitStyle,
+  max_match_ty_steps? : Int32,
+  cache_dir? : String,
+  no_cache~ : Bool = false,
+  load_segment_maps~ : Bool = true,
+  collect_info~ : Bool = false,
+  collect_timings~ : Bool = cli_timings.val,
+) -> (UnifiedCompileOutput?, SyncReport) {
+  let t_pkg0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+  let inputs = load_package_build_inputs(
+    pkg_dir,
+    pkg_name~,
+    active_target~,
+    include_tests~,
+  )
+  let t_io1 = if collect_timings { cli_monotonic_ns() } else { 0L }
+  let abs_dir = inputs.abs_dir
+  let pkg_deps = inputs.pkg_deps
+  let pkg_mf = inputs.pkg_mf
+  let eff_mf = inputs.eff_mf
+  if eff_mf.is_macro && inputs.moon_pkg_src is Some(_) {
+    raise DriverError::Io(
+      "`macro = true` package `\{abs_dir}` must not contain `moon.pkg` (remove `moon.pkg` and declare dependencies via `uses` in `graft.pkg`)",
+    )
+  }
+  let eff_max_match_ty_steps = resolve_max_match_ty_steps(
+    explicit_override?=max_match_ty_steps,
+  )
+  let eff_style = match emit_style {
+    Some(s) => s
+    None => resolve_emit_style()
+  }
+  let resolved_pkg = if !pkg_name.is_empty() {
+    pkg_name
+  } else {
+    pkg_deps.pkg_name
+  }
+  let resolved_out_dir = match out_dir {
+    Some(d) => d
+    None => abs_dir
+  }
+  if resolved_out_dir != abs_dir {
+    @fs.mkdir(resolved_out_dir, recursive=true, allow_existing=true) catch {
+      e =>
+        raise DriverError::Io(
+          "cannot create output dir '\{resolved_out_dir}': \{e}",
+        )
+    }
+  }
+  let main_all = inputs.main_all
+  let main_gmbt = inputs.main_gmbt
+  let main_mbt = inputs.main_mbt
+  let bb_tests = inputs.bb_tests
+  let bb_mbt = inputs.bb_mbt
+  let scanned_wb_tests = inputs.scanned_wb_tests
+  let wb_tests = inputs.wb_tests
+  let wb_mbt = inputs.wb_mbt
+  let report = SyncReport::empty()
+  report.active_target = active_target
+  report.pkg_dirs.push(abs_dir)
+  let label = if resolved_pkg.is_empty() {
+    last_segment(abs_dir)
+  } else {
+    resolved_pkg
+  }
+  let timing_entry : PkgTimingEntry? = if collect_timings {
+    let te = PkgTimingEntry::empty(label)
+    te.io_ns = t_io1 - t_pkg0
+    Some(te)
+  } else {
+    None
+  }
+  let opt_elab_timings : @elab.ElabTimings? = match timing_entry {
+    Some(te) => Some(te.elab)
+    None => None
+  }
+  let opt_lower_timings : @lower.LowerTimings? = match timing_entry {
+    Some(te) => Some(te.lower)
+    None => None
+  }
+  let opt_now_ns : (() -> Int64)? = if collect_timings {
+    Some(cli_monotonic_ns)
+  } else {
+    None
+  }
+  let has_export_macros = eff_mf.export_macros is Some(_)
+  if main_gmbt.is_empty() &&
+    bb_tests.is_empty() &&
+    wb_tests.is_empty() &&
+    !has_export_macros {
+    let stale_paths = collect_stale_emitted_paths(
+      abs_dir,
+      resolved_out_dir,
+      Map([]),
+      has_export_macros~,
+    )
+    if check_drift && !stale_paths.is_empty() {
+      raise DriverError::CheckFailed(stale_paths)
+    }
+    if !check_drift {
+      remove_stale_emitted_paths(stale_paths, label, quiet~)
+      if !stale_paths.is_empty() {
+        invalidate_dep_fp_cache_for_dir(dep_fp_cache, abs_dir, dep_fp_parents?)
+        if abs_dir.has_suffix("/elab") || abs_dir.has_suffix("\\elab") {
+          invalidate_std_elab_fp_cache_locked(dir=abs_dir)
+        }
+      }
+    }
+    return (None, report)
+  }
+  // Scan own companion `export_macros` directory via 0-VM CST scan (and hash for cache).
+  let mut own_export_meta : @iface.ExportMacrosMeta? = None
+  let mut own_export_macros_fp = ""
+  if eff_mf.export_macros is Some(rel_mac_path) {
+    let abs_export_dir = resolve_export_macros_dir(
+      abs_dir,
+      rel_mac_path,
+      label,
+    )
+    let meta = scan_macro_dir_exports_cst(abs_export_dir, rel_mac_path)
+    own_export_meta = Some(meta)
+    let exp_h = FpHasher::new("graft own export_macros v1")
+    exp_h.field("rel_path", meta.path)
+    exp_h.field("attrs", meta.attrs.join(","))
+    exp_h.field("bodies", meta.bodies.join(","))
+    exp_h.field("terms", meta.terms.join(","))
+    exp_h.field("ides", meta.ides.join(","))
+    exp_h.field("helpers", meta.helpers.join(","))
+    own_export_macros_fp = exp_h.finalize_hex()
+  }
+  report.pkg_count = 1
+  let all_src : Array[(String, String)] = []
+  for pair in main_gmbt {
+    report.sources.push(pair)
+    all_src.push(pair)
+  }
+  for pair in bb_tests {
+    report.sources.push(pair)
+    all_src.push(pair)
+  }
+  for pair in wb_tests {
+    report.sources.push(pair)
+    all_src.push(pair)
+  }
+  let explicit_off = match pkg_mf {
+    Some(pm) => pm.has_mbt_compat_field && pm.mbt_compat is Off
+    None => false
+  }
+  let strict_compat = (force_mbt_compat &&
+    !(honor_explicit_off && explicit_off)) ||
+    eff_mf.mbt_compat is Strict
+  let extra_dep_mbti : Array[@syn.MbtiFile] = []
+  let extra_dep_mbti_raw : Map[String, String] = Map([])
+  let extra_dep_gmbti : Array[@iface.GmbtiFile] = []
+  let (bb_imports, bb_mbti, bb_gmbti) = if !bb_tests.is_empty() {
+    let tup = augment_deps_for_test_scope(
+      abs_dir,
+      pkg_deps,
+      "test",
+      active_target~,
+      preloaded_cfg=inputs.preloaded_cfg,
+      deps_mbti_raw_out=extra_dep_mbti_raw,
+    )
+    for m in tup.1 {
+      extra_dep_mbti.push(m)
+    }
+    for g in tup.2 {
+      extra_dep_gmbti.push(g)
+    }
+    tup
+  } else {
+    ([], [], [])
+  }
+  let (wb_imports, wb_mbti, wb_gmbti) = if !wb_tests.is_empty() {
+    let tup = augment_deps_for_test_scope(
+      abs_dir,
+      pkg_deps,
+      "wbtest",
+      active_target~,
+      preloaded_cfg=inputs.preloaded_cfg,
+      deps_mbti_raw_out=extra_dep_mbti_raw,
+    )
+    for m in tup.1 {
+      extra_dep_mbti.push(m)
+    }
+    for g in tup.2 {
+      extra_dep_gmbti.push(g)
+    }
+    tup
+  } else {
+    ([], [], [])
+  }
+  let all_imports : Array[@sema.PkgImport] = pkg_deps.imports.copy()
+  for imp in bb_imports {
+    all_imports.push(imp)
+  }
+  for imp in wb_imports {
+    all_imports.push(imp)
+  }
+  if !pkg_deps.gmbti_iface_errors.is_empty() {
+    raise pkg_deps.gmbti_iface_errors[0]
+  }
+  if !pkg_deps.gmbti_errors.is_empty() {
+    let (gpath, gmsg) = pkg_deps.gmbti_errors[0]
+    raise DriverError::Io(
+      "failed to load dependency `.gmbti` `\{gpath}`: \{gmsg}",
+    )
+  }
+  // Discover all available macros (explicit `uses {}` + companion `export_macros`)
+  // WITHOUT eagerly compiling any macro VM.
+  let main_avail = discover_available_macros(
+    eff_mf,
+    abs_dir,
+    pkg_deps,
+    scope=.Default,
+  )
+  let bb_avail = if !bb_tests.is_empty() {
+    discover_available_macros(
+      eff_mf,
+      abs_dir,
+      pkg_deps,
+      scope=.Test,
+      extra_imports=bb_imports,
+    )
+  } else {
+    []
+  }
+  let wb_avail = if !wb_tests.is_empty() {
+    discover_available_macros(
+      eff_mf,
+      abs_dir,
+      pkg_deps,
+      scope=.Wbtest,
+      extra_imports=wb_imports,
+    )
+  } else {
+    []
+  }
+  let avail_alias_dirs : Map[String, Array[String]] = Map([])
+  let plugin_aliases : Array[String] = []
+  let register_avail_meta = fn(list : Array[AvailableMacro]) {
+    for m in list {
+      if !plugin_aliases.contains(m.alias_) {
+        plugin_aliases.push(m.alias_)
+      }
+      match avail_alias_dirs.get(m.alias_) {
+        Some(ds) => if !ds.contains(m.abs_dir) { ds.push(m.abs_dir) }
+        None => avail_alias_dirs[m.alias_] = [m.abs_dir]
+      }
+    }
+  }
+  register_avail_meta(main_avail)
+  register_avail_meta(bb_avail)
+  register_avail_meta(wb_avail)
+  plugin_aliases.sort()
+  given sctx : SyncCtx = {
+    out_dir: resolved_out_dir,
+    label,
+    plugin_aliases,
+    quiet,
+  }
+  let cache_path_opt = incr_cache_file_path(
+    abs_dir,
+    resolved_out_dir,
+    active_target,
+    pkg_deps.mod_dir,
+    pkg_deps.work_dir,
+    cache_dir_override?=cache_dir,
+    include_tests~,
+  )
+  let disk_pkg_gmbti_text = if !bb_tests.is_empty() {
+    @fs.read_text(join_path(abs_dir, "pkg.generated.gmbti")) catch {
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  let disk_out_gmbti_text = if !bb_tests.is_empty() {
+    if resolved_out_dir == abs_dir {
+      disk_pkg_gmbti_text
+    } else {
+      @fs.read_text(join_path(resolved_out_dir, "pkg.generated.gmbti")) catch {
+        _ => ""
+      }
+    }
+  } else {
+    ""
+  }
+  let cache_bypassed = no_cache || incr_cache_disabled()
+  let can_use_cache = !check_drift &&
+    !force_mbt_compat &&
+    !cache_bypassed &&
+    imported_mono.is_empty() &&
+    imported_match_env is None &&
+    imported_pkg_aliases.is_empty()
+  // Phase 1: check incremental cache using persisted `used_macros` raw file hashes
+  // BEFORE compiling any macro VM.
+  if can_use_cache {
+    let t_c0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+    if read_incr_cache_used_macros(cache_path_opt) is Some(prev_used_macros) {
+      let mut all_still_valid = true
+      for pair in prev_used_macros {
+        match avail_alias_dirs.get(pair.0) {
+          Some(dirs) if dirs.contains(pair.1) => ()
+          _ => {
+            all_still_valid = false
+            break
+          }
+        }
+      }
+      if all_still_valid {
+        if compute_used_macros_raw_fingerprints(prev_used_macros, pkg_deps) is Some(
+          prev_macro_fps,
+        ) {
+          if compute_incr_pkg_fingerprint(
+            abs_dir,
+            resolved_out_dir,
+            resolved_pkg,
+            active_target,
+            include_tests,
+            main_all,
+            bb_tests,
+            bb_mbt,
+            scanned_wb_tests,
+            wb_mbt,
+            pkg_deps,
+            all_imports,
+            prev_macro_fps,
+            strict_compat~,
+            emit_style=eff_style,
+            max_match_ty_steps?=eff_max_match_ty_steps,
+            extra_dep_mbti~,
+            extra_dep_mbti_raw~,
+            extra_dep_gmbti~,
+            own_pkg_gmbti_text=disk_pkg_gmbti_text,
+            own_out_gmbti_text=disk_out_gmbti_text,
+            own_export_macros_fp~,
+            dep_fp_cache?,
+            dep_fp_parents?,
+            preloaded_cfg?=inputs.fp_preloaded_cfg,
+          ) is Some(cache_fp) {
+            if try_hit_incr_cache(
+              cache_path_opt,
+              cache_fp,
+              abs_dir,
+              resolved_out_dir,
+              active_target,
+              include_tests,
+              plugin_aliases,
+              all_src,
+              load_segment_maps~,
+              preloaded_targets=inputs.targets_map,
+            ) is Some(hit_report) {
+              if timing_entry is Some(te) {
+                let t_end = cli_monotonic_ns()
+                te.cache_hit = true
+                te.cache_ns += t_end - t_c0
+                te.gmbt_files = all_src.length()
+                let mut g_lines : Int32 = 0
+                for p in all_src {
+                  g_lines += count_text_lines(p.1)
+                }
+                te.gmbt_lines = g_lines
+                te.emitted_files = hit_report.files.length()
+                te.total_ns = t_end - t_pkg0
+                hit_report.timings.push(te)
+              }
+              return (None, hit_report)
+            }
+          }
+        }
+      }
+    }
+    if timing_entry is Some(te) {
+      te.cache_ns += cli_monotonic_ns() - t_c0
+    }
+  }
+  let shared_dep_cache = match dep_cache {
+    Some(c) => c
+    None => Map([])
+  }
+  let loaded_snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+  let visiting : Map[String, Bool] = Map([(abs_dir, true)])
+  let t_dep0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+  let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+    pkg_deps.imports,
+    pkg_deps.mod_dir,
+    pkg_deps.work_dir,
+    pkg_deps.member_dirs,
+    active_target~,
+    shared_dep_cache,
+    visiting,
+    loaded_snaps~,
+  )
+  if timing_entry is Some(te) {
+    te.dep_load_ns += cli_monotonic_ns() - t_dep0
+  }
+  let base_mono : Array[@elab.CoreDecl] = dep_mono.copy()
+  for d in imported_mono {
+    base_mono.push(d)
+  }
+  let base_match_env = merge_match_envs(imported_match_env, dep_match_env)
+  let base_aliases : Array[String] = dep_aliases.copy()
+  for a in imported_pkg_aliases {
+    if !base_aliases.contains(a) {
+      base_aliases.push(a)
+    }
+  }
+  let base_env : ScopeElabEnv = {
+    mono: base_mono,
+    match_env: base_match_env,
+    aliases: base_aliases,
+  }
+  let outputs : Array[OutputFile] = []
+  let active_out_names : Map[String, Bool] = Map([])
+  let cache_records : Array[(String, String, String, @lower.SegmentMap?)] = []
+  let used_macros : Array[(String, String)] = []
+  if resolved_out_dir != abs_dir {
+    if inputs.moon_pkg_src is Some(pcontent) && !pcontent.is_empty() {
+      outputs.push(
+        { path: join_path(resolved_out_dir, "moon.pkg"), content: pcontent, },
+      )
+      cache_records.push(
+        ("moon.pkg", join_path(abs_dir, "moon.pkg"), pcontent, None),
+      )
+    }
+    for pair in main_mbt {
+      let bname = last_segment(pair.0)
+      outputs.push(
+        { path: join_path(resolved_out_dir, bname), content: pair.1, },
+      )
+      cache_records.push((bname, pair.0, pair.1, None))
+    }
+  }
+  let mut main_out : UnifiedCompileOutput? = None
+  let mut own_gmbti : @iface.GmbtiFile? = None
+  let mut own_gmbti_text = ""
+  let pkg_mono_decls : Array[@elab.CoreDecl] = base_mono.copy()
+  let mut pkg_match_env : @sema.MatchTypeEnv = base_match_env
+  let compat_mode : @manifest.MbtCompatMode = if strict_compat {
+    .Strict
+  } else {
+    .Off
+  }
+  let is_exec_pkg = moon_pkg_is_executable(inputs.moon_pkg_src.unwrap_or(""))
+  // P4: Intra-package secondary file cache (`.fidx`) on `Main` scope cache miss.
+  // Conservative: enabled when caching is active, `load_segment_maps=false`,
+  // zero imported `#graft.monomorph` / `specialize` / `MatchType`
+  // / `re_exports` / `AssocTrait` / `HktTrait`, all available macro package raw
+  // fingerprints and `strict_compat` are hashed into `pkg_sig_fp` (compat audit
+  // inspects public declarations/signatures only, never function bodies), and
+  // every `.gmbt` file passes the signature-skeleton eligibility check.
+  let mut fidx_active_sig_fp : String? = None
+  let fidx_body_fps : Map[String, String] = Map([])
+  let fidx_new_entries : Array[FidxEntry] = []
+  let mut main_body_filter : Map[String, Bool]? = None
+  let mut used_fidx_partial = false
+  let mut skip_main_compile = false
+  let fidx_pkg_eligible = can_use_cache &&
+    !load_segment_maps &&
+    !main_gmbt.is_empty() &&
+    base_mono.is_empty() &&
+    !pkg_deps.deps_gmbti.any(
+      fn(g) {
+        !g.assoc_traits.is_empty() ||
+        !g.hkt_traits.is_empty() ||
+        !g.match_types.is_empty() ||
+        !g.re_exports.is_empty() ||
+        g.funcs.any(
+          fn(f) { f.is_monomorph || !f.specialize_targets.is_empty() },
+        )
+      },
+    )
+  if fidx_pkg_eligible {
+    let t_fidx0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+    let main_avail_pairs = main_avail.map(fn(m) { (m.alias_, m.abs_dir) })
+    if compute_used_macros_raw_fingerprints(main_avail_pairs, pkg_deps) is Some(
+      main_macro_fps,
+    ) &&
+      compute_pkg_sig_fp(
+        abs_dir,
+        resolved_out_dir,
+        resolved_pkg,
+        active_target,
+        main_gmbt,
+        main_mbt,
+        pkg_deps,
+        strict_compat~,
+        emit_style=eff_style,
+        max_match_ty_steps?=eff_max_match_ty_steps,
+        own_export_macros_fp~,
+        macro_fingerprints=main_macro_fps,
+        dep_fp_cache?,
+        dep_fp_parents?,
+        preloaded_cfg?=inputs.fp_preloaded_cfg,
+      ) is Some((pkg_sig_fp, all_files_eligible)) &&
+      all_files_eligible {
+      fidx_active_sig_fp = Some(pkg_sig_fp)
+      for pair in main_gmbt {
+        fidx_body_fps[pair.0] = compute_file_body_fp(pair.0, pair.1)
+      }
+      if !main_gmbt.is_empty() {
+        let prev_fidx_data = read_fidx_cache(cache_path_opt, pkg_sig_fp)
+        let prev_fidx = prev_fidx_data.entries
+        let prev_gmbti_hash = prev_fidx_data.gmbti_hash
+        if !prev_fidx.is_empty() {
+          let dirty_map : Map[String, Bool] = Map([])
+          let reused_list : Array[(FidxEntry, String)] = []
+          for pair in main_gmbt {
+            let src_path = pair.0
+            let cur_body_fp = fidx_body_fps.get(src_path).unwrap_or("")
+            let expected_out = last_segment(
+              @manifest.gmbt_output_path(src_path),
+            )
+            let mut hit_entry : (FidxEntry, String)? = None
+            if prev_fidx.get(src_path) is Some(fe) &&
+              fe.file_body_fp == cur_body_fp &&
+              fe.out_name == expected_out {
+              let full_out = join_path(resolved_out_dir, fe.out_name)
+              let exists = @fs.exists(full_out) catch {
+                _ => false
+              }
+              if exists {
+                let disk_txt = @fs.read_text(full_out) catch {
+                  _ => ""
+                }
+                if !disk_txt.is_empty() &&
+                  blake3_str_hex(disk_txt) == fe.emitted_mbt_blake3 {
+                  hit_entry = Some((fe, disk_txt))
+                }
+              }
+            }
+            match hit_entry {
+              Some(pair_hit) => reused_list.push(pair_hit)
+              None => dirty_map[src_path] = true
+            }
+          }
+          if !reused_list.is_empty() {
+            let mut fidx_ok = true
+            let mut skipped_gmbti : (@iface.GmbtiFile, String)? = None
+            if dirty_map.is_empty() {
+              if !prev_gmbti_hash.is_empty() {
+                let gmbti_path = join_path(
+                  resolved_out_dir, "pkg.generated.gmbti",
+                )
+                let g_exists = @fs.exists(gmbti_path) catch {
+                  _ => false
+                }
+                if g_exists {
+                  let disk_g = @fs.read_text(gmbti_path) catch {
+                    _ => ""
+                  }
+                  if !disk_g.is_empty() &&
+                    blake3_str_hex(disk_g) == prev_gmbti_hash {
+                    let parsed_opt : @iface.GmbtiFile? = Some(
+                      @iface.parse_gmbti(disk_g, path=gmbti_path),
+                    ) catch {
+                      _ => None
+                    }
+                    match parsed_opt {
+                      Some(gf) => skipped_gmbti = Some((gf, disk_g))
+                      None => fidx_ok = false
+                    }
+                  } else {
+                    fidx_ok = false
+                  }
+                } else {
+                  fidx_ok = false
+                }
+              } else if !is_exec_pkg && own_export_meta is Some(_) {
+                fidx_ok = false
+              }
+            }
+            if fidx_ok {
+              used_fidx_partial = true
+              for item in reused_list {
+                let (fe, disk_txt) = item
+                active_out_names[fe.out_name] = true
+                cache_records.push((fe.out_name, fe.src_path, disk_txt, None))
+                fidx_new_entries.push(fe)
+                if timing_entry is Some(te) {
+                  te.cached_files += 1
+                  te.emitted_files += 1
+                  te.emitted_lines += count_text_lines(disk_txt)
+                }
+              }
+              if dirty_map.is_empty() {
+                skip_main_compile = true
+                if skipped_gmbti is Some((gf, disk_g)) {
+                  active_out_names["pkg.generated.gmbti"] = true
+                  cache_records.push(
+                    ("pkg.generated.gmbti", abs_dir, disk_g, None),
+                  )
+                  own_gmbti = Some(gf)
+                  own_gmbti_text = disk_g
+                }
+              } else {
+                main_body_filter = Some(dirty_map)
+              }
+            }
+          }
+        }
+      }
+    }
+    if timing_entry is Some(te) {
+      te.cache_ns += cli_monotonic_ns() - t_fidx0
+    }
+  }
+  if !main_gmbt.is_empty() && !skip_main_compile {
+    let compiled = compile_with_lazy_macros(
+      main_avail,
+      main_gmbt,
+      pkg_deps,
+      loaded_snaps,
+      used_macros,
+      fn(macro_expander) {
+        compile_pkg_unified(
+          pkg_name=resolved_pkg,
+          files=main_gmbt,
+          imports=pkg_deps.imports,
+          deps_mbti=pkg_deps.deps_mbti,
+          deps_gmbti=pkg_deps.deps_gmbti,
+          imported_mono=base_mono,
+          imported_match_env=base_match_env,
+          imported_pkg_aliases=base_aliases,
+          sibling_mbt=main_mbt,
+          wbtest_sources=scanned_wb_tests,
+          macro_expander?,
+          mbt_compat=compat_mode,
+          active_target~,
+          max_match_ty_steps?=eff_max_match_ty_steps,
+          style=eff_style,
+          collect_info~,
+          elab_timings?=opt_elab_timings,
+          lower_timings?=opt_lower_timings,
+          now_ns?=opt_now_ns,
+          body_filter?=main_body_filter,
+        )
+      },
+    )
+    if main_body_filter is None {
+      shared_dep_cache[abs_dir] = compiled.elab
+    }
+    for d in compiled.elab.mono_templates {
+      pkg_mono_decls.push(d)
+    }
+    pkg_match_env = merge_match_envs(
+      Some(pkg_match_env),
+      compiled.elab.match_env,
+    )
+    for lf in compiled.lowered.files {
+      record_lowered_file(lf, active_out_names, cache_records, report, outputs)
+      if timing_entry is Some(te) {
+        te.emitted_files += 1
+        te.emitted_lines += count_text_lines(lf.code)
+      }
+      if fidx_active_sig_fp is Some(sig_fp) {
+        let out_name = last_segment(lf.mbt_path)
+        let body_fp = fidx_body_fps.get(lf.path).unwrap_or(
+          compute_file_body_fp(lf.path, ""),
+        )
+        fidx_new_entries.push(
+          {
+            src_path: lf.path,
+            out_name,
+            pkg_sig_fp: sig_fp,
+            file_body_fp: body_fp,
+            emitted_mbt_blake3: blake3_str_hex(lf.code),
+          },
+        )
+      }
+    }
+    let gmbti_meta = if compiled.lowered.gmbti.meta_entries.is_empty() {
+      compiled.elab.macro_meta
+    } else {
+      compiled.lowered.gmbti.meta_entries
+    }
+    let gmbti_raw : @iface.GmbtiFile = {
+      ..compiled.lowered.gmbti,
+      export_macros: match own_export_meta {
+        Some(_) => own_export_meta
+        None => compiled.lowered.gmbti.export_macros
+      },
+      meta_entries: gmbti_meta,
+    }
+    let gmbti_file : @iface.GmbtiFile = gmbti_raw.with_computed_hash()
+    if !is_exec_pkg && !gmbti_file.is_empty() {
+      let gmbti_text = @iface.render_gmbti(gmbti_file)
+      let gmbti_path = join_path(resolved_out_dir, "pkg.generated.gmbti")
+      active_out_names["pkg.generated.gmbti"] = true
+      cache_records.push(("pkg.generated.gmbti", abs_dir, gmbti_text, None))
+      outputs.push({ path: gmbti_path, content: gmbti_text, })
+      own_gmbti = Some(gmbti_file)
+      own_gmbti_text = gmbti_text
+    }
+    let t_cmp0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+    let emitted_pairs = compiled.lowered.files.map(
+      fn(lf) {
+        (join_path(resolved_out_dir, last_segment(lf.mbt_path)), lf.code)
+      },
+    )
+    let violations = audit_compiled_mbt_compat(
+      compiled.elab,
+      emitted_pairs,
+      deps_gmbti=pkg_deps.deps_gmbti,
+      sibling_mbt=main_mbt,
+      strict=strict_compat,
+    )
+    if timing_entry is Some(te) {
+      te.compat_ns += cli_monotonic_ns() - t_cmp0
+    }
+    if !violations.is_empty() {
+      raise MbtCompatViolations(violations)
+    }
+    emit_cli_non_error_diagnostics(
+      collect_compiled_non_error_diags(compiled),
+      main_gmbt,
+      quiet~,
+    )
+    main_out = Some(compiled)
+  } else if main_gmbt.is_empty() && !is_exec_pkg && own_export_meta is Some(_) {
+    // Pure `.mbt` library declaring `export_macros = "./..."`: emit `pkg.generated.gmbti`
+    // containing its `export_macros` block with a valid content_hash so downstream packages and LSP see it cleanly.
+    let gmbti_raw : @iface.GmbtiFile = {
+      ..@iface.GmbtiFile::empty(pkg=resolved_pkg),
+      export_macros: own_export_meta,
+    }
+    let gmbti_file : @iface.GmbtiFile = gmbti_raw.with_computed_hash()
+    let gmbti_text = @iface.render_gmbti(gmbti_file)
+    let gmbti_path = join_path(resolved_out_dir, "pkg.generated.gmbti")
+    active_out_names["pkg.generated.gmbti"] = true
+    cache_records.push(("pkg.generated.gmbti", abs_dir, gmbti_text, None))
+    outputs.push({ path: gmbti_path, content: gmbti_text, })
+    own_gmbti = Some(gmbti_file)
+    own_gmbti_text = gmbti_text
+  }
+  if !bb_tests.is_empty() {
+    let bb_base_env : ScopeElabEnv = {
+      mono: pkg_mono_decls,
+      match_env: pkg_match_env,
+      aliases: base_aliases,
+    }
+    let compiled_bb = compile_with_lazy_macros(
+      bb_avail,
+      bb_tests,
+      pkg_deps,
+      loaded_snaps,
+      used_macros,
+      fn(macro_expander) {
+        compile_pkg_scope_unified(
+          PkgCompileScope::BlackboxTest,
+          pkg_name=resolved_pkg,
+          files=bb_tests,
+          sibling_mbt=bb_mbt,
+          imports=bb_imports,
+          deps_mbti=bb_mbti,
+          deps_gmbti=bb_gmbti,
+          pkg_deps~,
+          active_target~,
+          shared_dep_cache,
+          Map([(abs_dir, true)]),
+          base_env=bb_base_env,
+          own_gmbti?,
+          replace_own_gmbti=!main_gmbt.is_empty() || own_gmbti is Some(_),
+          include_self_alias=true,
+          macro_expander?,
+          max_match_ty_steps?=eff_max_match_ty_steps,
+          style=eff_style,
+          collect_info~,
+          elab_timings?=opt_elab_timings,
+          lower_timings?=opt_lower_timings,
+          now_ns?=opt_now_ns,
+        )
+      },
+    )
+    emit_cli_non_error_diagnostics(
+      collect_compiled_non_error_diags(compiled_bb, file_suffix="_test.gmbt"),
+      bb_tests,
+      quiet~,
+    )
+    for lf in compiled_bb.lowered.files {
+      if !lf.path.has_suffix("_test.gmbt") {
+        continue
+      }
+      record_lowered_file(lf, active_out_names, cache_records, report, outputs)
+      if timing_entry is Some(te) {
+        te.emitted_files += 1
+        te.emitted_lines += count_text_lines(lf.code)
+      }
+    }
+  }
+  if !wb_tests.is_empty() {
+    let wb_diag_sources = main_gmbt.copy()
+    for p in wb_tests {
+      wb_diag_sources.push(p)
+    }
+    // P1: Skip ordinary `main_gmbt` bodies & doc_emit/validation in WhiteboxTest
+    // scope via `body_filter` (keeping `main_gmbt` in `files` so Passes 1-3
+    // register all private types/sigs/traits/impls and Pass 4 retains
+    // `mono_templates`/`ConstItem`/`AssocTrait`/`HktTrait`/`AssocImpl`/`HktImpl`/
+    // `UsingDecl`), and suppress duplicate out-of-line `_gmbt_*` spec decls via
+    // structured `already_emitted_specs` from `Main` scope.
+    let main_emitted_specs : Map[String, Bool]? = match main_out {
+      Some(mo) =>
+        if mo.lowered.emitted_specs.is_empty() {
+          None
+        } else {
+          let m : Map[String, Bool] = Map([])
+          for name in mo.lowered.emitted_specs {
+            m[name] = true
+          }
+          Some(m)
+        }
+      None => None
+    }
+    let can_use_wb_filter = !main_gmbt.is_empty() &&
+      (main_out is Some(_) || (skip_main_compile && fidx_active_sig_fp is Some(_)))
+    let wb_body_filter : Map[String, Bool]? = if can_use_wb_filter {
+      let wf : Map[String, Bool] = Map([])
+      for p in wb_tests {
+        wf[p.0] = true
+      }
+      Some(wf)
+    } else {
+      None
+    }
+    let compiled_wb = compile_with_lazy_macros(
+      wb_avail,
+      wb_tests,
+      pkg_deps,
+      loaded_snaps,
+      used_macros,
+      fn(macro_expander) {
+        compile_pkg_scope_unified(
+          PkgCompileScope::WhiteboxTest,
+          pkg_name=resolved_pkg,
+          files=wb_tests,
+          sibling_mbt=wb_mbt,
+          main_gmbt~,
+          main_mbt~,
+          imports=wb_imports,
+          deps_mbti=wb_mbti,
+          deps_gmbti=wb_gmbti,
+          pkg_deps~,
+          active_target~,
+          shared_dep_cache,
+          Map([(abs_dir, true)]),
+          base_env~,
+          macro_expander?,
+          max_match_ty_steps?=eff_max_match_ty_steps,
+          style=eff_style,
+          collect_info~,
+          elab_timings?=opt_elab_timings,
+          lower_timings?=opt_lower_timings,
+          now_ns?=opt_now_ns,
+          body_filter?=wb_body_filter,
+          already_emitted_specs?=main_emitted_specs,
+        )
+      },
+    )
+    emit_cli_non_error_diagnostics(
+      collect_compiled_non_error_diags(compiled_wb, file_suffix="_wbtest.gmbt"),
+      wb_diag_sources,
+      quiet~,
+    )
+    for lf in compiled_wb.lowered.files {
+      if !lf.path.has_suffix("_wbtest.gmbt") {
+        continue
+      }
+      record_lowered_file(lf, active_out_names, cache_records, report, outputs)
+      if timing_entry is Some(te) {
+        te.emitted_files += 1
+        te.emitted_lines += count_text_lines(lf.code)
+      }
+    }
+  }
+  outputs.sort_by(fn(a, b) { a.path.compare(b.path) })
+  let t_w0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+  let stale_paths = collect_stale_emitted_paths(
+    abs_dir,
+    resolved_out_dir,
+    active_out_names,
+    has_export_macros~,
+  )
+  let mut check_failed_paths : Array[String]? = None
+  let outcomes = if outputs.is_empty() {
+    []
+  } else {
+    apply_outputs_async(outputs, check=check_drift) catch {
+      DriverError::CheckFailed(drift_paths) if check_drift => {
+        check_failed_paths = Some(drift_paths)
+        []
+      }
+      e => raise e
+    }
+  }
+  let cwd_abs = @fs.realpath(".") catch {
+    _ => ""
+  }
+  let mut wrote_any = false
+  for oc in outcomes {
+    match oc {
+      Written(p) => {
+        wrote_any = true
+        report.written_count += 1
+        sync_log_line("wrote", p, cwd_abs~)
+      }
+      OutOfDate(p) => sync_log_line("out-of-date", p, cwd_abs~)
+      Missing(p) => sync_log_line("missing", p, cwd_abs~)
+      Unchanged(_) | UpToDate(_) => ()
+    }
+  }
+  if check_drift {
+    let all_failed : Array[String] = match check_failed_paths {
+      Some(dp) => dp.copy()
+      None => []
+    }
+    if !stale_paths.is_empty() {
+      for sp in stale_paths {
+        sync_log_line("stale", sp, cwd_abs~)
+        if !all_failed.contains(sp) {
+          all_failed.push(sp)
+        }
+      }
+    }
+    if !all_failed.is_empty() {
+      raise DriverError::CheckFailed(all_failed)
+    }
+    if timing_entry is Some(te) {
+      te.write_ns += cli_monotonic_ns() - t_w0
+    }
+  } else {
+    remove_stale_emitted_paths(stale_paths, label, quiet~)
+    if timing_entry is Some(te) {
+      te.write_ns += cli_monotonic_ns() - t_w0
+    }
+    // P3: Compute `final_cache_fp` & persist `.incr`/`.fidx` BEFORE evicting
+    // `abs_dir`'s own keys from `dep_fp_cache`, preserving upstream dep caches.
+    if !cache_bypassed {
+      let t_cw0 = if collect_timings { cli_monotonic_ns() } else { 0L }
+      if used_fidx_partial {
+        for m in main_avail {
+          let pair = (m.alias_, m.abs_dir)
+          if !used_macros.contains(pair) {
+            used_macros.push(pair)
+          }
+        }
+      }
+      if compute_used_macros_raw_fingerprints(used_macros, pkg_deps) is Some(
+        final_macro_fps,
+      ) {
+        let own_gmbti_updated = !main_gmbt.is_empty() || own_gmbti is Some(_)
+        let post_pkg_gmbti_text = if !bb_tests.is_empty() &&
+          own_gmbti_updated &&
+          resolved_out_dir == abs_dir {
+          own_gmbti_text
+        } else {
+          disk_pkg_gmbti_text
+        }
+        let post_out_gmbti_text = if !bb_tests.is_empty() && own_gmbti_updated {
+          own_gmbti_text
+        } else {
+          disk_out_gmbti_text
+        }
+        if compute_incr_pkg_fingerprint(
+          abs_dir,
+          resolved_out_dir,
+          resolved_pkg,
+          active_target,
+          include_tests,
+          main_all,
+          bb_tests,
+          bb_mbt,
+          scanned_wb_tests,
+          wb_mbt,
+          pkg_deps,
+          all_imports,
+          final_macro_fps,
+          strict_compat~,
+          emit_style=eff_style,
+          max_match_ty_steps?=eff_max_match_ty_steps,
+          extra_dep_mbti~,
+          extra_dep_mbti_raw~,
+          extra_dep_gmbti~,
+          own_pkg_gmbti_text=post_pkg_gmbti_text,
+          own_out_gmbti_text=post_out_gmbti_text,
+          own_export_macros_fp~,
+          dep_fp_cache?,
+          dep_fp_parents?,
+          preloaded_cfg?=inputs.fp_preloaded_cfg,
+        ) is Some(final_cache_fp) {
+          write_incr_cache(
+            cache_path_opt,
+            final_cache_fp,
+            cache_records,
+            used_macros~,
+            write_smap=!used_fidx_partial,
+          )
+        }
+      }
+      let fidx_post_ok = match main_out {
+        Some(mo) =>
+          fidx_compiled_pkg_sound(
+            mo,
+            base_mono.length(),
+            base_match_env.decl_ids().length(),
+          )
+        None => skip_main_compile
+      }
+      if fidx_active_sig_fp is Some(sig_fp) &&
+        fidx_post_ok &&
+        fidx_new_entries.length() == main_gmbt.length() {
+        let gmbti_hash = if own_gmbti_text.is_empty() {
+          ""
+        } else {
+          blake3_str_hex(own_gmbti_text)
+        }
+        write_fidx_cache(cache_path_opt, sig_fp, fidx_new_entries, gmbti_hash~)
+      } else if !fidx_post_ok && cache_path_opt is Some(cp) {
+        @fs.remove(incr_fidx_file_path(cp), allow_missing=true) catch {
+          _ => ()
+        }
+      }
+      if timing_entry is Some(te) {
+        te.cache_ns += cli_monotonic_ns() - t_cw0
+      }
+    }
+    if wrote_any || !stale_paths.is_empty() {
+      invalidate_dep_fp_cache_for_dir(dep_fp_cache, abs_dir, dep_fp_parents?)
+      if abs_dir.has_suffix("/elab") || abs_dir.has_suffix("\\elab") {
+        invalidate_std_elab_fp_cache_locked(dir=abs_dir)
+      }
+    }
+  }
+  if timing_entry is Some(te) {
+    te.gmbt_files = all_src.length()
+    let mut g_lines : Int32 = 0
+    for p in all_src {
+      g_lines += count_text_lines(p.1)
+    }
+    te.gmbt_lines = g_lines
+    te.total_ns = cli_monotonic_ns() - t_pkg0
+    report.timings.push(te)
+  }
+  (main_out, report)
+}
+
+///|
+async fn collect_stale_emitted_paths(
+  abs_dir : String,
+  resolved_out_dir : String,
+  active_out_names : Map[String, Bool],
+  has_export_macros~ : Bool = false,
+) -> Array[String] noraise {
+  let stale : Array[String] = []
+  let entries = @fs.readdir(resolved_out_dir, sort=true) catch {
+    _ => []
+  }
+  let mut has_other_target_gmbt = false
+  if !has_export_macros && !active_out_names.contains("pkg.generated.gmbti") {
+    let src_entries = @fs.readdir(abs_dir, sort=true) catch {
+      _ => []
+    }
+    for sname in src_entries {
+      if sname.has_suffix(".gmbt") && !is_test_source_name(sname) {
+        let out_name = last_segment(@manifest.gmbt_output_path(sname))
+        if !active_out_names.contains(out_name) {
+          has_other_target_gmbt = true
+          break
+        }
+      }
+    }
+  }
+  for name in entries {
+    if is_graft_emitted_mbt(name) && !active_out_names.contains(name) {
+      let is_stale = match @lsp.emitted_mbt_path_to_gmbt_path(name) {
+        Some(orig_name) =>
+          !(@fs.exists(join_path(abs_dir, orig_name)) catch {
+            _ => false
+          })
+        None => true
+      }
+      if is_stale {
+        stale.push(join_path(resolved_out_dir, name))
+      }
+    } else if name == "pkg.generated.gmbti" &&
+      !active_out_names.contains(name) &&
+      !has_export_macros &&
+      !has_other_target_gmbt {
+      stale.push(join_path(resolved_out_dir, name))
+    }
+  }
+  stale.sort()
+  stale
+}
+
+///|
+async fn remove_stale_emitted_paths(
+  stale_paths : Array[String],
+  label : String,
+  quiet~ : Bool,
+) -> Unit noraise {
+  given sctx : SyncCtx = { out_dir: "", label, plugin_aliases: [], quiet, }
+  for sp in stale_paths {
+    let ok = try {
+      @fs.remove(sp, allow_missing=true)
+      true
+    } catch {
+      _ => false
+    }
+    if ok {
+      sync_log_line("removed stale", sp)
+    }
+  }
+}
+
+///|
+/// Compiles all `.gmbt` packages under `cwd` in deterministic topological dependency
+/// order using the single unified pipeline, dispatching independent packages within
+/// each topological wave concurrently while merging results deterministically and
+/// propagating upstream `mono_templates` and `MatchTypeEnv` across waves.
+async fn sync_workspace_unified(
+  cwd : String,
+  active_target~ : String = "native",
+  include_tests~ : Bool = true,
+  check_drift~ : Bool = false,
+  force_mbt_compat~ : Bool = false,
+  honor_explicit_off~ : Bool = false,
+  emit_style? : @emit.EmitStyle,
+  max_match_ty_steps? : Int32,
+  load_segment_maps~ : Bool = true,
+  allowed_pkg_dirs? : Map[String, Bool],
+  shared_dep_cache? : Map[String, @elab.ElabPackageResult],
+  jobs? : Int32,
+  worker_exe? : String,
+  collect_info~ : Bool = false,
+  emit_timings~ : Bool = cli_timings.val,
+) -> SyncReport {
+  let wall_start = cli_monotonic_ns()
+  validate_no_moon_pkg_in_macro_packages_under(cwd)
+  let pkgs = discover_gmbt_packages_raw(cwd)
+  let filtered_pkgs : Array[String] = match allowed_pkg_dirs {
+    Some(allowed) => {
+      let kept : Array[String] = []
+      for p in pkgs {
+        let abs_p = @fs.realpath(p) catch {
+          _ => p
+        }
+        if allowed.contains(abs_p) || allowed.contains(p) {
+          kept.push(p)
+        }
+      }
+      kept
+    }
+    None => pkgs
+  }
+  let levels = topo_levels_gmbt_packages(filtered_pkgs)
+  let honor_child_off = honor_explicit_off && filtered_pkgs.length() > 1
+  let total = SyncReport::empty()
+  total.active_target = active_target
+  let dep_cache : Map[String, @elab.ElabPackageResult] = match shared_dep_cache {
+    Some(c) => c
+    None => Map([])
+  }
+  let dep_fp_cache : Map[String, String] = Map([])
+  let dep_fp_parents : Map[String, Array[String]] = Map([])
+  let eff_jobs = resolve_cli_jobs(explicit_override?=jobs)
+  let worker_exe_opt : String? = match worker_exe {
+    Some(p) if !p.is_empty() => Some(p)
+    _ => if cli_in_main_process.val { current_graft_exe_path() } else { None }
+  }
+  let eff_style = match emit_style {
+    Some(s) => s
+    None => resolve_emit_style()
+  }
+  let eff_max_steps = resolve_max_match_ty_steps(
+    explicit_override?=max_match_ty_steps,
+  )
+  let cwd_abs = @fs.realpath(".") catch {
+    _ => ""
+  }
+  let total_pkgs : Int32 = filtered_pkgs.length()
+  let mut done_pkgs : Int32 = 0
+  let progress = CliProgress::new(wall_start)
+  let pkg_label_for = fn(pkg_dir : String) -> String {
+    let rel = display_rel_path(pkg_dir, cwd_abs)
+    if rel.is_empty() { "." } else { rel }
+  }
+  for level in levels {
+    if !level.is_empty() {
+      progress.update(
+        "Lowering",
+        done_pkgs,
+        total_pkgs,
+        pkg_label_for(level[0]),
+      )
+    }
+    let use_worker_procs = level.length() >= 2 &&
+      eff_jobs > 1 &&
+      !load_segment_maps &&
+      shared_dep_cache is None &&
+      worker_exe_opt is Some(_)
+    if use_worker_procs && worker_exe_opt is Some(self_exe) {
+      let base_args : Array[String] = [
+        "--color=" + effective_worker_color_flag(),
+        "--emit-style=" + eff_style.to_string(),
+      ]
+      if cli_quiet.val {
+        base_args.push("--quiet")
+      }
+      if cli_verbose.val {
+        base_args.push("--verbose")
+      }
+      if emit_timings {
+        base_args.push("--timings")
+      }
+      if cli_json_format.val {
+        base_args.push("--format=json")
+      }
+      if cli_verbose_types.val {
+        base_args.push("--verbose-types")
+      }
+      if eff_max_steps is Some(n) {
+        base_args.push("--max-match-ty-steps=" + n.to_string())
+      }
+      base_args.push("__worker-sync")
+      base_args.push("--target")
+      base_args.push(active_target)
+      if !include_tests {
+        base_args.push("--no-tests")
+      }
+      if check_drift {
+        base_args.push("--check")
+      }
+      if force_mbt_compat {
+        base_args.push("--mbt-compat")
+      }
+      if honor_child_off {
+        base_args.push("--honor-explicit-off")
+      }
+      let results = map_bounded_ordered(
+        level,
+        eff_jobs,
+        async fn(pkg_dir) {
+          let argv = base_args.copy()
+          argv.push("--")
+          argv.push(pkg_dir)
+          let proc_res = @process.run(
+            self_exe,
+            argv,
+            stdin=Empty,
+            stdout=Collect,
+            stderr=Collect,
+            accepted_exit_code=_ => true,
+          ) catch {
+            e => {
+              progress.clear()
+              raise DriverError::Io(
+                "failed to spawn worker '\{self_exe}' for '\{pkg_dir}': \{e}",
+              )
+            }
+          }
+          let out_txt = proc_res.stdout_text() catch {
+            _ => ""
+          }
+          let err_txt = proc_res.stderr_text() catch {
+            _ => ""
+          }
+          done_pkgs += 1
+          progress.update(
+            "Lowering",
+            done_pkgs,
+            total_pkgs,
+            pkg_label_for(pkg_dir),
+          )
+          #(
+            pkg_dir~,
+            exit_code = proc_res.exit_code,
+            stdout_txt = out_txt,
+            stderr_txt = err_txt,
+          )
+        },
+      )
+      for r in results {
+        if r.exit_code != 0 {
+          progress.clear()
+          let err_payload = if r.stderr_txt.is_empty() {
+            r.stdout_txt
+          } else {
+            r.stderr_txt
+          }
+          raise WorkerFailed(exit_code=r.exit_code, stderr=err_payload)
+        }
+        if !r.stderr_txt.is_empty() {
+          progress.clear()
+          eprint_exact_stderr(r.stderr_txt)
+        }
+        for raw_line in r.stdout_txt.split("\n") {
+          let line = strip_trailing_cr(raw_line.to_owned())
+          if line.is_empty() {
+            continue
+          }
+          if parse_worker_sync_summary(line) is Some(summary) {
+            total.pkg_count += summary.pkg_count
+            total.cache_hits += summary.cache_hits
+            total.written_count += summary.wrote_count
+            if summary.timing is Some(te) {
+              total.timings.push(te)
+            }
+          } else {
+            progress.clear()
+            eprintln(line)
+          }
+        }
+        let abs_done = @fs.realpath(r.pkg_dir) catch {
+          _ => r.pkg_dir
+        }
+        if !total.pkg_dirs.contains(abs_done) {
+          total.pkg_dirs.push(abs_done)
+        }
+        invalidate_dep_fp_cache_for_dir(
+          Some(dep_fp_cache),
+          abs_done,
+          dep_fp_parents~,
+        )
+        if abs_done.has_suffix("/elab") || abs_done.has_suffix("\\elab") {
+          invalidate_std_elab_fp_cache_locked(dir=abs_done)
+        }
+      }
+    } else {
+      let in_proc_conc = if eff_jobs == 1 { 1 } else { WORKSPACE_IO_CONCURRENCY }
+      let parts = map_bounded_ordered(
+        level,
+        in_proc_conc,
+        async fn(pkg_dir) {
+          errdefer @async.protect_from_cancel(() => progress.clear())
+          let (_, part) = sync_pkg_dir_unified(
+            pkg_dir,
+            active_target~,
+            include_tests~,
+            dep_cache~,
+            dep_fp_cache~,
+            dep_fp_parents~,
+            check_drift~,
+            force_mbt_compat~,
+            honor_explicit_off=honor_child_off,
+            emit_style?,
+            max_match_ty_steps?,
+            load_segment_maps~,
+            collect_info~,
+            collect_timings=emit_timings,
+          )
+          done_pkgs += 1
+          progress.update(
+            "Lowering",
+            done_pkgs,
+            total_pkgs,
+            pkg_label_for(pkg_dir),
+          )
+          part
+        },
+      )
+      for part in parts {
+        total.merge(part)
+      }
+    }
+  }
+  progress.clear()
+  let wall_elapsed = cli_monotonic_ns() - wall_start
+  if emit_timings {
+    emit_timings_report(total, wall_ns=wall_elapsed)
+  } else if total.written_count > 0 &&
+    !cli_quiet.val &&
+    !cli_verbose.val &&
+    !cli_json_format.val &&
+    cli_in_main_process.val {
+    let summary = format_sync_summary(
+      total.pkg_count,
+      total.written_count,
+      wall_elapsed,
+      resolve_color_level(),
+    )
+    eprintln(summary)
+  }
+  total
+}

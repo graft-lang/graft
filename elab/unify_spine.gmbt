@@ -1,0 +1,1261 @@
+///|
+/// Structural `TupleSpine` / `RowSpine`, `Concat`, and injective `Map` unification.
+/// Split out of `meta.mbt` to keep unification modular and enforce strict
+/// `Tuple ⊥ NamedTuple` disjointness, duplicate-label re-validation, and
+/// arity-checked nested nominal mapper inversion.
+
+///|
+#@graft_macros.enum_meta
+priv enum SpineFamilyHint {
+  TupleHint
+  RowHint
+  UnknownHint
+  Conflict
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum NominalMapper {
+  Hole
+  BuiltinOption(inner~ : NominalMapper)
+  NominalCtor(
+    def~ : @sema.TypeId,
+    template_args~ : Array[@sema.Ty],
+    hole_idx~ : Int32,
+    inner~ : NominalMapper,
+  )
+  NonNominal
+}
+
+///|
+priv struct UnifyEnv {
+  sema_env : @sema.Env?
+  match_env : @sema.MatchTypeEnv?
+  from_pkg : String
+  local_apart : Array[(@sema.Ty, @sema.MatchTyPat)]
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)]
+  untouchable_level : Int32
+}
+
+///|
+fn builtin_nominal_arity(def : @sema.TypeId) -> Int32? {
+  if !@sema.is_builtin_pkg(def.pkg) {
+    return None
+  }
+  match def.name {
+    "Option"
+    | "Array"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "ArrayView"
+    | "Iter"
+    | "Ref" => Some(1)
+    "Result" | "Map" => Some(2)
+    _ => None
+  }
+}
+
+///|
+fn nominal_ctor_arity(def : @sema.TypeId) using (uenv : UnifyEnv) -> Int32? {
+  match uenv.sema_env {
+    Some(env) => env.nominal_arity(def)
+    None => builtin_nominal_arity(def)
+  }
+}
+
+///|
+fn classify_nominal_mapper_inner(mapper : @sema.Ty) using (
+  uenv : UnifyEnv,
+) -> NominalMapper {
+  match mapper {
+    Param("_") => .Hole
+    Option(inner) =>
+      match classify_nominal_mapper_inner(inner) {
+        NonNominal => .NonNominal
+        sub => .BuiltinOption(inner=sub)
+      }
+    Named(def~, args~) => {
+      // Match Types are NEVER injective nominal constructors.
+      if uenv.match_env is Some(me) && me.lookup(def) is Some(_) {
+        return NonNominal
+      }
+      // Reject non-nominal aliases, unknown types, and abstract HKT Skolems.
+      guard nominal_ctor_arity(def) is Some(arity) else { return NonNominal }
+      if def.is_builtin("Option") && args.is_empty() {
+        return BuiltinOption(inner=Hole)
+      }
+      if args.is_empty() {
+        // Bare constructor syntax `F` is valid ONLY for exact arity-1 nominal constructors.
+        if arity == 1 {
+          return NominalCtor(
+            def~,
+            template_args=[Param("_")],
+            hole_idx=0,
+            inner=Hole,
+          )
+        } else {
+          return NonNominal
+        }
+      }
+      if args.length() != arity {
+        return NonNominal
+      }
+      let mut hole_idx = -1
+      for i, a in args {
+        let free : Array[String] = []
+        a.collect_params(free)
+        if free.contains("_") {
+          if hole_idx >= 0 {
+            return NonNominal
+          }
+          hole_idx = i
+        }
+      }
+      if hole_idx < 0 {
+        return NonNominal
+      }
+      match classify_nominal_mapper_inner(args[hole_idx]) {
+        NonNominal => .NonNominal
+        sub =>
+          if def.is_builtin("Option") && args.length() == 1 {
+            .BuiltinOption(inner=sub)
+          } else {
+            .NominalCtor(def~, template_args=args, hole_idx~, inner=sub)
+          }
+      }
+    }
+    _ => .NonNominal
+  }
+}
+
+///|
+fn classify_nominal_mapper(
+  mapper : @sema.Ty,
+  uenv : UnifyEnv,
+) -> NominalMapper {
+  given cur_uenv : UnifyEnv = uenv
+  match classify_nominal_mapper_inner(mapper) {
+    Hole | NonNominal => .NonNominal
+    other => other
+  }
+}
+
+///|
+fn render_nominal_mapper_template(mapper : NominalMapper) -> @sema.Ty {
+  match mapper {
+    Hole => .Param("_")
+    BuiltinOption(inner~) => .Option(render_nominal_mapper_template(inner))
+    NominalCtor(def~, template_args~, hole_idx~, inner~) => {
+      let args : Array[@sema.Ty] = []
+      for i in 0..<template_args.length() {
+        if i == hole_idx {
+          args.push(render_nominal_mapper_template(inner))
+        } else {
+          args.push(template_args[i])
+        }
+      }
+      let res : @sema.Ty =.Named(def~, args~)
+      res
+    }
+    NonNominal => .Error
+  }
+}
+
+///|
+fn infer_spine_hint(
+  ty : @sema.Ty,
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)],
+) -> SpineFamilyHint {
+  match ty {
+    Tuple(_) | TupleSpine(_) => .TupleHint
+    NamedTuple(_) | RowSpine(_) => .RowHint
+    MatchTypeApp(def~, args~) =>
+      if @sema.is_concat_type_id(def) && args.length() >= 2 {
+        merge_spine_hints(
+          infer_spine_hint(args[0], local_bounds),
+          infer_spine_hint(args[1], local_bounds),
+        )
+      } else if @sema.is_map_type_id(def) && !args.is_empty() {
+        infer_spine_hint(args[0], local_bounds)
+      } else {
+        .UnknownHint
+      }
+    _ =>
+      match @sema.satisfies_sealed_trait(ty, Tuple, local_bounds~) {
+        Satisfied => .TupleHint
+        _ =>
+          match @sema.satisfies_sealed_trait(ty, NamedTuple, local_bounds~) {
+            Satisfied => .RowHint
+            _ => .UnknownHint
+          }
+      }
+  }
+}
+
+///|
+fn merge_spine_hints(
+  a : SpineFamilyHint,
+  b : SpineFamilyHint,
+) -> SpineFamilyHint {
+  match (a, b) {
+    (Conflict, _) | (_, Conflict) => .Conflict
+    (TupleHint, RowHint) | (RowHint, TupleHint) => .Conflict
+    (RowHint, _) | (_, RowHint) => .RowHint
+    (TupleHint, _) | (_, TupleHint) => .TupleHint
+    (UnknownHint, UnknownHint) => .UnknownHint
+  }
+}
+
+///|
+fn is_refuted_for_both_spines(
+  ty : @sema.Ty,
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)],
+) -> Bool {
+  @sema.satisfies_sealed_trait(ty, Tuple, local_bounds~) is Refuted &&
+  @sema.satisfies_sealed_trait(ty, NamedTuple, local_bounds~) is Refuted
+}
+
+///|
+fn require_not_refuted_tuple(ty : @sema.Ty) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> Unit raise UnifyError {
+  if @sema.satisfies_sealed_trait(
+    ty,
+    Tuple,
+    local_bounds=uenv.local_bounds,
+  ) is Refuted {
+    raise SealedBoundMismatch(
+      trait_id={ pkg: "", name: "Tuple", },
+      actual=meta.zonk(ty),
+    )
+  }
+}
+
+///|
+fn require_not_refuted_row(ty : @sema.Ty) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> Unit raise UnifyError {
+  if @sema.satisfies_sealed_trait(
+    ty,
+    NamedTuple,
+    local_bounds=uenv.local_bounds,
+  ) is Refuted {
+    raise SealedBoundMismatch(
+      trait_id={ pkg: "", name: "NamedTuple", },
+      actual=meta.zonk(ty),
+    )
+  }
+}
+
+///|
+fn normalize_tuple_spine_checked(segs : Array[@sema.TupleSeg]) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> @sema.Ty raise UnifyError {
+  for s in segs {
+    match s {
+      Elem(_) => ()
+      Splice(t) | Mapped(t, _) => require_not_refuted_tuple(t)
+    }
+  }
+  let normalized = @sema.normalize_tuple_spine(segs)
+  // NEVER strip a lone `Splice(x)` to bare `x` unless `x` is proven `Tuple`.
+  match normalized {
+    Tuple(_) | TupleSpine(_) => normalized
+    single =>
+      if @sema.satisfies_sealed_trait(
+        single,
+        Tuple,
+        local_bounds=uenv.local_bounds,
+      ) is Satisfied {
+        single
+      } else {
+        .TupleSpine([Splice(single)])
+      }
+  }
+}
+
+///|
+fn normalize_row_spine_checked(segs : Array[@sema.RowSeg]) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> @sema.Ty raise UnifyError {
+  for s in segs {
+    match s {
+      Field(_, _) => ()
+      Splice(t) | Mapped(t, _) => require_not_refuted_row(t)
+    }
+  }
+  let normalized = @sema.normalize_row_spine(segs) catch {
+    RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+    se => raise SemaErr(se)
+  }
+  // NEVER strip a lone `Splice(x)` to bare `x` unless `x` is proven `NamedTuple`.
+  match normalized {
+    NamedTuple(_) | RowSpine(_) => normalized
+    single =>
+      if @sema.satisfies_sealed_trait(
+        single,
+        NamedTuple,
+        local_bounds=uenv.local_bounds,
+      ) is Satisfied {
+        single
+      } else {
+        .RowSpine([Splice(single)])
+      }
+  }
+}
+
+///|
+fn merge_stuck_metas(dst : Array[MetaId], src : Array[MetaId]) -> Unit {
+  for id in src {
+    if !dst.contains(id) {
+      dst.push(id)
+    }
+  }
+  dst.sort()
+}
+
+///|
+fn merge_stuck_reasons(
+  dst : Array[StuckReason],
+  src : Array[StuckReason],
+) -> Unit {
+  for r in src {
+    if !dst.contains(r) {
+      dst.push(r)
+    }
+  }
+}
+
+///|
+fn merge_stuck(
+  dst_metas : Array[MetaId],
+  dst_reasons : Array[StuckReason],
+  src_metas : Array[MetaId],
+  src_reasons : Array[StuckReason],
+) -> Unit {
+  merge_stuck_metas(dst_metas, src_metas)
+  merge_stuck_reasons(dst_reasons, src_reasons)
+}
+
+///|
+fn nominal_mapper_requires_invariant(nm : NominalMapper) -> Bool {
+  match nm {
+    NominalCtor(..) => true
+    BuiltinOption(inner~) => nominal_mapper_requires_invariant(inner)
+    Hole | NonNominal => false
+  }
+}
+
+///|
+fn invert_nominal_elem_directed(
+  mapper : NominalMapper,
+  elem : @sema.Ty,
+  acc : #(metas : Array[MetaId], reasons : Array[StuckReason]),
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+  mapped_is_expected~ : Bool = true,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> @sema.Ty raise UnifyError {
+  if depth >= MAX_ELAB_DEPTH {
+    raise CompileErrorTy(
+      message="type unification depth limit (256) exceeded",
+    )
+  }
+  let next_depth = depth + 1
+  let helem = meta.normalize_for_unify(elem, UnknownHint, uenv)
+  let raise_dir_mismatch = fn(
+    mapped_side : @sema.Ty,
+    concrete_side : @sema.Ty,
+  ) -> @sema.Ty raise UnifyError {
+    if mapped_is_expected {
+      raise Mismatch(expected=mapped_side, actual=concrete_side)
+    } else {
+      raise Mismatch(expected=concrete_side, actual=mapped_side)
+    }
+  }
+  match mapper {
+    Hole => helem
+    BuiltinOption(inner~) =>
+      match helem {
+        Option(sub) =>
+          invert_nominal_elem_directed(
+            inner,
+            sub,
+            acc,
+            depth=next_depth,
+            invariant~,
+            mapped_is_expected~,
+          )
+        Named(def~, args=[sub]) if def.is_builtin("Option") =>
+          invert_nominal_elem_directed(
+            inner,
+            sub,
+            acc,
+            depth=next_depth,
+            invariant~,
+            mapped_is_expected~,
+          )
+        Meta(mid) => {
+          let lvl = meta.level_of(mid).unwrap_or(0)
+          let orig_span = match meta.origin(mid) {
+            Some((sp, _)) => sp
+            None => @syn.Span::empty()
+          }
+          let sub = meta.fresh(span=orig_span, level=lvl, hint="map_inv")
+          let st = if mapped_is_expected {
+            meta.unify_core(Option(sub), helem, uenv, depth=next_depth, invariant~)
+          } else {
+            meta.unify_core(helem, Option(sub), uenv, depth=next_depth, invariant~)
+          }
+          accum_status(acc, st)
+          invert_nominal_elem_directed(
+            inner,
+            sub,
+            acc,
+            depth=next_depth,
+            invariant~,
+            mapped_is_expected~,
+          )
+        }
+        _ =>
+          raise_dir_mismatch(
+            render_nominal_mapper_template(mapper),
+            meta.zonk(helem),
+          )
+      }
+    NominalCtor(def~, template_args~, hole_idx~, inner~) =>
+      match helem {
+        Named(def=edef, args=eargs) if @sema.same_type_id(edef, def) &&
+          eargs.length() == template_args.length() => {
+          for j in 0..<template_args.length() {
+            if j != hole_idx {
+              let st = if mapped_is_expected {
+                meta.unify_core(
+                  template_args[j],
+                  eargs[j],
+                  uenv,
+                  depth=next_depth,
+                  invariant=true,
+                )
+              } else {
+                meta.unify_core(
+                  eargs[j],
+                  template_args[j],
+                  uenv,
+                  depth=next_depth,
+                  invariant=true,
+                )
+              }
+              accum_status(acc, st)
+            }
+          }
+          invert_nominal_elem_directed(
+            inner,
+            eargs[hole_idx],
+            acc,
+            depth=next_depth,
+            invariant=true,
+            mapped_is_expected~,
+          )
+        }
+        Meta(mid) => {
+          let lvl = meta.level_of(mid).unwrap_or(0)
+          let orig_span = match meta.origin(mid) {
+            Some((sp, _)) => sp
+            None => @syn.Span::empty()
+          }
+          let sub = meta.fresh(span=orig_span, level=lvl, hint="map_inv")
+          let built_args : Array[@sema.Ty] = []
+          for j in 0..<template_args.length() {
+            if j == hole_idx {
+              built_args.push(sub)
+            } else {
+              built_args.push(template_args[j])
+            }
+          }
+          let st = if mapped_is_expected {
+            meta.unify_core(
+              Named(def~, args=built_args),
+              helem,
+              uenv,
+              depth=next_depth,
+              invariant~,
+            )
+          } else {
+            meta.unify_core(
+              helem,
+              Named(def~, args=built_args),
+              uenv,
+              depth=next_depth,
+              invariant~,
+            )
+          }
+          accum_status(acc, st)
+          invert_nominal_elem_directed(
+            inner,
+            sub,
+            acc,
+            depth=next_depth,
+            invariant=true,
+            mapped_is_expected~,
+          )
+        }
+        _ =>
+          raise_dir_mismatch(
+            render_nominal_mapper_template(mapper),
+            meta.zonk(helem),
+          )
+      }
+    NonNominal =>
+      raise CompileErrorTy(
+        message=@graft_macros.fmt_str!(
+          "cannot invert non-nominal type mapper against `{:s}`",
+          meta.zonk(helem).to_display_source(),
+        ),
+      )
+  }
+}
+
+///|
+fn unify_mapped_tuple_against_concrete(
+  source : @sema.Ty,
+  mapper : @sema.Ty,
+  concrete : Array[@sema.Ty],
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+  mapped_is_expected~ : Bool = true,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  let nm = classify_nominal_mapper(meta.resolve_head(mapper), uenv)
+  if nm.is_non_nominal() || nm.is_hole() {
+    let blockers = meta.collect_unsolved_metas(source)
+    merge_stuck_metas(blockers, meta.collect_unsolved_metas(mapper))
+    for c in concrete {
+      merge_stuck_metas(blockers, meta.collect_unsolved_metas(c))
+    }
+    if !blockers.is_empty() {
+      return Stuck(
+        metas=blockers,
+        reasons=[NonInjectiveMap(mapper=meta.zonk(mapper))],
+      )
+    } else {
+      let mapped_ty = meta.zonk(TupleSpine([Mapped(source, mapper)]))
+      let conc_ty = meta.zonk(Tuple(concrete))
+      if mapped_is_expected {
+        raise Mismatch(expected=mapped_ty, actual=conc_ty)
+      } else {
+        raise Mismatch(expected=conc_ty, actual=mapped_ty)
+      }
+    }
+  }
+  let acc = #(metas = ([] : Array[MetaId]), reasons = ([] : Array[StuckReason]))
+  let inverted : Array[@sema.Ty] = []
+  for c in concrete {
+    inverted.push(
+      invert_nominal_elem_directed(
+        nm,
+        c,
+        acc,
+        depth~,
+        invariant~,
+        mapped_is_expected~,
+      ),
+    )
+  }
+  let elem_inv = invariant || nominal_mapper_requires_invariant(nm)
+  let st = if mapped_is_expected {
+    meta.unify_core(source, Tuple(inverted), uenv, depth~, invariant=elem_inv)
+  } else {
+    meta.unify_core(Tuple(inverted), source, uenv, depth~, invariant=elem_inv)
+  }
+  accum_status(acc, st)
+  finish_stuck_acc(acc)
+}
+
+///|
+fn unify_mapped_row_against_concrete(
+  source : @sema.Ty,
+  mapper : @sema.Ty,
+  concrete : Array[(String, @sema.Ty)],
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+  mapped_is_expected~ : Bool = true,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  let nm = classify_nominal_mapper(meta.resolve_head(mapper), uenv)
+  if nm.is_non_nominal() || nm.is_hole() {
+    let blockers = meta.collect_unsolved_metas(source)
+    merge_stuck_metas(blockers, meta.collect_unsolved_metas(mapper))
+    for f in concrete {
+      merge_stuck_metas(blockers, meta.collect_unsolved_metas(f.1))
+    }
+    if !blockers.is_empty() {
+      return Stuck(
+        metas=blockers,
+        reasons=[NonInjectiveMap(mapper=meta.zonk(mapper))],
+      )
+    } else {
+      let mapped_ty = meta.zonk(RowSpine([Mapped(source, mapper)]))
+      let conc_ty = meta.zonk(NamedTuple(concrete))
+      if mapped_is_expected {
+        raise Mismatch(expected=mapped_ty, actual=conc_ty)
+      } else {
+        raise Mismatch(expected=conc_ty, actual=mapped_ty)
+      }
+    }
+  }
+  let acc = #(metas = ([] : Array[MetaId]), reasons = ([] : Array[StuckReason]))
+  let inverted : Array[(String, @sema.Ty)] = []
+  for f in concrete {
+    inverted.push(
+      (
+        f.0,
+        invert_nominal_elem_directed(
+          nm,
+          f.1,
+          acc,
+          depth~,
+          invariant~,
+          mapped_is_expected~,
+        ),
+      ),
+    )
+  }
+  let elem_inv = invariant || nominal_mapper_requires_invariant(nm)
+  let st = if mapped_is_expected {
+    meta.unify_core(source, NamedTuple(inverted), uenv, depth~, invariant=elem_inv)
+  } else {
+    meta.unify_core(NamedTuple(inverted), source, uenv, depth~, invariant=elem_inv)
+  }
+  accum_status(acc, st)
+  finish_stuck_acc(acc)
+}
+
+///|
+fn is_rigid_tuple_seg(seg : @sema.TupleSeg) using (meta : MetaCtx) -> Bool {
+  match seg {
+    Elem(t) | Splice(t) => meta.collect_unsolved_metas(t).is_empty()
+    Mapped(r, f) =>
+      meta.collect_unsolved_metas(r).is_empty() &&
+        meta.collect_unsolved_metas(f).is_empty()
+  }
+}
+
+///|
+fn is_rigid_row_seg(seg : @sema.RowSeg) using (meta : MetaCtx) -> Bool {
+  match seg {
+    Field(k, t) =>
+      meta.collect_unsolved_metas(k).is_empty() &&
+        meta.collect_unsolved_metas(t).is_empty()
+    Splice(t) => meta.collect_unsolved_metas(t).is_empty()
+    Mapped(r, f) =>
+      meta.collect_unsolved_metas(r).is_empty() &&
+        meta.collect_unsolved_metas(f).is_empty()
+  }
+}
+
+///|
+fn try_extract_tuple_elems(segs : Array[@sema.TupleSeg]) -> Array[@sema.Ty]? {
+  let concrete : Array[@sema.Ty] = []
+  for seg in segs {
+    match seg {
+      Elem(t) => concrete.push(t)
+      _ => return None
+    }
+  }
+  Some(concrete)
+}
+
+///|
+fn try_extract_row_fields(segs : Array[@sema.RowSeg]) -> Array[(
+  String,
+  @sema.Ty,
+)]? {
+  let concrete : Array[(String, @sema.Ty)] = []
+  for seg in segs {
+    match seg {
+      Field(Label(k), v) => concrete.push((k, v))
+      _ => return None
+    }
+  }
+  Some(concrete)
+}
+
+///|
+fn MetaCtx::unify_tuple_spines(
+  self : MetaCtx,
+  left : Array[@sema.TupleSeg],
+  right : Array[@sema.TupleSeg],
+  uenv : UnifyEnv,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> UnifyStatus raise UnifyError {
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  let acc = #(metas = ([] : Array[MetaId]), reasons = ([] : Array[StuckReason]))
+  let mut ls = 0
+  let mut le = left.length()
+  let mut rs = 0
+  let mut re = right.length()
+  // Strip matching leading concrete elements / identical rigid segments.
+  while ls < le && rs < re {
+    match (left[ls], right[rs]) {
+      (Elem(a), Elem(b)) => {
+        accum_status(acc, self.unify_core(a, b, uenv, depth~, invariant~))
+        ls += 1
+        rs += 1
+      }
+      (sa, sb) if sa == sb && is_rigid_tuple_seg(sa) => {
+        ls += 1
+        rs += 1
+      }
+      _ => break
+    }
+  }
+  // Strip matching trailing concrete elements / identical rigid segments.
+  while ls < le && rs < re {
+    match (left[le - 1], right[re - 1]) {
+      (Elem(a), Elem(b)) => {
+        accum_status(acc, self.unify_core(a, b, uenv, depth~, invariant~))
+        le -= 1
+        re -= 1
+      }
+      (sa, sb) if sa == sb && is_rigid_tuple_seg(sa) => {
+        le -= 1
+        re -= 1
+      }
+      _ => break
+    }
+  }
+  let l_rem : Array[@sema.TupleSeg] = left[ls:le].to_owned()
+  let r_rem : Array[@sema.TupleSeg] = right[rs:re].to_owned()
+  if l_rem.is_empty() && r_rem.is_empty() {
+    return finish_stuck_acc(acc)
+  }
+  // Single-unknown `Concat[concrete, ?R]` / `Concat[?R, concrete]` unique O(N) solve.
+  if l_rem.length() == 1 && l_rem[0] is Splice(Meta(mid)) {
+    let target = normalize_tuple_spine_checked(r_rem)
+    accum_status(
+      acc,
+      self.unify_core(Meta(mid), target, uenv, depth~, invariant~),
+    )
+    return finish_stuck_acc(acc)
+  }
+  if r_rem.length() == 1 && r_rem[0] is Splice(Meta(mid)) {
+    let target = normalize_tuple_spine_checked(l_rem)
+    accum_status(
+      acc,
+      self.unify_core(target, Meta(mid), uenv, depth~, invariant~),
+    )
+    return finish_stuck_acc(acc)
+  }
+  // Nominal-only injective `Map[?R, F] ~ concrete` inversion.
+  if l_rem.length() == 1 &&
+    l_rem[0] is Mapped(src, f) &&
+    try_extract_tuple_elems(r_rem) is Some(concrete) {
+    accum_status(
+      acc,
+      unify_mapped_tuple_against_concrete(
+        src,
+        f,
+        concrete,
+        depth~,
+        invariant~,
+        mapped_is_expected=true,
+      ),
+    )
+    return finish_stuck_acc(acc)
+  }
+  if r_rem.length() == 1 &&
+    r_rem[0] is Mapped(src, f) &&
+    try_extract_tuple_elems(l_rem) is Some(concrete) {
+    accum_status(
+      acc,
+      unify_mapped_tuple_against_concrete(
+        src,
+        f,
+        concrete,
+        depth~,
+        invariant~,
+        mapped_is_expected=false,
+      ),
+    )
+    return finish_stuck_acc(acc)
+  }
+  if l_rem.length() == 1 &&
+    r_rem.length() == 1 &&
+    l_rem[0] is Mapped(r1, f1) &&
+    r_rem[0] is Mapped(r2, f2) {
+    let nm = classify_nominal_mapper(self.resolve_head(f1), uenv)
+    if f1 == f2 && !nm.is_non_nominal() {
+      let elem_inv = invariant || nominal_mapper_requires_invariant(nm)
+      accum_status(
+        acc,
+        self.unify_core(r1, r2, uenv, depth~, invariant=elem_inv),
+      )
+      return finish_stuck_acc(acc)
+    }
+  }
+  // Two-unknown `Concat[?R1, ?R2] ~ concrete` or abstract spines: NEVER guess.
+  let l_ty = normalize_tuple_spine_checked(l_rem)
+  let r_ty = normalize_tuple_spine_checked(r_rem)
+  merge_stuck_metas(acc.metas, self.collect_unsolved_metas(l_ty))
+  merge_stuck_metas(acc.metas, self.collect_unsolved_metas(r_ty))
+  if !acc.metas.is_empty() {
+    let mut splice_count = 0
+    for seg in l_rem {
+      if seg is Splice(_) {
+        splice_count += 1
+      } else if seg is Mapped(_, f) &&
+        classify_nominal_mapper(self.resolve_head(f), uenv).is_non_nominal() {
+        merge_stuck_reasons(acc.reasons, [NonInjectiveMap(mapper=self.zonk(f))])
+      }
+    }
+    for seg in r_rem {
+      if seg is Splice(_) {
+        splice_count += 1
+      } else if seg is Mapped(_, f) &&
+        classify_nominal_mapper(self.resolve_head(f), uenv).is_non_nominal() {
+        merge_stuck_reasons(acc.reasons, [NonInjectiveMap(mapper=self.zonk(f))])
+      }
+    }
+    if splice_count >= 2 {
+      merge_stuck_reasons(
+        acc.reasons,
+        [TwoUnknownConcat(left=self.zonk(l_ty), right=self.zonk(r_ty))],
+      )
+    } else if acc.reasons.is_empty() {
+      merge_stuck_reasons(
+        acc.reasons,
+        [
+          UnsolvedMetaConstraint(
+            expected=self.zonk(l_ty),
+            actual=self.zonk(r_ty),
+          ),
+        ],
+      )
+    }
+    Stuck(metas=acc.metas, reasons=acc.reasons)
+  } else {
+    raise Mismatch(
+      expected=self.zonk(@sema.normalize_tuple_spine(left)),
+      actual=self.zonk(@sema.normalize_tuple_spine(right)),
+    )
+  }
+}
+
+///|
+fn revalidate_row_spines(
+  left : Array[@sema.RowSeg],
+  right : Array[@sema.RowSeg],
+) using (meta : MetaCtx) -> Unit raise UnifyError {
+  fn zonk_row_segs(segs : Array[@sema.RowSeg]) -> Array[@sema.RowSeg] {
+    segs.map(
+      fn(s) {
+        match s {
+          Field(k, v) => Field(meta.zonk(k), meta.zonk(v))
+          Splice(t) => Splice(meta.zonk(t))
+          Mapped(r, f) => Mapped(meta.zonk(r), meta.zonk(f))
+        }
+      },
+    )
+  }
+  ignore(
+    @sema.normalize_row_spine(zonk_row_segs(left)) catch {
+      RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+      se => raise SemaErr(se)
+    },
+  )
+  ignore(
+    @sema.normalize_row_spine(zonk_row_segs(right)) catch {
+      RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+      se => raise SemaErr(se)
+    },
+  )
+}
+
+///|
+fn finish_row_step(
+  acc : #(metas : Array[MetaId], reasons : Array[StuckReason]),
+  status : UnifyStatus,
+  left : Array[@sema.RowSeg],
+  right : Array[@sema.RowSeg],
+) using (meta : MetaCtx) -> UnifyStatus raise UnifyError {
+  accum_status(acc, status)
+  revalidate_row_spines(left, right)
+  finish_stuck_acc(acc)
+}
+
+///|
+fn MetaCtx::unify_row_spines(
+  self : MetaCtx,
+  left : Array[@sema.RowSeg],
+  right : Array[@sema.RowSeg],
+  uenv : UnifyEnv,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> UnifyStatus raise UnifyError {
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  @sema.validate_row_spine(left) catch {
+    RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+    se => raise SemaErr(se)
+  }
+  @sema.validate_row_spine(right) catch {
+    RowDuplicateLabel(label~, ..) => raise RowDuplicateLabel(label~)
+    se => raise SemaErr(se)
+  }
+  let acc = #(metas = ([] : Array[MetaId]), reasons = ([] : Array[StuckReason]))
+  let mut ls = 0
+  let mut le = left.length()
+  let mut rs = 0
+  let mut re = right.length()
+  while ls < le && rs < re {
+    match (left[ls], right[rs]) {
+      (Field(k1, v1), Field(k2, v2)) => {
+        if k1 is Label(s1) && k2 is Label(s2) && s1 != s2 {
+          raise Mismatch(
+            expected=self.zonk(RowSpine(left)),
+            actual=self.zonk(RowSpine(right)),
+          )
+        }
+        accum_status(acc, self.unify_core(k1, k2, uenv, depth~, invariant~))
+        accum_status(acc, self.unify_core(v1, v2, uenv, depth~, invariant~))
+        ls += 1
+        rs += 1
+      }
+      (sa, sb) if sa == sb && is_rigid_row_seg(sa) => {
+        ls += 1
+        rs += 1
+      }
+      _ => break
+    }
+  }
+  while ls < le && rs < re {
+    match (left[le - 1], right[re - 1]) {
+      (Field(k1, v1), Field(k2, v2)) => {
+        if k1 is Label(s1) && k2 is Label(s2) && s1 != s2 {
+          raise Mismatch(
+            expected=self.zonk(RowSpine(left)),
+            actual=self.zonk(RowSpine(right)),
+          )
+        }
+        accum_status(acc, self.unify_core(k1, k2, uenv, depth~, invariant~))
+        accum_status(acc, self.unify_core(v1, v2, uenv, depth~, invariant~))
+        le -= 1
+        re -= 1
+      }
+      (sa, sb) if sa == sb && is_rigid_row_seg(sa) => {
+        le -= 1
+        re -= 1
+      }
+      _ => break
+    }
+  }
+  let l_rem : Array[@sema.RowSeg] = left[ls:le].to_owned()
+  let r_rem : Array[@sema.RowSeg] = right[rs:re].to_owned()
+  if l_rem.is_empty() && r_rem.is_empty() {
+    revalidate_row_spines(left, right)
+    return finish_stuck_acc(acc)
+  }
+  // Single-unknown `Concat[concrete, ?R2]` / `Concat[?R1, concrete]` unique O(N) solve.
+  if l_rem.length() == 1 && l_rem[0] is Splice(Meta(mid)) {
+    let target = normalize_row_spine_checked(r_rem)
+    return finish_row_step(
+      acc,
+      self.unify_core(Meta(mid), target, uenv, depth~, invariant~),
+      left,
+      right,
+    )
+  }
+  if r_rem.length() == 1 && r_rem[0] is Splice(Meta(mid)) {
+    let target = normalize_row_spine_checked(l_rem)
+    return finish_row_step(
+      acc,
+      self.unify_core(target, Meta(mid), uenv, depth~, invariant~),
+      left,
+      right,
+    )
+  }
+  // Nominal-only injective `Map[?R, F] ~ concrete` inversion for NamedTuples.
+  if l_rem.length() == 1 &&
+    l_rem[0] is Mapped(src, f) &&
+    try_extract_row_fields(r_rem) is Some(concrete) {
+    return finish_row_step(
+      acc,
+      unify_mapped_row_against_concrete(
+        src,
+        f,
+        concrete,
+        depth~,
+        invariant~,
+        mapped_is_expected=true,
+      ),
+      left,
+      right,
+    )
+  }
+  if r_rem.length() == 1 &&
+    r_rem[0] is Mapped(src, f) &&
+    try_extract_row_fields(l_rem) is Some(concrete) {
+    return finish_row_step(
+      acc,
+      unify_mapped_row_against_concrete(
+        src,
+        f,
+        concrete,
+        depth~,
+        invariant~,
+        mapped_is_expected=false,
+      ),
+      left,
+      right,
+    )
+  }
+  if l_rem.length() == 1 &&
+    r_rem.length() == 1 &&
+    l_rem[0] is Mapped(r1, f1) &&
+    r_rem[0] is Mapped(r2, f2) {
+    let nm = classify_nominal_mapper(self.resolve_head(f1), uenv)
+    if f1 == f2 && !nm.is_non_nominal() {
+      let elem_inv = invariant || nominal_mapper_requires_invariant(nm)
+      return finish_row_step(
+        acc,
+        self.unify_core(r1, r2, uenv, depth~, invariant=elem_inv),
+        left,
+        right,
+      )
+    }
+  }
+  revalidate_row_spines(left, right)
+  // Two-unknown `Concat[?R1, ?R2] ~ concrete` or abstract spines: NEVER guess.
+  let l_ty = normalize_row_spine_checked(l_rem)
+  let r_ty = normalize_row_spine_checked(r_rem)
+  merge_stuck_metas(acc.metas, self.collect_unsolved_metas(l_ty))
+  merge_stuck_metas(acc.metas, self.collect_unsolved_metas(r_ty))
+  if !acc.metas.is_empty() {
+    let mut splice_count = 0
+    for seg in l_rem {
+      if seg is Splice(_) {
+        splice_count += 1
+      } else if seg is Mapped(_, f) &&
+        classify_nominal_mapper(self.resolve_head(f), uenv).is_non_nominal() {
+        merge_stuck_reasons(acc.reasons, [NonInjectiveMap(mapper=self.zonk(f))])
+      }
+    }
+    for seg in r_rem {
+      if seg is Splice(_) {
+        splice_count += 1
+      } else if seg is Mapped(_, f) &&
+        classify_nominal_mapper(self.resolve_head(f), uenv).is_non_nominal() {
+        merge_stuck_reasons(acc.reasons, [NonInjectiveMap(mapper=self.zonk(f))])
+      }
+    }
+    if splice_count >= 2 {
+      merge_stuck_reasons(
+        acc.reasons,
+        [TwoUnknownConcat(left=self.zonk(l_ty), right=self.zonk(r_ty))],
+      )
+    } else if acc.reasons.is_empty() {
+      merge_stuck_reasons(
+        acc.reasons,
+        [
+          UnsolvedMetaConstraint(
+            expected=self.zonk(l_ty),
+            actual=self.zonk(r_ty),
+          ),
+        ],
+      )
+    }
+    Stuck(metas=acc.metas, reasons=acc.reasons)
+  } else {
+    raise Mismatch(
+      expected=self.zonk(RowSpine(left)),
+      actual=self.zonk(RowSpine(right)),
+    )
+  }
+}
+
+///|
+#@graft_macros.enum_meta
+#derive(Eq)
+priv enum NeutralSpineSeg {
+  NSplice(@sema.Ty)
+  NMapped(@sema.Ty, @sema.Ty)
+}
+
+///|
+fn is_spine_combinator_app(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(def~, args~) =>
+      args.length() == 2 &&
+        (@sema.is_concat_type_id(def) || @sema.is_map_type_id(def))
+    _ => false
+  }
+}
+
+///|
+fn flatten_neutral_spine(ty : @sema.Ty, out : Array[NeutralSpineSeg]) -> Unit {
+  match ty {
+    MatchTypeApp(def~, args=[a, b]) if @sema.is_concat_type_id(def) => {
+      flatten_neutral_spine(a, out)
+      flatten_neutral_spine(b, out)
+    }
+    MatchTypeApp(def~, args=[r, f]) if @sema.is_map_type_id(def) => {
+      let inner : Array[NeutralSpineSeg] = []
+      flatten_neutral_spine(r, inner)
+      for seg in inner {
+        match seg {
+          NSplice(t) => out.push(NMapped(t, f))
+          NMapped(t, f0) =>
+            out.push(NMapped(MatchTypeApp(def~, args=[t, f0]), f))
+        }
+      }
+    }
+    other => out.push(NSplice(other))
+  }
+}
+
+///|
+fn rebuild_neutral_spine(
+  segs : Array[NeutralSpineSeg],
+  concat_def : @sema.TypeId,
+  map_def : @sema.TypeId,
+) -> @sema.Ty? {
+  if segs.is_empty() {
+    return None
+  }
+  fn seg_to_ty(s : NeutralSpineSeg) -> @sema.Ty {
+    match s {
+      NSplice(t) => t
+      NMapped(r, f) => .MatchTypeApp(def=map_def, args=[r, f])
+    }
+  }
+  let mut acc = seg_to_ty(segs[0])
+  for i in 1..<segs.length() {
+    acc = MatchTypeApp(def=concat_def, args=[acc, seg_to_ty(segs[i])])
+  }
+  Some(acc)
+}
+
+///|
+fn is_rigid_neutral_seg(seg : NeutralSpineSeg) using (meta : MetaCtx) -> Bool {
+  match seg {
+    NSplice(t) => meta.collect_unsolved_metas(t).is_empty()
+    NMapped(r, f) =>
+      meta.collect_unsolved_metas(r).is_empty() &&
+        meta.collect_unsolved_metas(f).is_empty()
+  }
+}
+
+///|
+fn validate_neutral_segs(segs : Array[NeutralSpineSeg]) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> Unit raise UnifyError {
+  for s in segs {
+    match s {
+      NSplice(t) | NMapped(t, _) =>
+        if is_refuted_for_both_spines(t, uenv.local_bounds) {
+          raise Mismatch(
+            expected=TupleSpine([Splice(Param("Tuple"))]),
+            actual=meta.zonk(t),
+          )
+        }
+    }
+  }
+}
+
+///|
+fn MetaCtx::unify_unknown_spines(
+  self : MetaCtx,
+  ha : @sema.Ty,
+  hb : @sema.Ty,
+  uenv : UnifyEnv,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> UnifyStatus raise UnifyError {
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  let left : Array[NeutralSpineSeg] = []
+  let right : Array[NeutralSpineSeg] = []
+  flatten_neutral_spine(ha, left)
+  flatten_neutral_spine(hb, right)
+  validate_neutral_segs(left)
+  validate_neutral_segs(right)
+  let mut ls = 0
+  let mut le = left.length()
+  let mut rs = 0
+  let mut re = right.length()
+  while ls < le && rs < re {
+    match (left[ls], right[rs]) {
+      (sa, sb) if sa == sb && is_rigid_neutral_seg(sa) => {
+        ls += 1
+        rs += 1
+      }
+      _ => break
+    }
+  }
+  while ls < le && rs < re {
+    match (left[le - 1], right[re - 1]) {
+      (sa, sb) if sa == sb && is_rigid_neutral_seg(sa) => {
+        le -= 1
+        re -= 1
+      }
+      _ => break
+    }
+  }
+  let l_rem = left[ls:le].to_owned()
+  let r_rem = right[rs:re].to_owned()
+  if l_rem.is_empty() && r_rem.is_empty() {
+    return Solved
+  }
+  let mut spine_pkg = ""
+  match ha {
+    MatchTypeApp(def~, ..) if !def.pkg.is_empty() => spine_pkg = def.pkg
+    _ =>
+      match hb {
+        MatchTypeApp(def~, ..) if !def.pkg.is_empty() => spine_pkg = def.pkg
+        _ => ()
+      }
+  }
+  let concat_def : @sema.TypeId = { pkg: spine_pkg, name: "Concat", }
+  let map_def : @sema.TypeId = { pkg: spine_pkg, name: "Map", }
+  if l_rem.length() == 1 && r_rem.length() == 1 {
+    match (l_rem[0], r_rem[0]) {
+      (NSplice(a), NSplice(b)) =>
+        return self.unify_core(a, b, uenv, depth~, invariant~)
+      (NMapped(r1, f1), NMapped(r2, f2)) if f1 == f2 => {
+        let nm = classify_nominal_mapper(self.resolve_head(f1), uenv)
+        if !nm.is_non_nominal() {
+          let elem_inv = invariant || nominal_mapper_requires_invariant(nm)
+          return self.unify_core(r1, r2, uenv, depth~, invariant=elem_inv)
+        }
+      }
+      _ => ()
+    }
+  }
+  if l_rem.length() == 1 && l_rem[0] is NSplice(Meta(mid)) {
+    if rebuild_neutral_spine(r_rem, concat_def, map_def) is Some(target) {
+      return self.unify_core(Meta(mid), target, uenv, depth~, invariant~)
+    }
+  }
+  if r_rem.length() == 1 && r_rem[0] is NSplice(Meta(mid)) {
+    if rebuild_neutral_spine(l_rem, concat_def, map_def) is Some(target) {
+      return self.unify_core(target, Meta(mid), uenv, depth~, invariant~)
+    }
+  }
+  let blockers = self.collect_unsolved_metas(ha)
+  merge_stuck_metas(blockers, self.collect_unsolved_metas(hb))
+  if !blockers.is_empty() {
+    let reason : StuckReason = match ha {
+      MatchTypeApp(def~, args~) =>
+        .UnsolvedSpineFamily(def~, args=args.map(fn(a) { self.zonk(a) }))
+      _ => .UnsolvedMetaConstraint(expected=self.zonk(ha), actual=self.zonk(hb))
+    }
+    Stuck(metas=blockers, reasons=[reason])
+  } else {
+    raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+  }
+}

@@ -1,0 +1,558 @@
+///|
+fn split_mono_global_name(
+  name : String,
+  current_pkg : String,
+  senv : @sema.Env,
+) -> #(pkg : String, bare : String) {
+  if name.has_prefix("@") {
+    match name.find(".") {
+      Some(dot) if dot > 1 && dot + 1 < name.length() => {
+        let al = name.clamped_view(start=1, end=dot).to_owned()
+        let bare = name.clamped_view(
+          start=dot + 1,
+          end=name.length(),
+        ).to_owned()
+        let pkg = senv.resolve_pkg_alias_opt(current_pkg, al).unwrap_or(al)
+        #(pkg~, bare~)
+      }
+      _ => #(pkg = current_pkg, bare = name)
+    }
+  } else {
+    #(pkg = current_pkg, bare = name)
+  }
+}
+
+///|
+/// Recovers the concrete `Arrow` type of a bare top-level function identifier
+/// from `sema_env` when an argument was passed by bare name (e.g. `@tuple.partial(safe_div_tuple, (10,))`).
+fn TupleLowerCtx::lookup_global_fn_arrow_ty(
+  self : TupleLowerCtx,
+  name : String,
+  span : @syn.Span,
+) -> @sema.Ty? {
+  if self.assoc_hkt_env is Some(ahe) {
+    if ahe.local_fn_sigs.get(name) is Some(sig) {
+      return.Some(sig)
+    }
+  }
+  guard self.sema_env is Some(senv) else { return.None }
+  let #(pkg = target_pkg, bare = target_bare) = split_mono_global_name(
+    name,
+    self.current_pkg,
+    senv,
+  )
+  if self.assoc_hkt_env is Some(ahe) {
+    if ahe.dep_fn_sigs.get((target_pkg, target_bare)) is Some(sig) {
+      return.Some(sig)
+    }
+  }
+  let fns = senv.lookup_funcs(target_bare, pkg=target_pkg)
+  if fns.is_empty() {
+    return.None
+  }
+  let fd = fns[0]
+  if !fd.type_params.is_empty() {
+    return.None
+  }
+  let p_tys : Array[@sema.Ty] = []
+  for p in fd.params {
+    let pt : @sema.Ty = match p.ty {
+      Some(te) =>
+        senv.resolve_type(te, pkg=target_pkg, span~) catch {
+          _ => .Error
+        }
+      None => .Error
+    }
+    p_tys.push(pt)
+  }
+  let r_ty : @sema.Ty = match fd.ret {
+    Some(te) =>
+      senv.resolve_type(te, pkg=target_pkg, span~) catch {
+        _ => .Prim(.Unit)
+      }
+    None => .Prim(.Unit)
+  }
+  let err_ty : @sema.ErrTy = match fd.err {
+    None => .None
+    DefaultError => .DefaultError
+    Noraise => .Noraise
+    Typed(te) =>
+      .Typed(
+        senv.resolve_type(te, pkg=target_pkg, span~) catch {
+          _ => .Error
+        },
+      )
+    MaybeError(te) =>
+      .MaybeError(
+        senv.resolve_type(te, pkg=target_pkg, span~) catch {
+          _ => .Error
+        },
+      )
+  }
+  return some_ty(
+    .Arrow(
+      params=p_tys,
+      using_tys=[],
+      ret=r_ty,
+      err=err_ty,
+      is_async=fd.is_async,
+      is_nocancel=fd.is_nocancel,
+    ),
+  )
+}
+
+///|
+/// Extracts a concrete `ErrTy` to instantiate a polymorphic `raise?` (`MaybeError`)
+/// parameter/return pair from caller argument types (e.g., `partial(add3, (1,))` -> `None`,
+/// `partial(safe_div_tuple, (10,))` -> `Typed(DivZeroErr)`).
+fn extract_instantiated_maybe_err(
+  tmpl : MonoFnTemplate,
+  arg_tys : Array[@sema.Ty],
+) -> @sema.ErrTy? {
+  let mut found = false
+  let mut acc : @sema.ErrTy =.None
+  for i in 0..<tmpl.params.length() {
+    if i >= arg_tys.length() {
+      continue
+    }
+    let pat_has_maybe = match tmpl.params[i].ty {
+      Arrow(err=MaybeError(_), ..) | FnFromTuple(err=MaybeError(_), ..) => true
+      _ => false
+    }
+    if pat_has_maybe {
+      match normalize_spine_for_lower(arg_tys[i]) {
+        Arrow(err~, ..) | FnFromTuple(err~, ..) =>
+          if !(err is MaybeError(_)) {
+            if !found {
+              found = true
+              acc = err
+            } else {
+              acc = merge_inferred_err(acc, err)
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+  if found {
+    .Some(acc)
+  } else {
+    .None
+  }
+}
+
+///|
+fn canonical_err_ty_tag(err : @sema.ErrTy) -> String {
+  match err {
+    None => "none"
+    Noraise => "noraise"
+    DefaultError => "error"
+    Typed(t) => @graft_macros.fmt_str!("typed:{:s}", t.to_gmbt_source())
+    MaybeError(t) => @graft_macros.fmt_str!("maybe:{:s}", t.to_gmbt_source())
+  }
+}
+
+///|
+fn instantiate_maybe_err_ty_in(ty : @sema.Ty) using (
+  resolved : @sema.ErrTy,
+) -> @sema.Ty {
+  let repl_err = fn(e : @sema.ErrTy) -> @sema.ErrTy {
+    match e {
+      MaybeError(_) => resolved
+      other => other
+    }
+  }
+  match ty {
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) =>
+      .Arrow(
+        params=params.map(fn(p) { instantiate_maybe_err_ty_in(p) }),
+        using_tys=using_tys.map(fn(u) { instantiate_maybe_err_ty_in(u) }),
+        ret=instantiate_maybe_err_ty_in(ret),
+        err=repl_err(err),
+        is_async~,
+        is_nocancel~,
+      )
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) =>
+      .FnFromTuple(
+        args=instantiate_maybe_err_ty_in(args),
+        ret=instantiate_maybe_err_ty_in(ret),
+        err=repl_err(err),
+        is_async~,
+        is_nocancel~,
+      )
+    _ => map_ty_children(ty, fn(child) { instantiate_maybe_err_ty_in(child) })
+  }
+}
+
+///|
+/// Replaces every `MaybeError(_)` inside `ty` with the concrete `resolved` error effect.
+fn instantiate_maybe_err_ty(ty : @sema.Ty, resolved : @sema.ErrTy) -> @sema.Ty {
+  given resolved : @sema.ErrTy = resolved
+  instantiate_maybe_err_ty_in(ty)
+}
+
+///|
+fn merge_inferred_err(a : @sema.ErrTy, b : @sema.ErrTy) -> @sema.ErrTy {
+  match (a, b) {
+    (None | Noraise, other) => other
+    (other, None | Noraise) => other
+    (Typed(t1), Typed(t2)) => if t1 == t2 { .Typed(t1) } else { .DefaultError }
+    (DefaultError, _) | (_, DefaultError) => .DefaultError
+    (MaybeError(_), other) => other
+    (other, MaybeError(_)) => other
+  }
+}
+
+///|
+fn infer_arms_err_ty(arms : Array[@elab.CoreArm]) using (
+  sema_env : @sema.Env?,
+  origin_pkg : String,
+) -> @sema.ErrTy {
+  let mut acc : @sema.ErrTy =.None
+  for a in arms {
+    if a.guard_ is Some(g) {
+      acc = merge_inferred_err(acc, infer_expr_err_ty_in(g))
+    }
+    acc = merge_inferred_err(acc, infer_expr_err_ty_in(a.body))
+  }
+  acc
+}
+
+///|
+fn scan_balanced_interp_brace(code : String, open_brace : Int32) -> Int32 {
+  let n = code.length()
+  let mut i = open_brace + 1
+  let mut depth : Int32 = 1
+  while i < n && depth > 0 {
+    let cu = code.code_unit_at(i)
+    if cu == 0x22 || cu == 0x27 {
+      let quote = cu
+      i += 1
+      while i < n {
+        let qcu = code.code_unit_at(i)
+        if qcu == 0x5c {
+          if quote == 0x22 && i + 1 < n && code.code_unit_at(i + 1) == 0x7b {
+            i = scan_balanced_interp_brace(code, i + 1)
+          } else {
+            i += 2
+          }
+        } else if qcu == quote {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < n && code.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x7b {
+      depth += 1
+    } else if cu == 0x7d {
+      depth -= 1
+    }
+    i += 1
+  }
+  i
+}
+
+///|
+fn raw_code_may_contain_raise(code : String) -> Bool {
+  let n = code.length()
+  let mut i : Int32 = 0
+  while i < n {
+    let cu = code.code_unit_at(i)
+    if cu == 0x22 || cu == 0x27 {
+      let quote = cu
+      i += 1
+      while i < n {
+        let qcu = code.code_unit_at(i)
+        if qcu == 0x5c {
+          if quote == 0x22 && i + 1 < n && code.code_unit_at(i + 1) == 0x7b {
+            let end_idx = scan_balanced_interp_brace(code, i + 1)
+            let inner_end = if end_idx > i + 2 { end_idx - 1 } else { i + 2 }
+            let inner = code.clamped_view(start=i + 2, end=inner_end).to_owned()
+            if raw_code_may_contain_raise(inner) {
+              return true
+            }
+            i = end_idx
+          } else {
+            i += 2
+          }
+        } else if qcu == quote {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if cu == 0x2f && i + 1 < n && code.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x23 && i + 1 < n && code.code_unit_at(i + 1) == 0x7c {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    if cu == 0x24 && i + 1 < n && code.code_unit_at(i + 1) == 0x7c {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        if code.code_unit_at(i) == 0x5c &&
+          i + 1 < n &&
+          code.code_unit_at(i + 1) == 0x7b {
+          let end_idx = scan_balanced_interp_brace(code, i + 1)
+          let inner_end = if end_idx > i + 2 { end_idx - 1 } else { i + 2 }
+          let inner = code.clamped_view(start=i + 2, end=inner_end).to_owned()
+          if raw_code_may_contain_raise(inner) {
+            return true
+          }
+          i = end_idx
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if is_ident_start_cu(cu) {
+      let start = i
+      i += 1
+      while i < n && is_ident_cont_cu(code.code_unit_at(i)) {
+        i += 1
+      }
+      if i - start == 5 &&
+        code.clamped_view(start~, end=i).to_owned() == "raise" {
+        return true
+      }
+      continue
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+fn infer_syn_err_ty(
+  err : @syn.ErrorKind,
+  pkg : String,
+  senv : @sema.Env,
+) -> @sema.ErrTy {
+  match err {
+    None | Noraise => .None
+    DefaultError => .DefaultError
+    Typed(te) => {
+      let resolved = senv.resolve_type(te, pkg~) catch { _ => .Error }
+      if ty_contains_error(resolved) {
+        .DefaultError
+      } else {
+        .Typed(resolved)
+      }
+    }
+    MaybeError(_) => .DefaultError
+  }
+}
+
+///|
+fn infer_owner_method_err_ty(
+  owner_pkg : String,
+  owner_name : String,
+  method_name : String,
+  senv : @sema.Env,
+) -> @sema.ErrTy {
+  let mut acc : @sema.ErrTy = .None
+  let owner_ty : @sema.Ty = .Named(
+    def={ pkg: owner_pkg, name: owner_name, },
+    args=[],
+  )
+  for m in senv.lookup_method(owner_ty, method_name) {
+    match m {
+      Inherent(pkg=mpkg, decl=fd) =>
+        acc = merge_inferred_err(acc, infer_syn_err_ty(fd.err, mpkg, senv))
+      TraitMethod(trait_id~, method_=tm, ..) =>
+        acc = merge_inferred_err(
+          acc,
+          infer_syn_err_ty(tm.err, trait_id.pkg, senv),
+        )
+    }
+  }
+  for fd in senv.lookup_funcs("\{owner_name}::\{method_name}", pkg=owner_pkg) {
+    acc = merge_inferred_err(acc, infer_syn_err_ty(fd.err, owner_pkg, senv))
+  }
+  acc
+}
+
+///|
+fn infer_callee_err_ty(callee : @elab.CoreExpr) using (
+  sema_env : @sema.Env?,
+  origin_pkg : String,
+) -> @sema.ErrTy {
+  match normalize_spine_for_lower(callee.ty()) {
+    Arrow(err=Typed(et), ..) | FnFromTuple(err=Typed(et), ..) => .Typed(et)
+    Arrow(err=DefaultError, ..) | FnFromTuple(err=DefaultError, ..) =>
+      .DefaultError
+    Arrow(err=MaybeError(et), ..) | FnFromTuple(err=MaybeError(et), ..) =>
+      .MaybeError(et)
+    Arrow(..) | FnFromTuple(..) => .None
+    _ =>
+      match (callee, sema_env) {
+        (MethodRef(owner~, name~, ..), Some(senv)) => {
+          let lookup_pkg = if origin_pkg.is_empty() {
+            senv.root_pkg()
+          } else {
+            origin_pkg
+          }
+          let owner_pkg = if owner.pkg.is_empty() {
+            lookup_pkg
+          } else {
+            senv.resolve_pkg_alias_opt(lookup_pkg, owner.pkg).unwrap_or(
+              owner.pkg,
+            )
+          }
+          infer_owner_method_err_ty(owner_pkg, owner.name, name, senv)
+        }
+        (Global(name~, ..), Some(senv)) => {
+          let lookup_pkg = if origin_pkg.is_empty() {
+            senv.root_pkg()
+          } else {
+            origin_pkg
+          }
+          let #(pkg = target_pkg, bare = target_bare) = split_mono_global_name(
+            name,
+            lookup_pkg,
+            senv,
+          )
+          let mut acc : @sema.ErrTy = .None
+          for fd in senv.lookup_funcs(target_bare, pkg=target_pkg) {
+            acc = merge_inferred_err(
+              acc,
+              infer_syn_err_ty(fd.err, target_pkg, senv),
+            )
+          }
+          if target_bare.find("::") is Some(cc) &&
+            cc > 0 &&
+            cc + 2 < target_bare.length() {
+            let owner_name = target_bare
+              .clamped_view(start=0, end=cc)
+              .to_owned()
+            let method_name = target_bare
+              .clamped_view(start=cc + 2, end=target_bare.length())
+              .to_owned()
+            acc = merge_inferred_err(
+              acc,
+              infer_owner_method_err_ty(
+                target_pkg,
+                owner_name,
+                method_name,
+                senv,
+              ),
+            )
+          }
+          acc
+        }
+        _ => .None
+      }
+  }
+}
+
+///|
+fn infer_expr_err_ty_in(expr : @elab.CoreExpr) using (
+  sema_env : @sema.Env?,
+  origin_pkg : String,
+) -> @sema.ErrTy {
+  match expr {
+    Raise(value~, ..) => {
+      let vt = normalize_spine_for_lower(value.ty())
+      if ty_contains_error(vt) || !ty_is_concrete(vt) {
+        .DefaultError
+      } else {
+        .Typed(vt)
+      }
+    }
+    Passthrough(code~, ..) | Raw(code~, ..) =>
+      if raw_code_may_contain_raise(code) { .DefaultError } else { .None }
+    TryBang(..) | InlineMatch(..) | Lambda(..) => .None
+    LetFn(body~, ..) => infer_expr_err_ty_in(body)
+    Call(callee~, args~, ..) => {
+      let mut acc = merge_inferred_err(
+        infer_callee_err_ty(callee),
+        infer_expr_err_ty_in(callee),
+      )
+      for a in args {
+        acc = merge_inferred_err(acc, infer_expr_err_ty_in(a.1))
+      }
+      acc
+    }
+    MethodCall(receiver~, name~, args~, ..) => {
+      let mut acc = infer_expr_err_ty_in(receiver)
+      if sema_env is Some(senv) {
+        let methods = senv.lookup_method(receiver.ty(), name)
+        for m in methods {
+          let merr : @sema.ErrTy = match m {
+            Inherent(pkg~, decl~) => infer_syn_err_ty(decl.err, pkg, senv)
+            TraitMethod(trait_id~, method_~, ..) =>
+              infer_syn_err_ty(method_.err, trait_id.pkg, senv)
+          }
+          acc = merge_inferred_err(acc, merr)
+        }
+      }
+      for a in args {
+        acc = merge_inferred_err(acc, infer_expr_err_ty_in(a.1))
+      }
+      acc
+    }
+    Try(body~, catch_~, noraise_~, ..) => {
+      let mut acc = if catch_arms_exhaustive(catch_) {
+        @sema.ErrTy::None
+      } else {
+        infer_expr_err_ty_in(body)
+      }
+      acc = merge_inferred_err(acc, infer_arms_err_ty(catch_))
+      if noraise_ is Some(nr) {
+        acc = merge_inferred_err(acc, infer_arms_err_ty(nr))
+      }
+      acc
+    }
+    TuplePrim(op=CallTupled(callee~, args~), ..) =>
+      merge_inferred_err(
+        merge_inferred_err(
+          infer_callee_err_ty(callee),
+          infer_expr_err_ty_in(callee),
+        ),
+        infer_expr_err_ty_in(args),
+      )
+    _ => {
+      let mut acc : @sema.ErrTy =.None
+      visit_core_expr_children(
+        expr,
+        fn(c) { acc = merge_inferred_err(acc, infer_expr_err_ty_in(c)) },
+      )
+      acc
+    }
+  }
+}
+
+///|
+/// Infers the concrete error effect of an expression (used to resolve `raise?`
+/// in `Untuple` and `Lambda` when the body calls a known raising/non-raising function).
+fn infer_expr_err_ty(
+  expr : @elab.CoreExpr,
+  sema_env : @sema.Env?,
+  origin_pkg~ : String = "",
+) -> @sema.ErrTy {
+  given sema_env : @sema.Env? = sema_env
+  given origin_pkg : String = origin_pkg
+  infer_expr_err_ty_in(expr)
+}

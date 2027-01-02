@@ -1,0 +1,2020 @@
+///|
+/// In-process `graft/vm` `HostSession` dispatch for all 4 Architecture D entrypoints
+/// (`decl_elab`, `body_elab`, `term_elab`, `ide_elab`) implementing all 28 `HostOp`s
+/// (`0..27`) with shared per-body `FuelBudget`, 4-upgrade `postpone_on`, nested
+/// postponement isolation, `TermOut::Recovered`, and non-speculative annotation retention.
+
+///|
+#@graft_macros.enum_meta
+priv enum SnapshotLookup {
+  Found(alias_~ : String, snap~ : @vm.ModuleSnapshot)
+  UnknownAlias
+  Ambiguous(name~ : String, aliases~ : Array[String])
+  NotFound
+}
+
+///|
+fn lookup_macro_snapshot(
+  snapshots : Map[String, @vm.ModuleSnapshot],
+  alias_ : String,
+  name : String,
+  kind : @vm.MacroEntryKind,
+) -> SnapshotLookup {
+  if !alias_.is_empty() {
+    match snapshots.get(alias_) {
+      Some(snap) =>
+        match snap.lookup_macro(kind, name) {
+          Some(_) => Found(alias_~, snap~)
+          None => NotFound
+        }
+      None => UnknownAlias
+    }
+  } else {
+    let matches : Array[(String, @vm.ModuleSnapshot)] = []
+    for al, snap in snapshots {
+      if snap.lookup_macro(kind, name) is Some(_) {
+        matches.push((al, snap))
+      }
+    }
+    match matches {
+      [] => NotFound
+      [(al, snap)] => Found(alias_=al, snap~)
+      _ => {
+        let als = matches.map(fn(p) { p.0 })
+        als.sort()
+        Ambiguous(name~, aliases=als)
+      }
+    }
+  }
+}
+
+///|
+fn MacroExpander::has_decl_elab(
+  self : MacroExpander,
+  alias_ : String,
+  name : String,
+) -> Bool {
+  lookup_macro_snapshot(self.snapshots, alias_, name, DeclElab) is Found(..)
+}
+
+///|
+fn MacroExpander::has_body_elab(
+  self : MacroExpander,
+  alias_ : String,
+  name : String,
+) -> Bool {
+  lookup_macro_snapshot(self.snapshots, alias_, name, BodyElab) is Found(..)
+}
+
+///|
+fn emit_ambiguous_macro_diag(
+  name : String,
+  aliases : Array[String],
+  span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+) -> Unit {
+  let cands = aliases.map(fn(a) { "@\{a}.\{name}" }).join(", ")
+  diagnostics.push(
+    Diagnostic::error(
+      span~,
+      code="G0705",
+      message=@graft_macros.fmt_str!(
+        "ambiguous unqualified macro `{:s}` matches multiple plugins: {:s}",
+        name,
+        cands,
+      ),
+      primary_label="ambiguous macro call",
+      help=@graft_macros.fmt_str!(
+        "qualify the macro explicitly (e.g. `@{:s}.{:s}`)",
+        aliases[0],
+        name,
+      ),
+    ),
+  )
+}
+
+///|
+fn snapshot_has_macro_helper(snap : @vm.ModuleSnapshot, name : String) -> Bool {
+  snap.has_helper(name)
+}
+
+///|
+fn MacroExpander::is_valid_macro_attr(
+  self : MacroExpander,
+  alias_ : String,
+  name : String,
+  allow_decl~ : Bool,
+  allow_body~ : Bool,
+) -> Bool {
+  match self.snapshots.get(alias_) {
+    None => false
+    Some(snap) =>
+      (allow_decl && snap.lookup_macro(DeclElab, name) is Some(_)) ||
+      (allow_body && snap.lookup_macro(BodyElab, name) is Some(_)) ||
+      snapshot_has_macro_helper(snap, name)
+  }
+}
+
+///|
+fn emit_unknown_graft_directive_diag(
+  attr_raw : String,
+  dir : String,
+  span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+) -> Unit {
+  let head = match attr_raw.find("(") {
+    Some(lp) => attr_raw.clamped_view(start=0, end=lp).trim().to_owned()
+    None => attr_raw.trim().to_owned()
+  }
+  let known : Array[String] = []
+  for k in @attr.known_graft_directives() {
+    known.push(k)
+  }
+  let cands = suggest_closest(dir, known)
+  let rendered = cands.map(fn(c) { "#graft.\{c}" })
+  let help = if !rendered.is_empty() {
+    format_did_you_mean(rendered)
+  } else {
+    Some(
+      "known compiler directives: " +
+      known.map(fn(k) { "`#graft.\{k}`" }).join(", "),
+    )
+  }
+  diagnostics.push(
+    Diagnostic::error(
+      span~,
+      code="G0713",
+      message=@graft_macros.fmt_str!(
+        "unknown compiler directive `{:s}`",
+        head,
+      ),
+      primary_label="unknown `#graft.*` directive",
+      help?,
+      suggestions=rendered,
+    ),
+  )
+}
+
+///|
+fn emit_unknown_macro_attr_diag(
+  alias_ : String,
+  name : String,
+  expander : MacroExpander?,
+  allow_decl~ : Bool,
+  allow_body~ : Bool,
+  span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+) -> Unit {
+  match expander {
+    None =>
+      diagnostics.push(
+        Diagnostic::error(
+          span~,
+          code="G0713",
+          message=@graft_macros.fmt_str!(
+            "unknown macro attribute `#@{:s}.{:s}`: no macro plugins are loaded",
+            alias_,
+            name,
+          ),
+          primary_label="unmatched macro attribute",
+          help="declare the macro plugin under `uses { ... }` in `graft.pkg` or import a package with `export_macros`",
+        ),
+      )
+    Some(exp) =>
+      match exp.snapshots.get(alias_) {
+        None => {
+          let loaded_aliases : Array[String] = []
+          for al, _ in exp.snapshots {
+            loaded_aliases.push(al)
+          }
+          loaded_aliases.sort()
+          let cands = suggest_closest(alias_, loaded_aliases)
+          let rendered = cands.map(fn(a) { "#@\{a}.\{name}" })
+          let help = if !rendered.is_empty() {
+            format_did_you_mean(rendered)
+          } else {
+            Some(
+              @graft_macros.fmt_str!(
+                "check that macro plugin alias `{:s}` is declared in `graft.pkg` or imported via `export_macros`",
+                alias_,
+              ),
+            )
+          }
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0713",
+              message=@graft_macros.fmt_str!(
+                "unknown macro plugin alias `{:s}` in `#@{:s}.{:s}`",
+                alias_,
+                alias_,
+                name,
+              ),
+              primary_label="unknown macro plugin alias",
+              help?,
+              suggestions=rendered,
+            ),
+          )
+        }
+        Some(snap) => {
+          if !allow_body && snap.lookup_macro(BodyElab, name) is Some(_) {
+            diagnostics.push(
+              Diagnostic::error(
+                span~,
+                code="G0713",
+                message=@graft_macros.fmt_str!(
+                  "macro `#@{:s}.{:s}` is a `body_elab` and can only be attached to `fn` declarations",
+                  alias_,
+                  name,
+                ),
+                primary_label="misplaced `body_elab` attribute",
+                help=@graft_macros.fmt_str!(
+                  "attach `#@{:s}.{:s}` to a `fn` declaration",
+                  alias_,
+                  name,
+                ),
+              ),
+            )
+            return
+          }
+          if !allow_decl && snap.lookup_macro(DeclElab, name) is Some(_) {
+            diagnostics.push(
+              Diagnostic::error(
+                span~,
+                code="G0713",
+                message=@graft_macros.fmt_str!(
+                  "macro `#@{:s}.{:s}` is a `decl_elab` and can only be attached to top-level declarations",
+                  alias_,
+                  name,
+                ),
+                primary_label="misplaced `decl_elab` attribute",
+                help=@graft_macros.fmt_str!(
+                  "attach `#@{:s}.{:s}` to a top-level declaration",
+                  alias_,
+                  name,
+                ),
+              ),
+            )
+            return
+          }
+          if snap.lookup_macro(TermElab, name) is Some(_) {
+            diagnostics.push(
+              Diagnostic::error(
+                span~,
+                code="G0713",
+                message=@graft_macros.fmt_str!(
+                  "macro `#@{:s}.{:s}` is a `term_elab`, not an attribute macro",
+                  alias_,
+                  name,
+                ),
+                primary_label="wrong macro invocation kind",
+                help=@graft_macros.fmt_str!(
+                  "call it as `@{:s}.{:s}!(...)` in expression position",
+                  alias_,
+                  name,
+                ),
+              ),
+            )
+            return
+          }
+          let candidates : Array[String] = []
+          for entry in snap.macro_entries() {
+            let include_entry = match entry.kind {
+              DeclElab => allow_decl
+              BodyElab => allow_body
+              TermElab | IdeElab => false
+            }
+            if include_entry && !candidates.contains(entry.name) {
+              candidates.push(entry.name)
+            }
+          }
+          for h in snap.macro_helpers() {
+            if !candidates.contains(h) {
+              candidates.push(h)
+            }
+          }
+          candidates.sort()
+          let cands = suggest_closest(name, candidates)
+          let rendered = cands.map(fn(c) { "#@\{alias_}.\{c}" })
+          let help = if !rendered.is_empty() {
+            format_did_you_mean(rendered)
+          } else {
+            Some(
+              @graft_macros.fmt_str!(
+                "if `#@{:s}.{:s}` is a helper attribute for a macro in `{:s}`, register it with `helpers=[\"{:s}\"]` on `#graft.decl_elab`",
+                alias_,
+                name,
+                alias_,
+                name,
+              ),
+            )
+          }
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0713",
+              message=@graft_macros.fmt_str!(
+                "unknown macro attribute `#@{:s}.{:s}` in plugin `{:s}`",
+                alias_,
+                name,
+                alias_,
+              ),
+              primary_label="unknown macro attribute",
+              help?,
+              suggestions=rendered,
+            ),
+          )
+        }
+      }
+  }
+}
+
+///|
+/// Emits `G0713` for an unknown expression macro (`@alias.name!(...)`),
+/// qualified tagged-string macro (`@alias.name$|...`), or top-level item macro
+/// (`@alias.name! { ... }`).
+fn emit_unknown_macro_call_diag(
+  alias_ : String,
+  name : String,
+  expander : MacroExpander?,
+  expected_kind : @vm.MacroEntryKind,
+  invocation_label : String,
+  span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+) -> Unit {
+  let kind_label = match expected_kind {
+    DeclElab => "decl_elab"
+    TermElab => "term_elab"
+    BodyElab => "body_elab"
+    IdeElab => "ide_elab"
+  }
+  match expander {
+    None =>
+      diagnostics.push(
+        Diagnostic::error(
+          span~,
+          code="G0713",
+          message=@graft_macros.fmt_str!(
+            "unknown macro `{:s}`: no macro plugins are loaded",
+            invocation_label,
+          ),
+          primary_label="unknown macro invocation",
+          help="declare the macro plugin under `uses { ... }` in `graft.pkg` or import a package with `export_macros`",
+        ),
+      )
+    Some(exp) =>
+      match exp.snapshots.get(alias_) {
+        None => {
+          let loaded_aliases : Array[String] = []
+          for al, _ in exp.snapshots {
+            loaded_aliases.push(al)
+          }
+          loaded_aliases.sort()
+          let cands = suggest_closest(alias_, loaded_aliases)
+          let rendered = cands.map(fn(a) { "@\{a}.\{name}!" })
+          let help = if !rendered.is_empty() {
+            format_did_you_mean(rendered)
+          } else {
+            Some(
+              @graft_macros.fmt_str!(
+                "check that macro plugin alias `{:s}` is declared in `graft.pkg` or imported via `export_macros`",
+                alias_,
+              ),
+            )
+          }
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0713",
+              message=@graft_macros.fmt_str!(
+                "unknown macro plugin alias `{:s}` in `{:s}`",
+                alias_,
+                invocation_label,
+              ),
+              primary_label="unknown macro plugin alias",
+              help?,
+              suggestions=rendered,
+            ),
+          )
+        }
+        Some(snap) => {
+          let candidates : Array[String] = []
+          for entry in snap.macro_entries() {
+            if entry.kind == expected_kind && !candidates.contains(entry.name) {
+              candidates.push(entry.name)
+            }
+          }
+          candidates.sort()
+          let cands = suggest_closest(name, candidates)
+          let rendered = cands.map(fn(c) { "@\{alias_}.\{c}!" })
+          let help = if !rendered.is_empty() {
+            format_did_you_mean(rendered)
+          } else {
+            Some(
+              @graft_macros.fmt_str!(
+                "check that plugin `{:s}` exports a `#graft.{:s}(\"{:s}\")` entrypoint",
+                alias_,
+                kind_label,
+                name,
+              ),
+            )
+          }
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0713",
+              message=@graft_macros.fmt_str!(
+                "unknown macro `{:s}` in plugin `{:s}`",
+                invocation_label,
+                alias_,
+              ),
+              primary_label="unknown macro invocation",
+              help?,
+              suggestions=rendered,
+            ),
+          )
+        }
+      }
+  }
+}
+
+///|
+fn decl_matches_attr_filter(d : PkgDeclEntry, attr_filter : String) -> Bool {
+  if attr_filter.is_empty() {
+    return true
+  }
+  let want_macro = attr_filter.has_prefix("#@") || attr_filter.has_prefix("@")
+  let want_native = attr_filter.has_prefix("#") && !attr_filter.has_prefix("#@")
+  let clean = if attr_filter.has_prefix("#@") {
+    attr_filter.clamped_view(start=2, end=attr_filter.length()).to_owned()
+  } else if attr_filter.has_prefix("@") || attr_filter.has_prefix("#") {
+    attr_filter.clamped_view(start=1, end=attr_filter.length()).to_owned()
+  } else {
+    attr_filter
+  }
+  for a in d.attrs() {
+    if want_macro && !a.is_macro {
+      continue
+    }
+    if want_native && a.is_macro {
+      continue
+    }
+    if a.name == clean {
+      return true
+    }
+    if !a.pkg.is_empty() {
+      let qual = "\{a.pkg}.\{a.name}"
+      if qual == clean || qual.has_suffix("/" + clean) {
+        return true
+      }
+      // Also match short pkg alias suffix like `ramet.actor` vs `graft-contrib/ramet.actor`.
+      if clean.contains(".") {
+        let dot = clean.find(".").unwrap()
+        let cal = clean.clamped_view(start=0, end=dot).to_owned()
+        let cnm = clean.clamped_view(
+          start=dot + 1,
+          end=clean.length(),
+        ).to_owned()
+        if cnm == a.name && (a.pkg == cal || a.pkg.has_suffix("/" + cal)) {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+///|
+fn lookup_decl_in_list(
+  pkg_decls : Array[PkgDeclEntry],
+  current_pkg : String,
+  alias_table : IdeAliasTable,
+  req_pkg : String,
+  req_name : String,
+) -> PkgDeclEntry? {
+  let target_pkg = if req_pkg.is_empty() {
+    current_pkg
+  } else {
+    alias_table.alias_to_pkg.get(req_pkg).unwrap_or(req_pkg)
+  }
+  for d in pkg_decls {
+    if d.name() == req_name {
+      if d.pkg() == target_pkg ||
+        (req_pkg.is_empty() &&
+          (d.pkg().is_empty() || d.pkg() == current_pkg)) ||
+        (!req_pkg.is_empty() && d.pkg().has_suffix("/" + req_pkg)) {
+        return Some(d)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Dispatches shared read-only `QueryView` ops (`0..4`, `32`, `35`).
+fn dispatch_query_view_op(
+  op_id : Int32,
+  args : Array[@vm.Value],
+  pkg_name : String,
+  oracle : @sema.Env,
+  alias_table : IdeAliasTable,
+  pkg_decls : Array[PkgDeclEntry],
+  meta_ctx : MetaCtx?,
+  match_env : @sema.MatchTypeEnv?,
+  type_params : Array[String],
+  abi_deps : Array[String]?,
+  span : @syn.Span,
+  opaque_tys? : Array[@sema.Ty],
+  macro_meta~ : Map[String, String] = Map([]),
+) -> @vm.Value? {
+  match op_id {
+    0 => Some(@vm.Value::Str(pkg_name))
+    1 => {
+      let req_pkg = match args.get(0) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      let req_name = match args.get(1) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      match lookup_decl_in_list(
+        pkg_decls,
+        pkg_name,
+        alias_table,
+        req_pkg,
+        req_name,
+      ) {
+        Some(d) => Some(vm_some(decl_entry_to_vm(d, meta_ctx, opaque_tys?)))
+        None => Some(vm_none())
+      }
+    }
+    2 => {
+      let attr_filter = match args.get(0) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      let out : Array[@vm.Value] = []
+      for d in pkg_decls {
+        if decl_matches_attr_filter(d, attr_filter) {
+          out.push(decl_entry_to_vm(d, meta_ctx, opaque_tys?))
+        }
+      }
+      Some(@vm.Value::Arr(out))
+    }
+    3 => {
+      let raw = match args.get(0) {
+        Some(sv) => vm_to_host_syntax_raw(sv).raw
+        None => ""
+      }
+      let ty = parse_query_type_str(
+        oracle,
+        raw,
+        caller_pkg=pkg_name,
+        type_params~,
+        match_env?,
+        span~,
+      )
+      let final_ty = if ty is Error {
+        parse_ty_str_with_alias_table(raw, alias_table, type_params)
+      } else {
+        ty
+      }
+      Some(sema_ty_to_vm(final_ty, meta_ctx, opaque_tys?))
+    }
+    4 => {
+      let ty = match args.get(0) {
+        Some(tv) => vm_to_sema_ty(tv, opaque_tys?)
+        None => @sema.Ty::Error
+      }
+      if abi_deps is Some(deps) {
+        let key = ty.to_gmbt_source(current_pkg=pkg_name)
+        if !key.is_empty() && !deps.contains(key) {
+          deps.push(key)
+        }
+      }
+      let adt = inspect_adt_host(
+        oracle,
+        ty,
+        caller_pkg=pkg_name,
+        meta_ctx?,
+        match_env?,
+        pkg_decls~,
+        alias_table~,
+        span~,
+      )
+      Some(host_adt_view_to_vm(adt, meta_ctx, opaque_tys?))
+    }
+    32 => {
+      let (req_pkg, req_name) = match args.get(0) {
+        Some(trv) => vm_to_type_ref(trv)
+        None => ("", "")
+      }
+      if abi_deps is Some(deps) {
+        let key = if req_pkg.is_empty() {
+          req_name
+        } else {
+          "@\{req_pkg}.\{req_name}"
+        }
+        if !key.is_empty() && !deps.contains(key) {
+          deps.push(key)
+        }
+      }
+      let adt = lookup_adt_def_host(
+        oracle,
+        req_pkg,
+        req_name,
+        caller_pkg=pkg_name,
+        pkg_decls~,
+        alias_table~,
+        span~,
+      )
+      Some(host_adt_view_to_vm(adt, meta_ctx, opaque_tys?))
+    }
+    35 => {
+      // HOST_OP_GET_META(pkg, ns, key)
+      let req_pkg = match args.get(0) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      let ns = match args.get(1) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      let key = match args.get(2) {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      if abi_deps is Some(deps) {
+        let dep_key = "meta:\{req_pkg}:\{ns}:\{key}"
+        if !deps.contains(dep_key) {
+          deps.push(dep_key)
+        }
+      }
+      Some(
+        vm_opt_str(
+          lookup_meta_in_table(
+            macro_meta,
+            pkg_name,
+            alias_table,
+            req_pkg,
+            ns,
+            key,
+          ),
+        ),
+      )
+    }
+    _ => None
+  }
+}
+
+///|
+/// Translates a `HostSpan` into file-absolute `(start_off, end_off)` UTF-16 offsets
+/// using the active site's offset mapper (handling both `File` and `VirtualPart`).
+fn resolve_host_span_offsets(
+  sp : HostSpan,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+) -> (Int32, Int32) {
+  match sp.origin {
+    Empty => (fallback_start, fallback_end)
+    File(_) => (sp.start, sp.end)
+    VirtualPart(site_id~, part_idx~) =>
+      match vmap_lookup(site_id) {
+        Some(vmap) =>
+          if part_idx >= 0 && part_idx < vmap.parts.length() {
+            let offs = vmap.parts[part_idx].file_offsets
+            (
+              cst_lookup_offset_table(offs, sp.start),
+              cst_lookup_offset_table(offs, sp.end),
+            )
+          } else {
+            (
+              cst_lookup_offset_table(vmap.body_offsets, sp.start),
+              cst_lookup_offset_table(vmap.body_offsets, sp.end),
+            )
+          }
+        None => (fallback_start, fallback_end)
+      }
+  }
+}
+
+///|
+fn offsets_to_syn_span(
+  file : String,
+  line_index : @coppice.LineIndex,
+  start_off : Int32,
+  end_off : Int32,
+  fallback : @syn.Span,
+) -> @syn.Span {
+  if file.is_empty() || start_off < 0 {
+    return fallback
+  }
+  let slc = line_index.line_col(@coppice.TextSize::from_int(start_off))
+  let clamped_end = if end_off >= start_off { end_off } else { start_off }
+  let elc = line_index.line_col(@coppice.TextSize::from_int(clamped_end))
+  @syn.Span::new(
+    file,
+    slc.line + 1,
+    slc.col + 1,
+    end_line=elc.line + 1,
+    end_col=elc.col + 1,
+  )
+}
+
+///|
+fn record_decoded_diag(
+  d : DecodedMacroDiag,
+  file : String,
+  line_index : @coppice.LineIndex,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+  fallback_span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+  warnings : Array[MacroWarning],
+) -> Unit {
+  if d.message.is_empty() {
+    return
+  }
+  let (s, e) = resolve_host_span_offsets(
+    d.span,
+    vmap_lookup,
+    fallback_start,
+    fallback_end,
+  )
+  let diag_sp = if d.span.origin is Empty {
+    fallback_span
+  } else {
+    offsets_to_syn_span(file, line_index, s, e, fallback_span)
+  }
+  let raw_suggestions : Array[RawMacroSuggestion] = []
+  for sug in d.suggestions {
+    let (ss, se) = resolve_host_span_offsets(
+      sug.span,
+      vmap_lookup,
+      s,
+      if e >= s { e } else { s },
+    )
+    raw_suggestions.push(
+      {
+        message: sug.message,
+        replacement: sug.replacement,
+        start: ss,
+        end: if se >= ss { se } else { ss },
+        part_idx: -1,
+        applicability: sug.applicability,
+      },
+    )
+  }
+  warnings.push(
+    {
+      file,
+      start: s,
+      end: if e >= s { e } else { s },
+      severity: d.severity,
+      message: d.message,
+      span: diag_sp,
+      suggestions: raw_suggestions,
+    },
+  )
+  let suggestions = format_decoded_macro_suggestions(d.suggestions)
+  let diag = if d.severity == 1 {
+    Diagnostic::error(
+      span=diag_sp,
+      code="G0703",
+      message=d.message,
+      notes=d.notes,
+      suggestions~,
+    )
+  } else if d.severity == 2 {
+    Diagnostic::warning(
+      span=diag_sp,
+      code="G0712",
+      message=d.message,
+      notes=d.notes,
+      suggestions~,
+    )
+  } else {
+    Diagnostic::note(
+      span=diag_sp,
+      code="G0712",
+      message=d.message,
+      notes=d.notes,
+      suggestions~,
+    )
+  }
+  diagnostics.push(diag)
+}
+
+///|
+fn record_vm_hover_op(
+  v : @vm.Value,
+  file : String,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+  hovers : Array[MacroHoverTip],
+) -> Unit {
+  guard v is Record(fields~, ..) else { return }
+  let sp = match fields.get("span") {
+    Some(spv) => vm_to_host_span(spv)
+    None => HostSpan::empty()
+  }
+  let md = match fields.get("markdown") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  if md.is_empty() {
+    return
+  }
+  let (s, e) = resolve_host_span_offsets(
+    sp,
+    vmap_lookup,
+    fallback_start,
+    fallback_end,
+  )
+  if e > s {
+    hovers.push({ file, start: s, end: e, markdown: md, })
+  }
+}
+
+///|
+fn record_vm_symref_op(
+  v : @vm.Value,
+  file : String,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+  symrefs : Array[MacroSymbolRef],
+) -> Unit {
+  guard v is Record(fields~, ..) else { return }
+  let sp = match fields.get("span") {
+    Some(spv) => vm_to_host_span(spv)
+    None => HostSpan::empty()
+  }
+  let target_pkg = match fields.get("target_pkg") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let target_item = match fields.get("target_item") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let target_member = match fields.get("target_member") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let kind = match fields.get("kind") {
+    Some(Str(s)) if !s.is_empty() => s
+    _ => "type"
+  }
+  if target_item.is_empty() {
+    return
+  }
+  let (s, e) = resolve_host_span_offsets(
+    sp,
+    vmap_lookup,
+    fallback_start,
+    fallback_end,
+  )
+  if e > s {
+    symrefs.push(
+      { file, start: s, end: e, target_pkg, target_item, target_member, kind, },
+    )
+  }
+}
+
+///|
+fn record_vm_semtok_op(
+  v : @vm.Value,
+  file : String,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+  highlights : Array[MacroHighlight],
+) -> Unit {
+  guard v is Record(fields~, ..) else { return }
+  let sp = match fields.get("span") {
+    Some(spv) => vm_to_host_span(spv)
+    None => HostSpan::empty()
+  }
+  let token_type = match fields.get("token_type") {
+    Some(Str(s)) => s
+    _ => ""
+  }
+  let modifiers : Array[String] = []
+  if fields.get("modifiers") is Some(Arr(ms)) {
+    for m in ms {
+      if m is Str(s) {
+        modifiers.push(s)
+      }
+    }
+  }
+  if token_type.is_empty() {
+    return
+  }
+  let (s, e) = resolve_host_span_offsets(
+    sp,
+    vmap_lookup,
+    fallback_start,
+    fallback_end,
+  )
+  if e > s {
+    highlights.push({ file, start: s, end: e, token_type, modifiers, })
+  }
+}
+
+///|
+fn record_assembled_quote_spans(
+  assembled : AssembledQuote,
+  file : String,
+  vmap_lookup : (Int32) -> @cst.VirtualTextMap?,
+  fallback_start : Int32,
+  fallback_end : Int32,
+  spans_out : Array[MacroSpanMapping],
+) -> Unit {
+  for entry in assembled.spans {
+    let (origin, os, oe, caps, exact) = entry
+    let (ss, se) = resolve_host_span_offsets(
+      origin,
+      vmap_lookup,
+      fallback_start,
+      fallback_end,
+    )
+    if se > ss && oe > os && os >= 0 && oe <= assembled.rendered_code.length() {
+      let out_slice = assembled.rendered_code.clamped_view(
+        start=os,
+        end=oe,
+      ).to_owned()
+      spans_out.push(
+        {
+          file,
+          src_start: ss,
+          src_end: se,
+          out_start: os,
+          out_end: oe,
+          out_code: assembled.rendered_code,
+          out_slice,
+          exact,
+          caps: caps.reinterpret_as_uint() & 0x1FU,
+        },
+      )
+    }
+  }
+}
+
+///|
+/// Builds a `DeclSite` `@vm.Value` for Pass 1b (`Attr`, `ConstExpr`, `ConstTag`, `ItemMacro`).
+fn build_decl_site_attr_vm(
+  macro_alias : String,
+  name : String,
+  target : PkgDeclEntry,
+  args : HostSyntax,
+  span : HostSpan,
+  opaque_tys? : Array[@sema.Ty],
+) -> @vm.Value {
+  std_elab_ctor(
+    "DeclSite",
+    "Attr",
+    named=Map(
+      [
+        ("macro_alias", Str(macro_alias)),
+        ("name", Str(name)),
+        ("target", decl_entry_to_vm(target, None, opaque_tys?)),
+        ("args", host_syntax_to_vm(args)),
+        ("span", host_span_to_vm(span)),
+      ],
+    ),
+  )
+}
+
+///|
+fn build_decl_site_const_expr_vm(
+  macro_alias : String,
+  name : String,
+  const_name : String,
+  is_pub : Bool,
+  delim : String,
+  args : Array[HostSyntax],
+  raw_body : String,
+  span : HostSpan,
+) -> @vm.Value {
+  std_elab_ctor(
+    "DeclSite",
+    "ConstExpr",
+    named=Map(
+      [
+        ("macro_alias", Str(macro_alias)),
+        ("name", Str(name)),
+        ("const_name", Str(const_name)),
+        ("is_pub", Bool(is_pub)),
+        ("delim", Str(delim)),
+        ("args", Arr(args.map(host_syntax_to_vm))),
+        ("raw_body", Str(raw_body)),
+        ("span", host_span_to_vm(span)),
+      ],
+    ),
+  )
+}
+
+///|
+fn build_decl_site_const_tag_vm(
+  macro_alias : String,
+  name : String,
+  const_name : String,
+  is_pub : Bool,
+  delim : String,
+  parts : Array[HostTextPart],
+  splices : Array[HostSyntax],
+  span : HostSpan,
+) -> @vm.Value {
+  std_elab_ctor(
+    "DeclSite",
+    "ConstTag",
+    named=Map(
+      [
+        ("macro_alias", Str(macro_alias)),
+        ("name", Str(name)),
+        ("const_name", Str(const_name)),
+        ("is_pub", Bool(is_pub)),
+        ("delim", Str(delim)),
+        ("parts", Arr(parts.map(text_part_to_vm))),
+        ("splices", Arr(splices.map(host_syntax_to_vm))),
+        ("span", host_span_to_vm(span)),
+      ],
+    ),
+  )
+}
+
+///|
+fn build_decl_site_item_macro_vm(
+  macro_alias : String,
+  name : String,
+  vis : @syn.Visibility,
+  attrs : Array[HostAttrView],
+  delim : String,
+  body : HostSyntax,
+  raw_body : String,
+  span : HostSpan,
+) -> @vm.Value {
+  std_elab_ctor(
+    "DeclSite",
+    "ItemMacro",
+    named=Map(
+      [
+        ("macro_alias", Str(macro_alias)),
+        ("name", Str(name)),
+        ("vis", vis_to_vm(vis)),
+        ("attrs", Arr(attrs.map(host_attr_to_vm))),
+        ("delim", Str(delim)),
+        ("body", host_syntax_to_vm(body)),
+        ("raw_body", Str(raw_body)),
+        ("span", host_span_to_vm(span)),
+      ],
+    ),
+  )
+}
+
+///|
+/// Result of executing a single Pass 1b `decl_elab` invocation.
+priv struct DeclElabRunResult {
+  assembled : AssembledQuote?
+  const_meta : Array[(String, String)]
+  detail : String
+  replace : Bool
+  postponed_type : (String, @syn.Span, String)?
+  postponed_meta : (String, String, String, @syn.Span, String)?
+}
+
+///|
+/// Executes a Pass 1b `#graft.decl_elab` invocation through `HostSession`
+/// (`HostOp` 0..4, 6..10, 32, 34..37).
+fn run_decl_elab_invocation(
+  expander : MacroExpander,
+  alias_ : String,
+  name : String,
+  site_val : @vm.Value,
+  pkg_name : String,
+  file_path : String,
+  line_index : @coppice.LineIndex,
+  oracle : @sema.Env,
+  alias_table : IdeAliasTable,
+  rev_pkg_aliases : Map[String, String],
+  pkg_decls : Array[PkgDeclEntry],
+  abi_deps : Array[String],
+  macro_meta : Map[String, String],
+  own_macro_meta : Map[(String, String), String],
+  next_session_id : Ref[Int64],
+  next_scope_mark : Ref[Int32],
+  vmap_opt : @cst.VirtualTextMap?,
+  body_start : Int32,
+  body_end : Int32,
+  span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+  macro_highlights : Array[MacroHighlight],
+  macro_hovers : Array[MacroHoverTip],
+  macro_warnings : Array[MacroWarning],
+  macro_spans : Array[MacroSpanMapping],
+  macro_symbol_refs : Array[MacroSymbolRef],
+  embedded_languages : Array[EmbeddedLangRegion],
+  opaque_tys? : Array[@sema.Ty],
+  wave_meta_writes? : Map[(String, String), (String, @syn.Span)],
+) -> DeclElabRunResult {
+  let empty_res : DeclElabRunResult = {
+    assembled: None,
+    const_meta: [],
+    detail: "",
+    replace: false,
+    postponed_type: None,
+    postponed_meta: None,
+  }
+  let (resolved_alias, snap) = match lookup_macro_snapshot(
+    expander.snapshots,
+    alias_,
+    name,
+    DeclElab,
+  ) {
+    Found(alias_=ra, snap=s) => (ra, s)
+    Ambiguous(name=mn, aliases=als) => {
+      emit_ambiguous_macro_diag(mn, als, span, diagnostics)
+      return empty_res
+    }
+    UnknownAlias | NotFound => return empty_res
+  }
+  ignore(resolved_alias)
+  let abi_prefix = snap_abi_ctor_prefix(snap)
+  let prev_abi_prefix = active_abi_ctor_prefix.val
+  active_abi_ctor_prefix.val = abi_prefix
+  defer {
+    active_abi_ctor_prefix.val = prev_abi_prefix
+  }
+  let site_val = retag_std_elab_ctors(site_val, abi_prefix)
+  let sid = next_session_id.val
+  next_session_id.val = sid + 1L
+  let vmap_lookup = fn(_sid : Int32) -> @cst.VirtualTextMap? { vmap_opt }
+  let opaque_tys : Array[@sema.Ty] = opaque_tys.unwrap_or([])
+  let postponed_ref : Ref[(String, @syn.Span, String)?] = { val: None }
+  let postponed_meta_ref : Ref[(String, String, String, @syn.Span, String)?] = {
+    val: None,
+  }
+  let staged_meta : Map[(String, String), String] = Map([])
+  let meta_conflict_ref : Ref[String?] = { val: None }
+  let diag_mark = diagnostics.length()
+  let hl_mark = macro_highlights.length()
+  let hov_mark = macro_hovers.length()
+  let warn_mark = macro_warnings.length()
+  let sym_mark = macro_symbol_refs.length()
+  let abi_mark = abi_deps.length()
+  let rollback_side_effects = fn() -> Unit {
+    while diagnostics.length() > diag_mark {
+      let _ = diagnostics.pop()
+    }
+    while macro_highlights.length() > hl_mark {
+      let _ = macro_highlights.pop()
+    }
+    while macro_hovers.length() > hov_mark {
+      let _ = macro_hovers.pop()
+    }
+    while macro_warnings.length() > warn_mark {
+      let _ = macro_warnings.pop()
+    }
+    while macro_symbol_refs.length() > sym_mark {
+      let _ = macro_symbol_refs.pop()
+    }
+    while abi_deps.length() > abi_mark {
+      let _ = abi_deps.pop()
+    }
+    staged_meta.clear()
+  }
+  let session : @vm.HostSession = {
+    session_id: sid,
+    call: fn(op_id, args) raise @vm.VmError {
+      if dispatch_query_view_op(
+        op_id,
+        args,
+        pkg_name,
+        oracle,
+        alias_table,
+        pkg_decls,
+        None,
+        None,
+        [],
+        Some(abi_deps),
+        span,
+        opaque_tys~,
+        macro_meta~,
+      ) is Some(res) {
+        return res
+      }
+      match op_id {
+        6 => {
+          let m = next_scope_mark.val
+          next_scope_mark.val = m + 1
+          scope_id_to_vm(m)
+        }
+        7 => {
+          if args.get(0) is Some(dv) && decode_vm_diag(dv) is Some(d) {
+            record_decoded_diag(
+              d,
+              file_path,
+              line_index,
+              vmap_lookup,
+              body_start,
+              body_end,
+              span,
+              diagnostics,
+              macro_warnings,
+            )
+          }
+          @vm.Value::Unit
+        }
+        8 => {
+          if args.get(0) is Some(hv) {
+            record_vm_hover_op(
+              hv,
+              file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              macro_hovers,
+            )
+          }
+          @vm.Value::Unit
+        }
+        9 => {
+          if args.get(0) is Some(sv) {
+            record_vm_symref_op(
+              sv,
+              file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              macro_symbol_refs,
+            )
+          }
+          @vm.Value::Unit
+        }
+        10 => {
+          if args.get(0) is Some(tv) {
+            record_vm_semtok_op(
+              tv,
+              file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              macro_highlights,
+            )
+          }
+          @vm.Value::Unit
+        }
+        34 => {
+          let type_name = match args.get(0) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let hsp = match args.get(1) {
+            Some(sv) => vm_to_host_span(sv)
+            None => HostSpan::empty()
+          }
+          let reason = match args.get(2) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let (s, e) = resolve_host_span_offsets(
+            hsp,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let psp = if hsp.origin is Empty {
+            span
+          } else {
+            offsets_to_syn_span(file_path, line_index, s, e, span)
+          }
+          postponed_ref.val = Some((type_name, psp, reason))
+          raise @vm.VmError::HostPostponed(
+            wake_is_all=true,
+            meta_ids=[],
+            known_ty=vm_none(),
+            span=args.get(1).unwrap_or(@vm.Value::Unit),
+            reason=if reason.is_empty() {
+              "postponed waiting for type `\{type_name}`"
+            } else {
+              reason
+            },
+          )
+        }
+        36 => {
+          // HOST_OP_PUT_META(ns, key, value): wave-buffered LVars-monotonic write.
+          let ns = match args.get(0) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let key = match args.get(1) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let value = match args.get(2) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let existing : String? = match staged_meta.get((ns, key)) {
+            Some(v) => Some(v)
+            None =>
+              match own_macro_meta.get((ns, key)) {
+                Some(v) => Some(v)
+                None =>
+                  match wave_meta_writes {
+                    Some(wmap) =>
+                      match wmap.get((ns, key)) {
+                        Some((v, _)) => Some(v)
+                        None => None
+                      }
+                    None => None
+                  }
+              }
+          }
+          match existing {
+            Some(prev) if prev != value => {
+              let msg = @graft_macros.fmt_str!(
+                "conflicting `put_meta` write for `({:s}, {:s})`: existing value `{:s}` differs from `{:s}`",
+                ns,
+                key,
+                prev,
+                value,
+              )
+              meta_conflict_ref.val = Some(msg)
+              raise @vm.VmError::HostStaleHandle(message=msg)
+            }
+            _ => staged_meta[(ns, key)] = value
+          }
+          @vm.Value::Unit
+        }
+        37 => {
+          // HOST_OP_POSTPONE_ON_META(pkg, ns, key, span, reason)
+          let req_pkg = match args.get(0) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let ns = match args.get(1) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let key = match args.get(2) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let hsp = match args.get(3) {
+            Some(sv) => vm_to_host_span(sv)
+            None => HostSpan::empty()
+          }
+          let reason = match args.get(4) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let (s, e) = resolve_host_span_offsets(
+            hsp,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let psp = if hsp.origin is Empty {
+            span
+          } else {
+            offsets_to_syn_span(file_path, line_index, s, e, span)
+          }
+          postponed_meta_ref.val = Some((req_pkg, ns, key, psp, reason))
+          raise @vm.VmError::HostPostponed(
+            wake_is_all=true,
+            meta_ids=[],
+            known_ty=vm_none(),
+            span=args.get(3).unwrap_or(@vm.Value::Unit),
+            reason=if reason.is_empty() {
+              "postponed waiting for metadata `\{ns}::\{key}`"
+            } else {
+              reason
+            },
+          )
+        }
+        _ =>
+          raise @vm.VmError::HostStaleHandle(
+            message=@graft_macros.fmt_str!(
+              "unsupported HostOp {} in decl_elab session",
+              op_id,
+            ),
+          )
+      }
+    },
+  }
+  let ctx_val = build_decl_ctx_record(session)
+  let vm = snap.spawn_vm(host=session, fuel=expander.fuel)
+  let out_val = vm.call_macro(
+    DeclElab,
+    name,
+    [ctx_val, site_val],
+    host=session,
+  ) catch {
+    @vm.VmError::HostPostponed(..) => {
+      rollback_side_effects()
+      return {
+        assembled: None,
+        const_meta: [],
+        detail: "",
+        replace: false,
+        postponed_type: postponed_ref.val,
+        postponed_meta: postponed_meta_ref.val,
+      }
+    }
+    @vm.VmError::UnhandledRaise(value=err_v, ..) => {
+      match err_v {
+        Ctor(name="PostponedType", pos=[Str(tname), spv, Str(reason)], ..) => {
+          rollback_side_effects()
+          let hsp = vm_to_host_span(spv)
+          let (s, e) = resolve_host_span_offsets(
+            hsp,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let psp = if hsp.origin is Empty {
+            span
+          } else {
+            offsets_to_syn_span(file_path, line_index, s, e, span)
+          }
+          return {
+            assembled: None,
+            const_meta: [],
+            detail: "",
+            replace: false,
+            postponed_type: Some((tname, psp, reason)),
+            postponed_meta: None,
+          }
+        }
+        Ctor(
+          name="PostponedMeta",
+          pos=[Str(mpkg), Str(mns), Str(mkey), spv, Str(reason)],
+          ..
+        ) => {
+          rollback_side_effects()
+          let hsp = vm_to_host_span(spv)
+          let (s, e) = resolve_host_span_offsets(
+            hsp,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let psp = if hsp.origin is Empty {
+            span
+          } else {
+            offsets_to_syn_span(file_path, line_index, s, e, span)
+          }
+          return {
+            assembled: None,
+            const_meta: [],
+            detail: "",
+            replace: false,
+            postponed_type: None,
+            postponed_meta: Some((mpkg, mns, mkey, psp, reason)),
+          }
+        }
+        Ctor(name="Failed", pos=[dv], ..) => {
+          rollback_side_effects()
+          if decode_vm_diag(dv) is Some(d) {
+            record_decoded_diag(
+              d,
+              file_path,
+              line_index,
+              vmap_lookup,
+              body_start,
+              body_end,
+              span,
+              diagnostics,
+              macro_warnings,
+            )
+          }
+        }
+        _ => {
+          rollback_side_effects()
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0703",
+              message=@graft_macros.fmt_str!(
+                "decl_elab `{:s}` failed: {:s}",
+                name,
+                err_v.display(),
+              ),
+              primary_label="decl_elab execution failed",
+              help="check the macro arguments or return `ElabFail::Failed(...)` with a structured diagnostic",
+            ),
+          )
+        }
+      }
+      return empty_res
+    }
+    e => {
+      rollback_side_effects()
+      match meta_conflict_ref.val {
+        Some(msg) =>
+          diagnostics.push(
+            Diagnostic::error(
+              span~,
+              code="G0703",
+              message=msg,
+              primary_label="conflicting macro metadata write",
+              help="each `(namespace, key)` metadata slot is write-once (or idempotent with the same value) across declaration macro waves",
+            ),
+          )
+        None => diagnostics.push(format_macro_vm_error_diag(name, e, span))
+      }
+      return empty_res
+    }
+  }
+  guard decode_vm_decl_out(out_val, opaque_tys~) is Some(
+    #(items~, const_meta~, detail~, embedded_language~, replace~)
+  ) else {
+    rollback_side_effects()
+    diagnostics.push(
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message=@graft_macros.fmt_str!(
+          "decl_elab `{:s}` must return DeclOut, found {:s}",
+          name,
+          out_val.kind_name(),
+        ),
+        primary_label="invalid `decl_elab` return value",
+        help="return `DeclOut::items(...)` or `DeclOut::Replace(...)` from `#graft.decl_elab`",
+      ),
+    )
+    return empty_res
+  }
+  // Commit staged `put_meta` writes into wave buffer (or directly if outside wave loop).
+  for k, value in staged_meta {
+    let (ns, key) = k
+    match wave_meta_writes {
+      Some(wmap) =>
+        match wmap.get((ns, key)) {
+          Some((prev, prev_span)) if prev != value => {
+            let sec : Array[DiagLabel] = if prev_span.is_valid() &&
+              !prev_span.same_start(span) {
+              [{ span: prev_span, message: "first written here", }]
+            } else {
+              []
+            }
+            diagnostics.push(
+              Diagnostic::error(
+                span~,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "conflicting `put_meta` write for `({:s}, {:s})`: existing value `{:s}` differs from `{:s}`",
+                  ns,
+                  key,
+                  prev,
+                  value,
+                ),
+                primary_label="conflicting macro metadata write",
+                secondary_labels=sec,
+                help="each `(namespace, key)` metadata slot is write-once (or idempotent with the same value) across declaration macro waves",
+              ),
+            )
+          }
+          _ => wmap[(ns, key)] = (value, span)
+        }
+      None => {
+        let mkey = meta_table_key(pkg_name, ns, key)
+        macro_meta[mkey] = value
+        own_macro_meta[(ns, key)] = value
+      }
+    }
+  }
+  if embedded_language is Some(lang) &&
+    !lang.is_empty() &&
+    body_end > body_start {
+    embedded_languages.push(
+      { file: file_path, start: body_start, end: body_end, language: lang, },
+    )
+  }
+  if items.is_empty() {
+    return {
+      assembled: None,
+      const_meta,
+      detail,
+      replace,
+      postponed_type: None,
+      postponed_meta: None,
+    }
+  }
+  let assembled = flatten_host_quote(
+    items,
+    current_pkg=pkg_name,
+    rev_pkg_aliases~,
+    render_tys_inline=true,
+    is_blackbox_test=is_blackbox_test_path(file_path),
+    fallback_span=span,
+    diagnostics~,
+  )
+  record_assembled_quote_spans(
+    assembled,
+    file_path,
+    vmap_lookup,
+    body_start,
+    body_end,
+    macro_spans,
+  )
+  {
+    assembled: Some(assembled),
+    const_meta,
+    detail,
+    replace,
+    postponed_type: None,
+    postponed_meta: None,
+  }
+}
+
+///|
+fn macro_ide_query_to_vm(q : MacroIdeQueryKind) -> @vm.Value {
+  match q {
+    Complete(trigger_char~) =>
+      std_elab_ctor(
+        "IdeQuery",
+        "Complete",
+        named=Map([("trigger_char", Str(trigger_char))]),
+      )
+    Hover => std_elab_ctor("IdeQuery", "Hover")
+    Definition => std_elab_ctor("IdeQuery", "Definition")
+    SemanticTokens => std_elab_ctor("IdeQuery", "SemanticTokens")
+    SpliceComplete(splice_idx~, trigger_char~) =>
+      std_elab_ctor(
+        "IdeQuery",
+        "SpliceComplete",
+        named=Map(
+          [
+            ("splice_idx", Int32(splice_idx)),
+            ("trigger_char", Str(trigger_char)),
+          ],
+        ),
+      )
+    SpliceHover(splice_idx~) =>
+      std_elab_ctor(
+        "IdeQuery",
+        "SpliceHover",
+        named=Map([("splice_idx", Int32(splice_idx))]),
+      )
+  }
+}
+
+///|
+/// Locates `needle` inside `haystack` starting at UTF-16 offset `from_off`,
+/// returning its `(start, end)` relative offsets or `None`.
+fn find_subslice_from(
+  haystack : String,
+  needle : String,
+  from_off : Int32,
+) -> (Int32, Int32)? {
+  if needle.is_empty() || from_off < 0 || from_off >= haystack.length() {
+    return None
+  }
+  let tail = haystack.clamped_view(start=from_off, end=haystack.length()).to_owned()
+  match tail.find(needle) {
+    Some(rel) => {
+      let s = from_off + rel
+      Some((s, s + needle.length()))
+    }
+    None => None
+  }
+}
+
+///|
+/// Runs an on-demand `< 1ms` fuel-capped `#graft.ide_elab(...)` query against loaded
+/// `graft/vm` `ModuleSnapshot`s via read-only `IdeCtx` (`HostOp` 0..4, 32, 35) and `IdeAliasTable`.
+pub fn run_ide_elab_query(
+  snapshots : Map[String, @vm.ModuleSnapshot],
+  query~ : MacroIdeQueryKind,
+  alias_~ : String,
+  site_kind~ : String,
+  name~ : String,
+  delim~ : String = "",
+  parts~ : Array[String] = [],
+  splices~ : Array[String] = [],
+  args~ : Array[String] = [],
+  raw_body~ : String = "",
+  target_decl? : PkgDeclEntry,
+  cursor_part_idx~ : Int32 = -1,
+  cursor_offset~ : Int32 = 0,
+  local_bindings~ : Array[(String, String)] = [],
+  oracle~ : @sema.Env,
+  alias_table~ : IdeAliasTable,
+  expected_ty? : @sema.Ty,
+  pkg_decls~ : Array[PkgDeclEntry] = [],
+  span~ : @syn.Span = @syn.Span::empty(),
+  fuel~ : Int32 = LSP_IDE_MACRO_FUEL,
+  file_id~ : Int32 = 0,
+  site_start~ : Int32 = 0,
+  site_end~ : Int32 = 0,
+  body_start~ : Int32 = 0,
+  macro_meta~ : Array[(String, String, String)] = [],
+  deps_gmbti~ : Array[@iface.GmbtiFile] = [],
+  match_env? : @sema.MatchTypeEnv,
+) -> MacroIdeResult? {
+  let (resolved_alias, snap) = match lookup_macro_snapshot(
+    snapshots,
+    alias_,
+    name,
+    IdeElab,
+  ) {
+    Found(alias_=ra, snap=s) => (ra, s)
+    UnknownAlias | Ambiguous(..) | NotFound => return None
+  }
+  let prev_abi_prefix = active_abi_ctor_prefix.val
+  active_abi_ctor_prefix.val = snap_abi_ctor_prefix(snap)
+  defer {
+    active_abi_ctor_prefix.val = prev_abi_prefix
+  }
+  let pkg_name = if alias_table.own_pkg.is_empty() {
+    oracle.root_pkg()
+  } else {
+    alias_table.own_pkg
+  }
+  let ide_meta_table = seed_deps_gmbti_macro_meta(deps_gmbti)
+  let own_meta_table = build_meta_table_from_own_entries(pkg_name, macro_meta)
+  for k, v in own_meta_table {
+    ide_meta_table[k] = v
+  }
+  let opaque_tys : Array[@sema.Ty] = []
+  let session : @vm.HostSession = {
+    session_id: 1L,
+    call: fn(op_id, op_args) raise @vm.VmError {
+      match dispatch_query_view_op(
+        op_id,
+        op_args,
+        pkg_name,
+        oracle,
+        alias_table,
+        pkg_decls,
+        None,
+        match_env,
+        [],
+        None,
+        span,
+        opaque_tys~,
+        macro_meta=ide_meta_table,
+      ) {
+        Some(res) => res
+        None =>
+          raise @vm.VmError::HostStaleHandle(
+            message=@graft_macros.fmt_str!(
+              "unsupported HostOp {} in ide_elab session",
+              op_id,
+            ),
+          )
+      }
+    },
+  }
+  let ide_ctx_val = build_ide_ctx_record(session)
+  let eff_body_start = if body_start > 0 { body_start } else { site_start }
+  let eff_site_start = if site_end > site_start {
+    site_start
+  } else {
+    eff_body_start
+  }
+  let eff_site_end = if site_end > site_start {
+    site_end
+  } else {
+    eff_body_start + raw_body.length()
+  }
+  let site_hspan = if eff_site_end > eff_site_start || eff_site_start > 0 {
+    HostSpan::file(file_id, eff_site_start, eff_site_end)
+  } else {
+    HostSpan::file(file_id, 0, raw_body.length())
+  }
+  let host_parts : Array[HostTextPart] = parts.mapi(
+    fn(i, txt) {
+      {
+        site_id: 0,
+        part_idx: i,
+        text: txt,
+        span: HostSpan::virtual_part(0, i, 0, txt.length()),
+      }
+    },
+  )
+  let host_splices : Array[HostSyntax] = []
+  let mut splice_cursor : Int32 = 0
+  for s in splices {
+    let trimmed = s.trim().to_owned()
+    let sp = match find_subslice_from(raw_body, trimmed, splice_cursor) {
+      Some((rel_s, rel_e)) => {
+        splice_cursor = rel_e
+        HostSpan::file(file_id, eff_body_start + rel_s, eff_body_start + rel_e)
+      }
+      None =>
+        HostSpan::file(
+          file_id,
+          eff_body_start,
+          eff_body_start + trimmed.length(),
+        )
+    }
+    host_splices.push(raw_text_to_host_syntax(s, Expr, sp))
+  }
+  let host_args : Array[HostSyntax] = []
+  let mut arg_cursor : Int32 = 0
+  for s in args {
+    let trimmed = s.trim().to_owned()
+    let sp = match find_subslice_from(raw_body, trimmed, arg_cursor) {
+      Some((rel_s, rel_e)) => {
+        arg_cursor = rel_e
+        HostSpan::file(file_id, eff_body_start + rel_s, eff_body_start + rel_e)
+      }
+      None =>
+        HostSpan::file(
+          file_id,
+          eff_body_start,
+          eff_body_start + trimmed.length(),
+        )
+    }
+    let stx_kind : HostSyntaxKind = if site_kind == "item_macro" {
+      TokenList
+    } else {
+      Expr
+    }
+    host_args.push(raw_text_to_host_syntax(s, stx_kind, sp))
+  }
+  let target_decl_val = match target_decl {
+    Some(td) => vm_some(decl_entry_to_vm(td, None, opaque_tys~))
+    None => vm_none()
+  }
+  let expected_ty_val = match expected_ty {
+    Some(et) => vm_some(sema_ty_to_vm(et, None, opaque_tys~))
+    None => vm_none()
+  }
+  let local_span = HostSpan::file(file_id, eff_site_start, eff_site_start)
+  let locals_val : Array[@vm.Value] = local_bindings.map(
+    fn(lb) {
+      let lty = parse_ty_str_with_alias_table(lb.1, alias_table, [])
+      std_elab_rec(
+        "LocalBinding",
+        Map(
+          [
+            ("name", Str(lb.0)),
+            ("ty", sema_ty_to_vm(lty, None, opaque_tys~)),
+            ("mutable", Bool(false)),
+            ("span", host_span_to_vm(local_span)),
+          ],
+        ),
+      )
+    },
+  )
+  let site_val = std_elab_rec(
+    "IdeSite",
+    Map(
+      [
+        ("query", macro_ide_query_to_vm(query)),
+        ("site_kind", Str(site_kind)),
+        ("macro_alias", Str(resolved_alias)),
+        ("name", Str(name)),
+        ("delim", Str(delim)),
+        ("parts", Arr(host_parts.map(text_part_to_vm))),
+        ("splices", Arr(host_splices.map(host_syntax_to_vm))),
+        ("args", Arr(host_args.map(host_syntax_to_vm))),
+        ("raw_body", Str(raw_body)),
+        ("target_decl", target_decl_val),
+        ("cursor_part_idx", Int32(cursor_part_idx)),
+        ("cursor_offset", Int32(cursor_offset)),
+        ("expected_ty", expected_ty_val),
+        ("locals", Arr(locals_val)),
+        ("span", host_span_to_vm(site_hspan)),
+      ],
+    ),
+  )
+  let vm = snap.spawn_vm(host=session, fuel~)
+  let out_val = vm.call_macro(
+    IdeElab,
+    name,
+    [ide_ctx_val, site_val],
+    host=session,
+  ) catch {
+    _ => return None
+  }
+  Some(decode_vm_ide_out(out_val, pkg_name, opaque_tys~))
+}
+
+///|
+fn shorten_vm_trace_path(path : String) -> String {
+  let clean = sanitize_diag_text(path)
+  if !clean.has_prefix("/") {
+    return clean
+  }
+  let parts : Array[String] = []
+  let len = clean.length()
+  let mut start : Int32 = 0
+  for i in 0..<len {
+    if clean.code_unit_at(i) == 0x2f {
+      if i > start {
+        parts.push(clean.clamped_view(start~, end=i).to_owned())
+      }
+      start = i + 1
+    }
+  }
+  if start < len {
+    parts.push(clean.clamped_view(start~, end=len).to_owned())
+  }
+  if parts.length() >= 2 {
+    "\{parts[parts.length() - 2]}/\{parts[parts.length() - 1]}"
+  } else if parts.length() == 1 {
+    parts[0]
+  } else {
+    clean
+  }
+}
+
+///|
+fn format_vm_trace_notes(trace : Array[@vm.TraceFrame]) -> Array[String] {
+  if trace.is_empty() {
+    return []
+  }
+  let notes : Array[String] = []
+  let limit : Int32 = 8
+  let total = trace.length()
+  let shown = if total > limit { limit } else { total }
+  for i in 0..<shown {
+    let frame = trace[i]
+    let fn_name = sanitize_diag_text(frame.func_name)
+    if frame.span.is_valid() {
+      let rel = shorten_vm_trace_path(frame.span.file)
+      notes.push(
+        "in `\{fn_name}` at `\{rel}:\{frame.span.line}:\{frame.span.col}`",
+      )
+    } else {
+      notes.push("in `\{fn_name}`")
+    }
+  }
+  if total > limit {
+    let rem = total - limit
+    notes.push(
+      "... and \{rem} more \{@sema.plural(rem, "frame", "frames")}",
+    )
+  }
+  notes
+}
+
+///|
+/// Formats a macro VM execution error into a focused `G0703` `Diagnostic`,
+/// distinguishing `FuelExhausted`, `RuntimeError`, and `HostStaleHandle` and
+/// placing relative-path stack frames into `note:` lines.
+pub fn format_macro_vm_error_diag(
+  macro_name : String,
+  err : @vm.VmError,
+  span : @syn.Span,
+) -> Diagnostic {
+  match err {
+    FuelExhausted(limit~, trace~) =>
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` exceeded instruction limit (\{limit})",
+        notes=format_vm_trace_notes(trace),
+        help="check for infinite loops in `\{macro_name}`",
+      )
+    RuntimeError(message~, trace~) =>
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` trapped: \{sanitize_diag_text(message)}",
+        notes=format_vm_trace_notes(trace),
+      )
+    HostStaleHandle(message~) =>
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` used a stale host handle: \{sanitize_diag_text(message)}",
+        help="do not retain macro context handles across invocations",
+      )
+    ParseError(message~, file~) =>
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` failed to parse `\{shorten_vm_trace_path(file)}`: \{sanitize_diag_text(message)}",
+      )
+    CompileError(message~, span=csp) => {
+      let notes : Array[String] = if csp.is_valid() {
+        ["at `\{shorten_vm_trace_path(csp.file)}:\{csp.line}:\{csp.col}`"]
+      } else {
+        []
+      }
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` failed to compile: \{sanitize_diag_text(message)}",
+        notes~,
+      )
+    }
+    _ =>
+      Diagnostic::error(
+        span~,
+        code="G0703",
+        message="macro `\{macro_name}` failed: \{sanitize_diag_text(Show::to_string(err))}",
+      )
+  }
+}

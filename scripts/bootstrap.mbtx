@@ -1,0 +1,1433 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/env",
+}
+----
+
+///|
+struct BootstrapConfig {
+  stage0_path : String?
+  bootstrap_from_tree : Bool
+  release : Bool
+  work_dir : String?
+  root_dir : String?
+  run_tests : Bool
+  snapshot_path : String?
+  snapshot_only : Bool
+  show_help : Bool
+}
+
+///|
+struct StageFile {
+  rel_path : String
+  sha256 : String
+  bytes : Bytes
+}
+
+///|
+struct RepoLayout {
+  root_dir : String
+  graft_dir : String
+  std_dir : String?
+}
+
+///|
+suberror BootstrapError {
+  Usage(String)
+  Failure(String)
+}
+
+///|
+fn usage_text() -> String {
+  let text =
+    #|Usage: moon run scripts/bootstrap.mbtx -- [OPTIONS]
+    #|
+    #|Pure-MoonBit 3-Stage Fixed-Point Self-Hosting Bootstrap Driver for graft-lang.
+    #|
+    #|Options:
+    #|  --stage0 <path>         Path to Stage 0 graft executable
+    #|                          (default: auto-detect _build/native/{debug,release}/.../graft.exe or graft on PATH)
+    #|  --bootstrap-from-tree   Build Stage 0 from current workspace pure .mbt sources
+    #|  --debug                 Build Stage binaries with debug profile (default, fast)
+    #|  --release               Build Stage binaries with --release profile
+    #|  --work-dir <dir>        Scratch directory for stage binaries & sha256 manifests
+    #|                          (default: <workspace>/_build/bootstrap)
+    #|  --root <dir>            Path to graft repository or graft-lang workspace root (default: auto-detect)
+    #|  --test                  Run graft, cli, std (if present), and example tests after fixed-point passes
+    #|  --snapshot <tar|dir>    Export a portable pure-.mbt Stage 0 source snapshot after fixed-point passes
+    #|  --snapshot-only <dest>  Export the Stage 0 source snapshot directly without running 3-stage bootstrap
+    #|  -h, --help              Show this help message and exit
+    #|
+  text
+}
+
+///|
+fn slice_range(s : String, start : Int, end : Int) -> String {
+  s.clamped_view(start~, end~).to_owned()
+}
+
+///|
+fn split_flag_value(arg : String, name : String) -> String? {
+  let prefix = "\{name}="
+  if arg.has_prefix(prefix) {
+    Some(slice_range(arg, prefix.length(), arg.length()))
+  } else {
+    None
+  }
+}
+
+///|
+fn require_next(
+  argv : Array[String],
+  idx : Int,
+  flag : String,
+) -> String raise BootstrapError {
+  if idx + 1 >= argv.length() {
+    raise Usage("missing value for \{flag}")
+  }
+  argv[idx + 1]
+}
+
+///|
+fn require_non_empty(val : String, flag : String) -> String raise BootstrapError {
+  if val.is_empty() {
+    raise Usage("missing value for \{flag}")
+  }
+  val
+}
+
+///|
+fn parse_args(argv : Array[String]) -> BootstrapConfig raise BootstrapError {
+  let mut stage0_path : String? = None
+  let mut bootstrap_from_tree = false
+  let mut release = false
+  let mut work_dir : String? = None
+  let mut root_dir : String? = None
+  let mut run_tests = false
+  let mut snapshot_path : String? = None
+  let mut snapshot_only = false
+  let mut show_help = false
+  let mut i = 1
+  while i < argv.length() {
+    let arg = argv[i]
+    match arg {
+      "-h" | "--help" => show_help = true
+      "--bootstrap-from-tree" => bootstrap_from_tree = true
+      "--debug" => release = false
+      "--release" => release = true
+      "--test" => run_tests = true
+      "--stage0" => {
+        stage0_path = Some(require_next(argv, i, "--stage0"))
+        i += 1
+      }
+      "--work-dir" => {
+        work_dir = Some(require_next(argv, i, "--work-dir"))
+        i += 1
+      }
+      "--root" => {
+        root_dir = Some(require_next(argv, i, "--root"))
+        i += 1
+      }
+      "--snapshot" => {
+        snapshot_path = Some(require_next(argv, i, "--snapshot"))
+        i += 1
+      }
+      "--snapshot-only" => {
+        snapshot_path = Some(require_next(argv, i, "--snapshot-only"))
+        snapshot_only = true
+        i += 1
+      }
+      _ =>
+        if split_flag_value(arg, "--stage0") is Some(v) {
+          stage0_path = Some(require_non_empty(v, "--stage0"))
+        } else if split_flag_value(arg, "--work-dir") is Some(v) {
+          work_dir = Some(require_non_empty(v, "--work-dir"))
+        } else if split_flag_value(arg, "--root") is Some(v) {
+          root_dir = Some(require_non_empty(v, "--root"))
+        } else if split_flag_value(arg, "--snapshot") is Some(v) {
+          snapshot_path = Some(require_non_empty(v, "--snapshot"))
+        } else if split_flag_value(arg, "--snapshot-only") is Some(v) {
+          snapshot_path = Some(require_non_empty(v, "--snapshot-only"))
+          snapshot_only = true
+        } else {
+          raise Usage("unknown argument '\{arg}'")
+        }
+    }
+    i += 1
+  }
+  {
+    stage0_path,
+    bootstrap_from_tree,
+    release,
+    work_dir,
+    root_dir,
+    run_tests,
+    snapshot_path,
+    snapshot_only,
+    show_help,
+  }
+}
+
+///|
+fn trim_trailing_slashes(path : String) -> String {
+  let mut end = path.length()
+  while end > 1 && path.code_unit_at(end - 1) == '/' {
+    end -= 1
+  }
+  if end == path.length() { path } else { slice_range(path, 0, end) }
+}
+
+///|
+fn join_path(a : String, b : String) -> String {
+  if a.is_empty() || a == "." {
+    b
+  } else if b.is_empty() {
+    a
+  } else if b.has_prefix("/") {
+    b
+  } else {
+    let base = trim_trailing_slashes(a)
+    if base == "/" { "/\{b}" } else { "\{base}/\{b}" }
+  }
+}
+
+///|
+fn resolve_abs(path : String) -> String {
+  if path.has_prefix("/") {
+    trim_trailing_slashes(path)
+  } else {
+    match @env.current_dir() {
+      Some(cwd) => trim_trailing_slashes(join_path(cwd, path))
+      None => trim_trailing_slashes(path)
+    }
+  }
+}
+
+///|
+fn parent_dir(path : String) -> String {
+  let p = trim_trailing_slashes(path)
+  let mut idx = p.length() - 1
+  while idx >= 0 {
+    if p.code_unit_at(idx) == '/' {
+      return if idx == 0 { "/" } else { slice_range(p, 0, idx) }
+    }
+    idx -= 1
+  }
+  ""
+}
+
+///|
+fn split_by_char(s : String, sep : UInt16) -> Array[String] {
+  let parts : Array[String] = []
+  let mut start = 0
+  let n = s.length()
+  for i in 0..<n {
+    if s.code_unit_at(i) == sep {
+      parts.push(slice_range(s, start, i))
+      start = i + 1
+    }
+  }
+  parts.push(slice_range(s, start, n))
+  parts
+}
+
+///|
+fn trim_ascii(s : String) -> String {
+  let mut start = 0
+  let mut end = s.length()
+  while start < end {
+    let c = s.code_unit_at(start)
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      start += 1
+    } else {
+      break
+    }
+  }
+  while end > start {
+    let c = s.code_unit_at(end - 1)
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  slice_range(s, start, end)
+}
+
+///|
+let sha256_k : FixedArray[UInt] = [
+  0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+  0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+  0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+  0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+  0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+  0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+  0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+  0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
+]
+
+///|
+fn rotr32(x : UInt, n : Int) -> UInt {
+  (x >> n) | (x << (32 - n))
+}
+
+///|
+fn write_u32_hex(buf : StringBuilder, v : UInt) -> Unit {
+  for shift in 0..<8 {
+    let d = (v >> (28 - shift * 4)) & 0xfU
+    let code = if d < 10U { 48 + d.reinterpret_as_int() } else { 87 + d.reinterpret_as_int() }
+    buf.write_char(Int::unsafe_to_char(code))
+  }
+}
+
+///|
+fn sha256_hex(data : Bytes) -> String {
+  let msg_len = data.length()
+  let rem = (msg_len + 9) % 64
+  let pad_len = if rem == 0 { 0 } else { 64 - rem }
+  let total_len = msg_len + 9 + pad_len
+  let padded : FixedArray[Byte] = FixedArray::make(total_len, b'\x00')
+  for i in 0..<msg_len {
+    padded[i] = data[i]
+  }
+  padded[msg_len] = b'\x80'
+  let bit_len = msg_len.to_uint64() * 8UL
+  for i in 0..<8 {
+    padded[total_len - 8 + i] = ((bit_len >> ((7 - i) * 8)) & 0xffUL).to_byte()
+  }
+  let mut h0 = 0x6a09e667U
+  let mut h1 = 0xbb67ae85U
+  let mut h2 = 0x3c6ef372U
+  let mut h3 = 0xa54ff53aU
+  let mut h4 = 0x510e527fU
+  let mut h5 = 0x9b05688cU
+  let mut h6 = 0x1f83d9abU
+  let mut h7 = 0x5be0cd19U
+  let w : FixedArray[UInt] = FixedArray::make(64, 0U)
+  let mut off = 0
+  while off < total_len {
+    for i in 0..<16 {
+      let j = off + i * 4
+      w[i] = (padded[j].to_uint() << 24) |
+        (padded[j + 1].to_uint() << 16) |
+        (padded[j + 2].to_uint() << 8) |
+        padded[j + 3].to_uint()
+    }
+    for i in 16..<64 {
+      let s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3)
+      let s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10)
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1
+    }
+    let mut a = h0
+    let mut b = h1
+    let mut c = h2
+    let mut d = h3
+    let mut e = h4
+    let mut f = h5
+    let mut g = h6
+    let mut h = h7
+    for i in 0..<64 {
+      let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+      let ch = (e & f) ^ (e.lnot() & g)
+      let temp1 = h + s1 + ch + sha256_k[i] + w[i]
+      let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+      let maj = (a & b) ^ (a & c) ^ (b & c)
+      let temp2 = s0 + maj
+      h = g
+      g = f
+      f = e
+      e = d + temp1
+      d = c
+      c = b
+      b = a
+      a = temp1 + temp2
+    }
+    h0 += a
+    h1 += b
+    h2 += c
+    h3 += d
+    h4 += e
+    h5 += f
+    h6 += g
+    h7 += h
+    off += 64
+  }
+  let out = StringBuilder()
+  for v in [h0, h1, h2, h3, h4, h5, h6, h7] {
+    write_u32_hex(out, v)
+  }
+  out.to_string()
+}
+
+///|
+fn is_skipped_dir(name : String) -> Bool {
+  match name {
+    "_build" | "target" | ".mooncakes" | ".git" | ".jj" | ".moonagent" | "node_modules" =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn is_generated_output_name(name : String) -> Bool {
+  (name.has_prefix("_gmbt_") && name.has_suffix(".mbt")) ||
+  name == "pkg.generated.gmbti"
+}
+
+///|
+fn is_snapshot_file_name(name : String) -> Bool {
+  name.has_suffix(".mbt") ||
+  name.has_suffix(".c") ||
+  name.has_suffix(".h") ||
+  name == "pkg.generated.mbti" ||
+  name == "pkg.generated.gmbti" ||
+  name == "moon.mod" ||
+  name == "moon.pkg" ||
+  name == "moon.work" ||
+  name == ".moonignore" ||
+  name == "graft.pkg"
+}
+
+///|
+fn is_tar_destination(dest : String) -> Bool {
+  dest.has_suffix(".tar.gz") || dest.has_suffix(".tgz") || dest.has_suffix(".tar")
+}
+
+///|
+async fn is_directory(path : String) -> Bool noraise {
+  (@fs.kind(path, follow_symlink=false) catch { _ => @fs.FileKind::Unknown }) ==
+  Directory
+}
+
+///|
+async fn is_regular_file(path : String) -> Bool noraise {
+  (@fs.kind(path, follow_symlink=true) catch { _ => @fs.FileKind::Unknown }) ==
+  Regular
+}
+
+///|
+async fn ensure_dir(path : String) -> Unit {
+  if !path.is_empty() {
+    @fs.mkdir(path, permission=0o755, recursive=true, allow_existing=true)
+  }
+}
+
+///|
+async fn write_file_bytes(
+  path : String,
+  data : Bytes,
+  executable~ : Bool,
+) -> Unit {
+  ensure_dir(parent_dir(path))
+  @fs.remove(path, allow_missing=true)
+  let perm = if executable { 0o755 } else { 0o644 }
+  @fs.write_binary(
+    path,
+    data,
+    create_mode=@fs.CreateMode::CreateOrTruncate,
+    permission=perm,
+  )
+  if executable {
+    @fs.chmod(path, 0o755)
+  }
+}
+
+///|
+async fn copy_file_bytes(
+  src : String,
+  dst : String,
+  executable~ : Bool,
+) -> Unit {
+  write_file_bytes(dst, @fs.read_binary(src), executable~)
+}
+
+///|
+async fn walk_matching_files(
+  base_dir : String,
+  rel_dir : String,
+  predicate : (String) -> Bool,
+  out : Array[String],
+  stop_at_nested_mod~ : Bool = false,
+) -> Unit {
+  let full_dir = if rel_dir.is_empty() { base_dir } else { join_path(base_dir, rel_dir) }
+  let entries = @fs.readdir(full_dir, include_hidden=true, include_special=false, sort=true)
+  for entry in entries {
+    let full = join_path(full_dir, entry)
+    let rel = if rel_dir.is_empty() { entry } else { "\{rel_dir}/\{entry}" }
+    let kind = @fs.kind(full, follow_symlink=false) catch { _ => @fs.FileKind::Unknown }
+    match kind {
+      Directory =>
+        if !is_skipped_dir(entry) {
+          if stop_at_nested_mod &&
+            (is_regular_file(join_path(full, "moon.mod")) ||
+              is_regular_file(join_path(full, "moon.work"))) {
+            continue
+          }
+          walk_matching_files(
+            base_dir,
+            rel,
+            predicate,
+            out,
+            stop_at_nested_mod~,
+          )
+        }
+      Regular => if predicate(entry) { out.push(rel) }
+      _ => ()
+    }
+  }
+}
+
+///|
+async fn collect_matching_files(
+  base_dir : String,
+  predicate : (String) -> Bool,
+  stop_at_nested_mod~ : Bool = false,
+) -> Array[String] {
+  let paths : Array[String] = []
+  walk_matching_files(
+    base_dir,
+    "",
+    predicate,
+    paths,
+    stop_at_nested_mod~,
+  )
+  paths.sort()
+  paths
+}
+
+///|
+async fn capture_stage_outputs(
+  graft_dir : String,
+  out_dir : String,
+  manifest_path : String,
+) -> Array[StageFile] {
+  @fs.remove(out_dir, recursive=true, allow_missing=true)
+  ensure_dir(out_dir)
+  let rel_paths = collect_matching_files(graft_dir, is_generated_output_name)
+  let records : Array[StageFile] = []
+  let manifest = StringBuilder()
+  for rel in rel_paths {
+    let bytes = @fs.read_binary(join_path(graft_dir, rel))
+    let digest = sha256_hex(bytes)
+    write_file_bytes(join_path(out_dir, rel), bytes, executable=false)
+    manifest.write_string("\{digest}  \{rel}\n")
+    records.push({ rel_path: rel, sha256: digest, bytes })
+  }
+  ensure_dir(parent_dir(manifest_path))
+  @fs.write_text(
+    manifest_path,
+    manifest.to_string(),
+    create_mode=@fs.CreateMode::CreateOrTruncate,
+    permission=0o644,
+  )
+  records
+}
+
+///|
+fn first_diff_lines(a_bytes : Bytes, b_bytes : Bytes) -> (Int, String, String) {
+  let a_lines = split_by_char(@utf8.decode_lossy(a_bytes), '\n')
+  let b_lines = split_by_char(@utf8.decode_lossy(b_bytes), '\n')
+  let max_len = if a_lines.length() > b_lines.length() {
+    a_lines.length()
+  } else {
+    b_lines.length()
+  }
+  for i in 0..<max_len {
+    let la = if i < a_lines.length() { a_lines[i] } else { "<EOF>" }
+    let lb = if i < b_lines.length() { b_lines[i] } else { "<EOF>" }
+    if la != lb {
+      return (i + 1, la, lb)
+    }
+  }
+  (0, "<raw bytes differ>", "<raw bytes differ>")
+}
+
+///|
+fn compare_stage_outputs(
+  out1 : Array[StageFile],
+  out2 : Array[StageFile],
+) -> (Bool, String) {
+  let map1 : Map[String, StageFile] = Map([])
+  let map2 : Map[String, StageFile] = Map([])
+  let seen : Map[String, Bool] = Map([])
+  let all_paths : Array[String] = []
+  for rec in out1 {
+    map1[rec.rel_path] = rec
+    if !seen.contains(rec.rel_path) {
+      seen[rec.rel_path] = true
+      all_paths.push(rec.rel_path)
+    }
+  }
+  for rec in out2 {
+    map2[rec.rel_path] = rec
+    if !seen.contains(rec.rel_path) {
+      seen[rec.rel_path] = true
+      all_paths.push(rec.rel_path)
+    }
+  }
+  all_paths.sort()
+  let report = StringBuilder()
+  let mut mismatches = 0
+  for path in all_paths {
+    match (map1.get(path), map2.get(path)) {
+      (Some(r1), Some(r2)) =>
+        if r1.bytes != r2.bytes || r1.sha256 != r2.sha256 {
+          mismatches += 1
+          let (line_no, l1, l2) = first_diff_lines(r1.bytes, r2.bytes)
+          report.write_string("DIFF \{path}\n")
+          report.write_string("  stage1: sha256=\{r1.sha256} (\{r1.bytes.length()} bytes)\n")
+          report.write_string("  stage2: sha256=\{r2.sha256} (\{r2.bytes.length()} bytes)\n")
+          if line_no > 0 {
+            report.write_string("  first difference at line \{line_no}:\n")
+            report.write_string("    - stage1: \{l1}\n")
+            report.write_string("    + stage2: \{l2}\n")
+          } else {
+            report.write_string("  raw byte difference detected\n")
+          }
+        }
+      (Some(r1), None) => {
+        mismatches += 1
+        report.write_string("MISSING IN STAGE 2: \{path} (stage1 sha256=\{r1.sha256})\n")
+      }
+      (None, Some(r2)) => {
+        mismatches += 1
+        report.write_string("EXTRA IN STAGE 2: \{path} (stage2 sha256=\{r2.sha256})\n")
+      }
+      (None, None) => ()
+    }
+  }
+  if mismatches == 0 {
+    (true, "BOOTSTRAP FIXED-POINT PASS: \{out1.length()} files verified byte-identical between Stage 1 and Stage 2")
+  } else {
+    report.write_string(
+      "BOOTSTRAP FIXED-POINT FAIL: \{mismatches} file(s) differed between Stage 1 (\{out1.length()} files) and Stage 2 (\{out2.length()} files)",
+    )
+    (false, report.to_string())
+  }
+}
+
+///|
+async fn log_step(msg : String) -> Unit {
+  @stdio.stdout.write(@utf8.encode("[bootstrap] \{msg}\n"))
+}
+
+///|
+async fn log_err(msg : String) -> Unit {
+  @stdio.stderr.write(@utf8.encode("[bootstrap] ERROR: \{msg}\n"))
+}
+
+///|
+fn bootstrap_gen_env() -> Map[String, String] {
+  Map([("GRAFT_NO_CACHE", "1")])
+}
+
+///|
+async fn run_cmd_checked(
+  prog : String,
+  args : Array[String],
+  cwd~ : String,
+  label~ : String,
+  extra_env~ : Map[String, String] = Map([]),
+) -> Unit {
+  let arg_str = args.join(" ")
+  let env_prefix = if extra_env.is_empty() {
+    ""
+  } else {
+    let pairs : Array[String] = []
+    extra_env.each(fn(k, v) { pairs.push("\{k}=\{v}") })
+    pairs.sort()
+    "\{pairs.join(" ")} "
+  }
+  log_step("\{label}: (\{cwd}) \{env_prefix}\{prog} \{arg_str}")
+  let res = @process.run(
+    prog,
+    args,
+    extra_env~,
+    cwd~,
+    stdout=@process.ProcessOutput::Inherit,
+    stderr=@process.ProcessOutput::Inherit,
+    accepted_exit_code=_ => true,
+  )
+  if res.exit_code != 0 {
+    raise Failure("\{label} failed with exit code \{res.exit_code}")
+  }
+}
+
+///|
+fn extract_built_exe_from_output(stdout_text : String) -> String? {
+  for line in split_by_char(stdout_text, '\n') {
+    let trimmed = trim_ascii(line)
+    if trimmed.is_empty() {
+      continue
+    }
+    for tok in split_by_char(trimmed, ' ') {
+      let cleaned = trim_ascii(tok)
+      if cleaned.has_prefix("/") &&
+        (cleaned.has_suffix("/graft.exe") || cleaned.has_suffix("graft_cli.exe")) {
+        return Some(cleaned)
+      }
+    }
+    if trimmed.has_prefix("/") && trimmed.has_suffix(".exe") {
+      return Some(trimmed)
+    }
+  }
+  None
+}
+
+///|
+fn build_profile(release : Bool) -> String {
+  if release { "release" } else { "debug" }
+}
+
+///|
+fn moon_build_cli_args(release : Bool) -> Array[String] {
+  if release {
+    ["build", ".", "--target", "native", "--release"]
+  } else {
+    ["build", ".", "--target", "native"]
+  }
+}
+
+///|
+fn built_cli_candidates(
+  root_dir : String,
+  graft_dir : String,
+  release : Bool,
+) -> Array[String] {
+  let p = build_profile(release)
+  [
+    join_path(graft_dir, "_build/native/\{p}/build/graft.exe"),
+    join_path(root_dir, "_build/native/\{p}/build/graft-lang/graft/graft.exe"),
+    join_path(graft_dir, "_build/native/\{p}/build/graft-lang/graft/graft.exe"),
+    join_path(root_dir, "_build/native/\{p}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(graft_dir, "_build/native/\{p}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(graft_dir, "cli/_build/native/\{p}/build/graft_cli.exe"),
+    join_path(graft_dir, "cli/_build/native/\{p}/build/graft-lang/graft_cli/graft_cli.exe"),
+  ]
+}
+
+///|
+fn stage0_autodetect_candidates(
+  root_dir : String,
+  graft_dir : String,
+  release : Bool,
+) -> Array[String] {
+  let p1 = build_profile(release)
+  let p2 = build_profile(!release)
+  [
+    join_path(graft_dir, "_build/native/\{p1}/build/graft.exe"),
+    join_path(root_dir, "_build/native/\{p1}/build/graft-lang/graft/graft.exe"),
+    join_path(graft_dir, "_build/native/\{p1}/build/graft-lang/graft/graft.exe"),
+    join_path(graft_dir, "_build/native/\{p2}/build/graft.exe"),
+    join_path(root_dir, "_build/native/\{p2}/build/graft-lang/graft/graft.exe"),
+    join_path(graft_dir, "_build/native/\{p2}/build/graft-lang/graft/graft.exe"),
+    join_path(root_dir, "_build/native/\{p1}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(graft_dir, "_build/native/\{p1}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(root_dir, "_build/native/\{p2}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(graft_dir, "_build/native/\{p2}/build/graft-lang/graft_cli/graft_cli.exe"),
+    join_path(graft_dir, "cli/_build/native/\{p1}/build/graft_cli.exe"),
+    join_path(graft_dir, "cli/_build/native/\{p2}/build/graft_cli.exe"),
+  ]
+}
+
+///|
+async fn build_graft_cli(
+  root_dir : String,
+  graft_dir : String,
+  dest_bin : String,
+  stage_label : String,
+  release~ : Bool,
+) -> Unit {
+  let args = moon_build_cli_args(release)
+  let cmd_str = "moon \{args.join(" ")}"
+  log_step("\{stage_label}: (\{graft_dir}) \{cmd_str}")
+  let res = @process.run(
+    "moon",
+    args,
+    cwd=graft_dir,
+    stdout=@process.ProcessOutput::Collect,
+    stderr=@process.ProcessOutput::Inherit,
+    accepted_exit_code=_ => true,
+  )
+  let out_text = res.stdout_text() catch { _ => "" }
+  if !out_text.is_empty() {
+    @stdio.stdout.write(@utf8.encode(out_text))
+  }
+  if res.exit_code != 0 {
+    raise Failure("\{stage_label}: \{cmd_str} failed with exit code \{res.exit_code}")
+  }
+  let candidates : Array[String] = []
+  if extract_built_exe_from_output(out_text) is Some(p) {
+    candidates.push(p)
+  }
+  for cand in built_cli_candidates(root_dir, graft_dir, release) {
+    candidates.push(cand)
+  }
+  for cand in candidates {
+    if is_regular_file(cand) {
+      copy_file_bytes(cand, dest_bin, executable=true)
+      log_step("\{stage_label}: pinned binary -> \{dest_bin}")
+      return
+    }
+  }
+  raise Failure("\{stage_label}: moon build succeeded but graft.exe was not found")
+}
+
+///|
+async fn find_on_path(bin_name : String) -> String? {
+  guard @env.get_env_var("PATH") is Some(path_env) else { return None }
+  for dir in split_by_char(path_env, ':') {
+    if dir.is_empty() {
+      continue
+    }
+    let cand = join_path(dir, bin_name)
+    let ok = @fs.can_execute(cand) catch { _ => false }
+    if ok && is_regular_file(cand) {
+      return Some(cand)
+    }
+  }
+  None
+}
+
+///|
+async fn find_sibling_std(parent : String) -> String? noraise {
+  if parent.is_empty() {
+    return None
+  }
+  let cand = join_path(parent, "std")
+  if is_directory(cand) && is_regular_file(join_path(cand, "moon.mod")) {
+    Some(cand)
+  } else {
+    None
+  }
+}
+
+///|
+fn decide_repo_layout(
+  clean : String,
+  has_graft_mod~ : Bool,
+  has_mod~ : Bool,
+  has_cli_pkg~ : Bool,
+  parent_has_work~ : Bool,
+  parent_has_std~ : Bool,
+  sibling_std~ : String?,
+) -> RepoLayout? {
+  // Workspace root containing `graft/moon.mod` (e.g. `graft-lang/`).
+  if has_graft_mod {
+    return Some({
+      root_dir: clean,
+      graft_dir: join_path(clean, "graft"),
+      std_dir: sibling_std,
+    })
+  }
+  // Standalone or workspace-hosted `graft` repository containing `moon.mod` + `cli/`.
+  if has_mod && has_cli_pkg {
+    let parent = parent_dir(clean)
+    let is_parent_workspace = !parent.is_empty() &&
+      join_path(parent, "graft") == clean &&
+      (parent_has_work || parent_has_std)
+    let root_dir = if is_parent_workspace { parent } else { clean }
+    return Some({
+      root_dir,
+      graft_dir: clean,
+      std_dir: sibling_std,
+    })
+  }
+  None
+}
+
+///|
+async fn resolve_layout_from_dir(dir : String) -> RepoLayout? noraise {
+  let clean = trim_trailing_slashes(dir)
+  if is_regular_file(join_path(clean, "graft/moon.mod")) {
+    let in_repo_std = find_sibling_std(join_path(clean, "graft"))
+    let resolved_std = match in_repo_std {
+      Some(_) => in_repo_std
+      None => find_sibling_std(clean)
+    }
+    return decide_repo_layout(
+      clean,
+      has_graft_mod=true,
+      has_mod=false,
+      has_cli_pkg=false,
+      parent_has_work=false,
+      parent_has_std=false,
+      sibling_std=resolved_std,
+    )
+  }
+  let has_mod = is_regular_file(join_path(clean, "moon.mod"))
+  let has_cli_pkg = is_regular_file(join_path(clean, "cli/moon.pkg")) ||
+    is_regular_file(join_path(clean, "cli/moon.mod"))
+  if has_mod && has_cli_pkg {
+    let parent = parent_dir(clean)
+    let parent_has_work = !parent.is_empty() &&
+      is_regular_file(join_path(parent, "moon.work"))
+    let in_repo_std = find_sibling_std(clean)
+    let parent_std = find_sibling_std(parent)
+    let resolved_std = match in_repo_std {
+      Some(_) => in_repo_std
+      None => parent_std
+    }
+    return decide_repo_layout(
+      clean,
+      has_graft_mod=false,
+      has_mod~,
+      has_cli_pkg~,
+      parent_has_work~,
+      parent_has_std=parent_std is Some(_),
+      sibling_std=resolved_std,
+    )
+  }
+  None
+}
+
+///|
+async fn detect_repo_layout(explicit_root : String?, argv0 : String) -> RepoLayout {
+  if explicit_root is Some(r) {
+    let abs = resolve_abs(r)
+    if resolve_layout_from_dir(abs) is Some(layout) {
+      return layout
+    }
+    return { root_dir: abs, graft_dir: join_path(abs, "graft"), std_dir: None }
+  }
+  if @env.current_dir() is Some(cwd) {
+    let mut cur = trim_trailing_slashes(cwd)
+    for _ in 0..<8 {
+      if resolve_layout_from_dir(cur) is Some(layout) {
+        return layout
+      }
+      let next = parent_dir(cur)
+      if next.is_empty() || next == cur {
+        break
+      }
+      cur = next
+    }
+  }
+  if argv0.has_suffix("/scripts/bootstrap.mbtx") ||
+    argv0 == "scripts/bootstrap.mbtx" {
+    let script_abs = resolve_abs(argv0)
+    let base = parent_dir(parent_dir(script_abs))
+    if !base.is_empty() && resolve_layout_from_dir(base) is Some(layout) {
+      return layout
+    }
+  }
+  let fallback = @env.current_dir().unwrap_or(".")
+  { root_dir: fallback, graft_dir: fallback, std_dir: None }
+}
+
+///|
+async fn resolve_and_pin_stage0(
+  cfg : BootstrapConfig,
+  root_dir : String,
+  graft_dir : String,
+  stage0_bin : String,
+) -> Unit {
+  if cfg.stage0_path is Some(raw) {
+    let resolved = if raw.contains("/") {
+      resolve_abs(raw)
+    } else {
+      find_on_path(raw).unwrap_or(resolve_abs(raw))
+    }
+    if !is_regular_file(resolved) {
+      raise Failure("Stage 0 executable not found: \{raw}")
+    }
+    copy_file_bytes(resolved, stage0_bin, executable=true)
+    log_step("Stage 0: pinned explicit binary \{resolved} -> \{stage0_bin}")
+    return
+  }
+  if cfg.bootstrap_from_tree {
+    build_graft_cli(root_dir, graft_dir, stage0_bin, "Stage 0 (from tree)", release=cfg.release)
+    return
+  }
+  for cand in stage0_autodetect_candidates(root_dir, graft_dir, cfg.release) {
+    if is_regular_file(cand) {
+      copy_file_bytes(cand, stage0_bin, executable=true)
+      log_step("Stage 0: auto-detected \{cand} -> \{stage0_bin}")
+      return
+    }
+  }
+  for bin_name in ["graft", "graft_cli"] {
+    if find_on_path(bin_name) is Some(p) {
+      copy_file_bytes(p, stage0_bin, executable=true)
+      log_step("Stage 0: auto-detected on PATH \{p} -> \{stage0_bin}")
+      return
+    }
+  }
+  raise Failure(
+    "could not locate Stage 0 graft binary; pass --stage0 <path> or --bootstrap-from-tree",
+  )
+}
+
+///|
+fn normalize_dir_for_guard(path : String) -> String {
+  let mut p = path
+  while p.length() > 1 && p.has_suffix("/") {
+    p = p[:p.length() - 1].to_owned()
+  }
+  p
+}
+
+///|
+fn path_component_depth(path : String) -> Int {
+  let p = normalize_dir_for_guard(path)
+  if p.is_empty() || p == "/" {
+    return 0
+  }
+  let mut depth = 0
+  let mut in_seg = false
+  for i in 0..<p.length() {
+    if p.code_unit_at(i) == 0x2f {
+      in_seg = false
+    } else if !in_seg {
+      in_seg = true
+      depth += 1
+    }
+  }
+  depth
+}
+
+///|
+async fn validate_safe_snapshot_dest(
+  dest : String,
+  graft_dir : String,
+) -> Unit {
+  let norm_dest = normalize_dir_for_guard(dest)
+  let norm_graft = normalize_dir_for_guard(graft_dir)
+  if norm_dest.is_empty() || norm_dest == "/" || path_component_depth(norm_dest) < 2 {
+    raise Failure(
+      "refusing to overwrite unsafe snapshot destination '\{dest}' (must be a non-root subdirectory at depth >= 2)",
+    )
+  }
+  if @env.get_env_vars().get("HOME") is Some(home) {
+    let norm_home = normalize_dir_for_guard(home)
+    if !norm_home.is_empty() && norm_dest == norm_home {
+      raise Failure(
+        "refusing to overwrite HOME directory '\{dest}' with --snapshot-only",
+      )
+    }
+  }
+  if norm_dest == norm_graft || norm_graft.has_prefix(norm_dest + "/") {
+    raise Failure(
+      "refusing to overwrite source tree or its ancestor '\{dest}' (graft_dir='\{graft_dir}')",
+    )
+  }
+  if is_directory(join_path(norm_dest, ".git")) {
+    raise Failure(
+      "refusing to recursively delete existing git repository at '\{dest}'",
+    )
+  }
+}
+
+///|
+async fn export_stage0_snapshot(
+  graft_dir : String,
+  work_dir : String,
+  raw_dest : String,
+) -> Unit {
+  let dest = resolve_abs(raw_dest)
+  let files = collect_matching_files(graft_dir, is_snapshot_file_name)
+  if is_tar_destination(dest) {
+    let staging_root = join_path(work_dir, "snapshot-staging")
+    let staging_graft = join_path(staging_root, "graft")
+    @fs.remove(staging_root, recursive=true, allow_missing=true)
+    ensure_dir(staging_graft)
+    for rel in files {
+      copy_file_bytes(join_path(graft_dir, rel), join_path(staging_graft, rel), executable=false)
+    }
+    ensure_dir(parent_dir(dest))
+    let tar_flags = if dest.has_suffix(".tar.gz") || dest.has_suffix(".tgz") { "-czf" } else { "-cf" }
+    run_cmd_checked("tar", [tar_flags, dest, "-C", staging_root, "graft"], cwd=work_dir, label="Snapshot tar")
+    @fs.remove(staging_root, recursive=true, allow_missing=true)
+    log_step("Exported portable Stage 0 archive (\{files.length()} files) -> \{dest}")
+  } else {
+    validate_safe_snapshot_dest(dest, graft_dir)
+    @fs.remove(dest, recursive=true, allow_missing=true)
+    ensure_dir(dest)
+    for rel in files {
+      copy_file_bytes(join_path(graft_dir, rel), join_path(dest, rel), executable=false)
+    }
+    log_step("Exported portable Stage 0 directory (\{files.length()} files) -> \{dest}")
+  }
+}
+
+///|
+async fn collect_module_pkgs_walk(
+  mod_dir : String,
+  rel_dir : String,
+  out : Array[String],
+) -> Unit {
+  let full_dir = if rel_dir.is_empty() { mod_dir } else { join_path(mod_dir, rel_dir) }
+  if !rel_dir.is_empty() && is_regular_file(join_path(full_dir, "moon.mod")) {
+    return
+  }
+  if is_regular_file(join_path(full_dir, "moon.pkg")) {
+    out.push(if rel_dir.is_empty() { "." } else { rel_dir })
+  }
+  let entries = @fs.readdir(full_dir, include_hidden=false, include_special=false, sort=true)
+  for entry in entries {
+    if is_skipped_dir(entry) {
+      continue
+    }
+    let full = join_path(full_dir, entry)
+    if is_directory(full) {
+      let next_rel = if rel_dir.is_empty() { entry } else { "\{rel_dir}/\{entry}" }
+      collect_module_pkgs_walk(mod_dir, next_rel, out)
+    }
+  }
+}
+
+///|
+async fn module_test_args(
+  mod_dir : String,
+  skip_pkg? : String,
+) -> Array[String] {
+  let pkgs : Array[String] = []
+  collect_module_pkgs_walk(mod_dir, "", pkgs)
+  let args : Array[String] = ["test"]
+  for pkg in pkgs {
+    if skip_pkg is Some(skipped) && pkg == skipped {
+      continue
+    }
+    args.push(pkg)
+  }
+  args.push("--target")
+  args.push("native")
+  args
+}
+
+///|
+async fn run_post_bootstrap_tests(
+  std_dir : String?,
+  graft_dir : String,
+  stage2_bin : String,
+) -> Unit {
+  log_step("=== Post-Bootstrap Test Suite ===")
+  if is_directory(graft_dir) && is_regular_file(join_path(graft_dir, "moon.mod")) {
+    run_cmd_checked(
+      "moon",
+      module_test_args(graft_dir, skip_pkg="cli"),
+      cwd=graft_dir,
+      label="Test graft",
+    )
+    run_cmd_checked(
+      stage2_bin,
+      ["test", "internal/macros", "--target", "native"],
+      cwd=graft_dir,
+      label="Test graft/internal/macros",
+    )
+  }
+  match std_dir {
+    Some(sdir) =>
+      if is_directory(sdir) && is_regular_file(join_path(sdir, "moon.mod")) {
+        run_cmd_checked(stage2_bin, module_test_args(sdir), cwd=sdir, label="Test std")
+      } else {
+        log_step("Skipping std tests (not found at \{sdir})")
+      }
+    None => log_step("Skipping std tests (std/ not found)")
+  }
+  if is_directory(graft_dir) && is_regular_file(join_path(graft_dir, "moon.mod")) {
+    let cli_dir = join_path(graft_dir, "cli")
+    if is_directory(cli_dir) && is_regular_file(join_path(cli_dir, "moon.pkg")) {
+      run_cmd_checked(
+        "moon",
+        ["test", "cli", "--target", "native", "-j", "1"],
+        cwd=graft_dir,
+        label="Test graft/cli",
+      )
+    }
+  }
+  let suites : Array[(String, String, Array[String], String)] = []
+  let example_suites : Array[(String, String, Array[String], String)] = [
+    (join_path(graft_dir, "examples/custom_elab"), stage2_bin, ["test", ".", "--target", "native"], "Test examples/custom_elab"),
+    (join_path(graft_dir, "examples/custom_elab"), stage2_bin, ["test", "plugin", "--target", "native"], "Test examples/custom_elab/plugin"),
+    (join_path(graft_dir, "examples/cross_pkg/lib"), stage2_bin, ["test", ".", "--target", "native"], "Test examples/cross_pkg/lib"),
+    (join_path(graft_dir, "examples/cross_pkg/app"), stage2_bin, ["test", ".", "--target", "native"], "Test examples/cross_pkg/app"),
+    (join_path(graft_dir, "examples/interop"), stage2_bin, ["test", ".", "--target", "native"], "Test examples/interop"),
+    (join_path(graft_dir, "examples/features"), stage2_bin, ["test", ".", "--target", "native"], "Test examples/features"),
+  ]
+  for ex in example_suites {
+    let (ex_dir, _, _, _) = ex
+    if is_directory(ex_dir) &&
+      is_regular_file(join_path(ex_dir, "moon.mod")) &&
+      !is_directory(join_path(ex_dir, ".mooncakes")) {
+      try {
+        ignore(
+          @process.run(
+            "moon",
+            ["check", "--no-mbti", "--target", "native"],
+            cwd=ex_dir,
+            stdin=Empty,
+            stdout=Discard,
+            stderr=Discard,
+            accepted_exit_code=_ => true,
+          ),
+        )
+      } catch {
+        _ => ()
+      }
+    }
+    suites.push(ex)
+  }
+  for suite in suites {
+    let (dir, prog, args, label) = suite
+    if is_directory(dir) && is_regular_file(join_path(dir, "moon.mod")) {
+      run_cmd_checked(prog, args, cwd=dir, label~)
+    }
+  }
+  log_step("All post-bootstrap test suites passed.")
+}
+
+///|
+async fn run_driver() -> Int {
+  let argv = @env.args()
+  let cfg = parse_args(argv) catch {
+    Usage(msg) => {
+      log_err(msg)
+      @stdio.stderr.write(@utf8.encode("\n\{usage_text()}"))
+      return 2
+    }
+    Failure(msg) => {
+      log_err(msg)
+      return 1
+    }
+  }
+  if cfg.show_help {
+    @stdio.stdout.write(@utf8.encode(usage_text()))
+    return 0
+  }
+  let argv0 = if argv.is_empty() { "" } else { argv[0] }
+  let layout = detect_repo_layout(cfg.root_dir, argv0)
+  let root_dir = layout.root_dir
+  let graft_dir = layout.graft_dir
+  if !is_regular_file(join_path(graft_dir, "moon.mod")) {
+    log_err("graft module not found at \{graft_dir} (use --root <dir>)")
+    return 1
+  }
+  let work_dir = match cfg.work_dir {
+    Some(d) => resolve_abs(d)
+    None => join_path(root_dir, "_build/bootstrap")
+  }
+  ensure_dir(work_dir)
+  if cfg.snapshot_only {
+    guard cfg.snapshot_path is Some(dest) else {
+      log_err("--snapshot-only requires a destination path")
+      return 2
+    }
+    export_stage0_snapshot(graft_dir, work_dir, dest)
+    return 0
+  }
+
+  let stage0_bin = join_path(work_dir, "stage0/graft")
+  let stage1_bin = join_path(work_dir, "stage1/graft")
+  let stage2_bin = join_path(work_dir, "stage2/graft")
+  let out1_manifest = join_path(work_dir, "out1.manifest")
+  let out2_manifest = join_path(work_dir, "out2.manifest")
+
+  let gen_env = bootstrap_gen_env()
+
+  let remove_stale_pkg_gmbti = async fn(mod_dir : String) -> Unit {
+    let stale_gmbti = collect_matching_files(
+      mod_dir,
+      fn(name) { name == "pkg.generated.gmbti" },
+      stop_at_nested_mod=true,
+    )
+    for rel in stale_gmbti {
+      @fs.remove(join_path(mod_dir, rel), allow_missing=true)
+    }
+  }
+  let run_gen_all = async fn(bin : String, label : String) -> Unit {
+    remove_stale_pkg_gmbti(graft_dir)
+    run_cmd_checked(bin, ["gen"], cwd=graft_dir, label~, extra_env=gen_env)
+  }
+
+  log_step("=== Stage 0 -> Stage 1 ===")
+  resolve_and_pin_stage0(cfg, root_dir, graft_dir, stage0_bin)
+  run_gen_all(stage0_bin, "Stage 0 gen")
+  build_graft_cli(root_dir, graft_dir, stage1_bin, "Stage 1 build", release=cfg.release)
+
+  log_step("=== Stage 1 -> Stage 2 (out1) ===")
+  run_gen_all(stage1_bin, "Stage 1 gen")
+  let out1 = capture_stage_outputs(graft_dir, join_path(work_dir, "out1"), out1_manifest)
+  log_step("Stage 1 captured \{out1.length()} generated file(s) -> \{out1_manifest}")
+  build_graft_cli(root_dir, graft_dir, stage2_bin, "Stage 2 build", release=cfg.release)
+
+  log_step("=== Stage 2 Verification (out2) ===")
+  run_gen_all(stage2_bin, "Stage 2 gen")
+  let out2 = capture_stage_outputs(graft_dir, join_path(work_dir, "out2"), out2_manifest)
+  log_step("Stage 2 captured \{out2.length()} generated file(s) -> \{out2_manifest}")
+
+  let (ok, summary) = compare_stage_outputs(out1, out2)
+  if !ok {
+    @stdio.stderr.write(@utf8.encode("\{summary}\n"))
+    return 1
+  }
+  @stdio.stdout.write(@utf8.encode("\{summary}\n"))
+
+  if cfg.snapshot_path is Some(dest) {
+    export_stage0_snapshot(graft_dir, work_dir, dest)
+  }
+  if cfg.run_tests {
+    run_post_bootstrap_tests(layout.std_dir, graft_dir, stage2_bin)
+  }
+  0
+}
+
+///|
+fn main {
+  let code = run_driver() catch {
+    err => {
+      @stdio.stderr.write(@utf8.encode("[bootstrap] FATAL: \{err}\n"))
+      1
+    }
+  }
+  if code != 0 {
+    @env.exit(code)
+  }
+}
+
+///|
+test "sha256 matches FIPS 180-4 test vectors" {
+  assert_eq(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  assert_eq(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  assert_eq(
+    sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+    "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+  )
+}
+
+///|
+test "compare_stage_outputs detects exact matches and line diffs" {
+  let a_bytes = @utf8.encode("line1\nline2\nline3\n")
+  let b_bytes = @utf8.encode("line1\nline2_changed\nline3\n")
+  let f1 : StageFile = { rel_path: "elab/_gmbt_elab.mbt", sha256: sha256_hex(a_bytes), bytes: a_bytes }
+  let f2_same : StageFile = { rel_path: "elab/_gmbt_elab.mbt", sha256: sha256_hex(a_bytes), bytes: a_bytes }
+  let f2_diff : StageFile = { rel_path: "elab/_gmbt_elab.mbt", sha256: sha256_hex(b_bytes), bytes: b_bytes }
+  let (ok_same, msg_same) = compare_stage_outputs([f1], [f2_same])
+  assert_true(ok_same)
+  assert_eq(msg_same, "BOOTSTRAP FIXED-POINT PASS: 1 files verified byte-identical between Stage 1 and Stage 2")
+  let (ok_diff, msg_diff) = compare_stage_outputs([f1], [f2_diff])
+  assert_false(ok_diff)
+  assert_true(msg_diff.contains("first difference at line 2"))
+  assert_true(msg_diff.contains("- stage1: line2"))
+  assert_true(msg_diff.contains("+ stage2: line2_changed"))
+}
+
+///|
+test "parse_args handles all bootstrap flags" {
+  let cfg = parse_args([
+    "bootstrap.mbtx", "--stage0", "/tmp/graft0", "--work-dir=/tmp/work", "--test",
+    "--snapshot", "/tmp/snap.tar.gz", "--bootstrap-from-tree",
+  ])
+  assert_eq(cfg.stage0_path, Some("/tmp/graft0"))
+  assert_eq(cfg.work_dir, Some("/tmp/work"))
+  assert_true(cfg.run_tests)
+  assert_eq(cfg.snapshot_path, Some("/tmp/snap.tar.gz"))
+  assert_true(cfg.bootstrap_from_tree)
+  assert_false(cfg.release)
+  assert_false(cfg.show_help)
+}
+
+///|
+test "debug and release profile flags and build paths" {
+  assert_false(parse_args(["bootstrap.mbtx"]).release)
+  assert_false(parse_args(["bootstrap.mbtx", "--debug"]).release)
+  assert_true(parse_args(["bootstrap.mbtx", "--release"]).release)
+  assert_false(parse_args(["bootstrap.mbtx", "--release", "--debug"]).release)
+  assert_true(parse_args(["bootstrap.mbtx", "--debug", "--release"]).release)
+  assert_eq(moon_build_cli_args(false), ["build", ".", "--target", "native"])
+  assert_eq(moon_build_cli_args(true), ["build", ".", "--target", "native", "--release"])
+  let dbg_built = built_cli_candidates("/ws", "/ws/graft", false)
+  assert_eq(dbg_built[0], "/ws/graft/_build/native/debug/build/graft.exe")
+  assert_eq(dbg_built[1], "/ws/_build/native/debug/build/graft-lang/graft/graft.exe")
+  let rel_built = built_cli_candidates("/ws", "/ws/graft", true)
+  assert_eq(rel_built[0], "/ws/graft/_build/native/release/build/graft.exe")
+  assert_eq(rel_built[1], "/ws/_build/native/release/build/graft-lang/graft/graft.exe")
+  let dbg_s0 = stage0_autodetect_candidates("/ws", "/ws/graft", false)
+  assert_eq(dbg_s0[0], "/ws/graft/_build/native/debug/build/graft.exe")
+  assert_eq(dbg_s0[3], "/ws/graft/_build/native/release/build/graft.exe")
+  let rel_s0 = stage0_autodetect_candidates("/ws", "/ws/graft", true)
+  assert_eq(rel_s0[0], "/ws/graft/_build/native/release/build/graft.exe")
+  assert_eq(rel_s0[3], "/ws/graft/_build/native/debug/build/graft.exe")
+  assert_true(usage_text().contains("--debug"))
+  assert_true(usage_text().contains("--release"))
+}
+
+///|
+test "file filters match generated outputs and Stage 0 snapshot files" {
+  assert_true(is_generated_output_name("_gmbt_elab.mbt"))
+  assert_true(is_generated_output_name("_gmbt_elab_wbtest.mbt"))
+  assert_true(is_generated_output_name("pkg.generated.gmbti"))
+  assert_false(is_generated_output_name("elab.mbt"))
+  assert_false(is_generated_output_name("pkg.generated.mbti"))
+  assert_true(is_snapshot_file_name("elab.mbt"))
+  assert_true(is_snapshot_file_name("_gmbt_elab.mbt"))
+  assert_true(is_snapshot_file_name("pkg.generated.mbti"))
+  assert_true(is_snapshot_file_name("pkg.generated.gmbti"))
+  assert_true(is_snapshot_file_name("moon.mod"))
+  assert_true(is_snapshot_file_name("moon.pkg"))
+  assert_false(is_snapshot_file_name("graft.mod"))
+  assert_true(is_snapshot_file_name("graft.pkg"))
+  assert_false(is_snapshot_file_name("elab.gmbt"))
+  assert_false(is_snapshot_file_name("README.mbt.md"))
+}
+
+///|
+test "decide_repo_layout handles standalone graft repo and workspace root" {
+  // Standalone clone with arbitrary directory name and no sibling std
+  let standalone = "/tmp/custom-graft-checkout"
+  let l_standalone = decide_repo_layout(
+    standalone,
+    has_graft_mod=false,
+    has_mod=true,
+    has_cli_pkg=true,
+    parent_has_work=false,
+    parent_has_std=false,
+    sibling_std=None,
+  )
+  guard l_standalone is Some(ls) else { fail("expected standalone layout") }
+  assert_eq(ls.root_dir, standalone)
+  assert_eq(ls.graft_dir, standalone)
+  assert_eq(ls.std_dir, None)
+
+  // Workspace root containing graft/ and std/
+  let ws = "/ws/graft-lang"
+  let l_from_ws = decide_repo_layout(
+    ws,
+    has_graft_mod=true,
+    has_mod=false,
+    has_cli_pkg=false,
+    parent_has_work=false,
+    parent_has_std=false,
+    sibling_std=Some("/ws/graft-lang/std"),
+  )
+  guard l_from_ws is Some(lw) else { fail("expected workspace layout from root") }
+  assert_eq(lw.root_dir, ws)
+  assert_eq(lw.graft_dir, "/ws/graft-lang/graft")
+  assert_eq(lw.std_dir, Some("/ws/graft-lang/std"))
+
+  // Running from graft/ inside graft-lang/ workspace
+  let l_from_graft = decide_repo_layout(
+    "/ws/graft-lang/graft",
+    has_graft_mod=false,
+    has_mod=true,
+    has_cli_pkg=true,
+    parent_has_work=true,
+    parent_has_std=true,
+    sibling_std=Some("/ws/graft-lang/std"),
+  )
+  guard l_from_graft is Some(lg) else { fail("expected workspace layout from graft subdir") }
+  assert_eq(lg.root_dir, ws)
+  assert_eq(lg.graft_dir, "/ws/graft-lang/graft")
+  assert_eq(lg.std_dir, Some("/ws/graft-lang/std"))
+}
+
+///|
+test "bootstrap_gen_env disables incremental cache" {
+  let env = bootstrap_gen_env()
+  assert_eq(env.get("GRAFT_NO_CACHE"), Some("1"))
+}

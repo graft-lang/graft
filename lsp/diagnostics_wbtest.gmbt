@@ -1,0 +1,1197 @@
+///|
+/// Whitebox tests for LSP diagnostic quality and CLI parity:
+/// CST error normalization (`G0101`), `relatedInformation` multi-span encoding,
+/// `help`/`notes`/`data` projection, structured quickfix suggestions,
+/// deduplication across push/pull paths, and hardened `_gmbt_*` sanitization.
+
+///|
+test "diagnostics: cst_errors_to_diagnostics uses G0101, shared normalization, help, and relatedInformation" {
+  let uri = "file:///repo/app/syntax.gmbt"
+  let struct_comma_src = "pub struct Foo {\n  a : Int, b : Int\n}\n"
+  let parsed_comma = @cst.parse_cst(struct_comma_src)
+  let norm_comma = parsed_comma.normalized_errors()
+  let diags_comma = cst_errors_to_diagnostics(parsed_comma, uri~)
+  assert_eq(diags_comma.length(), norm_comma.length())
+  assert_true(diags_comma.length() >= 1)
+  for d in diags_comma {
+    assert_no_internal_leaks(d)
+    guard d is Object(obj) else { fail("expected diagnostic object") }
+    assert_eq(get_str_field(obj, "code"), Some("G0101"))
+    assert_eq(get_str_field(obj, "source"), Some("graft-cst"))
+    if obj.get("range") is Some(rj) {
+      ignore(assert_valid_range(struct_comma_src, Utf16, rj))
+    } else {
+      fail("expected diagnostic range")
+    }
+  }
+  let joined_comma = Json::array(diags_comma).stringify()
+  assert_false(joined_comma.contains("\"G0102\""))
+  assert_true(joined_comma.contains("help:"))
+
+  let unclosed_src = "pub fn broken() -> Int {\n  let x = (1 + 2\n  x\n}\n"
+  let parsed_unclosed = @cst.parse_cst(unclosed_src)
+  let diags_unclosed = cst_errors_to_diagnostics(parsed_unclosed, uri~)
+  assert_true(!diags_unclosed.is_empty())
+  let mut saw_delim_related = false
+  for d in diags_unclosed {
+    assert_no_internal_leaks(d)
+    guard d is Object(obj) else { fail("expected diagnostic object") }
+    assert_eq(get_str_field(obj, "code"), Some("G0101"))
+    if obj.get("range") is Some(rj) {
+      ignore(assert_valid_range(unclosed_src, Utf16, rj))
+    }
+    if obj.get("relatedInformation") is Some(Array(rels)) && !rels.is_empty() {
+      saw_delim_related = true
+      for rel in rels {
+        guard rel is Object(robj) &&
+          robj.get("location") is Some(Object(lobj)) else {
+          fail("expected relatedInformation location object")
+        }
+        assert_eq(get_str_field(lobj, "uri"), Some(uri))
+        if lobj.get("range") is Some(lrj) {
+          ignore(assert_valid_range(unclosed_src, Utf16, lrj))
+        }
+      }
+    }
+  }
+  assert_true(saw_delim_related)
+}
+
+///|
+test "diagnostics: CST and elab diagnostics encode UTF-16, UTF-8, and UTF-32 ranges accurately after emoji" {
+  let uri = "file:///repo/app/emoji.gmbt"
+  let src = "pub fn f() -> Int {\n  let _ = \"😀😀\"; let bad = (\n}\n"
+  let parsed = @cst.parse_cst(src)
+  let d_u16 = cst_errors_to_diagnostics(parsed, encoding=Utf16, uri~)
+  let d_u8 = cst_errors_to_diagnostics(parsed, encoding=Utf8, uri~)
+  let d_u32 = cst_errors_to_diagnostics(parsed, encoding=Utf32, uri~)
+  assert_true(!d_u16.is_empty())
+  assert_eq(d_u16.length(), d_u8.length())
+  assert_eq(d_u16.length(), d_u32.length())
+  for d in d_u16 {
+    if d is Object(obj) && obj.get("range") is Some(rj) {
+      ignore(assert_valid_range(src, Utf16, rj))
+    }
+  }
+  for d in d_u8 {
+    if d is Object(obj) && obj.get("range") is Some(rj) {
+      ignore(assert_valid_range(src, Utf8, rj))
+    }
+  }
+  for d in d_u32 {
+    if d is Object(obj) && obj.get("range") is Some(rj) {
+      ignore(assert_valid_range(src, Utf32, rj))
+    }
+  }
+  let bad_off = src.find("bad").unwrap()
+  let idx = @coppice.LineIndex::new(src)
+  let lc = idx.line_col(@coppice.TextSize::from_int(bad_off))
+  let elab_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new(
+      "/repo/app/emoji.gmbt",
+      lc.line + 1,
+      lc.col + 1,
+      end_line=lc.line + 1,
+      end_col=lc.col + 4,
+    ),
+    code="G0204",
+    message="unbound identifier `bad`",
+    secondary_labels=[
+      {
+        span: @syn.Span::new(
+          "/repo/app/emoji.gmbt",
+          lc.line + 1,
+          lc.col + 1,
+          end_line=lc.line + 1,
+          end_col=lc.col + 4,
+        ),
+        message: "referenced after emoji literal",
+      },
+    ],
+    help="did you mean `bar`?",
+  )
+  let j_u16 = elab_diagnostic_to_lsp(
+    elab_diag,
+    uri,
+    encoding=Utf16,
+    src_text=src,
+  )
+  let j_u8 = elab_diagnostic_to_lsp(elab_diag, uri, encoding=Utf8, src_text=src)
+  let j_u32 = elab_diagnostic_to_lsp(
+    elab_diag,
+    uri,
+    encoding=Utf32,
+    src_text=src,
+  )
+  guard j_u16 is Object(o16) &&
+    j_u8 is Object(o8) &&
+    j_u32 is Object(o32) else {
+    fail("expected diagnostic objects")
+  }
+  let r16 = assert_valid_range(src, Utf16, o16.get("range").unwrap())
+  let r8 = assert_valid_range(src, Utf8, o8.get("range").unwrap())
+  let r32 = assert_valid_range(src, Utf32, o32.get("range").unwrap())
+  // Two 4-byte emoji add +4 UTF-8 bytes over UTF-16 and -2 UTF-32 code points under UTF-16.
+  assert_eq(r8.start.col, r16.start.col + 4)
+  assert_eq(r8.end.col, r16.end.col + 4)
+  assert_eq(r32.start.col, r16.start.col - 2)
+  assert_eq(r32.end.col, r16.end.col - 2)
+  // Secondary label `relatedInformation` uses the same client encoding.
+  guard o8.get("relatedInformation") is Some(Array([Object(rel8)])) &&
+    rel8.get("location") is Some(Object(loc8)) &&
+    loc8.get("range") is Some(rel_r8_j) else {
+    fail("expected UTF-8 relatedInformation")
+  }
+  let rel_r8 = assert_valid_range(src, Utf8, rel_r8_j)
+  assert_eq(rel_r8.start.col, r8.start.col)
+  assert_eq(rel_r8.end.col, r8.end.col)
+  // Structured suggestion range in `data.suggestions` also uses client UTF-8 encoding.
+  guard o8.get("data") is Some(Object(data8)) &&
+    data8.get("suggestions") is Some(Array([Object(sug8)])) &&
+    sug8.get("range") is Some(sug_r8_j) else {
+    fail("expected UTF-8 data.suggestions")
+  }
+  let sug_r8 = assert_valid_range(src, Utf8, sug_r8_j)
+  assert_eq(sug_r8.start.col, r8.start.col)
+  assert_eq(sug_r8.end.col, r8.end.col)
+}
+
+///|
+test "diagnostics: elab_diagnostic_to_lsp maps all secondary_labels, help, notes, and scrubs internal leaks" {
+  let uri = "file:///repo/pkg/main.gmbt"
+  let other_path = "/repo/pkg/defs.gmbt"
+  let src = "pub fn demo(x : Int) -> String {\n  x\n}\n"
+  let diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/pkg/main.gmbt", 2, 3, end_line=2, end_col=4),
+    code="G0201",
+    message="type mismatch: expected `String`, found `?m3` via ShowDict in _gmbt_main.mbt",
+    secondary_labels=[
+      {
+        span: @syn.Span::new(
+          "/repo/pkg/main.gmbt",
+          1,
+          25,
+          end_line=1,
+          end_col=31,
+        ),
+        message: "expected `String` due to return type of `__graft_demo`",
+      },
+      {
+        span: @syn.Span::new(other_path, 4, 1, end_line=4, end_col=12),
+        message: "origin declared in _gmbt_defs.mbt for __t0",
+      },
+    ],
+    notes=[
+      "type `?m12` came from Eq__Dict while keeping ZstdDict",
+      "duplicate note",
+      "duplicate note",
+    ],
+    help="convert `x` with `.to_string()` instead of __graft_tmp",
+  )
+  let lsp_j = elab_diagnostic_to_lsp(diag, uri, src_text=src)
+  assert_no_internal_leaks(lsp_j)
+  let raw = lsp_j.stringify()
+  assert_false(raw.contains("?m3"))
+  assert_false(raw.contains("?m12"))
+  assert_false(raw.contains("__t0"))
+  assert_false(raw.contains("ShowDict"))
+  assert_false(raw.contains("Eq__Dict"))
+  assert_false(raw.contains("_gmbt_"))
+  assert_false(raw.contains("__graft"))
+  assert_false(raw.contains("error[G0201]"))
+  assert_true(raw.contains("ZstdDict"))
+  assert_true(raw.contains("main.gmbt"))
+  assert_true(raw.contains("defs.gmbt"))
+  guard lsp_j is Object(obj) else { fail("expected object") }
+  assert_eq(get_str_field(obj, "code"), Some("G0201"))
+  let msg = get_str_field(obj, "message").unwrap_or("")
+  assert_true(msg.contains("\nnote: "))
+  assert_true(msg.contains("\nhelp: "))
+  guard obj.get("relatedInformation") is Some(Array(rels)) else {
+    fail("expected relatedInformation array")
+  }
+  assert_eq(rels.length(), 2)
+  guard rels[0] is Object(r0) &&
+    r0.get("location") is Some(Object(l0)) &&
+    rels[1] is Object(r1) &&
+    r1.get("location") is Some(Object(l1)) else {
+    fail("expected relatedInformation locations")
+  }
+  assert_eq(get_str_field(l0, "uri"), Some(uri))
+  assert_eq(get_str_field(l1, "uri"), Some("file:///repo/pkg/defs.gmbt"))
+  guard obj.get("data") is Some(Object(data)) else {
+    fail("expected structured data object")
+  }
+  assert_true(data.get("help") is Some(String(_)))
+  guard data.get("notes") is Some(Array(notes_arr)) else {
+    fail("expected data.notes array")
+  }
+  assert_eq(notes_arr.length(), 2)
+}
+
+///|
+test "diagnostics: StuckInference and MatchTypeError map traces cleanly without ?mN leaks" {
+  let uri = "file:///repo/pkg/mt.gmbt"
+  let stuck_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/pkg/mt.gmbt", 3, 5),
+    code="G0212",
+    message="cannot infer type",
+    kind=StuckInference(
+      metas=[
+        {
+          id: @sema.MetaId::from_raw(7),
+          span: @syn.Span::point("/repo/pkg/mt.gmbt", 2, 7),
+          hint: "items",
+        },
+      ],
+      reasons=[
+        UnsolvedMetaConstraint(
+          expected=Meta(@sema.MetaId::from_raw(7)),
+          actual=Prim(Int32),
+        ),
+      ],
+    ),
+    help="add an explicit type annotation",
+  )
+  let stuck_j = elab_diagnostic_to_lsp(stuck_diag, uri)
+  let stuck_s = stuck_j.stringify()
+  assert_false(stuck_s.contains("?m7"))
+  assert_true(stuck_s.contains("relatedInformation"))
+  assert_true(stuck_s.contains("could not infer type of `items`"))
+  assert_true(stuck_s.contains("because:"))
+
+  let std_frame : @sema.MatchTypeTraceFrame = {
+    def: { pkg: "graft-lang/std/tuple", name: "MapRow", },
+    args: [Prim(Int32)],
+    origin: UserDeclared,
+    scrutinee: None,
+    span: @syn.Span::point("/repo/pkg/mt.gmbt", 1, 1),
+  }
+  let user_frame : @sema.MatchTypeTraceFrame = {
+    def: { pkg: "acme/app", name: "Pick", },
+    args: [Prim(String)],
+    origin: UserDeclared,
+    scrutinee: None,
+    span: @syn.Span::point("/repo/pkg/mt.gmbt", 4, 2),
+  }
+  let mt_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/pkg/mt.gmbt", 5, 3),
+    code="E-MATCH-TY-NO-BRANCH",
+    message="no matching branch for `Pick[String]`",
+    kind=MatchTypeError(
+      message="no matching branch",
+      trace=[std_frame, user_frame],
+    ),
+  )
+  let compact_j = elab_diagnostic_to_lsp(mt_diag, uri, verbose_types=false)
+  guard compact_j is Object(cobj) &&
+    cobj.get("relatedInformation") is Some(Array(crels)) else {
+    fail("expected compact relatedInformation")
+  }
+  assert_eq(crels.length(), 1)
+  assert_true(compact_j.stringify().contains("1 internal graft-lang/std frame"))
+
+  let verbose_j = elab_diagnostic_to_lsp(mt_diag, uri, verbose_types=true)
+  guard verbose_j is Object(vobj) &&
+    vobj.get("relatedInformation") is Some(Array(vrels)) else {
+    fail("expected verbose relatedInformation")
+  }
+  assert_eq(vrels.length(), 2)
+
+  // SyntheticInner trace frame hides synthetic def name behind owner label.
+  let inner_frame : @sema.MatchTypeTraceFrame = {
+    def: { pkg: "acme/app", name: "__graft_inner_match_0", },
+    args: [Prim(Int32)],
+    origin: SyntheticInner(
+      owner="RouteParams",
+      span=@syn.Span::point("/repo/pkg/mt.gmbt", 2, 1),
+    ),
+    scrutinee: None,
+    span: @syn.Span::point("/repo/pkg/mt.gmbt", 2, 1),
+  }
+  let inner_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/pkg/mt.gmbt", 5, 3),
+    code="E-MATCH-TY-NO-BRANCH",
+    message="no matching branch",
+    kind=MatchTypeError(message="no matching branch", trace=[inner_frame]),
+  )
+  let inner_s = elab_diagnostic_to_lsp(inner_diag, uri).stringify()
+  assert_false(inner_s.contains("__graft"))
+  assert_true(inner_s.contains("inner `match` in `RouteParams`"))
+}
+
+///|
+test "diagnostics: structured quickfix suggestions cover MissingImplicit, MissingFields, UsingClosureMismatch, and did-you-mean" {
+  let uri = "file:///repo/app/qf.gmbt"
+
+  // MissingImplicit inside a function inserts `using (...)` without colliding with `ctx`.
+  let fn_src = "pub fn work(ctx : Int) -> Int {\n  needs_session()\n}\n"
+  let imp_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 2, 3, end_line=2, end_col=18),
+    code="G0303",
+    message="missing implicit value of type `Session`",
+    kind=ImplicitError(
+      ty=Named(def={ pkg: "", name: "Session", }, args=[]),
+      candidates=[],
+    ),
+  )
+  let imp_sugs = elab_diagnostic_suggestions(imp_diag, uri, src_text=fn_src)
+  assert_eq(imp_sugs.length(), 1)
+  assert_eq(imp_sugs[0].new_text, " using (ctx2 : Session)")
+  assert_true(imp_sugs[0].title.contains("ctx2 : Session"))
+  let imp_lsp = elab_diagnostic_to_lsp(imp_diag, uri, src_text=fn_src)
+  assert_true(imp_lsp.stringify().contains("\"suggestions\""))
+  assert_false(imp_lsp.stringify().contains("todo"))
+
+  // MissingImplicit without enclosing fn falls back to hole-typed `given`.
+  let imp_fallback = elab_diagnostic_suggestions(imp_diag, uri)
+  assert_eq(imp_fallback.length(), 1)
+  assert_eq(imp_fallback[0].new_text, "  given _ctx : Session = _\n")
+
+  // MissingFields inserts `, y: _, z: _` before closing `}`.
+  let rec_src = "let p : Point = { x: 1 }\n"
+  let mf_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 1, 17, end_line=1, end_col=25),
+    code="G0223",
+    message="record literal for `Point` is missing field(s)",
+    primary_label="missing: y, z",
+    help="supply the missing field(s): y, z",
+  )
+  let mf_sugs = elab_diagnostic_suggestions(mf_diag, uri, src_text=rec_src)
+  assert_eq(mf_sugs.length(), 1)
+  assert_eq(mf_sugs[0].new_text, ", y: _, z: _")
+  assert_eq(mf_sugs[0].start_col, 23)
+
+  // UsingClosureMismatch inserts valid typed ` using (ctx0 : Ctx)` after closure params when using_tys are concrete.
+  let clo_src = "let f = fn(x : Int) { x }\n"
+  let ctx_ty : @sema.Ty = .Named(def={ pkg: "", name: "Ctx" }, args=[])
+  let ucm_diag = @elab.ElabError::UsingClosureMismatch(
+    expected=@sema.Ty::Arrow(
+      params=[Prim(Int32)],
+      using_tys=[ctx_ty],
+      ret=Prim(Int32),
+      err=.None,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    actual=@sema.Ty::Arrow(
+      params=[Prim(Int32)],
+      using_tys=[],
+      ret=Prim(Int32),
+      err=.None,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 9),
+  ).to_diagnostic()
+  let ucm_sugs_src = elab_diagnostic_suggestions(
+    ucm_diag,
+    uri,
+    src_text=clo_src,
+  )
+  assert_eq(ucm_sugs_src.length(), 1)
+  assert_eq(ucm_sugs_src[0].new_text, " using (ctx0 : Ctx)")
+  assert_eq(ucm_sugs_src[0].start_col, 19)
+  assert_true(ucm_sugs_src[0].title.contains("using (ctx0 : Ctx)"))
+
+  // Without source text (or non-closure span), never emit zero-width prefix junk.
+  let ucm_sugs_fallback = elab_diagnostic_suggestions(ucm_diag, uri)
+  assert_eq(ucm_sugs_fallback.length(), 0)
+
+  // Structured `d.suggestions` with 1 candidate drives UnboundIdent and UnknownVariant quickfixes directly.
+  let var_src = "let c = Color::Blu\n"
+  let var_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 1, 9, end_line=1, end_col=19),
+    code="G0206",
+    message="enum `Color` has no variant `Blu`",
+    suggestions=["Blue"],
+  )
+  let var_sugs = elab_diagnostic_suggestions(var_diag, uri, src_text=var_src)
+  assert_eq(var_sugs.length(), 1)
+  assert_eq(var_sugs[0].new_text, "Blue")
+  assert_eq(var_sugs[0].start_col, 15)
+  assert_eq(var_sugs[0].end_col, 18)
+  assert_eq(var_sugs[0].title, "Replace `Blu` with `Blue`")
+
+  let ident_src = "let x = totla + 1\n"
+  let ident_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 9),
+    code="G0204",
+    message="unbound identifier `totla`",
+    suggestions=["total"],
+  )
+  let ident_sugs = elab_diagnostic_suggestions(
+    ident_diag,
+    uri,
+    src_text=ident_src,
+  )
+  assert_eq(ident_sugs.length(), 1)
+  assert_eq(ident_sugs[0].new_text, "total")
+  assert_eq(ident_sugs[0].start_col, 8)
+  assert_eq(ident_sugs[0].end_col, 13)
+  assert_eq(ident_sugs[0].title, "Replace `totla` with `total`")
+
+  // Multiple structured `d.suggestions` candidates do not emit a guessed replacement quickfix.
+  let multi_sug_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 9),
+    code="G0204",
+    message="unbound identifier `fo`",
+    suggestions=["foo", "for_"],
+  )
+  assert_eq(elab_diagnostic_suggestions(multi_sug_diag, uri).length(), 0)
+
+  // Did-you-mean on UnknownField narrows `p.conut` to replace ONLY `conut` -> `count`.
+  let field_src = "pub fn f(p : #(count : Int)) -> Int {\n  p.conut\n}\n"
+  let field_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 2, 3, end_line=2, end_col=10),
+    code="G0205",
+    message="type `#(count : Int)` has no field `conut`",
+    help="did you mean `count`?",
+  )
+  let field_sugs = elab_diagnostic_suggestions(
+    field_diag,
+    uri,
+    src_text=field_src,
+  )
+  assert_eq(field_sugs.length(), 1)
+  assert_eq(field_sugs[0].new_text, "count")
+  assert_eq(field_sugs[0].start_line, 1)
+  assert_eq(field_sugs[0].start_col, 4)
+  assert_eq(field_sugs[0].end_col, 9)
+  assert_eq(field_sugs[0].title, "Replace `conut` with `count`")
+
+  // Ambiguous multi-candidate did-you-mean produces zero auto-replacement quickfix.
+  let amb_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 2, 3, end_line=2, end_col=6),
+    code="G0204",
+    message="unbound identifier `fo`",
+    help="did you mean `foo` or `for_`?",
+  )
+  assert_eq(elab_diagnostic_suggestions(amb_diag, uri).length(), 0)
+
+  // TypeMismatch never emits a blind identifier replacement quickfix from `suggestions`.
+  let tm_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 2, 3, end_line=2, end_col=6),
+    code="G0201",
+    message="type mismatch: expected `String`, found `Int`",
+    suggestions=["to_string"],
+  )
+  assert_eq(elab_diagnostic_suggestions(tm_diag, uri).length(), 0)
+
+  // E-UNRESOLVED-TYPE replaces bare or qualified type name cleanly.
+  let ty_src = "let x : Strng = \"\"\n"
+  let ty_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 1, 9, end_line=1, end_col=14),
+    code="E-UNRESOLVED-TYPE",
+    message="unresolved type `Strng`",
+    suggestions=["String"],
+  )
+  let ty_sugs = elab_diagnostic_suggestions(ty_diag, uri, src_text=ty_src)
+  assert_eq(ty_sugs.length(), 1)
+  assert_eq(ty_sugs[0].new_text, "String")
+  assert_eq(ty_sugs[0].start_col, 8)
+  assert_eq(ty_sugs[0].end_col, 13)
+  assert_eq(ty_sugs[0].title, "Replace `Strng` with `String`")
+
+  let q_ty_src = "let x : @pkg.Usr = v\n"
+  let q_ty_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 9),
+    code="E-UNRESOLVED-TYPE",
+    message="unresolved type `@pkg.Usr`",
+    suggestions=["User"],
+  )
+  let q_ty_sugs = elab_diagnostic_suggestions(q_ty_diag, uri, src_text=q_ty_src)
+  assert_eq(q_ty_sugs.length(), 1)
+  assert_eq(q_ty_sugs[0].new_text, "User")
+  assert_eq(q_ty_sugs[0].start_col, 13)
+  assert_eq(q_ty_sugs[0].end_col, 16)
+  assert_eq(q_ty_sugs[0].title, "Replace `Usr` with `User`")
+
+  // E-UNKNOWN-PKG-ALIAS targets ONLY the leading `@alias` segment across point, full-path, and post-`@` spans.
+  let alias_src = "let x : @bad.User = v\n"
+  let alias_point_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 9),
+    code="E-UNKNOWN-PKG-ALIAS",
+    message="unknown package alias `@bad`",
+    suggestions=["@good"],
+  )
+  let alias_point_sugs = elab_diagnostic_suggestions(
+    alias_point_diag,
+    uri,
+    src_text=alias_src,
+  )
+  assert_eq(alias_point_sugs.length(), 1)
+  assert_eq(alias_point_sugs[0].new_text, "@good")
+  assert_eq(alias_point_sugs[0].start_col, 8)
+  assert_eq(alias_point_sugs[0].end_col, 12)
+  assert_eq(alias_point_sugs[0].title, "Replace `@bad` with `@good`")
+  let alias_fixed = alias_src.clamped_view(
+    start=0,
+    end=alias_point_sugs[0].start_col,
+  ).to_owned() +
+    alias_point_sugs[0].new_text +
+    alias_src.clamped_view(start=alias_point_sugs[0].end_col).to_owned()
+  assert_eq(alias_fixed, "let x : @good.User = v\n")
+
+  let alias_ranged_diag = @elab.Diagnostic::error(
+    span=@syn.Span::new("/repo/app/qf.gmbt", 1, 9, end_line=1, end_col=18),
+    code="E-UNKNOWN-PKG-ALIAS",
+    message="unknown package alias `@bad`",
+    suggestions=["@good"],
+  )
+  let alias_ranged_sugs = elab_diagnostic_suggestions(
+    alias_ranged_diag,
+    uri,
+    src_text=alias_src,
+  )
+  assert_eq(alias_ranged_sugs.length(), 1)
+  assert_eq(alias_ranged_sugs[0].start_col, 8)
+  assert_eq(alias_ranged_sugs[0].end_col, 12)
+  assert_eq(alias_ranged_sugs[0].new_text, "@good")
+
+  let alias_after_at_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/qf.gmbt", 1, 10),
+    code="E-UNKNOWN-PKG-ALIAS",
+    message="unknown package alias `@bad`",
+    suggestions=["@good"],
+  )
+  let alias_after_at_sugs = elab_diagnostic_suggestions(
+    alias_after_at_diag,
+    uri,
+    src_text=alias_src,
+  )
+  assert_eq(alias_after_at_sugs.length(), 1)
+  assert_eq(alias_after_at_sugs[0].start_col, 8)
+  assert_eq(alias_after_at_sugs[0].end_col, 12)
+  assert_eq(alias_after_at_sugs[0].new_text, "@good")
+}
+
+///|
+test "diagnostics: sanitize_gmbt_message scrubs internal names while preserving error codes and user types" {
+  assert_eq(
+    sanitize_gmbt_message(
+      "[4014] Expr Type Mismatch in /repo/pkg/_gmbt_foo_test.mbt:10:2: variable __t0 has type ShowDict, wanted Eq__Dict (unsolved ?m3)",
+    ),
+    "[4014] Expr Type Mismatch in /repo/pkg/foo_test.gmbt:10:2: variable _ has type Show, wanted Eq (unsolved _)",
+  )
+  assert_eq(
+    sanitize_gmbt_message(
+      "__graft failed on __graft_row_0, _t2, _q5, __using_ctx, __auto_1, pick__mono_Int, _dict_0, show_dict_Int, _gmbt_internal",
+    ),
+    "graft failed on row_0, _, _, ctx, _, pick, dict, show, internal",
+  )
+  // User identifiers, optional syntax, and file names stay untouched.
+  let user_msg = "Option[Int]? ?mode foo?m1 ZstdDict JsonDict OrderedDict My_Dict state_dict build_dict zstd_dict_load _x0 foo__Bar my_file__Dict.gmbt"
+  assert_eq(sanitize_gmbt_message(user_msg), user_msg)
+}
+
+///|
+test "diagnostics: deduplication across publishDiagnostics and pull reports merges relatedInformation and sanitizes proxy leaks" {
+  let db = LspDb::new()
+  let uri = "file:///repo/app/dedup.gmbt"
+  let out_uri = gmbt_uri_to_mbt_uri(uri)
+  let src = "pub fn demo(x : Int) -> Int {\n  x + 1\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  let sm = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/repo/app/dedup.gmbt",
+        src_range=@lower.TextRange::new(0, src.length()),
+        out_range=@lower.TextRange::new(0, src.length()),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=src)
+
+  // Direct `dedup_lsp_diagnostics` collapses identical (uri, range, code, message) and merges relatedInfo.
+  let rel1 = encode_row(
+    #(
+      location = lsp_location_json(uri, lsp_range_json(0, 0, 0, 3)),
+      message = "first note",
+    ),
+  )
+  let d1 = lsp_diagnostic_json(
+    lsp_range_json(1, 2, 1, 7),
+    1,
+    "moon",
+    "[4014] type mismatch",
+    code="4014",
+  )
+  let d2 = lsp_diagnostic_json(
+    lsp_range_json(1, 2, 1, 7),
+    1,
+    "moon",
+    "[4014] type mismatch",
+    code="4014",
+    related_information=[rel1],
+  )
+  let d3 = lsp_diagnostic_json(
+    lsp_range_json(1, 2, 1, 7),
+    1,
+    "moon",
+    "[4015] other error",
+    code="4015",
+  )
+  let deduped = dedup_lsp_diagnostics(uri, [d1, d2, d3])
+  assert_eq(deduped.length(), 2)
+  assert_true(deduped[0].stringify().contains("first note"))
+
+  // Proxy `rewrite_publish_diagnostics` sanitizes `__t0`, `ShowDict`, `_gmbt_dedup.mbt`, preserves `[4014]`, and deduplicates.
+  let raw_proxy_diag = encode_row(
+    #(
+      range = lsp_range_json(1, 2, 1, 7),
+      severity = 1,
+      source = "moon",
+      code = "4014",
+      message = "[4014] Expr Type Mismatch in _gmbt_dedup.mbt: __t0 has type ShowDict, wanted Int",
+      relatedInformation = [
+        encode_row(
+          #(
+            location = lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 11)),
+            message = "defined in _gmbt_dedup.mbt via __graft_ctx",
+          ),
+        ),
+      ],
+    ),
+  )
+  let pub_params = encode_row(
+    #(
+      uri = out_uri,
+      version = 1,
+      diagnostics = [raw_proxy_diag, raw_proxy_diag],
+    ),
+  )
+  guard rewrite_publish_diagnostics(db, pub_params) is Some(pub_out) else {
+    fail("expected remapped publishDiagnostics")
+  }
+  assert_no_internal_leaks(pub_out)
+  let pub_s = pub_out.stringify()
+  assert_false(pub_s.contains("__t0"))
+  assert_false(pub_s.contains("ShowDict"))
+  assert_false(pub_s.contains("_gmbt_"))
+  assert_false(pub_s.contains("__graft"))
+  assert_true(pub_s.contains("4014"))
+  assert_true(pub_s.contains("dedup.gmbt"))
+  guard pub_out is Object(pobj) &&
+    pobj.get("diagnostics") is Some(Array(pdiags)) else {
+    fail("expected diagnostics array")
+  }
+  assert_eq(pdiags.length(), 1)
+
+  // Pull diagnostic report remapping also sanitizes and deduplicates.
+  given cur_db : LspDb = db
+  let pull_in = encode_row(
+    #(kind = "full", items = [raw_proxy_diag, raw_proxy_diag]),
+  )
+  let pull_out = rewrite_pull_diagnostic_report(uri, true, pull_in)
+  assert_no_internal_leaks(pull_out)
+  guard pull_out is Object(qobj) &&
+    qobj.get("items") is Some(Array(qitems)) else {
+    fail("expected pull items array")
+  }
+  assert_eq(qitems.length(), 1)
+  assert_true(qitems[0].stringify().contains("4014"))
+
+  // Late upstream `publishDiagnostics` / pull diagnostics cannot resurrect stale
+  // `moon_diags` while the buffer has active CST syntax errors (`st.cst_diags`).
+  let cst_err_diag = lsp_diagnostic_json(
+    lsp_range_json(0, 0, 0, 5),
+    1,
+    "graft-cst",
+    "unexpected token",
+    code="G0101",
+  )
+  db.set_cst_diagnostics(uri, [cst_err_diag])
+  db.clear_moon_diagnostics(uri)
+  assert_true(rewrite_publish_diagnostics(db, pub_params) is None)
+  let after_push = db.merged_diagnostics(uri)
+  assert_eq(after_push.length(), 1)
+  assert_false(
+    Json::array(after_push).stringify().contains("Expr Type Mismatch"),
+  )
+  let pull_while_cst = rewrite_pull_diagnostic_report(uri, true, pull_in)
+  guard pull_while_cst is Object(pc_obj) &&
+    pc_obj.get("items") is Some(Array(pc_items)) else {
+    fail("expected pull items while cst_diags active")
+  }
+  assert_eq(pc_items.length(), 1)
+  assert_false(pull_while_cst.stringify().contains("Expr Type Mismatch"))
+  assert_true(pull_while_cst.stringify().contains("G0101"))
+}
+
+///|
+test "diagnostics: live elaboration parity for UnknownField did-you-mean, AmbiguousImplicit relatedInformation, and MissingImplicit notes" {
+  let field_src =
+    #|pub fn read_count(p : #(count : Int, label : String)) -> Int {
+    #|  p.conut
+    #|}
+    #|
+  let field_elab = @elab.elaborate_gmbt_package(
+    pkg_name="demo/pkg",
+    files=[("/repo/demo/field.gmbt", field_src)],
+    tolerant=true,
+  )
+  let field_uri = "file:///repo/demo/field.gmbt"
+  let field_diags = field_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, field_uri, src_text=field_src) },
+  )
+  assert_true(!field_diags.is_empty())
+  let field_s = Json::array(field_diags).stringify()
+  assert_no_internal_leaks(Json::array(field_diags))
+  assert_true(field_s.contains("\"code\":\"G0205\""))
+  assert_true(field_s.contains("did you mean `count`"))
+  assert_true(field_s.contains("\"newText\":\"count\""))
+
+  let amb_src =
+    #|pub struct Ctx { val : Int }
+    #|pub fn need() using (c : Ctx) -> Int { c.val }
+    #|pub fn caller() -> Int {
+    #|  given c1 : Ctx = { val: 1 }
+    #|  given c2 : Ctx = { val: 2 }
+    #|  need()
+    #|}
+    #|
+  let amb_elab = @elab.elaborate_gmbt_package(
+    pkg_name="demo/pkg",
+    files=[("/repo/demo/amb.gmbt", amb_src)],
+    tolerant=true,
+  )
+  let amb_uri = "file:///repo/demo/amb.gmbt"
+  let amb_lsp = amb_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, amb_uri, src_text=amb_src) },
+  )
+  assert_no_internal_leaks(Json::array(amb_lsp))
+  let mut saw_amb_related = false
+  for d in amb_lsp {
+    if d is Object(obj) && get_str_field(obj, "code") == Some("G0302") {
+      if obj.get("relatedInformation") is Some(Array(rels)) &&
+        rels.length() >= 2 {
+        saw_amb_related = true
+      }
+    }
+  }
+  assert_true(saw_amb_related)
+
+  let miss_src =
+    #|pub struct Ctx { val : Int }
+    #|pub struct Other { tag : String }
+    #|pub fn need() using (c : Ctx) -> Int { c.val }
+    #|pub fn caller() -> Int {
+    #|  given o : Other = { tag: "a" }
+    #|  need()
+    #|}
+    #|
+  let miss_elab = @elab.elaborate_gmbt_package(
+    pkg_name="demo/pkg",
+    files=[("/repo/demo/miss.gmbt", miss_src)],
+    tolerant=true,
+  )
+  let miss_uri = "file:///repo/demo/miss.gmbt"
+  let miss_lsp = miss_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, miss_uri, src_text=miss_src) },
+  )
+  assert_no_internal_leaks(Json::array(miss_lsp))
+  let miss_s = Json::array(miss_lsp).stringify()
+  assert_true(miss_s.contains("\"code\":\"G0303\""))
+  assert_true(miss_s.contains("Other"))
+  assert_true(miss_s.contains("using (ctx : Ctx)"))
+}
+
+///|
+test "track-c lsp: single_char_utf16_width returns 0 at EOL/CRLF and clamps point diagnostics" {
+  let crlf = "let x = 1\r\n\r\na😀\r\n"
+  let idx = @coppice.LineIndex::new(crlf)
+  // Line 0: "let x = 1" (len 9)
+  assert_eq(single_char_utf16_width(crlf, 0, 9, 0), 1)
+  assert_eq(single_char_utf16_width(crlf, 0, 9, 9), 0)
+  // Point diagnostic at EOL on CRLF line stays [9, 9) (never [9, 10) splitting CRLF)
+  let r_eol = resolve_diag_span_range_utf16(1, 10, 0, 0, Some((crlf, idx)))
+  assert_eq(r_eol.start.line, 0)
+  assert_eq(r_eol.start.col, 9)
+  assert_eq(r_eol.end.line, 0)
+  assert_eq(r_eol.end.col, 9)
+  // Empty CRLF line (line 2, 1-based) stays [0, 0)
+  let r_empty = resolve_diag_span_range_utf16(2, 1, 0, 0, Some((crlf, idx)))
+  assert_eq(r_empty.start.line, 1)
+  assert_eq(r_empty.start.col, 0)
+  assert_eq(r_empty.end.line, 1)
+  assert_eq(r_empty.end.col, 0)
+  // Emoji surrogate pair on line 3 ("a😀", UTF-16 len 3): col 1 -> [1, 3), col 3 (EOL) -> [3, 3)
+  let r_emoji = resolve_diag_span_range_utf16(3, 2, 0, 0, Some((crlf, idx)))
+  assert_eq(r_emoji.start.line, 2)
+  assert_eq(r_emoji.start.col, 1)
+  assert_eq(r_emoji.end.line, 2)
+  assert_eq(r_emoji.end.col, 3)
+  let r_emoji_eol = resolve_diag_span_range_utf16(3, 4, 0, 0, Some((crlf, idx)))
+  assert_eq(r_emoji_eol.start.line, 2)
+  assert_eq(r_emoji_eol.start.col, 3)
+  assert_eq(r_emoji_eol.end.line, 2)
+  assert_eq(r_emoji_eol.end.col, 3)
+}
+
+///|
+test "lsp diagnostics: G0304 closure/concrete guards, unopened_doc_texts eviction, line<=0 guards, RecoveryRemapper sub-spans, and erased candidate CST re-verification" {
+  let uri = "file:///repo/app/audit6.gmbt"
+  let clo_src = "let f = fn(x : Int) { x }\n"
+  let meta_ty : @sema.Ty = .Meta(@sema.MetaId::from_raw(7))
+  let err_ty : @sema.Ty = .Error
+  let plain_arrow = @sema.Ty::Arrow(
+    params=[Prim(Int32)],
+    using_tys=[],
+    ret=Prim(Int32),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  // 1. G0304 with Meta or Error in expected using_tys omits quickfix.
+  for bad_u in [meta_ty, err_ty] {
+    let d_bad = @elab.ElabError::UsingClosureMismatch(
+      expected=@sema.Ty::Arrow(
+        params=[Prim(Int32)],
+        using_tys=[bad_u],
+        ret=Prim(Int32),
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+      ),
+      actual=plain_arrow,
+      span=@syn.Span::point("/repo/app/audit6.gmbt", 1, 9),
+    ).to_diagnostic()
+    assert_eq(
+      elab_diagnostic_suggestions(d_bad, uri, src_text=clo_src).length(),
+      0,
+    )
+  }
+  // G0304 pointing at non-closure identifier, arrow lambda `(x) => x`, or `(some_fn)` omits quickfix.
+  let d_non_clo = @elab.ElabError::UsingClosureMismatch(
+    expected=@sema.Ty::Arrow(
+      params=[Prim(Int32)],
+      using_tys=[Prim(String)],
+      ret=Prim(Int32),
+      err=.None,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    actual=plain_arrow,
+    span=@syn.Span::point("/repo/app/audit6.gmbt", 1, 9),
+  ).to_diagnostic()
+  for bad_src in [
+    "let f = some_fn\n",
+    "let f = (x) => x\n",
+    "let f = (some_fn)\n",
+    "let f = async (x) => x\n",
+  ] {
+    assert_eq(
+      elab_diagnostic_suggestions(d_non_clo, uri, src_text=bad_src).length(),
+      0,
+    )
+  }
+  // `async` with arbitrary spaces/tabs before `fn` still produces a valid `using (...)` quickfix.
+  assert_eq(
+    elab_diagnostic_suggestions(
+      d_non_clo,
+      uri,
+      src_text="let f = async  \tfn(x : Int) { x }\n",
+    ).length(),
+    1,
+  )
+
+  // 2. LspDb::evict_unopened_doc_text, clear_unopened_doc_texts, and set_document eviction.
+  let db = LspDb::new()
+  let u1 = "file:///repo/app/dep1.gmbt"
+  let u2 = "file:///repo/app/dep2.gmbt"
+  db.register_unopened_doc_text(u1, "stale1")
+  db.register_unopened_doc_text(u2, "stale2")
+  assert_eq(db.get_doc_text(u1), Some("stale1"))
+  db.evict_unopened_doc_text(u1)
+  assert_eq(db.get_doc_text(u1), None)
+  assert_eq(db.get_doc_text(u2), Some("stale2"))
+  db.clear_unopened_doc_texts()
+  assert_eq(db.get_doc_text(u2), None)
+  db.register_unopened_doc_text(u1, "before_open")
+  ignore(db.set_document(u1, "live_open"))
+  assert_eq(db.get_doc_text(u1), Some("live_open"))
+  db.remove_document(u1)
+  // After closing, stale unopened_doc_texts entry must NOT resurface!
+  assert_eq(db.get_doc_text(u1), None)
+
+  // 3. lbl.span.line <= 0, m.span.line <= 0, and MatchTypeError trace frame.span.line <= 0 guarded even with non-empty file.
+  let d_bad_rel = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/audit6.gmbt", 1, 1),
+    code="G0100",
+    message="stuck",
+    secondary_labels=[
+      { span: @syn.Span::point("/repo/app/other.gmbt", 0, 5), message: "invalid lbl" },
+      { span: @syn.Span::point("/repo/app/other.gmbt", 2, 1), message: "valid lbl" },
+    ],
+    kind=.StuckInference(
+      metas=[
+        { id: @sema.MetaId::from_raw(1), span: @syn.Span::point("/repo/app/other.gmbt", 0, 1), hint: "bad" },
+        { id: @sema.MetaId::from_raw(2), span: @syn.Span::point("/repo/app/other.gmbt", 3, 1), hint: "good" },
+      ],
+      reasons=[],
+    ),
+  )
+  let diag_j = elab_diagnostic_to_lsp(d_bad_rel, uri, src_text="let a = 1\n")
+  let diag_s = diag_j.stringify()
+  assert_false(diag_s.contains("invalid lbl"))
+  assert_true(diag_s.contains("valid lbl"))
+  assert_false(diag_s.contains("could not infer type of `bad`"))
+  assert_true(diag_s.contains("could not infer type of `good`"))
+
+  let d_bad_mt = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/audit6.gmbt", 1, 1),
+    code="G0210",
+    message="match type error",
+    kind=.MatchTypeError(
+      message="failed",
+      trace=[
+        {
+          def: { pkg: "acme/app", name: "BadFrame" },
+          args: [Prim(Int32)],
+          origin: .UserDeclared,
+          scrutinee: None,
+          span: @syn.Span::point("/repo/app/other.gmbt", 0, 1),
+        },
+        {
+          def: { pkg: "acme/app", name: "GoodFrame" },
+          args: [Prim(Int32)],
+          origin: .UserDeclared,
+          scrutinee: None,
+          span: @syn.Span::point("/repo/app/other.gmbt", 2, 1),
+        },
+      ],
+    ),
+  )
+  let mt_s = elab_diagnostic_to_lsp(d_bad_mt, uri, src_text="let a = 1\n").stringify()
+  assert_false(mt_s.contains("BadFrame"))
+  assert_true(mt_s.contains("GoodFrame"))
+
+  // 4. RecoveryRemapper::remap_diagnostics_with remaps secondary_labels, MatchTypeError.trace, and StuckInference.metas.
+  let orig = "fn a() -> Int { 1 }\nlet x = y\n"
+  let recovered = "fn a() -> Int { 1 }\n// inserted\nlet x = y\n"
+  let rm = RecoveryRemapper::new(
+    orig,
+    recovered,
+    [@coppice.TextEdit::insert(@coppice.TextSize::from_int(20), "// inserted\n")],
+  )
+  let mt_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/other.gmbt", 1, 1),
+    code="G0210",
+    message="match type error",
+    secondary_labels=[
+      { span: @syn.Span::point("/repo/app/audit6.gmbt", 3, 5), message: "lbl" },
+    ],
+    kind=.MatchTypeError(
+      message="failed",
+      trace=[
+        {
+          def: { pkg: "acme/app", name: "MyMt" },
+          args: [Prim(Int32)],
+          origin: .UserDeclared,
+          scrutinee: None,
+          span: @syn.Span::point("/repo/app/audit6.gmbt", 3, 1),
+        },
+      ],
+    ),
+  )
+  let stuck_diag = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/app/audit6.gmbt", 3, 1),
+    code="G0100",
+    message="stuck",
+    kind=.StuckInference(
+      metas=[
+        { id: @sema.MetaId::from_raw(3), span: @syn.Span::point("/repo/app/audit6.gmbt", 3, 9), hint: "y" },
+      ],
+      reasons=[],
+    ),
+  )
+  let remapped = rm.remap_diagnostics_with(
+    [mt_diag, stuck_diag],
+    "/repo/app/audit6.gmbt",
+    fn(d, nl, nc, nel, nec) {
+      { ..d, span: { ..d.span, line: nl, col: nc, end_line: nel, end_col: nec, }, }
+    },
+  )
+  assert_eq(remapped[0].secondary_labels[0].span.line, 2)
+  match remapped[0].kind {
+    MatchTypeError(trace~, ..) => assert_eq(trace[0].span.line, 2)
+    _ => fail("expected MatchTypeError")
+  }
+  assert_eq(remapped[1].span.line, 2)
+  match remapped[1].kind {
+    StuckInference(metas~, ..) => assert_eq(metas[0].span.line, 2)
+    _ => fail("expected StuckInference")
+  }
+
+  // 5. extract_empty_decl_name_and_tparams re-verifies KwPriv, zero fields/variants, and rejects DeriveClause/TraitMethodDecl/non-droppable Attrs.
+  let p_ok = @cst.parse_cst("priv struct Empty[T] {}\npriv enum EmptyE {}\n")
+  let ok_items = p_ok.root.children().collect()
+  assert_eq(extract_empty_decl_name_and_tparams(ok_items[0]), Some(("Empty", "[T]")))
+  assert_eq(extract_empty_decl_name_and_tparams(ok_items[1]), Some(("EmptyE", "")))
+
+  let p_bad = @cst.parse_cst(
+    "pub struct PubEmpty {}\nstruct ImplicitEmpty {}\npriv struct HasField { x : Int }\npriv enum HasVar { A }\npriv struct TupleS(Int)\npriv struct WithDerive {} derive(Eq)\npriv struct WithMethod { fn new() -> WithMethod }\n#@pkg.attr\npriv struct WithMacroAttr {}\n#graft.phantom(T)\npriv struct WithPhantom[T] {}\n#deprecated(\"keep\")\npriv struct WithDeprecated {}\n#warnings(\"-unused_erased_type\")\npriv struct WithSuppress {}\n",
+  )
+  for bad_item in p_bad.root.children() {
+    assert_eq(extract_empty_decl_name_and_tparams(bad_item), None)
+  }
+}
+
+///|
+test "wave3: unified sanitizer delegation, primary_label, meta hints, CLI hint stripping & noise filtering" {
+  // 1. Canonical sanitizer delegation (`@lower.demangle_gmbt_token`, `@lower.sanitize_emitted_ident`, `@lower.strip_doc_hidden_marker`)
+  assert_eq(@lower.demangle_gmbt_token("_gmbt_sum__a1b2c3d4e5f60718"), Some("sum"))
+  assert_eq(@lower.demangle_gmbt_token("_gmbt_foo.mbt"), Some("foo.gmbt"))
+  assert_eq(@lower.sanitize_emitted_ident("__t_fs_0"), "_")
+  assert_eq(@lower.sanitize_emitted_ident("ZstdDict"), "ZstdDict")
+  assert_eq(
+    @lower.strip_doc_hidden_marker("#doc(hidden) pub fn f() -> Int { 1 }"),
+    "pub fn f() -> Int { 1 }",
+  )
+  assert_eq(
+    sanitize_hover_gmbt_tokens("call `_gmbt_sum__a1b2c3d4e5f60718`"),
+    "call `sum`",
+  )
+
+  // 2. `elab_diagnostic_to_lsp`: includes non-vacuous `primary_label`, maps raw meta keys, drops CLI `--verbose-types` hints
+  let uri = "file:///repo/pkg/w3.gmbt"
+  let d_lbl = @elab.Diagnostic::error(
+    span=@syn.Span::point("/repo/pkg/w3.gmbt", 1, 1),
+    code="G0201",
+    message="type mismatch",
+    primary_label="expected `Int`, found `String`",
+    notes=["extra detail; pass --verbose-types for full trace"],
+    kind=StuckInference(
+      metas=[
+        {
+          id: @sema.MetaId::from_raw(1),
+          span: @syn.Span::point("/repo/pkg/w3.gmbt", 2, 1),
+          hint: "array_elem",
+        },
+        {
+          id: @sema.MetaId::from_raw(2),
+          span: @syn.Span::point("/repo/pkg/w3.gmbt", 3, 1),
+          hint: "if_res",
+        },
+        {
+          id: @sema.MetaId::from_raw(3),
+          span: @syn.Span::point("/repo/pkg/w3.gmbt", 4, 1),
+          hint: "_u0",
+        },
+      ],
+      reasons=[],
+    ),
+  )
+  let j_lbl = elab_diagnostic_to_lsp(d_lbl, uri)
+  let s_lbl = j_lbl.stringify()
+  assert_true(s_lbl.contains("expected `Int`, found `String`"))
+  assert_false(s_lbl.contains("--verbose-types"))
+  assert_true(s_lbl.contains("element type of array literal"))
+  assert_true(s_lbl.contains("result type of `if` expression"))
+  assert_false(s_lbl.contains("`_u0`"))
+  assert_false(s_lbl.contains("`array_elem`"))
+  assert_false(s_lbl.contains("`if_res`"))
+
+  // 3. `is_synthesized_diag_noise` catches never read, unreachable, redundant
+  assert_true(is_synthesized_diag_noise("Field `__t_fs_0` is never read"))
+  assert_true(is_synthesized_diag_noise("Unreachable code"))
+  assert_true(is_synthesized_diag_noise("Redundant pattern"))
+  assert_false(is_synthesized_diag_noise("Field `count` is never read"))
+
+  // 4. Overlapping `moon-lsp` errors suppressed on lines covered by `st.graft_diags` errors,
+  //    and `rewrite_pull_diagnostic_report` respects `st.dirty`.
+  let db = LspDb::new()
+  let src = "pub fn f() -> Int {\n  \"bad\"\n}\n"
+  let st = db.set_document(uri, src, version=1)
+  let sm = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/repo/pkg/w3.gmbt",
+        src_range=@lower.TextRange::new(0, src.length()),
+        out_range=@lower.TextRange::new(0, src.length()),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+    ],
+  )
+  let graft_err = lsp_diagnostic_json(
+    lsp_range_json(1, 2, 1, 7),
+    1,
+    "graft",
+    "type mismatch",
+    code="G0201",
+  )
+  db.update_analysis(uri, sm, [], [graft_err], out_text=src)
+  let moon_same_line = lsp_diagnostic_json(
+    lsp_range_json(1, 2, 1, 7),
+    1,
+    "moon",
+    "[4014] Expr Type Mismatch",
+    code="4014",
+  )
+  let moon_other_line = lsp_diagnostic_json(
+    lsp_range_json(2, 0, 2, 1),
+    1,
+    "moon",
+    "[4015] other error",
+    code="4015",
+  )
+  let pub_params = encode_row(
+    #(
+      uri = st.out_uri,
+      version = 1,
+      diagnostics = [moon_same_line, moon_other_line],
+    ),
+  )
+  guard rewrite_publish_diagnostics(db, pub_params) is Some(pub_res) else {
+    fail("expected rewritten publishDiagnostics")
+  }
+  let pub_s = pub_res.stringify()
+  assert_true(pub_s.contains("G0201"))
+  assert_false(pub_s.contains("4014"))
+  assert_true(pub_s.contains("4015"))
+
+  // `clear_graft_diagnostics` clears stale Graft diags
+  db.clear_graft_diagnostics(uri)
+  assert_false(
+    Json::array(db.merged_diagnostics(uri)).stringify().contains("G0201"),
+  )
+
+  // `rewrite_pull_diagnostic_report` skips stale moon items when `st.dirty` is true
+  db.clear_moon_diagnostics(uri)
+  st.set_dirty(true)
+  given cur_db : LspDb = db
+  let pull_dirty = rewrite_pull_diagnostic_report(
+    uri,
+    true,
+    encode_row(#(kind = "full", items = [moon_same_line])),
+  )
+  assert_false(pull_dirty.stringify().contains("4014"))
+
+  // 5. `MonoInstantiation` hover filters `?mN` via `@lower.sanitize_emitted_text`
+  let mono_sec = format_info_section(
+    {
+      span: @syn.Span::point("/repo/pkg/w3.gmbt", 1, 1),
+      kind: MonoInstantiation(
+        template_name="id",
+        type_args=[Meta(@sema.MetaId::from_raw(4))],
+        instantiated_ty=Arrow(
+          params=[Meta(@sema.MetaId::from_raw(4))],
+          using_tys=[],
+          ret=Meta(@sema.MetaId::from_raw(4)),
+          err=.None,
+          is_async=false,
+          is_nocancel=false,
+        ),
+        lowered_name="_gmbt_id__deadbeef",
+      ),
+    },
+  )
+  guard mono_sec is Some(ms) else { fail("expected MonoInstantiation section") }
+  assert_false(ms.body.contains("?m4"))
+}
+
+

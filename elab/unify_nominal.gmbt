@@ -1,0 +1,1446 @@
+///|
+fn is_numeric_meta_target(p : @sema.PrimTy) -> Bool {
+  match p {
+    Byte | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Float | Double =>
+      true
+    _ => false
+  }
+}
+
+///|
+fn is_float_meta_target(p : @sema.PrimTy) -> Bool {
+  match p {
+    Float | Double => true
+    _ => false
+  }
+}
+
+///|
+/// Single-pass pre-assignment invariant check:
+/// - Occurs check (`id` in `ty`)
+/// - Deep tombstone / out-of-bounds check (rejects nested tombstoned metas)
+/// - Skolem scope-escape check (`skolem.level > target_level`)
+/// - Level extrusion promotion (`other.level > target_level -> lower`)
+fn check_and_promote(
+  id : MetaId,
+  target_level : Int32,
+  ty : @sema.Ty,
+  root_ty : @sema.Ty,
+  visiting : Array[Int32],
+  depth~ : Int32 = 0,
+  promote~ : Bool = true,
+) using (meta : MetaCtx) -> Unit raise UnifyError {
+  if depth >= MAX_ELAB_DEPTH {
+    raise CompileErrorTy(
+      message="type unification/occurs-check depth limit (256) exceeded",
+    )
+  }
+  let next_depth = depth + 1
+  match meta.resolve_head(ty) {
+    Meta(mid) => {
+      let raw = mid.raw()
+      if raw == id.raw() {
+        raise OccursCheck(meta_id=id, ty=meta.zonk(root_ty))
+      }
+      if raw < 0 || raw >= meta.slots.length() {
+        raise InvalidMeta(
+          meta_id=mid,
+          reason="metavariable ID is out of bounds",
+        )
+      }
+      match meta.slots[raw] {
+        Tombstone =>
+          raise InvalidMeta(
+            meta_id=mid,
+            reason="metavariable was tombstoned by an earlier rollback",
+          )
+        Solved(next) =>
+          if !visiting.contains(raw) {
+            visiting.push(raw)
+            check_and_promote(
+              id,
+              target_level,
+              next,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+            ignore(visiting.pop())
+          }
+        Unsolved =>
+          if promote {
+            let cur_level = meta.levels[raw]
+            if cur_level > target_level {
+              meta.trail.push(LevelChanged(mid, cur_level))
+              meta.levels[raw] = target_level
+            }
+          }
+      }
+    }
+    Skolem(name~, level~, ..) =>
+      if level > target_level {
+        raise ScopeEscape(meta_id=id, skolem=name, ty=meta.zonk(root_ty))
+      }
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      for a in args {
+        check_and_promote(
+          id,
+          target_level,
+          a,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+    AssocProj(base~, args~, ..) => {
+      check_and_promote(
+        id,
+        target_level,
+        base,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+      for a in args {
+        check_and_promote(
+          id,
+          target_level,
+          a,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+    }
+    Tuple(items) =>
+      for it in items {
+        check_and_promote(
+          id,
+          target_level,
+          it,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+    NamedTuple(fields) =>
+      for f in fields {
+        check_and_promote(
+          id,
+          target_level,
+          f.1,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+    TupleSpine(segs) =>
+      for s in segs {
+        match s {
+          Elem(t) | Splice(t) =>
+            check_and_promote(
+              id,
+              target_level,
+              t,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+          Mapped(r, f) => {
+            check_and_promote(
+              id,
+              target_level,
+              r,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+            check_and_promote(
+              id,
+              target_level,
+              f,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+          }
+        }
+      }
+    RowSpine(segs) =>
+      for s in segs {
+        match s {
+          Field(k, t) => {
+            check_and_promote(
+              id,
+              target_level,
+              k,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+            check_and_promote(
+              id,
+              target_level,
+              t,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+          }
+          Splice(t) =>
+            check_and_promote(
+              id,
+              target_level,
+              t,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+          Mapped(r, f) => {
+            check_and_promote(
+              id,
+              target_level,
+              r,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+            check_and_promote(
+              id,
+              target_level,
+              f,
+              root_ty,
+              visiting,
+              depth=next_depth,
+              promote~,
+            )
+          }
+        }
+      }
+    Option(inner) | FromStructApp(inner) =>
+      check_and_promote(
+        id,
+        target_level,
+        inner,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => {
+      check_and_promote(
+        id,
+        target_level,
+        a,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+      check_and_promote(
+        id,
+        target_level,
+        b,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        check_and_promote(
+          id,
+          target_level,
+          p,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+      for u in using_tys {
+        check_and_promote(
+          id,
+          target_level,
+          u,
+          root_ty,
+          visiting,
+          depth=next_depth,
+          promote~,
+        )
+      }
+      check_and_promote(
+        id,
+        target_level,
+        ret,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+      match err {
+        Typed(t) | MaybeError(t) =>
+          check_and_promote(
+            id,
+            target_level,
+            t,
+            root_ty,
+            visiting,
+            depth=next_depth,
+            promote~,
+          )
+        _ => ()
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      check_and_promote(
+        id,
+        target_level,
+        args,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+      check_and_promote(
+        id,
+        target_level,
+        ret,
+        root_ty,
+        visiting,
+        depth=next_depth,
+        promote~,
+      )
+      match err {
+        Typed(t) | MaybeError(t) =>
+          check_and_promote(
+            id,
+            target_level,
+            t,
+            root_ty,
+            visiting,
+            depth=next_depth,
+            promote~,
+          )
+        _ => ()
+      }
+    }
+    CompileError(parts) =>
+      for p in parts {
+        if p is Type(t) {
+          check_and_promote(
+            id,
+            target_level,
+            t,
+            root_ty,
+            visiting,
+            depth=next_depth,
+            promote~,
+          )
+        }
+      }
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Quant(_)
+    | Error => ()
+  }
+}
+
+///|
+fn expand_err_aliases(ty : @sema.Ty, uenv : UnifyEnv) -> @sema.Ty {
+  match uenv.sema_env {
+    Some(env) => {
+      let mut cur = ty
+      let mut steps = 0
+      while steps < 16 {
+        match cur {
+          Named(def~, args~) =>
+            match env.expand_alias_app(def, args) {
+              Some(next) if next != cur => {
+                cur = next
+                steps += 1
+              }
+              _ => break
+            }
+          _ => break
+        }
+      }
+      cur
+    }
+    None => ty
+  }
+}
+
+///|
+fn ty_is_declared_error(ty : @sema.Ty, uenv : UnifyEnv) -> Bool {
+  let exp = expand_err_aliases(ty, uenv)
+  match exp {
+    Named(def~, ..) =>
+      if def.is_builtin("Error") ||
+        def.is_builtin("BenchError") ||
+        def.is_builtin("Failure") ||
+        def.is_builtin("InspectError") ||
+        def.is_builtin("SnapshotError") {
+        true
+      } else {
+        match uenv.sema_env {
+          Some(env) => env.is_error_type(def)
+          None => false
+        }
+      }
+    _ => false
+  }
+}
+
+///|
+fn norm_err_ty_arg(
+  t : @sema.Ty,
+  depth : Int32,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> @sema.Ty raise UnifyError {
+  let h = meta.resolve_head(t)
+  let n = meta.normalize_for_unify(h, UnknownHint, uenv, depth=depth + 1)
+  expand_err_aliases(n, uenv)
+}
+
+///|
+fn err_stuck_or_mismatch(
+  err_ty : @sema.Ty,
+  ha : @sema.Ty,
+  hb : @sema.Ty,
+) using (meta : MetaCtx) -> UnifyStatus raise UnifyError {
+  let blockers = meta.collect_unsolved_metas(err_ty)
+  if !blockers.is_empty() {
+    .Stuck(
+      metas=blockers,
+      reasons=[
+        .UnsolvedMetaConstraint(expected=meta.zonk(ha), actual=meta.zonk(hb)),
+      ],
+    )
+  } else {
+    raise Mismatch(expected=meta.zonk(ha), actual=meta.zonk(hb))
+  }
+}
+
+///|
+fn unify_err_ty(
+  ea : @sema.ErrTy,
+  eb : @sema.ErrTy,
+  ha : @sema.Ty,
+  hb : @sema.Ty,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  let builtin_err : @sema.TypeId = { pkg: "", name: "Error", }
+  match (ea, eb) {
+    (None, None)
+    | (None, Noraise)
+    | (Noraise, None)
+    | (Noraise, Noraise)
+    | (DefaultError, DefaultError) => .Solved
+    (Typed(ta), Typed(tb)) | (MaybeError(ta), MaybeError(tb)) => {
+      let za = norm_err_ty_arg(ta, depth)
+      let zb = norm_err_ty_arg(tb, depth)
+      meta.unify_core(za, zb, uenv, depth~, invariant~)
+    }
+    // Directional: expected `raise? E` accepts `noraise`/`None`, NOT the reverse.
+    (MaybeError(_), None | Noraise) if !invariant => .Solved
+    // Directional: expected `raise` (`DefaultError`) accepts `raise? E` if `E <: Error`.
+    (DefaultError, MaybeError(eb_ty)) if !invariant => {
+      let zb = norm_err_ty_arg(eb_ty, depth)
+      match zb {
+        Error => .Solved
+        Meta(_) =>
+          meta.unify_core(
+            zb,
+            Named(def=builtin_err, args=[]),
+            uenv,
+            depth~,
+            invariant~,
+          )
+        Named(def~, args=[]) if @sema.same_type_id(def, builtin_err) => .Solved
+        _ if ty_is_declared_error(zb, uenv) => .Solved
+        _ => err_stuck_or_mismatch(zb, ha, hb)
+      }
+    }
+    // Directional: expected `raise? E` accepts `raise` (`DefaultError`) only when `E` is `Error` (or unsolved Meta).
+    (MaybeError(ea_ty), DefaultError) if !invariant => {
+      let za = norm_err_ty_arg(ea_ty, depth)
+      match za {
+        Error => .Solved
+        Meta(_) =>
+          meta.unify_core(
+            za,
+            Named(def=builtin_err, args=[]),
+            uenv,
+            depth~,
+            invariant~,
+          )
+        Named(def~, args=[]) if @sema.same_type_id(def, builtin_err) => .Solved
+        _ => err_stuck_or_mismatch(za, ha, hb)
+      }
+    }
+    // `raise` (`DefaultError`) is equivalent to `raise Error`; when `!invariant`, also accepts `raise T` if `T <: Error`.
+    (DefaultError, Typed(tb)) => {
+      let zb = norm_err_ty_arg(tb, depth)
+      match zb {
+        Error => .Solved
+        Meta(_) =>
+          meta.unify_core(
+            zb,
+            Named(def=builtin_err, args=[]),
+            uenv,
+            depth~,
+            invariant~,
+          )
+        Named(def~, args=[]) if @sema.same_type_id(def, builtin_err) => .Solved
+        _ if !invariant && ty_is_declared_error(zb, uenv) => .Solved
+        _ => err_stuck_or_mismatch(zb, ha, hb)
+      }
+    }
+    // `raise T` accepts `raise` (`DefaultError`) only when `T` is `Error` (or unsolved Meta).
+    (Typed(ta), DefaultError) => {
+      let za = norm_err_ty_arg(ta, depth)
+      match za {
+        Error => .Solved
+        Meta(_) =>
+          meta.unify_core(
+            za,
+            Named(def=builtin_err, args=[]),
+            uenv,
+            depth~,
+            invariant~,
+          )
+        Named(def~, args=[]) if @sema.same_type_id(def, builtin_err) => .Solved
+        _ => err_stuck_or_mismatch(za, ha, hb)
+      }
+    }
+    // Directional: expected `raise? E` accepts `raise T` when `T <: E`.
+    (MaybeError(ea_ty), Typed(tb)) if !invariant => {
+      let za = norm_err_ty_arg(ea_ty, depth)
+      let zb = norm_err_ty_arg(tb, depth)
+      if za is Meta(_) {
+        meta.unify_core(za, zb, uenv, depth~, invariant~)
+      } else if za is Named(def~, args=[]) &&
+        @sema.same_type_id(def, builtin_err) {
+        match zb {
+          Error => .Solved
+          Meta(_) =>
+            meta.unify_core(
+              zb,
+              Named(def=builtin_err, args=[]),
+              uenv,
+              depth~,
+              invariant~,
+            )
+          Named(def=bdef, args=[]) if @sema.same_type_id(bdef, builtin_err) =>
+            .Solved
+          _ if ty_is_declared_error(zb, uenv) => .Solved
+          _ => err_stuck_or_mismatch(zb, ha, hb)
+        }
+      } else {
+        meta.unify_core(za, zb, uenv, depth~, invariant~)
+      }
+    }
+    // Directional: expected `raise T` accepts `raise? E` when `E <: T`.
+    (Typed(ta), MaybeError(eb_ty)) if !invariant => {
+      let za = norm_err_ty_arg(ta, depth)
+      let zb = norm_err_ty_arg(eb_ty, depth)
+      if zb is Meta(_) {
+        meta.unify_core(za, zb, uenv, depth~, invariant~)
+      } else if za is Named(def~, args=[]) &&
+        @sema.same_type_id(def, builtin_err) {
+        match zb {
+          Error => .Solved
+          Named(def=bdef, args=[]) if @sema.same_type_id(bdef, builtin_err) =>
+            .Solved
+          _ if ty_is_declared_error(zb, uenv) => .Solved
+          _ => err_stuck_or_mismatch(zb, ha, hb)
+        }
+      } else {
+        meta.unify_core(za, zb, uenv, depth~, invariant~)
+      }
+    }
+    _ => raise Mismatch(expected=meta.zonk(ha), actual=meta.zonk(hb))
+  }
+}
+
+///|
+fn check_local_bounds_compat(id : MetaId, ztarget : @sema.Ty) using (
+  meta : MetaCtx,
+  uenv : UnifyEnv,
+) -> Unit raise UnifyError {
+  if uenv.local_bounds.is_empty() {
+    return
+  }
+  for lb in uenv.local_bounds {
+    if meta.resolve_head(lb.0) is Meta(bmid) && bmid == id {
+      if @sema.sealed_intrinsic_trait(lb.1) is Some(st) {
+        if @sema.satisfies_sealed_trait(
+          ztarget,
+          st,
+          local_bounds=uenv.local_bounds,
+        ) is Refuted {
+          raise Mismatch(expected=Meta(id), actual=meta.zonk(ztarget))
+        }
+        if ztarget is Meta(other_mid) {
+          for olb in uenv.local_bounds {
+            if meta.resolve_head(olb.0) is Meta(omid) && omid == other_mid {
+              if @sema.sealed_intrinsic_trait(olb.1) is Some(ost) && ost != st {
+                raise Mismatch(expected=Meta(id), actual=Meta(other_mid))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn assign_checked(
+  id : MetaId,
+  target : @sema.Ty,
+  invariant~ : Bool = false,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  let raw = id.raw()
+  if raw < 0 || raw >= meta.slots.length() {
+    raise InvalidMeta(meta_id=id, reason="metavariable ID is out of bounds")
+  }
+  match meta.slots[raw] {
+    Tombstone =>
+      raise InvalidMeta(
+        meta_id=id,
+        reason="metavariable was tombstoned by an earlier rollback",
+      )
+    Solved(existing) => meta.unify_core(existing, target, uenv, invariant~)
+    Unsolved => {
+      let ztarget = meta.resolve_head(target)
+      if ztarget is Meta(other) && other == id {
+        return Solved
+      }
+      if ztarget is Error {
+        // Keep local-inference metas unsolved on `Error` so subsequent constraints can
+        // still solve them; bind explicit metas to `Error` so recovery avoids dangling metas.
+        if !meta.origins[raw].local_infer {
+          let my_level = meta.levels[raw]
+          if uenv.untouchable_level == 0 || my_level >= uenv.untouchable_level {
+            meta.trail.push(SolvedSlot(id))
+            meta.assigned_log.push(id)
+            meta.slots[raw] = Solved(Error)
+            meta.solve_count += 1
+          }
+        }
+        return Solved
+      }
+      let my_kind = meta.origins[raw].kind
+      // Enforce numeric/float literal kind compatibility.
+      match (my_kind, ztarget) {
+        (NumLit, Prim(p)) =>
+          if !is_numeric_meta_target(p) {
+            raise Mismatch(expected=Prim(Int32), actual=ztarget)
+          }
+        (FloatLit, Prim(p)) =>
+          if !is_float_meta_target(p) {
+            raise Mismatch(expected=Prim(Double), actual=ztarget)
+          }
+        (NumLit, Meta(other)) => {
+          let oraw = other.raw()
+          if oraw >= 0 &&
+            oraw < meta.origins.length() &&
+            oraw < meta.slots.length() &&
+            meta.slots[oraw] is Unsolved {
+            if uenv.untouchable_level > 0 &&
+              meta.levels[oraw] < uenv.untouchable_level {
+              return Stuck(
+                metas=[other],
+                reasons=[
+                  UnsolvedMetaConstraint(
+                    expected=Meta(id),
+                    actual=meta.zonk(ztarget),
+                  ),
+                ],
+              )
+            }
+            if meta.origins[oraw].kind is Type {
+              // Prefer solving the unconstrained `Type` meta to the constrained `NumLit` meta
+              // so the numeric constraint is preserved.
+              return assign_checked(other, .Meta(id))
+            }
+          }
+        }
+        (FloatLit, Meta(other)) => {
+          let oraw = other.raw()
+          if oraw >= 0 &&
+            oraw < meta.origins.length() &&
+            oraw < meta.slots.length() &&
+            meta.slots[oraw] is Unsolved {
+            if uenv.untouchable_level > 0 &&
+              meta.levels[oraw] < uenv.untouchable_level {
+              return Stuck(
+                metas=[other],
+                reasons=[
+                  UnsolvedMetaConstraint(
+                    expected=Meta(id),
+                    actual=meta.zonk(ztarget),
+                  ),
+                ],
+              )
+            }
+            if !(meta.origins[oraw].kind is FloatLit) {
+              return assign_checked(other, .Meta(id))
+            }
+          }
+        }
+        (
+          NumLit,
+          MatchTypeApp(..)
+          | AssocProj(..)
+          | FromStructApp(_)
+          | LabelEqApp(_, _)
+          | LabelLtApp(_, _)
+          | LabelConcatApp(_, _)
+          | LabelStripPrefixApp(_, _)
+          | LabelSplitOnceApp(_, _),
+        ) => {
+          let blockers = meta.collect_unsolved_metas(ztarget)
+          if !blockers.is_empty() {
+            return Stuck(
+              metas=blockers,
+              reasons=[
+                UnsolvedMetaConstraint(
+                  expected=Meta(id),
+                  actual=meta.zonk(ztarget),
+                ),
+              ],
+            )
+          }
+          raise Mismatch(expected=Prim(Int32), actual=ztarget)
+        }
+        (
+          FloatLit,
+          MatchTypeApp(..)
+          | AssocProj(..)
+          | FromStructApp(_)
+          | LabelEqApp(_, _)
+          | LabelLtApp(_, _)
+          | LabelConcatApp(_, _)
+          | LabelStripPrefixApp(_, _)
+          | LabelSplitOnceApp(_, _),
+        ) => {
+          let blockers = meta.collect_unsolved_metas(ztarget)
+          if !blockers.is_empty() {
+            return Stuck(
+              metas=blockers,
+              reasons=[
+                UnsolvedMetaConstraint(
+                  expected=Meta(id),
+                  actual=meta.zonk(ztarget),
+                ),
+              ],
+            )
+          }
+          raise Mismatch(expected=Prim(Double), actual=ztarget)
+        }
+        (NumLit, _) => raise Mismatch(expected=Prim(Int32), actual=ztarget)
+        (FloatLit, _) => raise Mismatch(expected=Prim(Double), actual=ztarget)
+        (Type, _) => ()
+      }
+      // Enforce local sealed-trait bounds (`Tuple`, `NamedTuple`, `Label`) before committing.
+      check_local_bounds_compat(id, ztarget)
+      let my_level = meta.levels[raw]
+      let is_untouchable = uenv.untouchable_level > 0 &&
+        my_level < uenv.untouchable_level
+      // Check occurs/tombstone/skolem-escape BEFORE untouchable outer-meta deferral
+      // without mutating inner meta levels when untouchable.
+      check_and_promote(
+        id,
+        my_level,
+        ztarget,
+        ztarget,
+        [],
+        promote=!is_untouchable,
+      )
+      // Untouchable outer metavariable guard inside refined `#inline match` arms.
+      if is_untouchable {
+        if ztarget is Meta(other) {
+          let oraw = other.raw()
+          if oraw >= 0 &&
+            oraw < meta.levels.length() &&
+            meta.slots[oraw] is Unsolved &&
+            meta.levels[oraw] >= uenv.untouchable_level {
+            return assign_checked(other, .Meta(id))
+          }
+        }
+        return Stuck(
+          metas=[id],
+          reasons=[
+            UnsolvedMetaConstraint(
+              expected=Meta(id),
+              actual=meta.zonk(ztarget),
+            ),
+          ],
+        )
+      }
+      meta.trail.push(SolvedSlot(id))
+      meta.assigned_log.push(id)
+      meta.slots[raw] = Solved(ztarget)
+      meta.solve_count += 1
+      Solved
+    }
+  }
+}
+
+///|
+fn finish_stuck_acc(
+  acc : #(metas : Array[MetaId], reasons : Array[StuckReason]),
+) -> UnifyStatus {
+  if acc.metas.is_empty() {
+    .Solved
+  } else {
+    .Stuck(metas=acc.metas, reasons=acc.reasons)
+  }
+}
+
+///|
+fn accum_status(
+  acc : #(metas : Array[MetaId], reasons : Array[StuckReason]),
+  status : UnifyStatus,
+) -> Unit {
+  if status is Stuck(metas=ms, reasons=rs) {
+    merge_stuck(acc.metas, acc.reasons, ms, rs)
+  }
+}
+
+///|
+fn unify_ty_arrays(
+  aa : Array[@sema.Ty],
+  ab : Array[@sema.Ty],
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  let acc = #(metas = ([] : Array[MetaId]), reasons = ([] : Array[StuckReason]))
+  for i in 0..<aa.length() {
+    accum_status(acc, meta.unify_core(aa[i], ab[i], uenv, depth~, invariant~))
+  }
+  finish_stuck_acc(acc)
+}
+
+///|
+fn unify_fn_ret_err(
+  acc : #(metas : Array[MetaId], reasons : Array[StuckReason]),
+  ra : @sema.Ty,
+  rb : @sema.Ty,
+  ea : @sema.ErrTy,
+  eb : @sema.ErrTy,
+  ha : @sema.Ty,
+  hb : @sema.Ty,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) using (meta : MetaCtx, uenv : UnifyEnv) -> UnifyStatus raise UnifyError {
+  accum_status(acc, meta.unify_core(ra, rb, uenv, depth~, invariant~))
+  accum_status(acc, unify_err_ty(ea, eb, ha, hb, depth~, invariant~))
+  finish_stuck_acc(acc)
+}
+
+///|
+fn stuck_or_mismatch(
+  ha : @sema.Ty,
+  hb : @sema.Ty,
+  reason : () -> StuckReason,
+) using (meta : MetaCtx) -> UnifyStatus raise UnifyError {
+  let blockers = meta.collect_unsolved_metas(ha)
+  merge_stuck_metas(blockers, meta.collect_unsolved_metas(hb))
+  if !blockers.is_empty() {
+    .Stuck(metas=blockers, reasons=[reason()])
+  } else {
+    raise Mismatch(expected=meta.zonk(ha), actual=meta.zonk(hb))
+  }
+}
+
+///|
+fn sealed_trait_not_refuted(
+  ty : @sema.Ty,
+  st : @sema.SealedIntrinsicTrait,
+) using (uenv : UnifyEnv) -> Bool {
+  !(@sema.satisfies_sealed_trait(
+    ty,
+    st,
+    local_bounds=uenv.local_bounds,
+  ) is Refuted)
+}
+
+///|
+fn MetaCtx::unify_core(
+  self : MetaCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  uenv : UnifyEnv,
+  depth~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> UnifyStatus raise UnifyError {
+  if depth >= MAX_ELAB_DEPTH {
+    raise CompileErrorTy(message="type unification depth limit (256) exceeded")
+  }
+  let next_depth = depth + 1
+  given cur_meta : MetaCtx = self
+  given cur_uenv : UnifyEnv = uenv
+  let raw_a = self.resolve_head(a)
+  let raw_b = self.resolve_head(b)
+  let hint = merge_spine_hints(
+    infer_spine_hint(raw_a, uenv.local_bounds),
+    infer_spine_hint(raw_b, uenv.local_bounds),
+  )
+  if hint is Conflict {
+    raise Mismatch(expected=self.zonk(raw_a), actual=self.zonk(raw_b))
+  }
+  let ha = if self.ty_needs_unify_norm(raw_a, uenv) {
+    let n = self.normalize_for_unify(raw_a, hint, uenv, depth=next_depth)
+    if n != raw_a {
+      self.validate_ty_for_unify(n)
+    }
+    n
+  } else {
+    raw_a
+  }
+  let hb = if self.ty_needs_unify_norm(raw_b, uenv) {
+    let n = self.normalize_for_unify(raw_b, hint, uenv, depth=next_depth)
+    if n != raw_b {
+      self.validate_ty_for_unify(n)
+    }
+    n
+  } else {
+    raw_b
+  }
+  if ha == hb {
+    return Solved
+  }
+  match (ha, hb) {
+    (CompileError(parts), _) | (_, CompileError(parts)) =>
+      raise CompileErrorTy(message=format_compile_error_display(parts))
+    (Meta(id), other) => assign_checked(id, other, invariant~)
+    (other, Meta(id)) => assign_checked(id, other, invariant~)
+    // Sticky error-recovery sentinel absorbs cascading errors after `Meta` binding above.
+    (Error, _) | (_, Error) => .Solved
+    (Prim(Unit), Tuple([])) | (Tuple([]), Prim(Unit)) => .Solved
+    (Label(ka), Label(kb)) =>
+      if ka == kb { .Solved } else { raise Mismatch(expected=ha, actual=hb) }
+    (ConstBool(ba), ConstBool(bb)) =>
+      if ba == bb { .Solved } else { raise Mismatch(expected=ha, actual=hb) }
+    (ConstInt(ia), ConstInt(ib)) =>
+      if ia == ib { .Solved } else { raise Mismatch(expected=ha, actual=hb) }
+    (Option(ia), Option(ib)) =>
+      self.unify_core(ia, ib, uenv, depth=next_depth, invariant~)
+    (Option(ia), Named(def~, args=[ib])) if def.is_builtin("Option") =>
+      self.unify_core(ia, ib, uenv, depth=next_depth, invariant~)
+    (Named(def~, args=[ia]), Option(ib)) if def.is_builtin("Option") =>
+      self.unify_core(ia, ib, uenv, depth=next_depth, invariant~)
+    (Named(def=da, args=aa), Named(def=db, args=ab)) => {
+      if !invariant &&
+        da.is_builtin("Error") &&
+        aa.is_empty() &&
+        ty_is_declared_error(hb, uenv) {
+        return Solved
+      }
+      if !@sema.same_type_id(da, db) || aa.length() != ab.length() {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      unify_ty_arrays(aa, ab, depth=next_depth, invariant=true)
+    }
+    (AssocProj(..), _) | (_, AssocProj(..)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() {
+          .UnsolvedMetaConstraint(expected=self.zonk(ha), actual=self.zonk(hb))
+        },
+      )
+    (Tuple(ta), Tuple(tb)) => {
+      if ta.length() != tb.length() {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      unify_ty_arrays(ta, tb, depth=next_depth, invariant~)
+    }
+    (TupleSpine(sa), Tuple(tb)) =>
+      self.unify_tuple_spines(
+        sa,
+        tb.map(fn(e) { @sema.TupleSeg::Elem(e) }),
+        uenv,
+        depth=next_depth,
+        invariant~,
+      )
+    (Tuple(ta), TupleSpine(sb)) =>
+      self.unify_tuple_spines(
+        ta.map(fn(e) { @sema.TupleSeg::Elem(e) }),
+        sb,
+        uenv,
+        depth=next_depth,
+        invariant~,
+      )
+    (TupleSpine(sa), TupleSpine(sb)) =>
+      self.unify_tuple_spines(sa, sb, uenv, depth=next_depth, invariant~)
+    (TupleSpine(sa), b) if sealed_trait_not_refuted(b, .Tuple) =>
+      self.unify_tuple_spines(sa, [Splice(b)], uenv, depth=next_depth, invariant~)
+    (a, TupleSpine(sb)) if sealed_trait_not_refuted(a, .Tuple) =>
+      self.unify_tuple_spines([Splice(a)], sb, uenv, depth=next_depth, invariant~)
+    (NamedTuple(fa), NamedTuple(fb)) => {
+      if fa.length() != fb.length() {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      let acc = #(
+        metas = ([] : Array[MetaId]),
+        reasons = ([] : Array[StuckReason]),
+      )
+      for i in 0..<fa.length() {
+        if fa[i].0 != fb[i].0 {
+          // Ordered NamedTuple mismatch (diagnostics attach `@tuple.align` hint
+          // when `named_tuple_same_keys_different_order(fa, fb)` holds).
+          raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+        }
+        accum_status(
+          acc,
+          self.unify_core(fa[i].1, fb[i].1, uenv, depth=next_depth, invariant~),
+        )
+      }
+      finish_stuck_acc(acc)
+    }
+    (RowSpine(sa), NamedTuple(fb)) =>
+      self.unify_row_spines(
+        sa,
+        fb.map(fn(f) { @sema.RowSeg::Field(Label(f.0), f.1) }),
+        uenv,
+        depth=next_depth,
+        invariant~,
+      )
+    (NamedTuple(fa), RowSpine(sb)) =>
+      self.unify_row_spines(
+        fa.map(fn(f) { @sema.RowSeg::Field(Label(f.0), f.1) }),
+        sb,
+        uenv,
+        depth=next_depth,
+        invariant~,
+      )
+    (RowSpine(sa), RowSpine(sb)) =>
+      self.unify_row_spines(sa, sb, uenv, depth=next_depth, invariant~)
+    (RowSpine(sa), b) if sealed_trait_not_refuted(b, .NamedTuple) =>
+      self.unify_row_spines(sa, [Splice(b)], uenv, depth=next_depth, invariant~)
+    (a, RowSpine(sb)) if sealed_trait_not_refuted(a, .NamedTuple) =>
+      self.unify_row_spines([Splice(a)], sb, uenv, depth=next_depth, invariant~)
+    (
+      Arrow(
+        params=pa,
+        using_tys=ua,
+        ret=ra,
+        err=ea,
+        is_async=aa,
+        is_nocancel=nca,
+      ),
+      Arrow(
+        params=pb,
+        using_tys=ub,
+        ret=rb,
+        err=eb,
+        is_async=ab,
+        is_nocancel=ncb,
+      ),
+    ) => {
+      if aa != ab || nca != ncb || pa.length() != pb.length() {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      if ua.length() != ub.length() {
+        raise UsingMismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      let acc = #(
+        metas = ([] : Array[MetaId]),
+        reasons = ([] : Array[StuckReason]),
+      )
+      for i in 0..<pa.length() {
+        accum_status(
+          acc,
+          self.unify_core(pb[i], pa[i], uenv, depth=next_depth, invariant~),
+        )
+      }
+      for i in 0..<ua.length() {
+        accum_status(
+          acc,
+          self.unify_core(ub[i], ua[i], uenv, depth=next_depth, invariant~) catch {
+            Mismatch(..) =>
+              raise UsingMismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+            e => raise e
+          },
+        )
+      }
+      unify_fn_ret_err(
+        acc,
+        ra,
+        rb,
+        ea,
+        eb,
+        ha,
+        hb,
+        depth=next_depth,
+        invariant~,
+      )
+    }
+    (
+      FnFromTuple(args=aa, ret=ra, err=ea, is_async=asa, is_nocancel=nca),
+      FnFromTuple(args=ab, ret=rb, err=eb, is_async=asb, is_nocancel=ncb),
+    ) => {
+      if asa != asb || nca != ncb {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      let acc = #(
+        metas = ([] : Array[MetaId]),
+        reasons = ([] : Array[StuckReason]),
+      )
+      accum_status(
+        acc,
+        self.unify_core(ab, aa, uenv, depth=next_depth, invariant~),
+      )
+      unify_fn_ret_err(
+        acc,
+        ra,
+        rb,
+        ea,
+        eb,
+        ha,
+        hb,
+        depth=next_depth,
+        invariant~,
+      )
+    }
+    (
+      FnFromTuple(args=fargs, ret=ra, err=ea, is_async=asa, is_nocancel=nca),
+      Arrow(
+        params=pb,
+        using_tys=ub,
+        ret=rb,
+        err=eb,
+        is_async=asb,
+        is_nocancel=ncb,
+      ),
+    ) => {
+      if !ub.is_empty() {
+        raise UsingMismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      if asa != asb || nca != ncb {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      let acc = #(
+        metas = ([] : Array[MetaId]),
+        reasons = ([] : Array[StuckReason]),
+      )
+      accum_status(
+        acc,
+        self.unify_core(Tuple(pb), fargs, uenv, depth=next_depth, invariant~),
+      )
+      unify_fn_ret_err(
+        acc,
+        ra,
+        rb,
+        ea,
+        eb,
+        ha,
+        hb,
+        depth=next_depth,
+        invariant~,
+      )
+    }
+    (
+      Arrow(
+        params=pa,
+        using_tys=ua,
+        ret=ra,
+        err=ea,
+        is_async=asa,
+        is_nocancel=nca,
+      ),
+      FnFromTuple(args=fargs, ret=rb, err=eb, is_async=asb, is_nocancel=ncb),
+    ) => {
+      if !ua.is_empty() {
+        raise UsingMismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      if asa != asb || nca != ncb {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+      let acc = #(
+        metas = ([] : Array[MetaId]),
+        reasons = ([] : Array[StuckReason]),
+      )
+      accum_status(
+        acc,
+        self.unify_core(fargs, Tuple(pa), uenv, depth=next_depth, invariant~),
+      )
+      unify_fn_ret_err(
+        acc,
+        ra,
+        rb,
+        ea,
+        eb,
+        ha,
+        hb,
+        depth=next_depth,
+        invariant~,
+      )
+    }
+    (MatchTypeApp(..), MatchTypeApp(..)) if is_spine_combinator_app(ha) &&
+      is_spine_combinator_app(hb) =>
+      self.unify_unknown_spines(ha, hb, uenv, depth=next_depth, invariant~)
+    (MatchTypeApp(def~, args~), _) | (_, MatchTypeApp(def~, args~)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() {
+          let zargs = args.map(fn(arg) { self.zonk(arg) })
+          if @sema.is_concat_type_id(def) || @sema.is_map_type_id(def) {
+            .UnsolvedSpineFamily(def~, args=zargs)
+          } else {
+            .AbstractMatchScrutinee(def~, args=zargs)
+          }
+        },
+      )
+    (LabelEqApp(la, lb), _) | (_, LabelEqApp(la, lb)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() { .AbstractLabelEq(left=self.zonk(la), right=self.zonk(lb)) },
+      )
+    (LabelLtApp(la, lb), _) | (_, LabelLtApp(la, lb)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() { .AbstractLabelLt(left=self.zonk(la), right=self.zonk(lb)) },
+      )
+    (LabelConcatApp(la, lb), _) | (_, LabelConcatApp(la, lb)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() { .AbstractLabelConcat(left=self.zonk(la), right=self.zonk(lb)) },
+      )
+    (LabelStripPrefixApp(ls, lp), _) | (_, LabelStripPrefixApp(ls, lp)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() {
+          .AbstractLabelStripPrefix(label=self.zonk(ls), prefix=self.zonk(lp))
+        },
+      )
+    (LabelSplitOnceApp(ls, ld), _) | (_, LabelSplitOnceApp(ls, ld)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() {
+          .AbstractLabelSplitOnce(label=self.zonk(ls), delim=self.zonk(ld))
+        },
+      )
+    (FromStructApp(inner), _) | (_, FromStructApp(inner)) =>
+      stuck_or_mismatch(
+        ha,
+        hb,
+        fn() { .AbstractFromStruct(target=self.zonk(inner)) },
+      )
+    (Skolem(id=sa, ..), Skolem(id=sb, ..)) =>
+      if sa == sb {
+        .Solved
+      } else {
+        raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+      }
+    _ => raise Mismatch(expected=self.zonk(ha), actual=self.zonk(hb))
+  }
+}
+
+///|
+/// Structured atomic unification returning `UnifyStatus` or raising definitive `UnifyError`.
+/// Eagerly normalizes `TupleSpine`/`RowSpine` (`Concat` associativity + `Map` distributivity),
+/// performs single-side `Concat` prefix/suffix solving, leaves two-unknown `Concat` `Stuck`,
+/// and performs nominal-only injective `Map` inversion (leaving aliases & Match Types `Stuck`).
+/// Always enforces strict `Tuple ⊥ NamedTuple` disjointness (zero implicit erasure) and
+/// untouchable outer metavariables inside refined branches.
+pub fn MetaCtx::unify_status(
+  self : MetaCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  sema_env? : @sema.Env,
+  match_env? : @sema.MatchTypeEnv,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(@sema.Ty, @sema.MatchTyPat)] = [],
+  local_bounds~ : Array[(@sema.Ty, @sema.TraitId)] = [],
+  untouchable_level~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> UnifyStatus raise UnifyError {
+  let uenv : UnifyEnv = {
+    sema_env,
+    match_env,
+    from_pkg,
+    local_apart,
+    local_bounds,
+    untouchable_level,
+  }
+  let entry_depth = self.open_depth
+  ignore(self.checkpoint())
+  errdefer self.rollback_to_depth(entry_depth)
+  // Validate CompileError and tombstoned / out-of-bounds metas once at entry.
+  self.validate_ty_for_unify(a)
+  self.validate_ty_for_unify(b)
+  let status = self.unify_core(a, b, uenv, invariant~)
+  match status {
+    Solved => {
+      self.commit_top_unchecked()
+      Solved
+    }
+    Stuck(metas~, reasons~) => {
+      self.rollback_to_depth(entry_depth)
+      Stuck(metas~, reasons~)
+    }
+  }
+}
+
+///|
+/// Unifies `a` and `b` transactionally, rolling back partial bindings on failure or stuck status.
+pub fn MetaCtx::unify(
+  self : MetaCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+  sema_env? : @sema.Env,
+  match_env? : @sema.MatchTypeEnv,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(@sema.Ty, @sema.MatchTyPat)] = [],
+  local_bounds~ : Array[(@sema.Ty, @sema.TraitId)] = [],
+  untouchable_level~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> Unit raise ElabError {
+  let status = self.unify_status(
+    a,
+    b,
+    sema_env?,
+    match_env?,
+    from_pkg~,
+    local_apart~,
+    local_bounds~,
+    untouchable_level~,
+    invariant~,
+  ) catch {
+    err => raise err.to_elab_error(span)
+  }
+  if status is Stuck(metas=blockers, reasons~) {
+    let metas : Array[UnsolvedMeta] = []
+    for mid in blockers {
+      let (sp, hint) = self.origin(mid).unwrap_or((span, ""))
+      metas.push({ id: mid, span: sp, hint, })
+    }
+    let reason_summary = if reasons.is_empty() {
+      "type inference is blocked on an unsolved type"
+    } else {
+      reasons.map(fn(r) { r.to_string() }).join("; ")
+    }
+    raise StuckMeta(
+      metas~,
+      tasks=[
+        {
+          span,
+          reason: reason_summary,
+          waiting_on: blockers,
+          stuck_reasons: reasons,
+        },
+      ],
+      message=@graft_macros.fmt_str!(
+        "cannot unify `{:s}` and `{:s}`: {:s}",
+        self.zonk(a).to_display_source(),
+        self.zonk(b).to_display_source(),
+        reason_summary,
+      ),
+    )
+  }
+}
+
+///|
+/// Attempts to unify `a` and `b` atomically.
+/// Returns `false` (after rollback) strictly on `UnifyError::Mismatch` or `UnifyStatus::Stuck`;
+/// NEVER swallows `OccursCheck`, `ScopeEscape`, `InvalidMeta`, `RowDuplicateLabel`, or `CompileErrorTy`.
+pub fn MetaCtx::try_unify(
+  self : MetaCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+  sema_env? : @sema.Env,
+  match_env? : @sema.MatchTypeEnv,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(@sema.Ty, @sema.MatchTyPat)] = [],
+  local_bounds~ : Array[(@sema.Ty, @sema.TraitId)] = [],
+  untouchable_level~ : Int32 = 0,
+  invariant~ : Bool = false,
+) -> Bool raise ElabError {
+  try {
+    match self.unify_status(
+      a,
+      b,
+      sema_env?,
+      match_env?,
+      from_pkg~,
+      local_apart~,
+      local_bounds~,
+      untouchable_level~,
+      invariant~,
+    ) {
+      Solved => true
+      Stuck(..) => false
+    }
+  } catch {
+    Mismatch(..) | SealedBoundMismatch(..) => false
+    err => raise err.to_elab_error(span)
+  }
+}
+
+///|
+/// Returns `true` iff two concrete `NamedTuple` field lists share the exact
+/// same set of labels (exact bijection) in a different declaration order.
+fn named_tuple_same_keys_different_order(
+  fa : Array[(String, @sema.Ty)],
+  fb : Array[(String, @sema.Ty)],
+) -> Bool {
+  if fa.length() != fb.length() || fa.length() <= 1 {
+    return false
+  }
+  let mut order_differs = false
+  let fb_keys : Map[String, Bool] = Map([])
+  for i in 0..<fa.length() {
+    if fa[i].0 != fb[i].0 {
+      order_differs = true
+    }
+    fb_keys[fb[i].0] = true
+  }
+  if !order_differs || fb_keys.length() != fb.length() {
+    return false
+  }
+  let fa_keys : Map[String, Bool] = Map([])
+  for f in fa {
+    if !fb_keys.contains(f.0) {
+      return false
+    }
+    fa_keys[f.0] = true
+  }
+  fa_keys.length() == fa.length()
+}
+

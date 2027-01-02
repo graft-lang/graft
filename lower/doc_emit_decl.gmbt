@@ -1,0 +1,664 @@
+///|
+fn is_synthesized_decl(
+  name : String,
+  attrs : Array[String],
+  is_struct : Bool,
+) -> Bool {
+  if !has_doc_hidden_attr(attrs) {
+    return false
+  }
+  if name.has_prefix("_gmbt_") ||
+    name.contains("__mono_") ||
+    name.contains("_D_dict_") ||
+    name.has_prefix("__graft_") {
+    return true
+  }
+  is_struct && name.has_suffix("Dict")
+}
+
+///|
+fn make_decl_block(
+  doc : @emit.Doc,
+  builder : DocBuilder,
+  span : @syn.Span,
+  kind : EmitSpanKind,
+) -> EmittedDeclBlock {
+  { doc, builder, span, kind, }
+}
+
+///|
+fn partition_using_items(items : Array[(String, Bool)]) -> #(
+  pub_items : Array[@emit.Doc],
+  hidden_items : Array[@emit.Doc],
+) {
+  let pub_items : Array[@emit.Doc] = []
+  let hidden_items : Array[@emit.Doc] = []
+  for item in items {
+    if item.1 {
+      push_doc(hidden_items, .Text(item.0))
+    } else {
+      push_doc(pub_items, .Text(item.0))
+    }
+  }
+  #(pub_items~, hidden_items~)
+}
+
+///|
+fn emit_decl_docs(
+  decl : @elab.CoreDecl,
+  current_pkg : String,
+  pkg_aliases : Map[String, String],
+  sema_env : @sema.Env?,
+  is_compact : Bool,
+  hidden_decls~ : Map[String, Bool] = Map([]),
+  assoc_hkt_env~ : AssocHktEnv? = None,
+) -> Array[EmittedDeclBlock] {
+  given env : NameEnv = NameEnv::new(current_pkg, pkg_aliases~, sema_env?)
+  given mode : EmitMode = if is_compact { .Compact } else { .Pretty }
+  let blocks = emit_decl_docs_inner(decl, hidden_decls~, assoc_hkt_env~)
+  if env.escaped_erased_type is Some(def) {
+    let msg = erased_escape_message(def.name)
+    for eb in blocks {
+      eb.builder.record_error(msg, span=eb.span, code="G0406")
+    }
+  }
+  if !env.unreduced_types.is_empty() {
+    let note_lines : Array[@emit.Doc] = []
+    for ut in env.unreduced_types {
+      note_lines.push(.Text("// graft: unreduced type '\{ut}'"))
+      note_lines.push(.HardLine)
+    }
+    let prefix_doc = doc_concat(note_lines)
+    let annotated : Array[EmittedDeclBlock] = []
+    for eb in blocks {
+      annotated.push({ ..eb, doc: doc_concat([prefix_doc, eb.doc]), })
+    }
+    return annotated
+  }
+  blocks
+}
+
+///|
+fn emit_decl_docs_inner(
+  decl : @elab.CoreDecl,
+  hidden_decls~ : Map[String, Bool] = Map([]),
+  assoc_hkt_env~ : AssocHktEnv? = None,
+) using (env : NameEnv, mode : EmitMode) -> Array[EmittedDeclBlock] {
+  match decl {
+    RawBlock(code~, span~) => {
+      let trimmed = code.trim().to_owned()
+      if trimmed.is_empty() {
+        return []
+      }
+      let b = DocBuilder::new()
+      [make_decl_block(.Verbatim(trimmed), b, span, .Exact)]
+    }
+    Struct(vis~, name~, type_params~, fields~, attrs~, docs~, span~) => {
+      let b = DocBuilder::new()
+      let head : @emit.Doc =.Text(
+        "\{type_decl_vis_prefix(vis)}struct \{name}\{format_plain_type_params(type_params)} ",
+      )
+      let body_doc : @emit.Doc = if fields.is_empty() {
+        .Text("{}")
+      } else {
+        let fdocs : Array[@emit.Doc] = []
+        for f in fields {
+          let fvp = match f.vis {
+            Private => "priv "
+            PubReadonly => "pub "
+            PubAll => "pub(all) "
+            _ => ""
+          }
+          let mut_kw = if f.mutable { "mut " } else { "" }
+          fdocs.push(
+            doc_concat(
+              [
+                emit_attrs_doc(f.attrs),
+                .Text("\{fvp}\{mut_kw}\{f.name} : "),
+                emit_ty_doc(f.ty),
+              ],
+            ),
+          )
+        }
+        @emit.Doc::block(fdocs, allow_single_line=false)
+      }
+      let kind : EmitSpanKind = if is_synthesized_decl(name, attrs, true) {
+        .Synthesized
+      } else {
+        .Projected
+      }
+      [
+        {
+          doc: doc_concat(
+            [@emit.Doc::doc_lines(docs), emit_attrs_doc(attrs), head, body_doc],
+          ),
+          builder: b,
+          span,
+          kind,
+        },
+      ]
+    }
+    TupleStruct(vis~, name~, type_params~, elems~, attrs~, docs~, span~) => {
+      let b = DocBuilder::new()
+      let elem_docs = elems.map(
+        fn(e) { @emit.Doc::Text(render_ty_safe_env(e)) },
+      )
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc(attrs),
+          .Text(
+            "\{type_decl_vis_prefix(vis)}struct \{name}\{format_plain_type_params(type_params)}",
+          ),
+          @emit.Doc::delimited(
+            "(",
+            ")",
+            elem_docs,
+            space_inside=false,
+            trailing_comma=true,
+          ),
+        ],
+      )
+      [make_decl_block(doc, b, span, .Projected)]
+    }
+    Enum(
+      vis~,
+      name~,
+      type_params~,
+      variants~,
+      is_error~,
+      attrs~,
+      docs~,
+      span~
+    ) => {
+      let b = DocBuilder::new()
+      let kw = if is_error { "suberror" } else { "enum" }
+      let head : @emit.Doc =.Text(
+        "\{type_decl_vis_prefix(vis)}\{kw} \{name}\{format_plain_type_params(type_params)} ",
+      )
+      let body_doc : @emit.Doc = if variants.is_empty() {
+        .Text("{}")
+      } else {
+        let vdocs : Array[@emit.Doc] = []
+        for v in variants {
+          let tag_s = match v.tag {
+            Some(t) => " = \{t}"
+            None => ""
+          }
+          let vattr_doc = emit_attrs_doc(v.attrs)
+          if v.params.is_empty() {
+            vdocs.push(doc_concat([vattr_doc, .Text("\{v.name}\{tag_s}")]))
+          } else {
+            let pdocs : Array[@emit.Doc] = v.params.map(
+              fn(p) {
+                let mut_kw = if p.mutable { "mut " } else { "" }
+                let lbl = match p.label {
+                  Some(l) => "\{l}~ : "
+                  None => ""
+                }
+                doc_concat([.Text("\{mut_kw}\{lbl}"), emit_ty_doc(p.ty)])
+              },
+            )
+            vdocs.push(
+              doc_concat(
+                [
+                  vattr_doc,
+                  .Text(v.name),
+                  @emit.Doc::delimited(
+                    "(",
+                    ")",
+                    pdocs,
+                    space_inside=false,
+                    trailing_comma=true,
+                  ),
+                  .Text(tag_s),
+                ],
+              ),
+            )
+          }
+        }
+        @emit.Doc::block(vdocs, allow_single_line=false)
+      }
+      [
+        make_decl_block(
+          doc_concat(
+            [@emit.Doc::doc_lines(docs), emit_attrs_doc(attrs), head, body_doc],
+          ),
+          b,
+          span,
+          .Projected,
+        ),
+      ]
+    }
+    TypeAlias(vis~, name~, type_params~, target~, attrs~, docs~, span~) => {
+      let b = DocBuilder::new()
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc_with_hidden(attrs, hidden_decls.contains(name)),
+          .Text(
+            "\{default_priv_vis_prefix(vis)}type \{name}\{format_plain_type_params(type_params)} = ",
+          ),
+          emit_ty_doc(target),
+        ],
+      )
+      [make_decl_block(doc, b, span, .Projected)]
+    }
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds=_,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_params(params)
+      b.record_mutated_expr(body)
+      if is_async && err is MaybeError(_) {
+        b.record_error(
+          "MoonBit does not allow `async` function `\{name}` with error-polymorphic `raise?`",
+          span~,
+          code="E-ASYNC-RAISE-POLY",
+        )
+      }
+      for tp_item in type_params {
+        env.type_params[tp_item.name] = true
+      }
+      if owner is Some(_) {
+        env.type_params["Self"] = true
+      }
+      let async_kw = if is_async { "async " } else { "" }
+      let tp = format_type_params(type_params, ahe=assoc_hkt_env)
+      let qualified = match owner {
+        Some(o) => "\{o}::\{name}"
+        None => name
+      }
+      let param_docs = params.map(fn(p) { emit_param_doc(p, false) })
+      let eff_s = format_effect_suffix_env(err, is_async, is_nocancel)
+      let ret_doc = if !eff_s.is_empty() && is_fn_ty(ret) {
+        wrap_parens(emit_ty_doc(ret))
+      } else {
+        emit_ty_doc(ret)
+      }
+      let body_doc = emit_block_doc(body)
+      let kind : EmitSpanKind = if is_synthesized_decl(name, attrs, false) {
+        .Synthesized
+      } else {
+        .Projected
+      }
+      let params_header_doc : @emit.Doc = if param_docs.is_empty() {
+        .Text("()")
+      } else {
+        doc_concat(
+          [
+            .Text("("),
+            .Indent(
+              2,
+              doc_concat(
+                [
+                  .SoftLineOrEmpty,
+                  doc_join(param_docs, doc_concat([.Text(","), .SoftLine])),
+                  .IfBreak(.Text(","), .Empty),
+                ],
+              ),
+            ),
+            .SoftLineOrEmpty,
+            .Text(")"),
+          ],
+        )
+      }
+      let sig_doc : @emit.Doc = if owner is None &&
+        name == "main" &&
+        params.is_empty() &&
+        type_params.is_empty() &&
+        (vis is Private || vis is Default) &&
+        ret is Prim(Unit) &&
+        err is None &&
+        !is_nocancel {
+        .Text("\{fn_vis_prefix(vis)}\{async_kw}fn main ")
+      } else {
+        .Group(
+          doc_concat(
+            [
+              .Text("\{fn_vis_prefix(vis)}\{async_kw}fn\{tp} \{qualified}"),
+              params_header_doc,
+              .Text(" -> "),
+              .Group(ret_doc),
+              .Text("\{eff_s} "),
+            ],
+          ),
+        )
+      }
+      let doc = doc_concat(
+        [@emit.Doc::doc_lines(docs), emit_attrs_doc(attrs), sig_doc, body_doc],
+      )
+      [{ doc, builder: b, span, kind, }]
+    }
+    ExternFunc(vis~, abi~, name~, params~, ret~, symbol~, attrs~, docs~, span~) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_params(params)
+      let param_docs = params.map(fn(p) { emit_param_doc(p, false) })
+      let head_text = if abi.is_empty() {
+        "\{fn_vis_prefix(vis)}fn \{name}"
+      } else {
+        "\{fn_vis_prefix(vis)}extern \{@quote.escape_string(abi)} fn \{name}"
+      }
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc_with_hidden(attrs, hidden_decls.contains(name)),
+          .Text(head_text),
+          @emit.Doc::delimited(
+            "(",
+            ")",
+            param_docs,
+            space_inside=false,
+            trailing_comma=true,
+          ),
+          .Text(" -> \{render_ty_safe_env(ret)} = \{@quote.escape_string(symbol)}"),
+        ],
+      )
+      [make_decl_block(doc, b, span, .Projected)]
+    }
+    Impl(
+      vis~,
+      type_params~,
+      where_bounds=_,
+      trait_name~,
+      self_ty~,
+      method_name~,
+      params~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_params(params)
+      b.record_mutated_expr(body)
+      let eff_err : @sema.ErrTy = err.unwrap_or(None)
+      if is_async && eff_err is MaybeError(_) {
+        b.record_error(
+          "MoonBit does not allow `async` impl method `\{method_name}` with error-polymorphic `raise?`",
+          span~,
+          code="E-ASYNC-RAISE-POLY",
+        )
+      }
+      for tp_item in type_params {
+        env.type_params[tp_item.name] = true
+      }
+      env.type_params["Self"] = true
+      let norm_self = normalize_spine_for_lower(self_ty)
+      let must_mangle_erased = is_erased_tuple_impl_target(
+        norm_self,
+        type_params,
+        env.sema_env,
+      )
+      let eff_s = format_effect_suffix_env(eff_err, is_async, is_nocancel)
+      if must_mangle_erased {
+        let tp = format_type_params(type_params, ahe=assoc_hkt_env)
+        let async_kw = if is_async { "async " } else { "" }
+        let fn_name = mangle_erased_tuple_impl_name(
+          trait_name,
+          method_name,
+          norm_self,
+        )
+        let param_docs = params.map(fn(p) { emit_param_doc(p, false) })
+        let body_doc = emit_block_doc(body)
+        let ret_ty = body.ty()
+        let raw_ret = render_ty_safe_env(ret_ty)
+        let ret_s = if !eff_s.is_empty() && is_fn_ty(ret_ty) {
+          "(\{raw_ret})"
+        } else {
+          raw_ret
+        }
+        let doc = doc_concat(
+          [
+            @emit.Doc::doc_lines(docs),
+            emit_attrs_doc_with_hidden(attrs, true),
+            .Text("\{fn_vis_prefix(vis)}\{async_kw}fn\{tp} \{fn_name}"),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              param_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+            .Text(" -> \{ret_s}\{eff_s} "),
+            body_doc,
+          ],
+        )
+        [make_decl_block(doc, b, span, .Synthesized)]
+      } else {
+        let vp = match vis {
+          Private | Default => ""
+          _ => "pub "
+        }
+        let tp = format_type_params(type_params, ahe=assoc_hkt_env)
+        let param_docs = params.map(fn(p) { emit_param_doc(p, true) })
+        let body_doc = emit_block_doc(body)
+        // MoonBit 1.0 grammar forbids `async` on `impl ... with fn` (the
+        // `async` capability is inherited from the trait declaration, while
+        // `is_async` still governs `eff_s` and `E-ASYNC-RAISE-POLY` above).
+        let doc = doc_concat(
+          [
+            @emit.Doc::doc_lines(docs),
+            emit_attrs_doc(attrs),
+            .Text(
+              "\{vp}impl\{tp} \{trait_name} for \{render_ty_safe_env(norm_self)} with fn \{method_name}",
+            ),
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              param_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+            .Text("\{eff_s} "),
+            body_doc,
+          ],
+        )
+        [make_decl_block(doc, b, span, .Projected)]
+      }
+    }
+    Const(vis~, name~, ty~, value~, attrs~, docs~, span~) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_expr(value)
+      let omit_ty = is_omittable_ty_env(ty)
+      let val_doc : @emit.Doc = match value {
+        Array(elems=[], ..) if omit_ty == false => .Text("[]")
+        _ => emit_value_expr_doc(value)
+      }
+      let bind_kw = if !name.is_empty() &&
+        name.code_unit_at(0) >= 0x41 &&
+        name.code_unit_at(0) <= 0x5a {
+        "const"
+      } else {
+        "let"
+      }
+      let head_doc : @emit.Doc = if omit_ty {
+        .Text("\{default_priv_vis_prefix(vis)}\{bind_kw} \{name} = ")
+      } else {
+        doc_concat(
+          [
+            .Text("\{default_priv_vis_prefix(vis)}\{bind_kw} \{name} : "),
+            emit_ty_doc(ty),
+            .Text(" = "),
+          ],
+        )
+      }
+      let is_dict_const = match normalize_spine_for_lower(ty) {
+        Named(def~, ..) =>
+          def.name.has_suffix("Dict") && name.contains("_dict_")
+        _ => false
+      }
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc_with_hidden(
+            attrs,
+            is_dict_const || hidden_decls.contains(name),
+          ),
+          head_doc,
+          val_doc,
+        ],
+      )
+      [
+        make_decl_block(
+          doc,
+          b,
+          span,
+          if is_dict_const { .Synthesized } else { .Projected },
+        ),
+      ]
+    }
+    Let(vis~, name~, ty~, value~, attrs~, docs~, span~) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_expr(value)
+      let omit_ty = match ty {
+        None => true
+        Some(t) => is_omittable_ty_env(t)
+      }
+      let val_doc : @emit.Doc = match value {
+        Array(elems=[], ..) if !omit_ty => .Text("[]")
+        _ => emit_value_expr_doc(value)
+      }
+      let head_doc : @emit.Doc = match ty {
+        Some(t) if !omit_ty =>
+          doc_concat(
+            [
+              .Text("\{default_priv_vis_prefix(vis)}let \{name} : "),
+              emit_ty_doc(t),
+              .Text(" = "),
+            ],
+          )
+        _ => .Text("\{default_priv_vis_prefix(vis)}let \{name} = ")
+      }
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc_with_hidden(attrs, hidden_decls.contains(name)),
+          head_doc,
+          val_doc,
+        ],
+      )
+      [make_decl_block(doc, b, span, .Projected)]
+    }
+    Test(name~, params~, err~, is_async~, body~, attrs~, docs~, span~) => {
+      given b : DocBuilder = DocBuilder::new()
+      b.record_mutated_params(params)
+      b.record_mutated_expr(body)
+      if is_async && err is Some(MaybeError(_)) {
+        b.record_error(
+          "MoonBit does not allow `async test` with error-polymorphic `raise?`",
+          span~,
+          code="E-ASYNC-RAISE-POLY",
+        )
+      }
+      // MoonBit 1.0 `test` blocks implicitly allow `raise` and reject explicit
+      // `raise`/`noraise` clauses on the test header (`E3002`), so `err` is
+      // validated above and not printed after the header.
+      let async_kw = if is_async { "async " } else { "" }
+      let head : @emit.Doc = match name {
+        Some(n) => .Text("\{async_kw}test \{@quote.escape_string(n)} ")
+        None => .Text("\{async_kw}test ")
+      }
+      env.push()
+      defer env.pop()
+      let params_doc : @emit.Doc = if params.is_empty() {
+        .Empty
+      } else {
+        let param_docs = params.map(fn(p) { emit_param_doc(p, true) })
+        doc_concat(
+          [
+            @emit.Doc::delimited(
+              "(",
+              ")",
+              param_docs,
+              space_inside=false,
+              trailing_comma=true,
+            ),
+            .Text(" "),
+          ],
+        )
+      }
+      let doc = doc_concat(
+        [
+          @emit.Doc::doc_lines(docs),
+          emit_attrs_doc(attrs),
+          head,
+          params_doc,
+          emit_block_doc(body),
+        ],
+      )
+      [make_decl_block(doc, b, span, .Projected)]
+    }
+    AssocTrait(..)
+    | AssocImpl(..)
+    | HktTrait(..)
+    | HktImpl(..) => {
+      let b = DocBuilder::new()
+      b.record_error(
+        "unlowered high-level declaration reached `.mbt` emission",
+        span=decl.span(),
+        code="E-LOWER-UNLOWERED-DECL",
+      )
+      [make_decl_block(.Empty, b, decl.span(), .Projected)]
+    }
+    Using(vis~, pkg~, items~, attrs~, docs~, span~) => {
+      let #(pub_items~, hidden_items~) = partition_using_items(items)
+      let pkg_ref = if pkg.has_prefix("@") { pkg } else { "@\{pkg}" }
+      let vp = default_priv_vis_prefix(vis)
+      let blocks : Array[EmittedDeclBlock] = []
+      if !pub_items.is_empty() {
+        let b = DocBuilder::new()
+        let doc = doc_concat(
+          [
+            @emit.Doc::doc_lines(docs),
+            emit_attrs_doc(attrs),
+            .Text("\{vp}using \{pkg_ref} "),
+            @emit.Doc::delimited(
+              "{",
+              "}",
+              pub_items,
+              space_inside=true,
+              trailing_comma=true,
+            ),
+          ],
+        )
+        blocks.push(make_decl_block(doc, b, span, .Projected))
+      }
+      if !hidden_items.is_empty() {
+        let b = DocBuilder::new()
+        let doc = doc_concat(
+          [
+            emit_attrs_doc_with_hidden(attrs, true),
+            .Text("\{vp}using \{pkg_ref} "),
+            @emit.Doc::delimited(
+              "{",
+              "}",
+              hidden_items,
+              space_inside=true,
+              trailing_comma=true,
+            ),
+          ],
+        )
+        blocks.push(make_decl_block(doc, b, span, .Synthesized))
+      }
+      blocks
+    }
+  }
+}
+

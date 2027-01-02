@@ -1,0 +1,308 @@
+///|
+/// Lossless `coppice` CST inspection (`graft/viewSyntaxTree`), `cambium`
+/// incremental query graph diagnostics (`graft/inspectCambium`), and shared
+/// `@coppice.LineIndex` coordinate & CST item lookup helpers.
+
+///|
+fn coppice_range_to_lsp_json(
+  text : String,
+  idx : @coppice.LineIndex,
+  tr : @coppice.TextRange,
+  enc : PositionEncoding,
+) -> Json {
+  let s = idx.line_col(tr.start())
+  let e = idx.line_col(tr.end())
+  if enc is Utf16 || idx.is_ascii_only() {
+    return lsp_range_json(s.line, s.col, e.line, e.col)
+  }
+  let sc = col_utf16_to_client(text, idx, s.line, s.col, enc)
+  let ec = col_utf16_to_client(text, idx, e.line, e.col, enc)
+  lsp_range_json(s.line, sc, e.line, ec)
+}
+
+///|
+fn lower_range_to_lsp_json(
+  text : String,
+  idx : @coppice.LineIndex,
+  r : @lower.TextRange,
+  enc : PositionEncoding,
+) -> Json {
+  let max_len = text.length()
+  let s = clamp_i32(r.start, 0, max_len)
+  let e = clamp_i32(r.end, s, max_len)
+  let tr = @coppice.TextRange::new(
+    @coppice.TextSize::from_int(s),
+    @coppice.TextSize::from_int(e),
+  )
+  coppice_range_to_lsp_json(text, idx, tr, enc)
+}
+
+///|
+fn client_pos_to_coppice_offset(
+  text : String,
+  idx : @coppice.LineIndex,
+  raw : (Int32, Int32),
+  enc : PositionEncoding,
+) -> @coppice.TextSize {
+  let (line, col) = raw
+  let col_u16 = col_client_to_utf16(text, idx, line, col, enc)
+  idx.offset_clamped(@coppice.LineCol::new(line, col_u16))
+}
+
+///|
+fn client_range_to_coppice_offsets(
+  text : String,
+  idx : @coppice.LineIndex,
+  raw : (Int32, Int32, Int32, Int32),
+  enc : PositionEncoding,
+) -> (@coppice.TextSize, @coppice.TextSize) {
+  let (sl, sc, el, ec) = raw
+  let s = client_pos_to_coppice_offset(text, idx, (sl, sc), enc)
+  let e = client_pos_to_coppice_offset(text, idx, (el, ec), enc)
+  if e < s { (e, s) } else { (s, e) }
+}
+
+///|
+fn is_inspectable_item_kind(kind : @cst.GKind) -> Bool {
+  match kind {
+    FnItem
+    | StructItem
+    | EnumItem
+    | TraitItem
+    | ImplItem
+    | MatchTypeItem
+    | TypeAliasItem
+    | TestItem
+    | ExtendItem
+    | SuberrorItem
+    | ConstItem
+    | LetItem
+    | ExternItem
+    | UsingDeclItem => true
+    _ => false
+  }
+}
+
+///|
+fn find_enclosing_inspectable_item(
+  root : @coppice.SyntaxNode,
+  start_off : @coppice.TextSize,
+  end_off : @coppice.TextSize,
+) -> @coppice.SyntaxNode? {
+  let (lo, hi) = if end_off < start_off {
+    (end_off, start_off)
+  } else {
+    (start_off, end_off)
+  }
+  let mut boundary_match : @coppice.SyntaxNode? = None
+  for child in root.children() {
+    if !is_inspectable_item_kind(@cst.GKind::from_raw(child.kind())) {
+      continue
+    }
+    let tr = child.text_range()
+    if lo == hi {
+      if lo >= tr.start() && lo < tr.end() { return Some(child) }
+      if lo == tr.end() && boundary_match is None {
+        boundary_match = Some(child)
+      }
+    } else if lo >= tr.start() && hi <= tr.end() {
+      return Some(child)
+    }
+  }
+  boundary_match
+}
+
+///|
+fn find_indented_item_on_line(
+  parsed : @cst.CstParseResult,
+  src_text : String,
+  line_0 : Int32,
+) -> @coppice.SyntaxNode? {
+  guard parsed.line_index.line_range_trimmed(line_0) is Some(lr) else {
+    return None
+  }
+  let mut probe = lr.start().to_int()
+  let limit = lr.end().to_int()
+  while probe < limit && is_horiz_ws(src_text.code_unit_at(probe)) {
+    probe += 1
+  }
+  if probe < limit {
+    let p_ts = @coppice.TextSize::from_int(probe)
+    find_enclosing_inspectable_item(parsed.root, p_ts, p_ts)
+  } else {
+    None
+  }
+}
+
+///|
+fn inspect_item_name(
+  root : @coppice.SyntaxNode,
+  item : @coppice.SyntaxNode,
+) -> String {
+  let item_range = item.text_range()
+  for sym in @cst.outline_symbols(root) {
+    if sym.range == item_range { return sym.name }
+  }
+  extract_item_name(item, @cst.GKind::from_raw(item.kind()), 0)
+}
+
+///|
+fn trimmed_node_range(node : @coppice.SyntaxNode) -> @coppice.TextRange {
+  node.trimmed_range(fn(k) { @cst.GKind::from_raw(k).is_trivia() })
+}
+
+///|
+fn view_syntax_tree_payload(
+  uri : String,
+  range : (Int32, Int32, Int32, Int32)?,
+) using (db : LspDb) -> Json {
+  let parsed = db.cst_of(uri)
+  let enc = db.client_encoding
+  let src_text = match db.get_doc_text(uri) {
+    Some(txt) => txt
+    None => parsed.root.text()
+  }
+  let target = match range {
+    Some(raw) => {
+      let (lo, hi) = client_range_to_coppice_offsets(
+        src_text,
+        parsed.line_index,
+        raw,
+        enc,
+      )
+      parsed.root.covering_node(@coppice.TextRange::new(lo, hi))
+    }
+    None => parsed.root
+  }
+  let dump : String = target.debug_dump(
+    fn(k) { @cst.GKind::from_raw(k).to_string() },
+  )
+  let kind_str : String = @cst.GKind::from_raw(target.kind()).to_string()
+  let range_j : Json = coppice_range_to_lsp_json(
+    src_text,
+    parsed.line_index,
+    target.text_range(),
+    enc,
+  )
+  let err_count : Int32 = parsed.errors.length()
+  encode_row(
+    #(
+      uri = uri,
+      kind = kind_str,
+      range = range_j,
+      tree = dump,
+      errorCount = err_count,
+    ),
+  )
+}
+
+///|
+/// Dumps the lossless `coppice` CST for `uri` (either the tightest covering node
+/// of `range` or the whole document root).
+pub fn handle_view_syntax_tree(
+  db : LspDb,
+  uri : String,
+  range? : (Int32, Int32, Int32, Int32),
+) -> Json {
+  given cur_db : LspDb = db
+  view_syntax_tree_payload(uri, range)
+}
+
+///|
+fn explain_dep_to_json(d : @cambium.DepInfo) -> Json {
+  let label : String = d.label
+  let changed_at : Json = Json::number(d.changed_at.as_int64().to_double())
+  let durability : String = Show::to_string(d.durability)
+  let stale : Bool = d.stale
+  encode_row(
+    #(
+      label = label,
+      changedAt = changed_at,
+      durability = durability,
+      stale = stale,
+    ),
+  )
+}
+
+///|
+fn explain_report_to_json(report : @cambium.ExplainReport) -> Json {
+  let query : String = report.query
+  let initialized : Bool = report.initialized
+  let verified_at : Json = Json::number(
+    report.verified_at.as_int64().to_double(),
+  )
+  let changed_at : Json = Json::number(report.changed_at.as_int64().to_double())
+  let durability : String = Show::to_string(report.durability)
+  let stale : Bool = report.stale
+  let reason : String = report.reason
+  let deps : Array[Json] = report.deps.map(explain_dep_to_json)
+  encode_row(
+    #(
+      query = query,
+      initialized = initialized,
+      verifiedAt = verified_at,
+      changedAt = changed_at,
+      durability = durability,
+      stale = stale,
+      reason = reason,
+      deps = deps,
+    ),
+  )
+}
+
+///|
+fn cambium_stats_to_json(stats : @cambium.Stats) -> Json {
+  let recomputations : Int32 = stats.recomputations
+  let cache_hits : Int32 = stats.cache_hits
+  let durability_skips : Int32 = stats.durability_skips
+  let deep_verifications : Int32 = stats.deep_verifications
+  let early_cutoffs : Int32 = stats.early_cutoffs
+  let input_changes : Int32 = stats.input_changes
+  let cancellations : Int32 = stats.cancellations
+  let cycle_recoveries : Int32 = stats.cycle_recoveries
+  let fixpoint_iterations : Int32 = stats.fixpoint_iterations
+  let sweeps : Int32 = stats.sweeps
+  encode_row(
+    #(
+      recomputations = recomputations,
+      cache_hits = cache_hits,
+      durability_skips = durability_skips,
+      deep_verifications = deep_verifications,
+      early_cutoffs = early_cutoffs,
+      input_changes = input_changes,
+      cancellations = cancellations,
+      cycle_recoveries = cycle_recoveries,
+      fixpoint_iterations = fixpoint_iterations,
+      sweeps = sweeps,
+    ),
+  )
+}
+
+///|
+fn inspect_cambium_payload(uri : String) using (db : LspDb) -> Json {
+  let pkg_dir : String = path_parent_dir(uri_to_path(uri))
+  let stats_j : Json = cambium_stats_to_json(db.cambium_stats())
+  let item_report_j : Json = explain_report_to_json(db.explain_item_tree(uri))
+  let pkg_report_j : Json = explain_report_to_json(
+    db.explain_pkg_skeleton(pkg_dir),
+  )
+  let rev : Json = Json::number(db.runtime.revision().as_int64().to_double())
+  encode_row(
+    #(
+      uri = uri,
+      pkgDir = pkg_dir,
+      revision = rev,
+      stats = stats_j,
+      item_tree = item_report_j,
+      pkg_skeleton = pkg_report_j,
+    ),
+  )
+}
+
+///|
+/// Inspects `cambium` incremental query runtime stats and `ExplainReport`
+/// summaries for `item_tree` and `pkg_skeleton` on `uri`.
+pub fn handle_inspect_cambium(db : LspDb, uri : String) -> Json {
+  given cur_db : LspDb = db
+  inspect_cambium_payload(uri)
+}

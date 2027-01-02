@@ -1,0 +1,1383 @@
+///|
+/// Fault-tolerant lossless CST parser built on `graft-contrib/coppice`.
+#derive(Eq, Debug)
+pub(all) struct CstError {
+  message : String
+  range : @coppice.TextRange
+}
+
+///|
+pub extend CstError with Eq::{equal, not_equal}
+
+///|
+pub extend CstError with Debug::{to_repr}
+
+///|
+/// Top-level declaration outline extracted from the CST (for LSP `documentSymbol`).
+#derive(Eq, Debug)
+pub(all) struct CstSymbol {
+  name : String
+  kind : GKind
+  range : @coppice.TextRange
+  selection_range : @coppice.TextRange
+}
+
+///|
+pub extend CstSymbol with Eq::{equal, not_equal}
+
+///|
+pub extend CstSymbol with Debug::{to_repr}
+
+///|
+/// Output of `parse_cst` / `reparse_cst`, guaranteeing `root.text() == original_src`.
+pub(all) struct CstParseResult {
+  root : @coppice.SyntaxNode
+  errors : Array[CstError]
+  line_index : @coppice.LineIndex
+}
+
+///|
+pub impl Eq for CstParseResult with fn equal(self, other) {
+  self.root == other.root && self.errors == other.errors
+}
+
+///|
+pub extend CstParseResult with Eq::{equal, not_equal}
+
+///|
+let max_expr_depth : Int32 = 256
+
+///|
+let max_type_depth : Int32 = 256
+
+///|
+let max_pat_depth : Int32 = 256
+
+///|
+let max_group_depth : Int32 = 256
+
+///|
+type ParenHead = #(
+  has_comma : Bool,
+  has_colon : Bool,
+  is_empty : Bool,
+  after : GKind?,
+)
+
+///|
+type EditBounds = #(prefix : Int32, suffix : Int32)
+
+///|
+type DelimSpec = #(open : GKind, close : GKind, node : GKind)
+
+///|
+type BindingPower = #(left : Int32, right : Int32)
+
+///|
+type ItemHead = #(cp : @coppice.Checkpoint, has_vis : Bool)
+
+///|
+fn make_delim(open : GKind, close : GKind, node : GKind) -> DelimSpec {
+  #(open~, close~, node~)
+}
+
+///|
+priv struct CstParser {
+  tokens : Array[(GKind, String)]
+  base_offset : Int32
+  mut cur_off : Int32
+  mut offsets : Array[Int32]
+  mut total_len : Int32
+  mut offsets_ready : Bool
+  mut pos : Int32
+  builder : @coppice.GreenNodeBuilder
+  cache : @coppice.NodeCache
+  errors : Array[CstError]
+  mut expr_depth : Int32
+  mut type_depth : Int32
+  mut pat_depth : Int32
+  mut group_depth : Int32
+  mut in_match_guard : Bool
+  reuse : @coppice.ReuseCursor?
+  reuse_old_root : @coppice.GreenNode?
+  reuse_old_has_errors : Bool
+  mut last_error_bump_idx : Int32
+  mut last_error_bump_tok_pos : Int32
+}
+
+///|
+fn CstParser::new(
+  tokens : Array[(GKind, String)],
+  builder : @coppice.GreenNodeBuilder,
+  cache : @coppice.NodeCache,
+  base_offset~ : Int32 = 0,
+  reuse? : @coppice.ReuseCursor,
+  reuse_old_root? : @coppice.GreenNode,
+  reuse_old_has_errors~ : Bool = true,
+) -> CstParser {
+  {
+    tokens,
+    base_offset,
+    cur_off: base_offset,
+    offsets: [],
+    total_len: base_offset,
+    offsets_ready: false,
+    pos: 0,
+    builder,
+    cache,
+    errors: [],
+    expr_depth: 0,
+    type_depth: 0,
+    pat_depth: 0,
+    group_depth: 0,
+    in_match_guard: false,
+    reuse,
+    reuse_old_root,
+    reuse_old_has_errors,
+    last_error_bump_idx: -1,
+    last_error_bump_tok_pos: -1,
+  }
+}
+
+///|
+fn ensure_offsets() using (p : CstParser) -> Unit {
+  if p.offsets_ready {
+    return
+  }
+  let offsets : Array[Int32] = Array(capacity=p.tokens.length())
+  let mut off = p.base_offset
+  for tok in p.tokens {
+    offsets.push(off)
+    off += tok.1.length()
+  }
+  p.offsets = offsets
+  p.total_len = off
+  p.offsets_ready = true
+}
+
+///|
+fn at_eof() using (p : CstParser) -> Bool {
+  p.pos >= p.tokens.length()
+}
+
+///|
+fn cur_offset() using (p : CstParser) -> Int32 {
+  p.cur_off
+}
+
+///|
+fn peek_raw_kind() using (p : CstParser) -> GKind? {
+  if p.pos < p.tokens.length() {
+    Some(p.tokens[p.pos].0)
+  } else {
+    None
+  }
+}
+
+///|
+fn peek_raw_is(kind : GKind) using (p : CstParser) -> Bool {
+  p.pos < p.tokens.length() && p.tokens[p.pos].0 == kind
+}
+
+///|
+/// Returns the `n`-th non-trivia token index from `p.pos`, or `None` at EOF.
+/// Skips `Whitespace`, `Newline`, and `LineComment`.
+fn nth_sig_index(n : Int32) using (p : CstParser) -> Int32? {
+  let mut i = p.pos
+  let mut seen : Int32 = 0
+  let len = p.tokens.length()
+  while i < len {
+    let k = p.tokens[i].0
+    if !k.is_trivia() {
+      if seen == n {
+        return Some(i)
+      }
+      if k == BlockSep {
+        return None
+      }
+      seen += 1
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+fn peek_sig_kind(n~ : Int32 = 0) using (p : CstParser) -> GKind? {
+  match nth_sig_index(n) {
+    Some(idx) => Some(p.tokens[idx].0)
+    None => None
+  }
+}
+
+///|
+fn peek_sig_is(kind : GKind, n~ : Int32 = 0) using (p : CstParser) -> Bool {
+  match nth_sig_index(n) {
+    Some(idx) => p.tokens[idx].0 == kind
+    None => false
+  }
+}
+
+///|
+fn at_sig_word(word : String, n~ : Int32 = 0) using (p : CstParser) -> Bool {
+  match nth_sig_index(n) {
+    Some(idx) => p.tokens[idx].0 == Ident && p.tokens[idx].1 == word
+    None => false
+  }
+}
+
+///|
+/// Returns `true` if a `Newline` token occurs between `p.pos` and the next
+/// non-trivia token (or EOF).
+fn has_newline_before_sig() using (p : CstParser) -> Bool {
+  let mut i = p.pos
+  let len = p.tokens.length()
+  while i < len {
+    let k = p.tokens[i].0
+    if k == Newline {
+      return true
+    }
+    if !k.is_trivia() {
+      return false
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+/// Returns `true` if there is no `Newline` trivia token anywhere between the
+/// `from_n`-th and `to_n`-th significant tokens (inclusive).
+fn no_newline_between_sigs(from_n : Int32, to_n : Int32) using (
+  p : CstParser,
+) -> Bool {
+  guard nth_sig_index(from_n) is Some(i0) && nth_sig_index(to_n) is Some(i1) else {
+    return false
+  }
+  let mut i = i0
+  while i <= i1 {
+    if p.tokens[i].0 == Newline {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+///|
+/// Returns `true` if there is NO trivia/whitespace between `p.pos` and the next
+/// significant token, and that token has kind `kind`.
+fn at_adjacent(kind : GKind) using (p : CstParser) -> Bool {
+  peek_raw_is(kind)
+}
+
+///|
+fn checkpoint() using (p : CstParser) -> @coppice.Checkpoint {
+  p.builder.checkpoint()
+}
+
+///|
+fn start_node(kind : GKind) using (p : CstParser) -> Unit {
+  p.builder.start_node(kind.to_raw())
+}
+
+///|
+fn start_node_at(cp : @coppice.Checkpoint, kind : GKind) using (
+  p : CstParser,
+) -> Unit {
+  p.builder.start_node_at(cp, kind.to_raw())
+}
+
+///|
+fn finish_node() using (p : CstParser) -> Unit {
+  p.builder.finish_node()
+}
+
+///|
+fn bump() using (p : CstParser) -> Unit {
+  if p.pos < p.tokens.length() {
+    let (k, text) = p.tokens[p.pos]
+    let tok_off = p.cur_off
+    let tok_len = text.length()
+    p.builder.token(k.to_raw(), text)
+    if k == ErrorTok {
+      let start = @coppice.TextSize::from_int(tok_off)
+      let end = @coppice.TextSize::from_int(tok_off + tok_len)
+      let (err_msg, _, _) = classify_error_token(text)
+      p.errors.push(
+        {
+          message: err_msg,
+          range: @coppice.TextRange::new(start, end),
+        },
+      )
+    }
+    p.pos += 1
+    p.cur_off = tok_off + tok_len
+  }
+}
+
+///|
+/// Consumes one token inside an opaque DSL macro body without emitting `ErrorTok`
+/// diagnostics (preserving lossless text and keeping `green_node_has_errors`
+/// false for valid DSL punctuation such as `$1`, backticks, or SQL `--` comments).
+fn bump_opaque() using (p : CstParser) -> Unit {
+  if p.pos < p.tokens.length() {
+    let (k, text) = p.tokens[p.pos]
+    let emitted : GKind = if k == ErrorTok { .ProofSym } else { k }
+    p.builder.token(emitted.to_raw(), text)
+    p.pos += 1
+    p.cur_off += text.length()
+  }
+}
+
+///|
+/// Consumes leading pure trivia (`Whitespace`, `Newline`, `LineComment`).
+/// Does NOT consume `DocComment` or `BlockSep`.
+fn eat_trivia() using (p : CstParser) -> Unit {
+  while peek_raw_kind() is Some(k) && k.is_trivia() {
+    bump()
+  }
+}
+
+///|
+/// Consumes trivia AND any stray `DocComment`s inside expressions/lists where
+/// doc comments have no declaration owner.
+fn eat_trivia_and_docs() using (p : CstParser) -> Unit {
+  while peek_raw_kind() is Some(k) && (k.is_trivia() || k == DocComment) {
+    bump()
+  }
+}
+
+///|
+fn eat_sig(kind : GKind) using (p : CstParser) -> Bool {
+  if peek_sig_is(kind) {
+    eat_trivia()
+    bump()
+    true
+  } else {
+    false
+  }
+}
+
+///|
+fn record_error(message : String, start_off : Int32, end_off : Int32) using (
+  p : CstParser,
+) -> Unit {
+  let s = @coppice.TextSize::from_int(start_off)
+  let e = @coppice.TextSize::from_int(
+    if end_off >= start_off { end_off } else { start_off },
+  )
+  p.errors.push({ message, range: @coppice.TextRange::new(s, e), })
+}
+
+///|
+/// Emits a zero-width `ErrorNode` marker and records a `CstError` at current
+/// significant position. Keeping an `ErrorNode` in the Green tree guarantees
+/// `green_has_errors(node)` is exact for incremental `reparse_cst` reuse.
+fn emit_missing_error(message : String) using (p : CstParser) -> Unit {
+  let off = match nth_sig_index(0) {
+    Some(idx) =>
+      if p.offsets_ready {
+        p.offsets[idx]
+      } else {
+        let mut o = p.cur_off
+        for i in p.pos..<idx {
+          o += p.tokens[i].1.length()
+        }
+        o
+      }
+    None => {
+      ensure_offsets()
+      p.total_len
+    }
+  }
+  start_node(.ErrorNode)
+  finish_node()
+  record_error(message, off, off)
+}
+
+///|
+/// Emits a zero-width `ErrorNode` marker and records an error spanning `[start_off, end_off)`.
+fn emit_unclosed_error(
+  message : String,
+  open_off : Int32,
+  end_off : Int32,
+) using (p : CstParser) -> Unit {
+  start_node(.ErrorNode)
+  finish_node()
+  record_error(message, open_off, end_off)
+}
+
+///|
+/// Expects significant token `kind`; if missing, records an `ErrorNode` + `CstError`
+/// without consuming the unexpected token.
+fn expect_sig(kind : GKind, label : String) using (p : CstParser) -> Bool {
+  if eat_sig(kind) {
+    true
+  } else {
+    emit_missing_error(@graft_macros.fmt_str!("expected {label:s}"))
+    false
+  }
+}
+
+///|
+fn only_trivia_or_docs_between_toks(
+  tokens : Array[(GKind, String)],
+  from_pos : Int32,
+  to_pos : Int32,
+) -> Bool {
+  if from_pos < 0 || from_pos > to_pos || to_pos > tokens.length() {
+    return false
+  }
+  for i in from_pos..<to_pos {
+    let k = tokens[i].0
+    if !k.is_trivia() && k != DocComment {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Consumes one unexpected significant token wrapped in `ErrorNode` and records `message`,
+/// coalescing consecutive identical `error_bump` runs separated only by trivia into one range.
+fn error_bump(message : String) using (p : CstParser) -> Unit {
+  eat_trivia()
+  if at_eof() {
+    emit_missing_error(message)
+    return
+  }
+  let start = cur_offset()
+  let tok_kind = p.tokens[p.pos].0
+  let can_coalesce = tok_kind != ErrorTok &&
+    p.last_error_bump_idx >= 0 &&
+    p.last_error_bump_idx < p.errors.length() &&
+    p.errors[p.last_error_bump_idx].message == message &&
+    only_trivia_or_docs_between_toks(p.tokens, p.last_error_bump_tok_pos, p.pos)
+  if can_coalesce {
+    while p.errors.length() > p.last_error_bump_idx + 1 {
+      let tail = p.errors[p.errors.length() - 1]
+      if tail.range.is_empty() && tail.range.start().to_int() >= start {
+        ignore(p.errors.pop())
+      } else {
+        break
+      }
+    }
+  }
+  start_node(.ErrorNode)
+  bump()
+  finish_node()
+  let end_off = cur_offset()
+  if can_coalesce && p.last_error_bump_idx < p.errors.length() {
+    let prev = p.errors[p.last_error_bump_idx]
+    p.errors[p.last_error_bump_idx] = {
+      message: prev.message,
+      range: @coppice.TextRange::new(
+        prev.range.start(),
+        @coppice.TextSize::from_int(end_off),
+      ),
+    }
+    p.last_error_bump_tok_pos = p.pos
+  } else if tok_kind != ErrorTok {
+    record_error(message, start, end_off)
+    p.last_error_bump_idx = p.errors.length() - 1
+    p.last_error_bump_tok_pos = p.pos
+  } else {
+    p.last_error_bump_idx = -1
+    p.last_error_bump_tok_pos = -1
+  }
+}
+
+///|
+/// Returns `true` if `k` is a name-like token valid as a field/method/attribute identifier.
+fn is_ident_like(k : GKind) -> Bool {
+  k == Ident || k == UpperIdent || k.is_keyword()
+}
+
+///|
+/// Returns `true` if `k` is a lower identifier or contextual keyword usable as a name.
+fn is_lower_name(k : GKind) -> Bool {
+  match k {
+    Ident | KwDerived | KwUsing | KwGiven | KwSelf => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` if `(k, text)` can continue a package path segment after its
+/// leading identifier (`-`, ident-like, integer/bigint literals, or dot-free/plus-free
+/// float/double literals like `2f`, `2e3`).
+fn is_pkg_cont_tok(k : GKind, text : String) -> Bool {
+  if is_ident_like(k) || k == Minus {
+    return true
+  }
+  match k {
+    IntLit | Int64Lit | UIntLit | UInt64Lit | BigIntLit => true
+    FloatLit | DoubleLit => !text.contains(".") && !text.contains("+")
+    _ => false
+  }
+}
+
+///|
+/// Consumes `@seg([-seg|/seg]*)` accepting `is_ident_like` segment starts followed
+/// by any adjacent `is_pkg_cont_tok` tokens within each `/`-separated segment.
+fn parse_pkg_path() using (p : CstParser) -> Unit {
+  eat_trivia()
+  if !peek_raw_is(.At) {
+    return
+  }
+  bump() // `@`
+  eat_trivia()
+  while peek_raw_kind() is Some(k) && is_ident_like(k) {
+    bump()
+    while p.pos < p.tokens.length() &&
+      is_pkg_cont_tok(p.tokens[p.pos].0, p.tokens[p.pos].1) {
+      bump()
+    }
+    if at_adjacent(.Slash) {
+      bump() // `/`
+    } else {
+      break
+    }
+  }
+}
+
+///|
+/// Looks ahead over `@seg([-seg|/seg]*)` starting at significant token `start_n`
+/// (verifying raw token adjacency within and across `/` segments) and returns the
+/// significant-token offset immediately after the package path.
+fn skip_pkg_path_sig(start_n : Int32) using (p : CstParser) -> Int32? {
+  if peek_sig_kind(n=start_n) != Some(At) {
+    return None
+  }
+  let mut n = start_n + 1
+  guard nth_sig_index(n) is Some(first_idx) else { return None }
+  let mut idx = first_idx
+  while true {
+    if idx >= p.tokens.length() || !is_ident_like(p.tokens[idx].0) {
+      return None
+    }
+    idx += 1
+    n += 1
+    while idx < p.tokens.length() &&
+      is_pkg_cont_tok(p.tokens[idx].0, p.tokens[idx].1) {
+      idx += 1
+      n += 1
+    }
+    if idx < p.tokens.length() && p.tokens[idx].0 == Slash {
+      idx += 1
+      n += 1
+    } else {
+      break
+    }
+  }
+  Some(n)
+}
+
+///|
+fn pop_group_depth() using (p : CstParser) -> Unit {
+  p.group_depth -= 1
+}
+
+///|
+fn pop_expr_depth() using (p : CstParser) -> Unit {
+  p.expr_depth -= 1
+}
+
+///|
+fn pop_type_depth() using (p : CstParser) -> Unit {
+  p.type_depth -= 1
+}
+
+///|
+fn pop_pat_depth() using (p : CstParser) -> Unit {
+  p.pat_depth -= 1
+}
+
+///|
+/// Consumes a balanced delimiter group `( ... )`, `[ ... ]`, or `{ ... }` as a
+/// generic group node (used for attribute args, proof blocks, and error fallback).
+fn parse_balanced_group(spec : DelimSpec) using (p : CstParser) -> Unit {
+  let #(open~, close~, node = node_kind) = spec
+  if p.group_depth >= max_group_depth {
+    error_bump("delimiter nesting limit exceeded")
+    return
+  }
+  p.group_depth += 1
+  defer pop_group_depth()
+  eat_trivia()
+  let open_off = cur_offset()
+  start_node(node_kind)
+  if peek_raw_is(open) {
+    bump()
+  } else {
+    emit_missing_error("expected opening delimiter")
+    finish_node()
+    return
+  }
+  while !at_eof() {
+    let k = p.tokens[p.pos].0
+    if k == close {
+      bump()
+      finish_node()
+      return
+    }
+    if k == BlockSep {
+      break
+    }
+    match k {
+      LParen => parse_balanced_group(make_delim(.LParen, .RParen, .ParenGroup))
+      LBracket =>
+        parse_balanced_group(make_delim(.LBracket, .RBracket, .BracketGroup))
+      LBrace => parse_balanced_group(make_delim(.LBrace, .RBrace, .BraceGroup))
+      RParen | RBracket | RBrace => {
+        let label = delim_label(close)
+        emit_unclosed_error(
+          @graft_macros.fmt_str!("unclosed delimiter (expected '{label:s}')"),
+          open_off,
+          cur_offset(),
+        )
+        finish_node()
+        return
+      }
+      _ => bump()
+    }
+  }
+  let label = delim_label(close)
+  emit_unclosed_error(
+    @graft_macros.fmt_str!("unclosed delimiter (expected '{label:s}')"),
+    open_off,
+    cur_offset(),
+  )
+  finish_node()
+}
+
+///|
+fn delim_label(close : GKind) -> String {
+  match close {
+    RParen => ")"
+    RBracket => "]"
+    RBrace => "}"
+    _ => "delimiter"
+  }
+}
+
+///|
+/// Consumes a balanced delimiter group inside a brace macro body (`!{ ... }`)
+/// in DSL-friendly opaque mode:
+/// - Accepts DSL tokens (`'eng'`, `:param`, `$1`, backticks, `\`, etc.) without
+///   emitting false `ErrorTok` diagnostics.
+/// - Treats SQL/DSL `--` line comments (when not immediately followed by an
+///   identifier like `--flag`) as raw line comments so apostrophes or unbalanced
+///   braces inside `-- ...` comments do not trigger false delimiter errors.
+/// - Still reports genuinely unclosed or mismatched `{`/`(`/ `[` delimiters and
+///   stops at `///|` (`BlockSep`) to isolate sibling top-level items.
+fn parse_macro_balanced_group(spec : DelimSpec) using (p : CstParser) -> Unit {
+  let #(open~, close~, node = node_kind) = spec
+  if p.group_depth >= max_group_depth {
+    error_bump("delimiter nesting limit exceeded")
+    return
+  }
+  p.group_depth += 1
+  defer pop_group_depth()
+  eat_trivia()
+  let open_off = cur_offset()
+  start_node(node_kind)
+  if peek_raw_is(open) {
+    bump()
+  } else {
+    emit_missing_error("expected opening delimiter")
+    finish_node()
+    return
+  }
+  while !at_eof() {
+    let k = p.tokens[p.pos].0
+    if k == close {
+      bump()
+      finish_node()
+      return
+    }
+    if k == BlockSep {
+      break
+    }
+    // SQL/DSL `--` line comment (avoid treating CLI `--flag` as a line comment).
+    if k == Minus &&
+      p.pos + 1 < p.tokens.length() &&
+      p.tokens[p.pos + 1].0 == Minus {
+      let is_flag = p.pos + 2 < p.tokens.length() &&
+        (p.tokens[p.pos + 2].0 == Ident || p.tokens[p.pos + 2].0 == UpperIdent)
+      if !is_flag {
+        bump_opaque()
+        bump_opaque()
+        while !at_eof() {
+          let ck = p.tokens[p.pos].0
+          if ck == Newline || ck == BlockSep {
+            break
+          }
+          bump_opaque()
+        }
+        continue
+      }
+    }
+    match k {
+      LParen =>
+        parse_macro_balanced_group(make_delim(.LParen, .RParen, .ParenGroup))
+      LBracket =>
+        parse_macro_balanced_group(
+          make_delim(.LBracket, .RBracket, .BracketGroup),
+        )
+      LBrace =>
+        parse_macro_balanced_group(make_delim(.LBrace, .RBrace, .BraceGroup))
+      RParen | RBracket | RBrace => {
+        let label = delim_label(close)
+        emit_unclosed_error(
+          @graft_macros.fmt_str!("unclosed delimiter (expected '{label:s}')"),
+          open_off,
+          cur_offset(),
+        )
+        finish_node()
+        return
+      }
+      _ => bump_opaque()
+    }
+  }
+  let label = delim_label(close)
+  emit_unclosed_error(
+    @graft_macros.fmt_str!("unclosed delimiter (expected '{label:s}')"),
+    open_off,
+    cur_offset(),
+  )
+  finish_node()
+}
+
+///|
+/// Checks whether `open` at `start_idx` has a matching balanced `close` before
+/// any unmatched enclosing closing delimiter, `BlockSep`, or EOF.
+fn has_balanced_close_in_block(
+  start_idx : Int32,
+  open : GKind,
+  close : GKind,
+) using (p : CstParser) -> Bool {
+  let len = p.tokens.length()
+  if start_idx >= len || p.tokens[start_idx].0 != open {
+    return false
+  }
+  let mut depth_p : Int32 = 0
+  let mut depth_b : Int32 = 0
+  let mut depth_c : Int32 = 0
+  let mut i = start_idx
+  while i < len {
+    let k = p.tokens[i].0
+    if k == BlockSep {
+      return false
+    }
+    match k {
+      LParen => depth_p += 1
+      RParen => {
+        if depth_p == 0 {
+          return false
+        }
+        depth_p -= 1
+        if close == RParen && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+          return true
+        }
+      }
+      LBracket => depth_b += 1
+      RBracket => {
+        if depth_b == 0 {
+          return false
+        }
+        depth_b -= 1
+        if close == RBracket && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+          return true
+        }
+      }
+      LBrace => depth_c += 1
+      RBrace => {
+        if depth_c == 0 {
+          return false
+        }
+        depth_c -= 1
+        if close == RBrace && depth_p == 0 && depth_b == 0 && depth_c == 0 {
+          return true
+        }
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+/// Scans ahead from the current significant token (which must be `open`) to find
+/// the token index immediately AFTER its matching `close` token, respecting nested
+/// delimiters and stopping at EOF / `BlockSep`.
+fn find_matching_close_after(
+  start_idx : Int32,
+  open : GKind,
+  close : GKind,
+) using (p : CstParser) -> Int32? {
+  let len = p.tokens.length()
+  if start_idx >= len || p.tokens[start_idx].0 != open {
+    return None
+  }
+  let mut depth : Int32 = 0
+  let mut i = start_idx
+  while i < len {
+    let k = p.tokens[i].0
+    if k == open {
+      depth += 1
+    } else if k == close {
+      depth -= 1
+      if depth == 0 {
+        // Return index of first non-trivia token after `close`.
+        let mut j = i + 1
+        while j < len && p.tokens[j].0.is_trivia() {
+          j += 1
+        }
+        return Some(j)
+      }
+    } else if k == BlockSep {
+      return None
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+/// Scans top-level tokens inside `( ... )` starting at `lparen_idx` and reports
+/// a `ParenHead` descriptor (`has_comma`, `has_colon`, `is_empty`, `after`).
+fn inspect_paren_head(lparen_idx : Int32) using (p : CstParser) -> ParenHead {
+  let len = p.tokens.length()
+  let mut i = lparen_idx + 1
+  let mut depth_p : Int32 = 1
+  let mut depth_b : Int32 = 0
+  let mut depth_c : Int32 = 0
+  let mut has_comma = false
+  let mut has_colon = false
+  let mut saw_sig = false
+  while i < len && depth_p > 0 {
+    let k = p.tokens[i].0
+    if k.is_trivia() || k == DocComment {
+      i += 1
+      continue
+    }
+    if k == RParen && depth_p == 1 {
+      depth_p = 0
+      i += 1
+      break
+    }
+    saw_sig = true
+    match k {
+      LParen => depth_p += 1
+      RParen => depth_p -= 1
+      LBracket => depth_b += 1
+      RBracket => if depth_b > 0 { depth_b -= 1 }
+      LBrace => depth_c += 1
+      RBrace => if depth_c > 0 { depth_c -= 1 }
+      Comma if depth_p == 1 && depth_b == 0 && depth_c == 0 => has_comma = true
+      Colon if depth_p == 1 && depth_b == 0 && depth_c == 0 => has_colon = true
+      BlockSep =>
+        return #(has_comma~, has_colon~, is_empty = !saw_sig, after = None)
+      _ => ()
+    }
+    i += 1
+  }
+  if depth_p != 0 {
+    return #(has_comma~, has_colon~, is_empty = !saw_sig, after = None)
+  }
+  while i < len && p.tokens[i].0.is_trivia() {
+    i += 1
+  }
+  let after : GKind? = if i < len { Some(p.tokens[i].0) } else { None }
+  #(has_comma~, has_colon~, is_empty = !saw_sig, after~)
+}
+
+///|
+/// Returns `true` iff `( ... )` at `lp_idx` is followed by `using ( ... ) ->`
+/// (ignoring trivia/comments, stopping on `BlockSep` / EOF).
+fn inspect_paren_using_arrow(lp_idx : Int32) using (p : CstParser) -> Bool {
+  let len = p.tokens.length()
+  if lp_idx >= len || p.tokens[lp_idx].0 != LParen {
+    return false
+  }
+  let mut i = lp_idx + 1
+  let mut depth_p : Int32 = 1
+  let mut depth_b : Int32 = 0
+  let mut depth_c : Int32 = 0
+  while i < len && depth_p > 0 {
+    let k = p.tokens[i].0
+    match k {
+      LParen => depth_p += 1
+      RParen => depth_p -= 1
+      LBracket => depth_b += 1
+      RBracket => if depth_b > 0 { depth_b -= 1 }
+      LBrace => depth_c += 1
+      RBrace => if depth_c > 0 { depth_c -= 1 }
+      BlockSep => return false
+      _ => ()
+    }
+    i += 1
+  }
+  if depth_p != 0 {
+    return false
+  }
+  while i < len && p.tokens[i].0.is_trivia() {
+    i += 1
+  }
+  if i >= len || p.tokens[i].0 != KwUsing {
+    return false
+  }
+  i += 1
+  while i < len && p.tokens[i].0.is_trivia() {
+    i += 1
+  }
+  if i >= len || p.tokens[i].0 != LParen {
+    return false
+  }
+  i += 1
+  let mut u_depth_p : Int32 = 1
+  let mut u_depth_b : Int32 = 0
+  let mut u_depth_c : Int32 = 0
+  while i < len && u_depth_p > 0 {
+    let k = p.tokens[i].0
+    match k {
+      LParen => u_depth_p += 1
+      RParen => u_depth_p -= 1
+      LBracket => u_depth_b += 1
+      RBracket => if u_depth_b > 0 { u_depth_b -= 1 }
+      LBrace => u_depth_c += 1
+      RBrace => if u_depth_c > 0 { u_depth_c -= 1 }
+      BlockSep => return false
+      _ => ()
+    }
+    i += 1
+  }
+  if u_depth_p != 0 {
+    return false
+  }
+  while i < len && p.tokens[i].0.is_trivia() {
+    i += 1
+  }
+  i < len && p.tokens[i].0 == RArrow
+}
+
+///|
+fn find_token_index_at_offset(target_off : Int32) using (
+  p : CstParser,
+) -> Int32? {
+  ensure_offsets()
+  if target_off == p.total_len {
+    return Some(p.tokens.length())
+  }
+  let mut lo = p.pos
+  let mut hi = p.offsets.length()
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if p.offsets[mid] < target_off {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo < p.offsets.length() && p.offsets[lo] == target_off {
+    Some(lo)
+  } else {
+    None
+  }
+}
+
+///|
+fn green_last_leaf_kind(node : @coppice.GreenNode) -> GKind? {
+  let mut cur = node
+  while true {
+    let count = cur.children_count()
+    if count <= 0 {
+      return None
+    }
+    match cur.child_at(count - 1) {
+      Some(Token(token=t, ..)) => return Some(GKind::from_raw(t.kind()))
+      Some(Node(node=n, ..)) => cur = n
+      None => return None
+    }
+  }
+  None
+}
+
+///|
+fn is_hard_reuse_terminator(k : GKind) -> Bool {
+  match k {
+    RBrace
+    | BlockSep
+    | Semi
+    | KwLet
+    | KwGiven
+    | KwGuard
+    | KwDefer
+    | KwErrdefer
+    | KwPub
+    | KwPriv
+    | KwStruct
+    | KwEnum
+    | KwSuberror
+    | KwTrait
+    | KwImpl
+    | KwType
+    | KwConst
+    | KwTest
+    | KwExtern
+    | KwExtend => true
+    _ => false
+  }
+}
+
+///|
+/// Computes the lookahead margin (in UTF-16 code units past `cand_end_off`)
+/// needed to ensure no edit after `end_pos` can extend or alter the reused node.
+fn lookahead_len_after(
+  end_pos : Int32,
+  cand_end_off : Int32,
+  max_sig_tokens : Int32,
+) using (p : CstParser) -> Int32 {
+  ensure_offsets()
+  let len = p.tokens.length()
+  if end_pos >= len {
+    return p.total_len - cand_end_off
+  }
+  let mut i = end_pos
+  let mut seen : Int32 = 0
+  let mut saw_using = false
+  while i < len {
+    let k = p.tokens[i].0
+    if !k.is_trivia() {
+      seen += 1
+      let tok_end = p.offsets[i] + p.tokens[i].1.length()
+      if seen == 1 && k == KwUsing {
+        saw_using = true
+        i += 1
+        continue
+      }
+      if saw_using && seen == 2 && k == LParen {
+        // `using (...) -> ...` can extend a preceding parenthesized type into a
+        // function type across arbitrary context params; look past the matching
+        // `)` plus one significant token so edits cannot bypass reuse invalidation.
+        let mut depth : Int32 = 1
+        i += 1
+        while i < len && depth > 0 {
+          let tk = p.tokens[i].0
+          if tk == LParen {
+            depth += 1
+          } else if tk == RParen {
+            depth -= 1
+          }
+          i += 1
+        }
+        if depth > 0 {
+          return p.total_len - cand_end_off
+        }
+        while i < len && p.tokens[i].0.is_trivia() {
+          i += 1
+        }
+        if i < len {
+          let after_end = p.offsets[i] + p.tokens[i].1.length()
+          return after_end - cand_end_off
+        }
+        return p.total_len - cand_end_off
+      }
+      if (seen == 1 && is_hard_reuse_terminator(k)) || seen >= max_sig_tokens {
+        return tok_end - cand_end_off
+      }
+    }
+    i += 1
+  }
+  p.total_len - cand_end_off
+}
+
+///|
+fn is_reusable_top_level_item_kind(k : GKind) -> Bool {
+  match k {
+    FnItem
+    | StructItem
+    | EnumItem
+    | SuberrorItem
+    | TraitItem
+    | ImplItem
+    | TypeAliasItem
+    | MatchTypeItem
+    | ConstItem
+    | LetItem
+    | TestItem
+    | ExternItem
+    | ExtendItem
+    | UsingDeclItem => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` only when a top-level item ends cleanly in its own closing
+/// body delimiter so no tokens appended after it can extend or alter it.
+fn item_closes_cleanly_at_rbrace(
+  ck : GKind,
+  cand : @coppice.GreenNode,
+) -> Bool {
+  if ck == FnItem {
+    return fn_item_closes_cleanly_at_block(cand)
+  }
+  let count = cand.children_count()
+  if count <= 0 {
+    return false
+  }
+  let last = cand.child_at(count - 1)
+  match ck {
+    TestItem =>
+      match last {
+        Some(Node(node=last_node, ..)) =>
+          GKind::from_raw(last_node.kind()) == BlockExpr &&
+          green_last_leaf_kind(last_node) == Some(RBrace)
+        _ => false
+      }
+    TraitItem | MatchTypeItem =>
+      match last {
+        Some(Token(token=t, ..)) => GKind::from_raw(t.kind()) == RBrace
+        _ => false
+      }
+    ImplItem =>
+      match last {
+        Some(Token(token=t, ..)) => GKind::from_raw(t.kind()) == RBrace
+        Some(Node(node=last_node, ..)) =>
+          GKind::from_raw(last_node.kind()) == BlockExpr &&
+          green_last_leaf_kind(last_node) == Some(RBrace)
+        None => false
+      }
+    UsingDeclItem =>
+      match last {
+        Some(Node(node=last_node, ..)) =>
+          GKind::from_raw(last_node.kind()) == BraceGroup &&
+          green_last_leaf_kind(last_node) == Some(RBrace)
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` only when `FnItem` ends in a direct `BlockExpr` body (NOT an
+/// `= expr` body such as `fn f() = { 1 }`, which can be extended by `+ 2`).
+fn fn_item_closes_cleanly_at_block(node : @coppice.GreenNode) -> Bool {
+  let count = node.children_count()
+  if count <= 0 {
+    return false
+  }
+  guard node.child_at(count - 1) is Some(Node(node=last_node, ..)) &&
+    GKind::from_raw(last_node.kind()) == BlockExpr else {
+    return false
+  }
+  for child in node.children() {
+    if child is Token(token=t, ..) && GKind::from_raw(t.kind()) == Eq {
+      return false
+    }
+  }
+  green_last_leaf_kind(last_node) == Some(RBrace)
+}
+
+///|
+fn try_reuse_top_level_item() using (p : CstParser) -> Bool {
+  guard p.reuse is Some(cursor) && p.reuse_old_root is Some(old_root) else {
+    return false
+  }
+  let cur_off = cur_offset()
+  let cur_ts = @coppice.TextSize::from_int(cur_off)
+  cursor.reset_lookahead(offset=cur_ts)
+  guard cursor.old_offset_of(cur_ts) is Some(old_off) else { return false }
+  guard old_root.child_at_offset(old_off) is Some(
+    (_, Node(rel_offset~, node=cand))
+  ) &&
+    rel_offset == old_off else {
+    return false
+  }
+  let ck = GKind::from_raw(cand.kind())
+  if !is_reusable_top_level_item_kind(ck) {
+    return false
+  }
+  let cand_end_off = cur_off + cand.text_len().to_int()
+  guard find_token_index_at_offset(cand_end_off) is Some(end_pos) else {
+    return false
+  }
+  let closes_cleanly = item_closes_cleanly_at_rbrace(ck, cand)
+  let la_len : Int32 = if closes_cleanly {
+    0
+  } else {
+    lookahead_len_after(end_pos, cand_end_off, 2)
+  }
+  guard cursor.try_reuse(
+    cur_ts,
+    cand.kind(),
+    lookahead_len=@coppice.TextSize::from_int(la_len),
+  ) is Some(reused) &&
+    physical_equal(reused, cand) else {
+    return false
+  }
+  if p.reuse_old_has_errors && green_node_has_errors(cand) {
+    return false
+  }
+  p.builder.reuse_node(cand)
+  p.pos = end_pos
+  p.cur_off = cand_end_off
+  true
+}
+
+///|
+fn try_reuse_block_expr() using (p : CstParser) -> Bool {
+  if p.expr_depth >= max_expr_depth || !peek_raw_is(.LBrace) {
+    return false
+  }
+  guard p.reuse is Some(cursor) else { return false }
+  let cur_off = cur_offset()
+  let cur_ts = @coppice.TextSize::from_int(cur_off)
+  cursor.reset_lookahead(offset=cur_ts)
+  guard cursor.try_reuse(
+    cur_ts,
+    BlockExpr.to_raw(),
+    lookahead_len=@coppice.TextSize::zero(),
+  ) is Some(cand) else {
+    return false
+  }
+  if green_last_leaf_kind(cand) != Some(RBrace) {
+    return false
+  }
+  let cand_end_off = cur_off + cand.text_len().to_int()
+  guard find_token_index_at_offset(cand_end_off) is Some(end_pos) else {
+    return false
+  }
+  if p.reuse_old_has_errors && green_node_has_errors(cand) {
+    return false
+  }
+  p.builder.reuse_node(cand)
+  p.pos = end_pos
+  p.cur_off = cand_end_off
+  true
+}
+
+///|
+fn try_reuse_trailing_block() using (p : CstParser) -> Bool {
+  if p.expr_depth >= max_expr_depth || !peek_raw_is(.LBrace) {
+    return false
+  }
+  guard p.reuse is Some(cursor) else { return false }
+  let cur_off = cur_offset()
+  let cur_ts = @coppice.TextSize::from_int(cur_off)
+  cursor.reset_lookahead(offset=cur_ts)
+  guard cursor.try_reuse(
+    cur_ts,
+    TrailingBlock.to_raw(),
+    lookahead_len=@coppice.TextSize::zero(),
+  ) is Some(cand) else {
+    return false
+  }
+  if green_last_leaf_kind(cand) != Some(RBrace) {
+    return false
+  }
+  let cand_end_off = cur_off + cand.text_len().to_int()
+  guard find_token_index_at_offset(cand_end_off) is Some(end_pos) else {
+    return false
+  }
+  if p.reuse_old_has_errors && green_node_has_errors(cand) {
+    return false
+  }
+  p.builder.reuse_node(cand)
+  p.pos = end_pos
+  p.cur_off = cand_end_off
+  true
+}
+
+///|
+fn try_reuse_stmt() using (p : CstParser) -> Bool {
+  if p.expr_depth >= max_expr_depth {
+    return false
+  }
+  guard p.reuse is Some(cursor) else { return false }
+  let cur_off = cur_offset()
+  let cur_ts = @coppice.TextSize::from_int(cur_off)
+  cursor.reset_lookahead(offset=cur_ts)
+  guard cursor.try_reuse_any(
+    cur_ts,
+    lookahead_len=@coppice.TextSize::zero(),
+  ) is Some(cand) else {
+    return false
+  }
+  let ck = GKind::from_raw(cand.kind())
+  let kind_ok = match ck {
+    LetStmt | GivenStmt | GuardStmt | DeferStmt | ExprStmt => true
+    _ => false
+  }
+  if !kind_ok {
+    return false
+  }
+  let cand_end_off = cur_off + cand.text_len().to_int()
+  guard find_token_index_at_offset(cand_end_off) is Some(end_pos) else {
+    return false
+  }
+  let la_len = lookahead_len_after(end_pos, cand_end_off, 2)
+  guard cursor.can_reuse_with_lookahead(
+    cur_ts,
+    cand.kind(),
+    @coppice.TextSize::from_int(la_len),
+  ) else {
+    return false
+  }
+  if p.reuse_old_has_errors && green_node_has_errors(cand) {
+    return false
+  }
+  p.builder.reuse_node(cand)
+  p.pos = end_pos
+  p.cur_off = cand_end_off
+  true
+}
+
+///|
+fn parse_root_loop() using (p : CstParser) -> Unit {
+  while !at_eof() {
+    eat_trivia()
+    if at_eof() {
+      break
+    }
+    if peek_raw_is(.BlockSep) {
+      bump()
+      continue
+    }
+    if try_reuse_top_level_item() {
+      continue
+    }
+    let before = p.pos
+    parse_item()
+    if p.pos == before {
+      error_bump("unexpected token at top level")
+    }
+  }
+}
+
+///|
+/// Parses `src` into a fault-tolerant lossless `coppice` CST.
+/// Always succeeds and satisfies `result.root.text() == src`.
+pub fn parse_cst(src : String, cache? : @coppice.NodeCache) -> CstParseResult {
+  let tokens = lex_cst(src)
+  let resolved_cache = match cache {
+    Some(c) => c
+    None => @coppice.NodeCache::new()
+  }
+  let builder = @coppice.GreenNodeBuilder::with_cache(resolved_cache)
+  let parser = CstParser::new(tokens, builder, resolved_cache)
+  given p : CstParser = parser
+  start_node(.Root)
+  parse_root_loop()
+  finish_node()
+  let green = parser.builder.finish()
+  {
+    root: @coppice.SyntaxNode::new_root(green),
+    errors: parser.errors,
+    line_index: @coppice.LineIndex::new(src),
+  }
+}

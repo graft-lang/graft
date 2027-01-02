@@ -1,0 +1,961 @@
+///|
+/// Elaborator soundness and performance unit tests covering:
+/// - S1: AssocProj reduction respects `param_bounds` (no stale `resolve_assoc_projs` bypass)
+/// - S2: `eval_ty_quiet` threads `local_apart`, `local_bounds`, and `from_pkg`
+/// - S3: `diag_start` per-decl isolation so an earlier decl error never suppresses `close_decl` checks
+/// - S4: `compat_audit` audits filtered `file_items` (never falsely audits `#cfg`-excluded or replaced decls)
+/// - S5: `ConstraintStore::set_waiting`/`rollback` removes stale `ready` entries and fails `Retry(WaitAll([]))` immediately
+/// - S6: Pass 3b registers all `FnItem` signatures before elaborating unannotated `ConstItem`/`LetItem` initializers
+/// - Part C: `body_filter`, `ElabTimings`, `wbtest_idents`, and `collect_info=false`
+
+///|
+test "S1: AssocProj reduction enforces param_bounds and does not bypass match_env.eval" {
+  let src =
+    #|pub trait Showable {
+    #|  show(Self) -> String
+    #|}
+    #|
+    #|pub trait Elem {
+    #|  type Out
+    #|}
+    #|
+    #|pub struct Boxed[T] {
+    #|  v : T
+    #|}
+    #|
+    #|pub struct NoShow {
+    #|  x : Int
+    #|}
+    #|
+    #|pub impl Showable for Int with show(self) { "int" }
+    #|
+    #|pub impl[T : Showable] Elem for Boxed[T] {
+    #|  type Out = T
+    #|}
+    #|
+    #|pub fn ok_int(x : Boxed[Int]::Out) -> Int {
+    #|  x
+    #|}
+    #|
+    #|pub fn bad_noshow(x : Boxed[NoShow]::Out) -> NoShow {
+    #|  x
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/s1_assoc_bounds",
+    files=[("lib.gmbt", src)],
+    tolerant=true,
+  )
+  // `Boxed[NoShow]::Out` violates `T : Showable`, so it must NOT unsoundly reduce to `NoShow`.
+  let mut saw_ok_int_param_int = false
+  let mut saw_bad_err_or_unreduced = res.diagnostics.any(
+    fn(d) { d.severity is Error },
+  )
+  for f in res.files {
+    for d in f.decls {
+      if d is Func(name="ok_int", params~, ..) && !params.is_empty() {
+        if params[0].ty == @sema.Ty::Prim(Int32) {
+          saw_ok_int_param_int = true
+        }
+      }
+      if d is Func(name="bad_noshow", params~, ..) && !params.is_empty() {
+        if params[0].ty is AssocProj(..) {
+          saw_bad_err_or_unreduced = true
+        }
+      }
+    }
+  }
+  assert_true(saw_ok_int_param_int)
+  assert_true(saw_bad_err_or_unreduced)
+}
+
+///|
+test "S2: eval_ty_quiet forwards local_apart and local_bounds into match_env.eval" {
+  let src =
+    #|pub type NonInt[T] = match T {
+    #|  Int => String
+    #|  _ => Bool
+    #|}
+    #|
+    #|pub type IsTuple[T] = match T {
+    #|  T : Tuple => Int
+    #|  _ => String
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/s2_eval_quiet",
+    files=[("lib.gmbt", src)],
+    tolerant=false,
+  )
+  let parsed = @cst.parse_cst(src)
+  let ctx = BodyElabCtx::new(
+    res.sema_env,
+    match_env=res.match_env,
+    pkg_name="acme/s2_eval_quiet",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let non_int_id : @sema.TypeId = {
+    pkg: "acme/s2_eval_quiet",
+    name: "NonInt",
+  }
+  let is_tuple_id : @sema.TypeId = {
+    pkg: "acme/s2_eval_quiet",
+    name: "IsTuple",
+  }
+  let tuple_trait_id : @sema.TraitId = { pkg: "", name: "Tuple", }
+  let t_param : @sema.Ty = Param("T")
+  let non_int_app : @sema.Ty = MatchTypeApp(def=non_int_id, args=[t_param])
+  let is_tuple_app : @sema.Ty = MatchTypeApp(def=is_tuple_id, args=[t_param])
+
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  // Without local_apart, `NonInt[T]` stays stuck.
+  assert_eq(ctx.eval_ty_quiet(non_int_app, sp), non_int_app)
+  // With local_apart `(T != Int)`, `eval_ty_quiet` reduces `NonInt[T]` to `Bool`.
+  ctx.local_apart.push((t_param, Prim(Int32)))
+  assert_eq(ctx.eval_ty_quiet(non_int_app, sp), Prim(Bool))
+
+  // Without local_bounds, `IsTuple[T]` stays stuck.
+  assert_eq(ctx.eval_ty_quiet(is_tuple_app, sp), is_tuple_app)
+  // With local_bounds `(T : Tuple)`, `eval_ty_quiet` reduces `IsTuple[T]` to `Int`.
+  ctx.local_bounds.push((t_param, tuple_trait_id))
+  assert_eq(ctx.eval_ty_quiet(is_tuple_app, sp), Prim(Int32))
+}
+
+///|
+test "S3: diag_start isolates earlier errors from subsequent decl close_decl checks" {
+  let env = @sema.Env::build(pkg_name="acme/s3_diag_start")
+  let src = "fn a() -> Unit { () }\n"
+  let parsed = @cst.parse_cst(src)
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/s3_diag_start",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  // Simulate an error emitted by an earlier declaration in the shared diagnostics buffer.
+  ctx.diagnostics.push(
+    Diagnostic::error(
+      span=sp,
+      code="G0201",
+      message="earlier decl error",
+      primary_label="earlier error",
+    ),
+  )
+  // Entering a new declaration resets `diag_start` to current length.
+  ctx.diag_start = ctx.diagnostics.length()
+  assert_false(ctx.has_errors())
+  // Create an unsolved protected local meta in this new decl and verify `close_decl` still catches it!
+  let (_, mty) = ctx.meta_ctx.fresh_local_id(
+    span=sp,
+    hint="s3_test_meta",
+    level=0,
+  )
+  ctx.local_bounds.push((mty, { pkg: "acme/s3_diag_start", name: "Show", }))
+  let mut caught_unsolved = false
+  ctx.close_decl() catch {
+    UnsolvedMetaError(..) => caught_unsolved = true
+    _ => ()
+  }
+  assert_true(caught_unsolved)
+
+  // Conversely, an error emitted AFTER `diag_start` suppresses cascading `UnsolvedMetaError`.
+  ctx.diagnostics.push(
+    Diagnostic::error(
+      span=sp,
+      code="G0201",
+      message="current decl error",
+      primary_label="current error",
+    ),
+  )
+  assert_true(ctx.has_errors())
+  ctx.close_decl()
+}
+
+///|
+test "S4: compat_audit skips #cfg-excluded declarations instead of re-parsing raw src" {
+  let src =
+    #|#cfg(target="js")
+    #|#graft.monomorph
+    #|pub fn[T] js_only_mono(x : T) -> T {
+    #|  x
+    #|}
+    #|
+    #|#cfg(target="js")
+    #|#graft.erased
+    #|pub type JsOnlyTag
+    #|
+    #|pub fn native_ok(x : Int) -> Int {
+    #|  x + 1
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/s4_cfg_compat",
+    files=[("lib.gmbt", src)],
+    mbt_compat=Strict,
+    active_target="native",
+    tolerant=true,
+  )
+  // Both `#cfg(target="js")` declarations are excluded for `active_target="native"`,
+  // so strict compat audit must emit 0 M0002/M0003 violations.
+  let compat_errs = res.diagnostics.filter(
+    fn(d) { d.code.has_prefix("M000") || d.code.has_prefix("E-EXPORT-MBT") },
+  )
+  assert_eq(compat_errs.length(), 0)
+  // Conversely, under `active_target="js"` they ARE active and MUST be flagged.
+  let js_res = elaborate_gmbt_package(
+    pkg_name="acme/s4_cfg_compat",
+    files=[("lib.gmbt", src)],
+    mbt_compat=Strict,
+    active_target="js",
+    tolerant=true,
+  )
+  assert_true(js_res.diagnostics.any(fn(d) { d.code == "M0002" }))
+  assert_true(js_res.diagnostics.any(fn(d) { d.code == "M0003" }))
+}
+
+///|
+test "S5: ConstraintStore set_waiting/rollback clears stale ready entries and Retry(WaitAll([])) fails immediately" {
+  let env = @sema.Env::build(pkg_name="acme/s5_postpone")
+  let parsed = @cst.parse_cst("fn f() -> Unit { () }\n")
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/s5_postpone",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  let (m1, _) = ctx.meta_ctx.fresh_local_id(span=sp, hint="m1", level=0)
+
+  // 1. `set_waiting` removes stale `Ready` entry; `rollback` restores `ready` queue exactly.
+  let store = ctx.constraints
+  given mctx : MetaCtx = ctx.meta_ctx
+  let c1 = submit_constraint(
+    store,
+    sp,
+    "ready_task",
+    WaitAll([]),
+    ctx.snapshot_replay_ctx(),
+    fn(_c) { Done },
+  )
+  assert_true(store.ready.contains(c1))
+  let cp = store.checkpoint()
+  store.set_waiting(c1, [m1])
+  assert_false(store.ready.contains(c1))
+  store.rollback(cp)
+  assert_true(store.ready.contains(c1))
+  assert_eq(store.ready.length(), 1)
+
+  // 2. `Retry(WaitAll([]))` fails immediately on attempt 1 instead of spin-looping MAX_POSTPONE_ATTEMPTS.
+  let runs : Ref[Int32] = { val: 0, }
+  let ctx2 = BodyElabCtx::new(
+    env,
+    pkg_name="acme/s5_postpone",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  ctx2.postpone(
+    cond=WaitAll([]),
+    span=sp,
+    reason="empty_retry",
+    fn(_c) {
+      runs.val += 1
+      Retry(WaitAll([]))
+    },
+  )
+  let mut caught_stuck = false
+  let _ = ctx2.drain_ready_postponed() catch {
+    StuckMeta(..) => {
+      caught_stuck = true
+      0
+    }
+    e => raise e
+  }
+  assert_true(caught_stuck)
+  assert_eq(runs.val, 1)
+  assert_true(ctx2.constraints.first_failure() is Some(StuckMeta(..)))
+}
+
+///|
+test "S6: Pass 3b collects FnItem signatures before unannotated const/let initializers" {
+  let file_a =
+    #|pub const ANSWER = forward_const_helper()
+    #|pub let computed = forward_fn_helper(10)
+    #|
+    #|pub fn read_both() -> Int {
+    #|  ANSWER + computed
+    #|}
+  let file_b =
+    #|fn forward_const_helper() -> Int {
+    #|  32
+    #|}
+    #|
+    #|fn forward_fn_helper(x : Int) -> Int {
+    #|  x
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/s6_fwd_fn",
+    files=[("a.gmbt", file_a), ("b.gmbt", file_b)],
+    tolerant=false,
+  )
+  let errs = res.diagnostics.filter(fn(d) { d.severity is Error })
+  assert_eq(errs.length(), 0)
+  let mut saw_const_int = false
+  let mut saw_let_int = false
+  for f in res.files {
+    for d in f.decls {
+      if d is Const(name="ANSWER", ty~, ..) {
+        assert_eq(ty, @sema.Ty::Prim(Int32))
+        saw_const_int = true
+      }
+      if d is Let(name="computed", value~, ..) {
+        assert_eq(value.ty(), @sema.Ty::Prim(Int32))
+        saw_let_int = true
+      }
+    }
+  }
+  assert_true(saw_const_int)
+  assert_true(saw_let_int)
+}
+
+///|
+test "Part C: body_filter skips ordinary bodies while retaining mono_templates, ConstItem, and AssocImpl" {
+  let lib_src =
+    #|pub const BASE : Int = 10
+    #|
+    #|pub trait Extract {
+    #|  type Item
+    #|  extract(Self) -> Self::Item
+    #|}
+    #|
+    #|pub struct Pair {
+    #|  val : Int
+    #|}
+    #|
+    #|pub impl Extract for Pair {
+    #|  type Item = Int
+    #|  fn extract(self : Pair) -> Int { self.val }
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[T] id_mono(x : T) -> T {
+    #|  x
+    #|}
+    #|
+    #|pub fn broken_ordinary_fn() -> Int {
+    #|  "deliberate type mismatch that must be skipped by body_filter"
+    #|}
+  let wb_src =
+    #|test "wbtest uses lib signatures, const, mono, and assoc" {
+    #|  let p : Pair = { val: BASE }
+    #|  let v : Int = id_mono(p.val)
+    #|  let _ : Int = broken_ordinary_fn()
+    #|  let _ = v
+    #|}
+  let timings = ElabTimings::zero()
+  let tick : Ref[Int64] = { val: 0L, }
+  let clock = fn() -> Int64 {
+    tick.val += 100L
+    tick.val
+  }
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/part_c_filter",
+    files=[("lib.gmbt", lib_src), ("lib_wbtest.gmbt", wb_src)],
+    wbtest_sources=[("lib_wbtest.gmbt", wb_src)],
+    collect_info=false,
+    timings~,
+    now_ns=clock,
+    body_filter=Map([("lib_wbtest.gmbt", true)]),
+    tolerant=true,
+  )
+  // Ordinary broken body in `lib.gmbt` was skipped, so 0 error diagnostics!
+  let errs = res.diagnostics.filter(fn(d) { d.severity is Error })
+  assert_eq(errs.length(), 0)
+  // `mono_templates` still contains `id_mono` from `lib.gmbt`.
+  assert_true(
+    res.mono_templates.any(
+      fn(d) {
+        match d {
+          Func(name="id_mono", ..) => true
+          _ => false
+        }
+      },
+    ),
+  )
+  // `lib.gmbt` retains package metadata (ConstItem, AssocImpl, AssocTrait, Struct)
+  // and emits a zero-body signature stub for `broken_ordinary_fn` without elaborating its body.
+  let lib_file = res.files.iter().find_first(fn(f) { f.path == "lib.gmbt" })
+  assert_true(lib_file is Some(_))
+  if lib_file is Some(lf) {
+    assert_true(lf.decls.any(fn(d) { d is Const(name="BASE", ..) }))
+    assert_true(lf.decls.any(fn(d) { d is AssocImpl(..) }))
+    assert_true(lf.decls.any(fn(d) { d is AssocTrait(name="Extract", ..) }))
+    assert_true(lf.decls.any(fn(d) { d is Struct(name="Pair", ..) }))
+    assert_true(
+      lf.decls.any(
+        fn(d) {
+          match d {
+            Func(name="broken_ordinary_fn", body=Lit(Unit, ..), ..) => true
+            _ => false
+          }
+        },
+      ),
+    )
+  }
+  // `collect_info=false` skipped InfoTree recording.
+  assert_eq(res.info_entries().length(), 0)
+  assert_eq(res.ranged_info_entries().length(), 0)
+  // `ElabTimings` recorded all 5 phases cleanly.
+  assert_eq(timings.parse_ns, 100L)
+  assert_eq(timings.decl_macro_ns, 100L)
+  assert_eq(timings.decl_elab_ns, 100L)
+  assert_eq(timings.body_elab_ns, 100L)
+  assert_eq(timings.audit_ns, 100L)
+  // `wbtest_idents` captured identifiers from `wbtest_sources`.
+  assert_true(res.wbtest_idents.contains("id_mono"))
+  assert_true(res.wbtest_idents.contains("broken_ordinary_fn"))
+  assert_true(res.wbtest_idents.contains("BASE"))
+}
+
+///|
+test "bounded impl reduces Self::Assoc using impl type-param bounds" {
+  let src =
+    #|pub trait Showable {
+    #|  show(Self) -> String
+    #|}
+    #|
+    #|pub trait Elem {
+    #|  type Out
+    #|  get(Self) -> Self::Out
+    #|}
+    #|
+    #|pub struct Boxed[T] {
+    #|  v : T
+    #|}
+    #|
+    #|pub impl[T : Showable] Elem for Boxed[T] {
+    #|  type Out = T
+    #|  fn get(self : Boxed[T]) -> Self::Out {
+    #|    self.v
+    #|  }
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/bounded_impl_assoc",
+    files=[("lib.gmbt", src)],
+    tolerant=false,
+  )
+  let errs = res.diagnostics.filter(fn(d) { d.severity is Error })
+  assert_eq(errs.length(), 0)
+  let mut saw_reduced_ret = false
+  for f in res.files {
+    for d in f.decls {
+      if d is AssocImpl(methods~, ..) {
+        for m in methods {
+          if m is Func(name="get", ret~, ..) {
+            assert_eq(ret, @sema.Ty::Param("T"))
+            saw_reduced_ret = true
+          }
+        }
+      }
+    }
+  }
+  assert_true(saw_reduced_ret)
+}
+
+///|
+test "lower_field_transform_methods resets diag_start per method" {
+  let env = @sema.Env::build(pkg_name="acme/ft_diag_start")
+  let src =
+    #|fn m1(x : Int) -> Int { x }
+    #|fn m2(y : Int) -> Int { y }
+  let parsed = @cst.parse_cst(src)
+  let fn_nodes = cst_child_nodes(parsed.root).filter(
+    fn(n) { @cst.GKind::from_raw(n.kind()) == FnItem },
+  )
+  assert_eq(fn_nodes.length(), 2)
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/ft_diag_start",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  ctx.diagnostics.push(
+    Diagnostic::error(
+      span=sp,
+      code="G0201",
+      message="prior diagnostic",
+      primary_label="prior",
+    ),
+  )
+  assert_eq(ctx.diag_start, 0)
+  given cur_ctx : BodyElabCtx = ctx
+  let decls = lower_field_transform_methods(
+    fn_nodes,
+    Named(def={ pkg: "acme/ft_diag_start", name: "Witness", }, args=[]),
+    PubReadonly,
+    [],
+    [],
+  )
+  assert_eq(decls.length(), 2)
+  assert_eq(ctx.diag_start, 1)
+}
+
+///|
+test "ElabCheckpoint rollback restores diag_start" {
+  let env = @sema.Env::build(pkg_name="acme/cp_diag_start")
+  let parsed = @cst.parse_cst("fn f() -> Unit { () }\n")
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/cp_diag_start",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  ctx.diagnostics.push(
+    Diagnostic::error(
+      span=sp,
+      code="G0201",
+      message="before checkpoint",
+      primary_label="before",
+    ),
+  )
+  ctx.diag_start = 1
+  let cp = ctx.checkpoint()
+  ctx.diagnostics.push(
+    Diagnostic::error(
+      span=sp,
+      code="G0201",
+      message="inside transaction",
+      primary_label="inside",
+    ),
+  )
+  ctx.diag_start = 2
+  ctx.rollback(cp)
+  assert_eq(ctx.diagnostics.length(), 1)
+  assert_eq(ctx.diag_start, 1)
+}
+
+///|
+test "drain_ready_postponed narrows WaitAny blockers without spinning on rollback epoch bump" {
+  let env = @sema.Env::build(pkg_name="acme/waitany_narrow")
+  let parsed = @cst.parse_cst("fn f() -> Unit { () }\n")
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/waitany_narrow",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  let (m1, m1_ty) = ctx.meta_ctx.fresh_local_id(span=sp, hint="m1", level=0)
+  let (m2, m2_ty) = ctx.meta_ctx.fresh_local_id(span=sp, hint="m2", level=0)
+  ctx.unify(m1_ty, @sema.Ty::Prim(Int32), span=sp)
+  let runs : Ref[Int32] = { val: 0, }
+  ctx.postpone(
+    cond=WaitAny([m1, m2]),
+    span=sp,
+    reason="waitany_test",
+    fn(c) {
+      runs.val += 1
+      if c.meta_ctx.is_solved(m2) {
+        Done
+      } else {
+        Retry(WaitAny([m1, m2]))
+      }
+    },
+  )
+  let cid = ConstraintId::from_raw(ctx.constraints.entries.length() - 1)
+  let _ = ctx.drain_ready_postponed()
+  // Task ran once, narrowed `entry.cond` to `WaitAny([m2])`, and parked cleanly without spinning.
+  assert_eq(runs.val, 1)
+  assert_eq(ctx.constraints.entries[cid.raw()].cond, WaitAny([m2]))
+  assert_true(ctx.constraints.entries[cid.raw()].state is Waiting(_))
+  // Solving `m2` wakes and completes the narrowed task on attempt 2.
+  ctx.unify(m2_ty, @sema.Ty::Prim(String), span=sp)
+  let _ = ctx.drain_ready_postponed()
+  assert_eq(runs.val, 2)
+  assert_false(ctx.constraints.has_pending())
+}
+
+///|
+test "drain_ready_postponed preserves remaining ready tasks in batch after early raise" {
+  let env = @sema.Env::build(pkg_name="acme/batch_preserve")
+  let parsed = @cst.parse_cst("fn f() -> Unit { () }\n")
+  let ctx = BodyElabCtx::new(
+    env,
+    pkg_name="acme/batch_preserve",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  let ran_second : Ref[Int32] = { val: 0, }
+  ctx.postpone(
+    cond=WaitAll([]),
+    span=sp,
+    reason="failing_first",
+    fn(_c) { raise Custom(message="boom", span=sp) },
+  )
+  ctx.postpone(
+    cond=WaitAll([]),
+    span=sp,
+    reason="surviving_second",
+    fn(_c) {
+      ran_second.val += 1
+      Done
+    },
+  )
+  let cid2 = ConstraintId::from_raw(ctx.constraints.entries.length() - 1)
+  let mut caught = false
+  let _ = ctx.drain_ready_postponed() catch {
+    Custom(message="boom", ..) => {
+      caught = true
+      0
+    }
+    e => raise e
+  }
+  assert_true(caught)
+  assert_true(ctx.constraints.ready.contains(cid2))
+  assert_true(ctx.constraints.entries[cid2.raw()].state is Ready)
+  // Running drain again executes the surviving second task before re-reporting the earlier failure.
+  let _ = ctx.drain_ready_postponed() catch {
+    Custom(message="boom", ..) => 0
+    e => raise e
+  }
+  assert_eq(ran_second.val, 1)
+  assert_true(ctx.constraints.entries[cid2.raw()].state is Solved)
+}
+
+///|
+test "lower_expr invalidates cached_exp_head when expected meta solves during sub-expression lowering" {
+  let src =
+    #|pub struct Env {
+    #|  id : Int
+    #|}
+    #|
+    #|pub fn need_ctx() using (_e : Env) -> Int {
+    #|  1
+    #|}
+    #|
+    #|pub fn plain() -> Int {
+    #|  2
+    #|}
+    #|
+    #|pub fn pick_second(_a : Unit, b : () -> Int) -> () -> Int {
+    #|  b
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/stale_exp_head",
+    files=[("lib.gmbt", src)],
+    tolerant=false,
+  )
+  let call_src = "fn test_wrap() -> Unit { let _ = pick_second(sink(need_ctx), plain) }\n"
+  let parsed = @cst.parse_cst(call_src)
+  let ctx = BodyElabCtx::new(
+    res.sema_env,
+    match_env=res.match_env,
+    pkg_name="acme/stale_exp_head",
+    file_path="lib.gmbt",
+    line_index=parsed.line_index,
+  )
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  let env_ty : @sema.Ty = Named(
+    def={ pkg: "acme/stale_exp_head", name: "Env", },
+    args=[],
+  )
+  let ctx_fn_ty : @sema.Ty = Arrow(
+    params=[],
+    using_tys=[env_ty],
+    ret=Prim(Int32),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let plain_fn_ty : @sema.Ty = Arrow(
+    params=[],
+    using_tys=[],
+    ret=Prim(Int32),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let (_, exp_meta) = ctx.meta_ctx.fresh_local_id(
+    span=sp,
+    hint="exp_fn",
+    level=0,
+  )
+  ctx.push_scope()
+  ignore(ctx.bind_local("need_ctx", ctx_fn_ty, span=sp))
+  ignore(ctx.bind_local("plain", plain_fn_ty, span=sp))
+  ignore(
+    ctx.bind_local(
+      "sink",
+      Arrow(
+        params=[exp_meta],
+        using_tys=[],
+        ret=Prim(Unit),
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+      ),
+      span=sp,
+    ),
+  )
+  ignore(
+    ctx.bind_local(
+      "pick_second",
+      Arrow(
+        params=[Prim(Unit), plain_fn_ty],
+        using_tys=[],
+        ret=plain_fn_ty,
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+      ),
+      span=sp,
+    ),
+  )
+  // Locate the outer `CallExpr` (`pick_second(sink(need_ctx), plain)`).
+  let mut call_node : @coppice.SyntaxNode? = None
+  let stack : Array[@coppice.SyntaxNode] = [parsed.root]
+  while !stack.is_empty() {
+    if stack.pop() is Some(n) {
+      if @cst.GKind::from_raw(n.kind()) == CallExpr &&
+        n.text().trim().has_prefix("pick_second") {
+        call_node = Some(n)
+        break
+      }
+      for ch in cst_child_nodes(n) {
+        stack.push(ch)
+      }
+    }
+  }
+  assert_true(call_node is Some(_))
+  let mut caught_g0304 = false
+  if call_node is Some(cn) {
+    let _ = ctx.lower_expr(cn, Some(exp_meta)) catch {
+      UsingClosureMismatch(..) => {
+        caught_g0304 = true
+        Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      e => raise e
+    }
+  }
+  assert_true(caught_g0304)
+}
+
+///|
+test "pkg_mono catches PubMonoRequired for imported mono callees and runs fn_deferred_distinct when mono_templates is empty" {
+  // 1. Imported `#graft.monomorph` callee with zero local mono templates still flags `E-PUB-MONO-REQUIRED`.
+  let dep_gmbti_src =
+    #|// @graft.iface v1
+    #|package "acme/monodep"
+    #|
+    #|pub fn[T] ext_mono(x : T) -> T monomorph
+  let dep_gmbti = @iface.parse_gmbti(dep_gmbti_src)
+  let app_src =
+    #|pub fn[T] leaky_pub(x : T) -> T {
+    #|  @monodep.ext_mono(x)
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/mono_consumer",
+    files=[("app.gmbt", app_src)],
+    imports=[{ alias_: "monodep", package_name: "acme/monodep", }],
+    deps_gmbti=[dep_gmbti],
+    tolerant=true,
+  )
+  assert_true(res.mono_templates.is_empty())
+  assert_true(res.diagnostics.any(fn(d) { d.code == "E-PUB-MONO-REQUIRED" }))
+
+  // 2. Non-empty `fn_deferred_distinct` runs even when `mono_templates` is empty (including private helpers).
+  let sp = @syn.Span::new("lib.gmbt", 1, 1)
+  let env = @sema.Env::build(pkg_name="acme/deferred_distinct_only")
+  let match_env = @sema.MatchTypeEnv::new()
+  let diags : Array[Diagnostic] = []
+  let priv_helper : CoreDecl = Func(
+    vis=Private,
+    owner=None,
+    name="priv_check",
+    type_params=[{ name: "K", constraints: [], }],
+    where_bounds=[],
+    params=[],
+    ret=Prim(Unit),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+    body=Lit(Unit, ty=Prim(Unit), span=sp),
+    attrs=[],
+    docs=[],
+    span=sp,
+  )
+  let caller : CoreDecl = Func(
+    vis=Private,
+    owner=None,
+    name="trigger",
+    type_params=[],
+    where_bounds=[],
+    params=[],
+    ret=Prim(Unit),
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+    body=Call(
+      callee=Global(
+        name="priv_check",
+        ty=Named(
+          def={ pkg: "__graft", name: "MonoArgs", },
+          args=[Label("dup")],
+        ),
+        span=sp,
+      ),
+      args=[],
+      ty=Prim(Unit),
+      span=sp,
+    ),
+    attrs=[],
+    docs=[],
+    span=sp,
+  )
+  let fn_deferred_distinct : Map[String, Array[(@sema.Ty, @sema.Ty, @syn.Span)]] = Map(
+    [
+      (
+        "priv_check",
+        [(Param("K"), NamedTuple([("dup", Prim(Int32))]), sp)],
+      ),
+    ],
+  )
+  given mp : MonoPassCtx = {
+    match_env,
+    sema_env: env,
+    pkg_aliases: Map([]),
+    fn_sigs: Map([]),
+    fn_deferred_distinct,
+    tolerant: true,
+    diagnostics: diags,
+  }
+  run_mono_collector_pass(
+    [
+      {
+        path: "lib.gmbt",
+        src: "",
+        decls: [priv_helper, caller],
+        is_test_file: false,
+        macro_decl_indices: [],
+      },
+    ],
+    [],
+  )
+  assert_true(
+    diags.any(
+      fn(d) { d.severity is Error && d.message.contains("dup") },
+    ),
+  )
+}
+
+///|
+test "body_filter preserves AssocHktEnv decl metadata and avoids false M0003 on plain pub type aliases" {
+  let lib_src =
+    #|pub type PlainInt = Int
+    #|
+    #|pub trait Extract {
+    #|  type Item
+    #|  extract(Self) -> Self::Item
+    #|}
+    #|
+    #|pub struct Holder {
+    #|  v : PlainInt
+    #|}
+    #|
+    #|pub enum Mode {
+    #|  Fast
+    #|}
+    #|
+    #|#graft.specialize(Int)
+    #|pub fn[T] spec_id(x : T) -> T {
+    #|  "broken specialize body skipped by body_filter"
+    #|}
+    #|
+    #|pub fn Holder::read(self : Holder) -> Int {
+    #|  "broken method body skipped by body_filter"
+    #|}
+    #|
+    #|pub let lazy_const : Int = "broken let initializer skipped by body_filter"
+  let wb_src =
+    #|test "wbtest uses plain alias and metadata from skipped file" {
+    #|  let h : Holder = { v: 7 }
+    #|  let _ : PlainInt = h.read()
+    #|  let _ : Int = spec_id(1)
+    #|  let _ : Mode = Fast
+    #|}
+  let res = elaborate_gmbt_package(
+    pkg_name="acme/filter_meta_strict",
+    files=[("lib.gmbt", lib_src), ("lib_wbtest.gmbt", wb_src)],
+    wbtest_sources=[("lib_wbtest.gmbt", wb_src)],
+    mbt_compat=Strict,
+    body_filter=Map([("lib_wbtest.gmbt", true)]),
+    tolerant=false,
+  )
+  let errs = res.diagnostics.filter(fn(d) { d.severity is Error })
+  assert_eq(errs.length(), 0)
+  assert_false(res.diagnostics.any(fn(d) { d.code == "M0003" }))
+  let lib_file = res.files.iter().find_first(fn(f) { f.path == "lib.gmbt" })
+  assert_true(lib_file is Some(_))
+  if lib_file is Some(lf) {
+    assert_true(lf.decls.any(fn(d) { d is TypeAlias(name="PlainInt", ..) }))
+    assert_true(lf.decls.any(fn(d) { d is AssocTrait(name="Extract", ..) }))
+    assert_true(lf.decls.any(fn(d) { d is Struct(name="Holder", ..) }))
+    assert_true(lf.decls.any(fn(d) { d is Enum(name="Mode", ..) }))
+    assert_true(
+      lf.decls.any(
+        fn(d) {
+          match d {
+            Func(name="spec_id", attrs~, body=Lit(Unit, ..), ..) =>
+              attrs.any(fn(a) { @attr.is_graft_directive(a, "specialize") })
+            _ => false
+          }
+        },
+      ),
+    )
+    assert_true(
+      lf.decls.any(
+        fn(d) {
+          match d {
+            Func(owner=Some("Holder"), name="read", body=Lit(Unit, ..), ..) =>
+              true
+            _ => false
+          }
+        },
+      ),
+    )
+    assert_true(
+      lf.decls.any(
+        fn(d) {
+          match d {
+            Let(name="lazy_const", value=Lit(Unit, ..), ..) => true
+            _ => false
+          }
+        },
+      ),
+    )
+  }
+}
+
+///|
+test "parse_fn_header preserves hyphenated package owner paths" {
+  let src = "pub fn @my-org/my-pkg.Foo::bar(self : Int) -> Int { self }\n"
+  let parsed = @cst.parse_cst(src)
+  let fn_nodes = cst_child_nodes(parsed.root).filter(
+    fn(n) { @cst.GKind::from_raw(n.kind()) == FnItem },
+  )
+  assert_eq(fn_nodes.length(), 1)
+  let #(name~, owner_opt~, ..) = parse_fn_header(fn_nodes[0])
+  assert_eq(owner_opt, Some("@my-org/my-pkg.Foo"))
+  assert_eq(name, "bar")
+}
+
+///|
+test "sanitize_diag_text preserves non-BMP Unicode surrogate pairs" {
+  assert_eq(
+    sanitize_diag_text("🚀 ?m42 𠀀 _gmbt_foo.mbt @__graft.x __graft::y 🎉"),
+    "🚀 _ 𠀀 foo.gmbt x y 🎉",
+  )
+  assert_eq(sanitize_diag_text("emoji 🚀 and CJK 𠀀"), "emoji 🚀 and CJK 𠀀")
+}
+

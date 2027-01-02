@@ -1,0 +1,200 @@
+///|
+/// Thin CLI shims delegating pure InfoTree, monomorph-template signature/doc,
+/// and preserved-line extraction to `@lsp`, plus async filesystem doc loading
+/// for out-of-memory monomorph templates (`collect_unified_mono_defs`).
+
+///|
+fn format_mono_decl_sig(
+  name : String,
+  type_params : Array[@syn.TypeParam],
+  params : Array[@elab.CoreParam],
+  ret : @sema.Ty,
+  err~ : @sema.ErrTy = None,
+  is_async~ : Bool = false,
+  is_nocancel~ : Bool = false,
+  current_pkg~ : String = "",
+) -> String {
+  let tp_parts = type_params.map(fn(tp) { (tp.name, tp.constraints) })
+  @lsp.format_mono_decl_sig_parts(
+    name,
+    tp_parts,
+    params,
+    ret,
+    err~,
+    is_async~,
+    is_nocancel~,
+    current_pkg~,
+  )
+}
+
+///|
+fn collect_unified_info_entries(
+  elab : @elab.ElabPackageResult,
+  target_path : String,
+) -> Array[@elab.InfoEntry] {
+  @lsp.collect_unified_info_entries(elab, target_path)
+}
+
+///|
+fn merge_preserved_info_entries(
+  fresh : Array[@elab.InfoEntry],
+  prev : Array[@elab.InfoEntry],
+) -> Array[@elab.InfoEntry] {
+  @lsp.merge_preserved_info_entries(fresh, prev)
+}
+
+///|
+fn merge_preserved_ranged_info_entries(
+  fresh : Array[@elab.RangedInfoEntry],
+  prev : Array[@elab.RangedInfoEntry],
+) -> Array[@elab.RangedInfoEntry] {
+  @lsp.merge_preserved_ranged_info_entries(fresh, prev)
+}
+
+///|
+/// Collects `MacroDefLocation` records with CST doc comments and signatures for
+/// `elab.mono_templates` so go-to-definition and hover on erased monomorph call sites
+/// navigate directly to their `.gmbt` source.
+async fn collect_unified_mono_defs(
+  elab : @elab.ElabPackageResult,
+  pkg_dir : String,
+  pkg_name : String,
+  imports : Array[@sema.PkgImport],
+) -> Array[@lsp.MacroDefLocation] noraise {
+  let out : Array[@lsp.MacroDefLocation] = []
+  let seen : Map[String, Bool] = Map([])
+  let self_alias = last_segment(pkg_name)
+  let self_dir_seg = last_segment(pkg_dir)
+  let aliases_by_dir_seg : Map[String, Array[String]] = Map([])
+  fn add_alias(seg : String, al : String) -> Unit {
+    if seg.is_empty() || al.is_empty() {
+      return
+    }
+    let arr = match aliases_by_dir_seg.get(seg) {
+      Some(a) => a
+      None => {
+        let a : Array[String] = []
+        aliases_by_dir_seg[seg] = a
+        a
+      }
+    }
+    if !arr.contains(al) {
+      arr.push(al)
+    }
+  }
+
+  add_alias(self_dir_seg, self_alias)
+  for imp in imports {
+    let seg = last_segment(imp.package_name)
+    add_alias(seg, seg)
+    if !imp.alias_.is_empty() {
+      add_alias(seg, imp.alias_)
+    }
+  }
+  let in_mem_srcs : Map[String, String] = Map([])
+  for f in elab.files {
+    in_mem_srcs[f.path] = f.src
+  }
+  let cst_cache : Map[String, @cst.CstParseResult?] = Map([])
+  for md in elab.mono_templates {
+    if md is Func(
+      owner~,
+      name~,
+      type_params~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      docs~,
+      span~,
+      ..
+    ) &&
+      !span.file.is_empty() &&
+      span.line > 0 {
+      let def_name = @lsp.mono_decl_key(owner, name)
+      let uri = @lsp.path_to_uri(span.file)
+      let line_0 = span.line - 1
+      let col_0 = if span.col > 0 { span.col - 1 } else { 0 }
+      let parsed_opt : @cst.CstParseResult? = match cst_cache.get(span.file) {
+        Some(cached) => cached
+        None => {
+          let src = match in_mem_srcs.get(span.file) {
+            Some(s) => s
+            None =>
+              @fs.read_text(span.file) catch {
+                _ => ""
+              }
+          }
+          let res = if src.is_empty() {
+            None
+          } else {
+            Some(@cst.parse_cst(src))
+          }
+          cst_cache[span.file] = res
+          res
+        }
+      }
+      let cst_doc = match parsed_opt {
+        Some(parsed) =>
+          @lsp.extract_mono_fn_doc_from_cst(parsed, def_name, line_0)
+        None => ""
+      }
+      let doc = if !cst_doc.is_empty() { cst_doc } else { docs.join("\n") }
+      let signature = format_mono_decl_sig(
+        def_name,
+        type_params,
+        params,
+        ret,
+        err~,
+        is_async~,
+        is_nocancel~,
+        current_pkg=pkg_name,
+      )
+      let def_dir = parent_dir(span.file)
+      let dir_seg = last_segment(def_dir)
+      let aliases : Array[String] = []
+      if aliases_by_dir_seg.get(dir_seg) is Some(als) {
+        for al in als {
+          if !aliases.contains(al) {
+            aliases.push(al)
+          }
+        }
+      }
+      if !dir_seg.is_empty() && !aliases.contains(dir_seg) {
+        aliases.push(dir_seg)
+      }
+      if def_dir == pkg_dir {
+        if !self_alias.is_empty() && !aliases.contains(self_alias) {
+          aliases.push(self_alias)
+        }
+        aliases.push("")
+      }
+      for al in aliases {
+        let key = @graft_macros.fmt_str!(
+          "{:s}:{:s}:{:s}:{}",
+          al,
+          def_name,
+          uri,
+          line_0,
+        )
+        if !seen.contains(key) {
+          seen[key] = true
+          out.push(
+            {
+              alias_: al,
+              kind: "monomorph",
+              name: def_name,
+              uri,
+              line: line_0,
+              col: col_0,
+              doc,
+              signature,
+            },
+          )
+        }
+      }
+    }
+  }
+  out
+}

@@ -1,0 +1,221 @@
+///|
+/// Property-based & differential invariant suites for `graft/lsp`:
+/// 1. Prefix-truncation & unclosed-delimiter fuzzing across EVERY UTF-8 boundary
+///    invoking ALL LSP handlers and validating protocol invariants + zero panics.
+/// 2. `reparse_cst` vs `parse_cst` differential equivalence across edits,
+///    EOF `///|`, CRLF, and non-BMP emoji.
+/// 3. Real `@lower` `SegmentMap` Exact isomorphism (`src_slice == out_slice` and
+///    bidirectional `src -> out -> src` roundtrip).
+
+///|
+fn fuzz_probe_all_handlers(
+  db : LspDb,
+  uri : String,
+  text : String,
+  legend_len : Int32,
+) -> Unit raise {
+  let idx = @coppice.LineIndex::new(text)
+  let enc = db.client_encoding()
+  let last_line = if idx.line_count() > 0 { idx.line_count() - 1 } else { 0 }
+  let last_col = line_max_client_col(text, idx, last_line, enc)
+
+  let syms = handle_document_symbol(db, uri)
+  assert_valid_document_symbols(text, enc, syms)
+
+  let folds = handle_folding_range(db, uri)
+  assert_valid_folding_ranges(idx.line_count(), folds)
+
+  let sr = handle_selection_range(db, uri, [(0, 0), (last_line, last_col)])
+  assert_valid_selection_ranges(text, enc, [(0, 0), (last_line, last_col)], sr)
+
+  let fmt_edits = handle_formatting(db, uri)
+  ignore(apply_lsp_text_edits(text, fmt_edits, enc~))
+
+  let toks = handle_native_semantic_tokens(db, uri)
+  ignore(assert_valid_semantic_tokens(text, enc, legend_len, toks))
+
+  let hov = handle_native_hover(db, uri, last_line, last_col)
+  assert_no_internal_leaks(hov)
+  if hov is Object(hobj) && hobj.get("range") is Some(rj) {
+    ignore(assert_valid_range(text, enc, rj))
+  }
+
+  ignore(handle_native_definition(db, uri, last_line, last_col))
+
+  let hl = handle_document_highlight(db, uri, last_line, last_col)
+  assert_no_internal_leaks(hl)
+  if hl is Array(hlist) {
+    for h in hlist {
+      if h is Object(ho) && ho.get("range") is Some(rj) {
+        ignore(assert_valid_range(text, enc, rj))
+      }
+    }
+  }
+
+  ignore(handle_native_prepare_rename(db, uri, last_line, last_col))
+
+  let comp = rewrite_server_response(
+    db,
+    "textDocument/completion",
+    make_meta(uri, last_line, last_col),
+    Json::array([]),
+  )
+  assert_no_internal_leaks(comp)
+
+  let tree = handle_view_syntax_tree(db, uri)
+  assert_true(tree is Object(_))
+}
+
+///|
+test "fuzz: prefix-truncation at every UTF-8 scalar boundary + unclosed delimiter mutations hold ALL LSP invariants" {
+  let corpus : Array[#(name : String, src : String)] = [
+    #(
+      name = "named_tuple_using",
+      src = "pub fn f(r : #(a : Int, b : String)) using (c : Ctx) -> Int {\n  given g : Int = r.a\n  r.a + g\n}\n",
+    ),
+    #(
+      name = "match_type_inline_match",
+      src = "pub type Head[T] = match T {\n  #(K : V, ..Rest) => V\n  #() => Unit\n}\n#graft.monomorph\npub fn[T] pick(x : T) -> Int {\n  #inline match T {\n    Int => 1\n    _ => 0\n  }\n}\n",
+    ),
+    #(
+      name = "macros_emoji_crlf",
+      src = "#@sql.table(\"users\")\r\npub fn q() -> String {\r\n  let s = \"你好😀\"\r\n  let _ = @sql.expr! { SELECT 1 }\r\n  @sql.tag$|SELECT * FROM t|\r\n}\r\n",
+    ),
+  ]
+
+  let db = LspDb::new()
+  let legend = default_test_legend()
+  db.set_semantic_token_legend(legend)
+  let uri = "file:///repo/fuzz/probe.gmbt"
+  let mut ver : Int32 = 1
+
+  for entry in corpus {
+    let src = entry.src
+    let n = src.length()
+    // Walk every UTF-16 boundary that does not split a surrogate pair (every valid UTF-8 scalar boundary)
+    let mut k : Int32 = 0
+    while k <= n {
+      let splits_surr = k > 0 &&
+        k < n &&
+        src.code_unit_at(k - 1) >= 0xd800 &&
+        src.code_unit_at(k - 1) <= 0xdbff &&
+        src.code_unit_at(k) >= 0xdc00 &&
+        src.code_unit_at(k) <= 0xdfff
+      if !splits_surr {
+        let prefix = src.clamped_view(start=0, end=k).to_owned()
+        ignore(db.set_document(uri, prefix, version=ver))
+        fuzz_probe_all_handlers(db, uri, prefix, legend.length())
+        ver += 1
+      }
+      k += 1
+    }
+  }
+
+  // Adversarial unclosed delimiter & partial-syntax mutations
+  let mutations : Array[String] = [
+    "pub fn f(x : #(a : Int, ",
+    "pub fn f() { let x = \"unterminated 😀",
+    "#graft.",
+    "@sql.query! { SELECT (1 + ",
+    "@sql.raw$| line1\nline2",
+    "///|\n///|\npub type M[T] = match T { ",
+    "pub fn f() -> Int { p. }",
+  ]
+  for m in mutations {
+    ignore(db.set_document(uri, m, version=ver))
+    fuzz_probe_all_handlers(db, uri, m, legend.length())
+    ver += 1
+  }
+}
+
+///|
+test "fuzz/differential: reparse_cst == parse_cst across char insert/delete, paste, EOF ///|, CRLF & non-BMP emoji" {
+  let cache = @coppice.NodeCache::new()
+  let sequence : Array[String] = [
+    "pub fn f(x : Int) -> Int {\n  x + 1\n}\n",
+    // Single-char insert inside body
+    "pub fn f(x : Int) -> Int {\n  x + 10\n}\n",
+    // Single-char delete
+    "pub fn f(x : Int) -> Int {\n  x + 0\n}\n",
+    // Paste multi-item NamedTuple + MatchType with non-BMP emoji
+    "pub type Row = #(id : Int, icon : String)\n\npub fn f(x : Int) -> Int {\n  let s = \"😀🚀\"\n  x + 0\n}\n",
+    // CRLF conversion + EOF `///|` separator
+    "pub type Row = #(id : Int, icon : String)\r\n\r\npub fn f(x : Int) -> Int {\r\n  let s = \"😀🚀\"\r\n  x + 0\r\n}\r\n///|\r\n",
+    // Edit right after EOF `///|`
+    "pub type Row = #(id : Int, icon : String)\r\n\r\npub fn f(x : Int) -> Int {\r\n  let s = \"😀🚀\"\r\n  x + 0\r\n}\r\n///|\r\npub fn g() -> Unit {}\r\n",
+    // Delete back to empty
+    "",
+  ]
+
+  let mut prev_text = sequence[0]
+  let mut prev_res = @cst.parse_cst(prev_text, cache~)
+  assert_eq(prev_res.root.text(), prev_text)
+
+  for i in 1..<sequence.length() {
+    let next_text = sequence[i]
+    let inc_res = @cst.reparse_cst(
+      prev_res.root.green(),
+      prev_text,
+      next_text,
+      cache~,
+    )
+    let fresh_res = @cst.parse_cst(next_text)
+    assert_eq(inc_res.root.text(), next_text)
+    assert_eq(inc_res.root.green(), fresh_res.root.green())
+    assert_eq(inc_res.errors, fresh_res.errors)
+    prev_text = next_text
+    prev_res = inc_res
+  }
+}
+
+///|
+test "fuzz/isomorphism: real @lower SegmentMap Exact entries satisfy src_slice == out_slice and src -> out -> src roundtrip" {
+  let programs : Array[String] = [
+    "pub trait Base { base_val(Self) -> Int }\n\npub fn compute(a : Int, b : Int) -> Int {\n  let sum = a + b\n  sum * 2\n}\n",
+    "pub trait RowLabel { row_label(Self) -> String }\n\npub fn row_sum(p : #(x : Int, y : Int)) -> Int {\n  let base = #(x = p.x, y = p.y)\n  base.x + base.y\n}\n",
+    "extern \"js\" fn tag_emoji() -> String = \"() => '😀'\"\n\npub fn with_emoji(n : Int) -> String {\n  let tag = \"😀\"\n  tag + n.to_string()\n}\n",
+  ]
+  let styles : Array[@emit.EmitStyle] = [
+    @emit.EmitStyle::pretty(max_width=100),
+    @emit.EmitStyle::compact(),
+  ]
+  for prog in programs {
+    for style in styles {
+      let fx = compile_fixture(prog, style~)
+      let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+      let sm = st.segment_map
+      let mut exact_count : Int32 = 0
+      for entry in sm.entries() {
+        if entry.kind is @lower.SegmentKind::Exact &&
+          entry.src_range.length() > 0 {
+          exact_count += 1
+          assert_eq(entry.src_range.length(), entry.out_range.length())
+          let src_slice = prog.clamped_view(
+            start=entry.src_range.start,
+            end=entry.src_range.end,
+          ).to_owned()
+          let out_slice = st.out_text.clamped_view(
+            start=entry.out_range.start,
+            end=entry.out_range.end,
+          ).to_owned()
+          assert_eq(src_slice, out_slice)
+
+          // Roundtrip `src -> out -> src` on start and interior offsets
+          let mid_src = entry.src_range.start + entry.src_range.length() / 2
+          guard sm.to_output(mid_src, src_file=fx.active_path) is Some(
+            ohit
+          ) else {
+            fail("Exact segment failed src -> out lookup at offset \{mid_src}")
+          }
+          guard sm.to_source(ohit.offset) is Some(shit) else {
+            fail(
+              "Exact segment failed out -> src lookup at offset \{ohit.offset}",
+            )
+          }
+          assert_eq(shit.offset, mid_src)
+        }
+      }
+      assert_true(exact_count > 0)
+    }
+  }
+}

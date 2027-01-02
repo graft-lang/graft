@@ -1,0 +1,1263 @@
+///|
+/// `#graft.erased` declaration validation, attribute policy helpers, and
+/// Phase-1 package-level dead-code reachability lint (`W-UNUSED-ERASED-TYPE`,
+/// `W-UNUSED-MATCH-TYPE`, `H-ERASED-CANDIDATE`).
+///
+/// Alias/type expansion & `#graft.phantom` validation live in
+/// `erased_lint_expand.gmbt`; CST/CoreIR reference collectors live in
+/// `erased_lint_refs.gmbt`.
+
+///|
+fn attr_is_erased(raw : String) -> Bool {
+  @attr.is_graft_directive(raw, "erased")
+}
+
+///|
+fn attr_is_erased_exact(raw : String) -> Bool {
+  let t = raw.trim().to_owned()
+  t == "#graft.erased"
+}
+
+///|
+fn attr_is_phantom(raw : String) -> Bool {
+  @attr.is_graft_directive(raw, "phantom")
+}
+
+///|
+fn attr_is_intrinsic(raw : String) -> Bool {
+  @attr.is_graft_directive(raw, "intrinsic")
+}
+
+///|
+fn attr_is_derive(raw : String) -> Bool {
+  let t = raw.trim().to_owned()
+  t == "#derive" || t.has_prefix("#derive(")
+}
+
+///|
+fn attr_is_export_mbt(raw : String) -> Bool {
+  @attr.is_graft_directive(raw, "export_mbt")
+}
+
+///|
+fn default_pkg_alias_from_path(pkg : String) -> String {
+  match pkg.rev_find("/") {
+    Some(idx) => pkg.clamped_view(start=idx + 1, end=pkg.length()).to_owned()
+    None => pkg
+  }
+}
+
+///|
+fn syn_type_expr_mentions_erased(
+  ty : @syn.TypeExpr,
+  pkg_name : String,
+  pkg_aliases : Map[String, String],
+  erased_ids : Map[(String, String), Bool],
+  dep_default_aliases : Map[(String, String), Bool],
+) -> Bool {
+  match ty {
+    Name(pkg~, name~, args~) => {
+      let matches_erased = match pkg {
+        Some(al) =>
+          match pkg_aliases.get(al) {
+            Some(full_pkg) => erased_ids.contains((full_pkg, name))
+            None =>
+              erased_ids.contains((al, name)) ||
+              dep_default_aliases.contains((al, name))
+          }
+        None => erased_ids.contains((pkg_name, name))
+      }
+      matches_erased ||
+      args.any(
+        fn(a) {
+          syn_type_expr_mentions_erased(
+            a,
+            pkg_name,
+            pkg_aliases,
+            erased_ids,
+            dep_default_aliases,
+          )
+        },
+      )
+    }
+    Option(inner) =>
+      syn_type_expr_mentions_erased(
+        inner,
+        pkg_name,
+        pkg_aliases,
+        erased_ids,
+        dep_default_aliases,
+      )
+    Tuple(es) =>
+      es.any(
+        fn(e) {
+          syn_type_expr_mentions_erased(
+            e,
+            pkg_name,
+            pkg_aliases,
+            erased_ids,
+            dep_default_aliases,
+          )
+        },
+      )
+    Arrow(params~, ret~, ..) =>
+      params.any(
+        fn(p) {
+          syn_type_expr_mentions_erased(
+            p,
+            pkg_name,
+            pkg_aliases,
+            erased_ids,
+            dep_default_aliases,
+          )
+        },
+      ) ||
+      syn_type_expr_mentions_erased(
+        ret,
+        pkg_name,
+        pkg_aliases,
+        erased_ids,
+        dep_default_aliases,
+      )
+    _ => false
+  }
+}
+
+///|
+/// Filters out `@syn.Decl::Impl` entries whose `self_ty` references a local or
+/// imported `#graft.erased` type before `Env::build`, so Pass 4 `lower_impl_item`
+/// emits `E-ERASED-IMPL` rather than failing early with `UnresolvedType`.
+fn filter_erased_impl_syn_sources(
+  pkg_name : String,
+  pkg_aliases : Map[String, String],
+  syn_sources : Array[@syn.SourceFile],
+  file_items : Map[String, Array[FileItemEntry]],
+  deps_gmbti : Array[@iface.GmbtiFile],
+) -> Array[@syn.SourceFile] {
+  let erased_ids : Map[(String, String), Bool] = Map([])
+  let dep_default_aliases : Map[(String, String), Bool] = Map([])
+  for g in deps_gmbti {
+    let def_al = default_pkg_alias_from_path(g.pkg)
+    for et in g.erased_types {
+      erased_ids[(g.pkg, et.name)] = true
+      if !def_al.is_empty() {
+        dep_default_aliases[(def_al, et.name)] = true
+      }
+    }
+  }
+  for _, items in file_items {
+    for fitem in items {
+      if @cst.GKind::from_raw(fitem.node.kind()) == TypeAliasItem &&
+        cst_extract_attrs(fitem.node).any(attr_is_erased) {
+        let #(name~, ..) = type_alias_item_parts(fitem.node)
+        if !name.is_empty() {
+          erased_ids[(pkg_name, name)] = true
+        }
+      }
+    }
+  }
+  if erased_ids.is_empty() {
+    return syn_sources
+  }
+  syn_sources.map(
+    fn(sf) {
+      let filtered = sf.decls.filter(
+        fn(d) {
+          match d {
+            Impl(im) =>
+              !syn_type_expr_mentions_erased(
+                im.self_ty,
+                pkg_name,
+                pkg_aliases,
+                erased_ids,
+                dep_default_aliases,
+              )
+            _ => true
+          }
+        },
+      )
+      { path: sf.path, decls: filtered, }
+    },
+  )
+}
+
+///|
+fn strip_phantom_attrs(attrs : Array[String]) -> Array[String] {
+  attrs.filter(fn(a) { !attr_is_phantom(a) })
+}
+
+///|
+fn attrs_suppress_warning(attrs : Array[String], flag_name : String) -> Bool {
+  let mut suppressed = false
+  for a in attrs {
+    let t = a.trim().to_owned()
+    if t.has_prefix("#warnings(") && t.has_suffix(")") {
+      let inner = cst_strip_quotes(
+        t.clamped_view(start=10, end=t.length() - 1).to_owned(),
+      )
+      let n = inner.length()
+      let mut i : Int32 = 0
+      while i < n {
+        let c = inner.code_unit_at(i).to_int()
+        // `-` = 0x2d, `+` = 0x2b, `@` = 0x40
+        if c == 0x2d || c == 0x2b || c == 0x40 {
+          let sign = c
+          i += 1
+          let start = i
+          while i < n {
+            let cu = inner.code_unit_at(i).to_int()
+            if cu == 0x2d || cu == 0x2b || cu == 0x40 || cu == 0x2c {
+              break
+            }
+            i += 1
+          }
+          let tok = inner
+            .clamped_view(start~, end=i)
+            .to_owned()
+            .trim()
+            .to_owned()
+          if tok == flag_name || tok == "all" {
+            suppressed = sign == 0x2d
+          }
+        } else {
+          i += 1
+        }
+      }
+    }
+  }
+  suppressed
+}
+
+///|
+fn is_valid_ident_name(s : String) -> Bool {
+  if s.is_empty() || s == "_" {
+    return false
+  }
+  let c0 = s.code_unit_at(0).to_int()
+  let start_ok = (c0 >= 0x41 && c0 <= 0x5a) ||
+    (c0 >= 0x61 && c0 <= 0x7a) ||
+    c0 == 0x5f
+  if !start_ok {
+    return false
+  }
+  for i in 1..<s.length() {
+    let cu = s.code_unit_at(i).to_int()
+    let ok = (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x30 && cu <= 0x39) ||
+      cu == 0x5f
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Parses `#graft.phantom(P1, P2, ...)` into a non-empty list of valid identifiers.
+/// Returns `None` for missing parens, empty list, trailing/empty commas, or non-identifiers.
+fn parse_phantom_attr_params(raw_attr : String) -> Array[String]? {
+  guard @attr.extract_graft_directive_inner(raw_attr, "phantom") is Some(
+    raw_inner
+  ) else {
+    return None
+  }
+  let inner = raw_inner.trim().to_owned()
+  if inner.is_empty() {
+    return None
+  }
+  let out : Array[String] = []
+  let mut start : Int32 = 0
+  let n = inner.length()
+  for i in 0..<=n {
+    if i == n || inner.code_unit_at(i) == 0x2c {
+      let piece = inner
+        .clamped_view(start~, end=i)
+        .to_owned()
+        .trim()
+        .to_owned()
+      if !is_valid_ident_name(piece) {
+        return None
+      }
+      out.push(piece)
+      start = i + 1
+    }
+  }
+  if out.is_empty() {
+    None
+  } else {
+    Some(out)
+  }
+}
+
+///|
+fn type_alias_item_parts(node : @coppice.SyntaxNode) -> #(
+  name : String,
+  vis : @syn.Visibility,
+  tp_list_node : @coppice.SyntaxNode?,
+  has_eq : Bool,
+  has_newtype_payload : Bool,
+  has_derive_clause : Bool,
+) {
+  let vis = cst_parse_visibility(node)
+  let mut name = ""
+  let mut tp_list_node : @coppice.SyntaxNode? = None
+  let mut has_eq = false
+  let mut has_newtype_payload = false
+  let mut has_derive_clause = false
+  let mut saw_kw = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwType {
+          saw_kw = true
+        } else if tk == Eq {
+          has_eq = true
+        } else if saw_kw &&
+          !has_eq &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == DeriveClause {
+          has_derive_clause = true
+        } else if sk == TypeParamList && !has_eq && tp_list_node is None {
+          tp_list_node = Some(sub)
+        } else if saw_kw &&
+          !has_eq &&
+          sk != Attr &&
+          sk != Visibility &&
+          sk != ErrorNode {
+          has_newtype_payload = true
+        }
+      }
+    }
+  }
+  #(
+    name~,
+    vis~,
+    tp_list_node~,
+    has_eq~,
+    has_newtype_payload~,
+    has_derive_clause~,
+  )
+}
+
+///|
+fn erased_param_kind_label(kind : @sema.ErasedTypeParamKind) -> String {
+  match kind {
+    Any => "Any"
+    Label => "Label"
+    Tuple => "Tuple"
+    NamedTuple => "NamedTuple"
+    ConstInt => "const : Int"
+    ConstBool => "const : Bool"
+  }
+}
+
+fn erased_find_attr_span(
+  item : @coppice.SyntaxNode,
+  pred : (String) -> Bool,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+  fallback : @syn.Span,
+) -> @syn.Span {
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) == Attr {
+      let raw = ch.text().trim().to_owned()
+      if pred(raw) {
+        return node_span(ch)
+      }
+    }
+  }
+  fallback
+}
+
+///|
+fn erased_find_child_span(
+  item : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+  fallback : @syn.Span,
+) -> @syn.Span {
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) == kind {
+      return node_span(ch)
+    }
+  }
+  fallback
+}
+
+///|
+/// Validates a `TypeAliasItem` carrying `#graft.erased` and extracts its
+/// `@sema.ErasedTypeEntry` for registration in `@sema.Env`.
+fn validate_and_parse_erased_type_item(
+  pkg_name : String,
+  item : @coppice.SyntaxNode,
+  sp : @syn.Span,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+) -> @sema.ErasedTypeEntry raise ElabError {
+  let attrs = cst_extract_attrs(item)
+  for a in attrs {
+    if attr_is_erased(a) && !attr_is_erased_exact(a) {
+      raise ErasedBadTarget(
+        reason="`#graft.erased` does not accept arguments",
+        span=erased_find_attr_span(item, attr_is_erased, node_span, sp),
+      )
+    }
+  }
+  if attrs.any(attr_is_phantom) {
+    raise PhantomBadTarget(
+      reason="`#graft.phantom(...)` cannot be combined with `#graft.erased`",
+      span=erased_find_attr_span(item, attr_is_phantom, node_span, sp),
+    )
+  }
+  let #(
+    name~,
+    vis~,
+    tp_list_node~,
+    has_eq~,
+    has_newtype_payload~,
+    has_derive_clause~,
+  ) = type_alias_item_parts(item)
+  if has_derive_clause || attrs.any(attr_is_derive) {
+    let derive_sp = erased_find_child_span(
+      item,
+      DeriveClause,
+      node_span,
+      erased_find_attr_span(item, attr_is_derive, node_span, sp),
+    )
+    raise ErasedDerive(name~, span=derive_sp)
+  }
+  if attrs.any(attr_is_export_mbt) {
+    raise ErasedBadTarget(
+      reason="`#graft.export_mbt` cannot be used on `#graft.erased` type `\{name}`",
+      span=erased_find_attr_span(item, attr_is_export_mbt, node_span, sp),
+    )
+  }
+  if vis is PubAll || vis is PubOpen {
+    raise ErasedBadTarget(
+      reason="`#graft.erased` type `\{name}` cannot use `pub(all)` or `pub(open)` visibility; use `pub` or `priv`",
+      span=erased_find_child_span(item, Visibility, node_span, sp),
+    )
+  }
+  if has_eq {
+    raise ErasedBadTarget(
+      reason="`#graft.erased` is not allowed on type alias `type \{name} = ...`; remove the `= ...` RHS",
+      span=erased_find_attr_span(item, attr_is_erased, node_span, sp),
+    )
+  }
+  if has_newtype_payload {
+    raise ErasedBadTarget(
+      reason="`#graft.erased` is not allowed on newtype `type \{name} <Payload>`; use a bodyless `type` declaration",
+      span=erased_find_attr_span(item, attr_is_erased, node_span, sp),
+    )
+  }
+  if name.is_empty() {
+    raise ErasedBadTarget(
+      reason="missing type name on `#graft.erased` declaration",
+      span=sp,
+    )
+  }
+  let params : Array[@sema.ErasedTypeParam] = []
+  let seen_params : Map[String, Bool] = Map([])
+  if tp_list_node is Some(tpl) {
+    for ch in cst_child_nodes(tpl) {
+      if @cst.GKind::from_raw(ch.kind()) != TypeParam {
+        continue
+      }
+      let tp_sp = node_span(ch)
+      let #(
+        name = pname,
+        is_const~,
+        has_hkt_holes~,
+        constraints~,
+        const_ty_node~,
+      ) = parse_type_param_entry(ch)
+      if pname.is_empty() {
+        continue
+      }
+      if seen_params.contains(pname) {
+        raise ErasedBadTarget(
+          reason="duplicate type parameter `\{pname}` on `#graft.erased` type `\{name}`",
+          span=tp_sp,
+        )
+      }
+      seen_params[pname] = true
+      if has_hkt_holes {
+        raise ErasedOpenBound(
+          type_name=name,
+          param_name=pname,
+          bound="HKT parameter `\{pname}[_]`",
+          span=tp_sp,
+        )
+      }
+      if is_const {
+        let cty_name = match const_ty_node {
+          Some(cn) => cn.text().trim().to_owned()
+          None => ""
+        }
+        let kind : @sema.ErasedTypeParamKind = match cty_name {
+          "Int" | "Int32" => .ConstInt
+          "Bool" => .ConstBool
+          _ =>
+            raise ErasedOpenBound(
+              type_name=name,
+              param_name=pname,
+              bound="const : \{cty_name}",
+              span=tp_sp,
+            )
+        }
+        params.push({ name: pname, kind, })
+      } else if constraints.is_empty() {
+        params.push({ name: pname, kind:.Any, })
+      } else if constraints.length() == 1 {
+        let kind : @sema.ErasedTypeParamKind = match constraints[0] {
+          "Label" => .Label
+          "Tuple" => .Tuple
+          "NamedTuple" => .NamedTuple
+          other =>
+            raise ErasedOpenBound(
+              type_name=name,
+              param_name=pname,
+              bound=other,
+              span=tp_sp,
+            )
+        }
+        params.push({ name: pname, kind, })
+      } else {
+        raise ErasedOpenBound(
+          type_name=name,
+          param_name=pname,
+          bound=constraints.join(" + "),
+          span=tp_sp,
+        )
+      }
+    }
+  }
+  { id: { pkg: pkg_name, name, }, vis, params, span: sp, }
+}
+
+///|
+fn item_kind_desc(ik : @cst.GKind) -> String {
+  match ik {
+    StructItem => "struct"
+    EnumItem => "enum"
+    SuberrorItem => "suberror"
+    TraitItem => "trait"
+    ImplItem => "impl"
+    FnItem => "fn"
+    ConstItem => "const"
+    LetItem => "let"
+    MatchTypeItem => "match type"
+    TypeAliasItem => "type"
+    TestItem => "test"
+    UsingDeclItem => "using"
+    ExternItem => "extern"
+    ExtendItem => "extend"
+    _ => "declaration"
+  }
+}
+
+///|
+fn validate_erased_attr_on_non_type_item(
+  item : @coppice.SyntaxNode,
+  sp : @syn.Span,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+) -> Unit raise ElabError {
+  let ik = @cst.GKind::from_raw(item.kind())
+  if ik == TypeAliasItem {
+    return
+  }
+  let attrs = cst_extract_attrs(item)
+  if attrs.any(attr_is_erased) {
+    raise ErasedBadTarget(
+      reason="`#graft.erased` cannot be placed on `\{item_kind_desc(ik)}` declarations; only bodyless `type` declarations are allowed",
+      span=erased_find_attr_span(item, attr_is_erased, node_span, sp),
+    )
+  }
+}
+
+///|
+fn validate_phantom_attr_on_bad_item(
+  item : @coppice.SyntaxNode,
+  sp : @syn.Span,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+) -> Unit raise ElabError {
+  let ik = @cst.GKind::from_raw(item.kind())
+  if ik == StructItem || ik == EnumItem {
+    return
+  }
+  let attrs = cst_extract_attrs(item)
+  if attrs.any(attr_is_phantom) {
+    raise PhantomBadTarget(
+      reason="`#graft.phantom(...)` cannot be placed on `\{item_kind_desc(ik)}` declarations; only `struct`, tuple `struct`, and `enum` are allowed",
+      span=erased_find_attr_span(item, attr_is_phantom, node_span, sp),
+    )
+  }
+}
+
+// =============================================================================
+// Phase-1 Package-Level Dead-Code Reachability Lint + Unannotated Empty Hint
+// =============================================================================
+
+///|
+priv struct ErasedLintState {
+  pkg_name : String
+  sema_env : @sema.Env
+  match_env : @sema.MatchTypeEnv
+  fn_sigs : Map[String, CstFnSig]
+  priv_erased_cands : Array[#(
+    name : String,
+    span : @syn.Span,
+    attrs : Array[String],
+  )]
+  priv_mt_cands : Array[#(
+    name : String,
+    span : @syn.Span,
+    attrs : Array[String],
+  )]
+  empty_priv_cands : Array[#(
+    name : String,
+    kind_word : String,
+    type_params : Array[String],
+    span : @syn.Span,
+  )]
+  type_edges : Map[String, Array[String]]
+  priv_mono_ty_edges : Map[String, Array[String]]
+  priv_mono_fn_edges : Map[String, Array[String]]
+  reachable_types : Map[String, Bool]
+  reachable_priv_monos : Map[String, Bool]
+  type_queue : Array[String]
+  fn_queue : Array[String]
+  used_in_type_level : Map[String, Bool]
+  used_in_runtime : Map[String, Bool]
+}
+
+///|
+fn ErasedLintState::new(
+  pkg_name : String,
+  sema_env : @sema.Env,
+  match_env : @sema.MatchTypeEnv,
+  fn_sigs : Map[String, CstFnSig],
+) -> ErasedLintState {
+  {
+    pkg_name,
+    sema_env,
+    match_env,
+    fn_sigs,
+    priv_erased_cands: [],
+    priv_mt_cands: [],
+    empty_priv_cands: [],
+    type_edges: Map([]),
+    priv_mono_ty_edges: Map([]),
+    priv_mono_fn_edges: Map([]),
+    reachable_types: Map([]),
+    reachable_priv_monos: Map([]),
+    type_queue: [],
+    fn_queue: [],
+    used_in_type_level: Map([]),
+    used_in_runtime: Map([]),
+  }
+}
+
+///|
+fn ErasedLintState::enqueue_type(self : ErasedLintState, tname : String) -> Unit {
+  if !tname.is_empty() && !self.reachable_types.contains(tname) {
+    self.reachable_types[tname] = true
+    self.type_queue.push(tname)
+  }
+}
+
+///|
+fn ErasedLintState::enqueue_fn(self : ErasedLintState, fname : String) -> Unit {
+  if !fname.is_empty() && !self.reachable_priv_monos.contains(fname) {
+    self.reachable_priv_monos[fname] = true
+    self.fn_queue.push(fname)
+  }
+}
+
+///|
+fn ErasedLintState::add_type_edges(
+  self : ErasedLintState,
+  owner : String,
+  refs : Array[String],
+) -> Unit {
+  let arr = match self.type_edges.get(owner) {
+    Some(existing) => existing
+    None => {
+      let fresh : Array[String] = []
+      self.type_edges[owner] = fresh
+      fresh
+    }
+  }
+  for r in refs {
+    if r != owner && !arr.contains(r) {
+      arr.push(r)
+    }
+  }
+}
+
+///|
+fn ErasedLintState::add_mono_edges(
+  self : ErasedLintState,
+  fname : String,
+  trefs : Array[String],
+  frefs : Array[String],
+) -> Unit {
+  let tarr = match self.priv_mono_ty_edges.get(fname) {
+    Some(existing) => existing
+    None => {
+      let fresh : Array[String] = []
+      self.priv_mono_ty_edges[fname] = fresh
+      fresh
+    }
+  }
+  for r in trefs {
+    if !tarr.contains(r) {
+      tarr.push(r)
+    }
+  }
+  let farr = match self.priv_mono_fn_edges.get(fname) {
+    Some(existing) => existing
+    None => {
+      let fresh : Array[String] = []
+      self.priv_mono_fn_edges[fname] = fresh
+      fresh
+    }
+  }
+  for r in frefs {
+    if r != fname && !farr.contains(r) {
+      farr.push(r)
+    }
+  }
+}
+
+///|
+fn ErasedLintState::scan_cst_files(
+  self : ErasedLintState,
+  parsed_files : Array[(String, String, @cst.CstParseResult)],
+  file_items : Map[String, Array[FileItemEntry]],
+) -> Unit {
+  for entry in parsed_files {
+    let (path, _, parsed) = entry
+    let file_attrs : Array[String] = []
+    for ch in parsed.root.children() {
+      if @cst.GKind::from_raw(ch.kind()) == Attr {
+        file_attrs.push(ch.text().trim().to_owned())
+      }
+    }
+    for fitem in file_items.get(path).unwrap_or([]) {
+      let item = fitem.node
+      let li = fitem.line_index
+      let ik = @cst.GKind::from_raw(item.kind())
+      let sp = match fitem.span_override {
+        Some(ov) => ov
+        None => cst_node_span(path, li, item)
+      }
+      let is_pub = is_public_vis(cst_parse_visibility(item))
+      let attrs = cst_extract_attrs(item)
+      let combined_attrs = file_attrs.copy()
+      for a in attrs {
+        combined_attrs.push(a)
+      }
+      match ik {
+        TypeAliasItem => {
+          let #(name~, has_eq~, ..) = type_alias_item_parts(item)
+          if name.is_empty() {
+            continue
+          }
+          let tid : @sema.TypeId = { pkg: self.pkg_name, name, }
+          if attrs.any(attr_is_erased) {
+            if self.sema_env.is_erased_type(tid) {
+              if is_pub {
+                self.enqueue_type(name)
+              } else {
+                self.priv_erased_cands.push(
+                  #(name~, span = sp, attrs = combined_attrs),
+                )
+              }
+            }
+          } else if has_eq && self.match_env.lookup(tid) is Some(_) {
+            // Structural type alias lowered as a 1-arm Match Type
+            let refs : Array[String] = []
+            collect_cst_local_type_refs(item, refs)
+            for r in refs {
+              if r != name {
+                self.used_in_type_level[r] = true
+              }
+            }
+            if is_pub {
+              self.enqueue_type(name)
+              for r in refs {
+                self.enqueue_type(r)
+              }
+            } else {
+              self.priv_mt_cands.push(
+                #(name~, span = sp, attrs = combined_attrs),
+              )
+              self.add_type_edges(name, refs)
+            }
+          } else if has_eq {
+            // Plain type alias
+            let refs : Array[String] = []
+            collect_cst_local_type_refs(item, refs)
+            for r in refs {
+              if r != name {
+                self.used_in_runtime[r] = true
+              }
+            }
+            if is_pub {
+              self.enqueue_type(name)
+              for r in refs {
+                self.enqueue_type(r)
+              }
+            } else {
+              self.add_type_edges(name, refs)
+            }
+          } else {
+            // Bodyless non-erased abstract/newtype `type Foo`
+            let refs : Array[String] = []
+            collect_cst_local_type_refs(item, refs)
+            for r in refs {
+              if r != name {
+                self.used_in_runtime[r] = true
+                self.enqueue_type(r)
+              }
+            }
+          }
+        }
+        MatchTypeItem => {
+          let name = extract_match_type_name(item)
+          if name.is_empty() {
+            continue
+          }
+          let refs : Array[String] = []
+          collect_cst_local_type_refs(item, refs)
+          for r in refs {
+            if r != name {
+              self.used_in_type_level[r] = true
+            }
+          }
+          if is_pub {
+            self.enqueue_type(name)
+            for r in refs {
+              self.enqueue_type(r)
+            }
+          } else {
+            self.priv_mt_cands.push(#(name~, span = sp, attrs = combined_attrs))
+            self.add_type_edges(name, refs)
+          }
+        }
+        FnItem => {
+          let #(name~, owner_opt~, ..) = parse_fn_header(item)
+          if owner_opt is Some(ow) && !ow.is_empty() {
+            self.used_in_runtime[ow] = true
+          }
+          classify_cst_refs_for_empty_hint(
+            item,
+            false,
+            self.used_in_type_level,
+            self.used_in_runtime,
+          )
+          let sig_key = match owner_opt {
+            Some(ow) => "\{ow}::\{name}"
+            None => name
+          }
+          let is_mono_fn = match self.fn_sigs.get(sig_key) {
+            Some(s) => s.is_mono
+            None => attrs.any(fn(a) { @attr.is_graft_directive(a, "monomorph") })
+          }
+          let trefs : Array[String] = []
+          let frefs : Array[String] = []
+          collect_cst_local_type_refs(item, trefs)
+          collect_cst_ident_refs(item, frefs)
+          if is_pub || !is_mono_fn {
+            for r in trefs {
+              self.enqueue_type(r)
+            }
+            for r in frefs {
+              self.enqueue_fn(r)
+            }
+          } else if !sig_key.is_empty() {
+            self.add_mono_edges(sig_key, trefs, frefs)
+            if owner_opt is None && !name.is_empty() {
+              self.add_mono_edges(name, trefs, frefs)
+            }
+          }
+        }
+        StructItem | EnumItem => {
+          if extract_empty_priv_candidate(item, sp) is Some(cand) {
+            self.empty_priv_cands.push(cand)
+          }
+          classify_cst_refs_for_empty_hint(
+            item,
+            false,
+            self.used_in_type_level,
+            self.used_in_runtime,
+          )
+          let trefs : Array[String] = []
+          collect_cst_local_type_refs(item, trefs)
+          for r in trefs {
+            self.enqueue_type(r)
+          }
+        }
+        _ => {
+          classify_cst_refs_for_empty_hint(
+            item,
+            false,
+            self.used_in_type_level,
+            self.used_in_runtime,
+          )
+          let trefs : Array[String] = []
+          let frefs : Array[String] = []
+          collect_cst_local_type_refs(item, trefs)
+          collect_cst_ident_refs(item, frefs)
+          for r in trefs {
+            self.enqueue_type(r)
+          }
+          for r in frefs {
+            self.enqueue_fn(r)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Parses `wbtest_sources` solely to seed reachability and runtime/type-level
+/// usage from whitebox tests without linting `_wbtest.gmbt`'s own declarations.
+fn ErasedLintState::scan_wbtest_sources(
+  self : ErasedLintState,
+  wbtest_sources : Array[(String, String)],
+) -> Unit {
+  for entry in wbtest_sources {
+    let (_, wsrc) = entry
+    let wres = @cst.parse_cst(wsrc)
+    for item in cst_child_nodes(wres.root) {
+      let ik = @cst.GKind::from_raw(item.kind())
+      match ik {
+        MatchTypeItem => {
+          let mname = extract_match_type_name(item)
+          let refs : Array[String] = []
+          collect_cst_local_type_refs(item, refs)
+          for r in refs {
+            if r != mname {
+              self.used_in_type_level[r] = true
+              self.enqueue_type(r)
+            }
+          }
+        }
+        _ => {
+          if ik == FnItem {
+            let #(owner_opt~, ..) = parse_fn_header(item)
+            if owner_opt is Some(ow) && !ow.is_empty() {
+              self.used_in_runtime[ow] = true
+              self.enqueue_type(ow)
+            }
+          }
+          classify_cst_refs_for_empty_hint(
+            item,
+            false,
+            self.used_in_type_level,
+            self.used_in_runtime,
+          )
+          let trefs : Array[String] = []
+          let frefs : Array[String] = []
+          collect_cst_local_type_refs(item, trefs)
+          collect_cst_ident_refs(item, frefs)
+          for r in trefs {
+            self.enqueue_type(r)
+          }
+          for r in frefs {
+            self.enqueue_fn(r)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ErasedLintState::scan_core_decls(
+  self : ErasedLintState,
+  file_results : Array[ElabFileResult],
+  mono_templates : Array[CoreDecl],
+) -> Unit {
+  for fr in file_results {
+    for decl in fr.decls {
+      collect_runtime_refs_from_decl(
+        self.pkg_name,
+        self.sema_env,
+        self.match_env,
+        decl,
+        self.used_in_runtime,
+      )
+      match decl {
+        TypeAlias(vis~, name~, target~, ..) if !is_public_vis(vis) => {
+          let trefs : Array[String] = []
+          collect_local_ty_names_from_ty(self.pkg_name, target, trefs)
+          self.add_type_edges(name, trefs)
+        }
+        _ => {
+          let trefs : Array[String] = []
+          let frefs : Array[String] = []
+          collect_local_refs_from_decl(self.pkg_name, decl, trefs, frefs)
+          for r in trefs {
+            self.enqueue_type(r)
+          }
+          for r in frefs {
+            self.enqueue_fn(r)
+          }
+        }
+      }
+    }
+  }
+  for mt in mono_templates {
+    if mt is Func(vis~, owner~, name~, span~, ..) {
+      let is_local = file_results.any(fn(f) { f.path == span.file })
+      if !is_local {
+        continue
+      }
+      collect_runtime_refs_from_decl(
+        self.pkg_name,
+        self.sema_env,
+        self.match_env,
+        mt,
+        self.used_in_runtime,
+      )
+      let trefs : Array[String] = []
+      let frefs : Array[String] = []
+      collect_local_refs_from_decl(self.pkg_name, mt, trefs, frefs)
+      if is_public_vis(vis) {
+        for r in trefs {
+          self.enqueue_type(r)
+        }
+        for r in frefs {
+          self.enqueue_fn(r)
+        }
+      } else {
+        let sig_key = match owner {
+          Some(ow) => "\{ow}::\{name}"
+          None => name
+        }
+        self.add_mono_edges(sig_key, trefs, frefs)
+        if owner is None {
+          self.add_mono_edges(name, trefs, frefs)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ErasedLintState::run_reachability_bfs(self : ErasedLintState) -> Unit {
+  let mut ti = 0
+  let mut fi = 0
+  while ti < self.type_queue.length() || fi < self.fn_queue.length() {
+    while ti < self.type_queue.length() {
+      let cur = self.type_queue[ti]
+      ti += 1
+      if self.type_edges.get(cur) is Some(nexts) {
+        for nxt in nexts {
+          self.enqueue_type(nxt)
+        }
+      }
+      let tid : @sema.TypeId = { pkg: self.pkg_name, name: cur, }
+      if self.match_env.lookup(tid) is Some(mt_decl) {
+        let mt_refs : Array[String] = []
+        collect_local_ty_names_from_ty(
+          self.pkg_name,
+          mt_decl.scrutinee,
+          mt_refs,
+        )
+        for arm in mt_decl.arms {
+          collect_local_ty_names_from_pat(self.pkg_name, arm.pat, mt_refs)
+          collect_local_ty_names_from_ty(self.pkg_name, arm.rhs, mt_refs)
+        }
+        for r in mt_refs {
+          self.enqueue_type(r)
+        }
+      }
+    }
+    while fi < self.fn_queue.length() {
+      let cur_fn = self.fn_queue[fi]
+      fi += 1
+      if self.priv_mono_ty_edges.get(cur_fn) is Some(trefs) {
+        for r in trefs {
+          self.enqueue_type(r)
+        }
+      }
+      if self.priv_mono_fn_edges.get(cur_fn) is Some(frefs) {
+        for r in frefs {
+          self.enqueue_fn(r)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn ErasedLintState::emit_diagnostics(
+  self : ErasedLintState,
+  diagnostics : Array[Diagnostic],
+) -> Unit {
+  for cand in self.priv_erased_cands {
+    let #(name~, span~, attrs~) = cand
+    if !self.reachable_types.contains(name) &&
+      !attrs_suppress_warning(attrs, "unused_erased_type") {
+      diagnostics.push(
+        Diagnostic::warning(
+          span~,
+          code="W-UNUSED-ERASED-TYPE",
+          message="unused private `#graft.erased` type `\{name}`",
+          primary_label="never referenced from any reachable declaration or Match Type",
+          help="remove `\{name}`, make it `pub`, or silence with `#warnings(\"-unused_erased_type\")`",
+        ),
+      )
+    }
+  }
+  for cand in self.priv_mt_cands {
+    let #(name~, span~, attrs~) = cand
+    if !self.reachable_types.contains(name) &&
+      !attrs_suppress_warning(attrs, "unused_match_type") {
+      diagnostics.push(
+        Diagnostic::warning(
+          span~,
+          code="W-UNUSED-MATCH-TYPE",
+          message="unused private Match Type `\{name}`",
+          primary_label="never referenced from any reachable declaration",
+          help="remove `\{name}`, make it `pub`, or silence with `#warnings(\"-unused_match_type\")`",
+        ),
+      )
+    }
+  }
+  for cand in self.empty_priv_cands {
+    let #(name~, kind_word~, type_params~, span~) = cand
+    if self.used_in_type_level.contains(name) &&
+      !self.used_in_runtime.contains(name) {
+      let tp_suffix = if type_params.is_empty() {
+        ""
+      } else {
+        "[\{type_params.join(", ")}]"
+      }
+      diagnostics.push(
+        Diagnostic::note(
+          span~,
+          code="H-ERASED-CANDIDATE",
+          message="private empty `\{kind_word} \{name}` is only referenced in match types or `#inline match`",
+          primary_label="never referenced in runtime declarations",
+          help="mark as `#graft.erased priv type \{name}\{tp_suffix}`",
+        ),
+      )
+    }
+  }
+}
+
+///|
+/// Cheaply scans `wbtest_sources` for identifier tokens via `@cst.lex_cst`
+/// without full CST parsing.
+fn collect_wbtest_idents(
+  wbtest_sources : Array[(String, String)],
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  if wbtest_sources.is_empty() {
+    return out
+  }
+  for entry in wbtest_sources {
+    for tok in @cst.lex_cst(entry.1) {
+      match tok.0 {
+        Ident | UpperIdent => out[tok.1] = true
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Pre-scans top-level headers for the 3 candidate lists (private `#graft.erased`,
+/// private Match Types / structural aliases, empty private structs/enums).
+fn has_any_erased_lint_candidate(
+  pkg_name : String,
+  parsed_files : Array[(String, String, @cst.CstParseResult)],
+  file_items : Map[String, Array[FileItemEntry]],
+  sema_env : @sema.Env,
+  match_env : @sema.MatchTypeEnv,
+) -> Bool {
+  for entry in parsed_files {
+    let (path, _, _) = entry
+    for fitem in file_items.get(path).unwrap_or([]) {
+      let item = fitem.node
+      let ik = @cst.GKind::from_raw(item.kind())
+      match ik {
+        TypeAliasItem => {
+          if is_public_vis(cst_parse_visibility(item)) {
+            continue
+          }
+          let #(name~, has_eq~, ..) = type_alias_item_parts(item)
+          if name.is_empty() {
+            continue
+          }
+          let tid : @sema.TypeId = { pkg: pkg_name, name, }
+          if cst_extract_attrs(item).any(attr_is_erased) {
+            if sema_env.is_erased_type(tid) {
+              return true
+            }
+          } else if has_eq && match_env.lookup(tid) is Some(_) {
+            return true
+          }
+        }
+        MatchTypeItem =>
+          if !is_public_vis(cst_parse_visibility(item)) &&
+            !extract_match_type_name(item).is_empty() {
+            return true
+          }
+        StructItem | EnumItem =>
+          if extract_empty_priv_candidate(item, @syn.Span::empty()) is Some(_) {
+            return true
+          }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Phase-1 package-level dead-code reachability lint for private `#graft.erased`
+/// types (`W-UNUSED-ERASED-TYPE`), private Match Types (`W-UNUSED-MATCH-TYPE`),
+/// and non-error hint (`H-ERASED-CANDIDATE`) for unannotated empty `priv`
+/// `enum`/`struct` used solely in Match Types / `#inline match`.
+fn run_erased_and_match_type_lint(
+  pkg_name : String,
+  parsed_files : Array[(String, String, @cst.CstParseResult)],
+  file_items : Map[String, Array[FileItemEntry]],
+  file_results : Array[ElabFileResult],
+  mono_templates : Array[CoreDecl],
+  sema_env : @sema.Env,
+  match_env : @sema.MatchTypeEnv,
+  fn_sigs : Map[String, CstFnSig],
+  diagnostics : Array[Diagnostic],
+  wbtest_sources~ : Array[(String, String)] = [],
+) -> Unit {
+  if !has_any_erased_lint_candidate(
+    pkg_name,
+    parsed_files,
+    file_items,
+    sema_env,
+    match_env,
+  ) {
+    return
+  }
+  let state = ErasedLintState::new(pkg_name, sema_env, match_env, fn_sigs)
+  state.scan_cst_files(parsed_files, file_items)
+  state.scan_wbtest_sources(wbtest_sources)
+  state.scan_core_decls(file_results, mono_templates)
+  state.run_reachability_bfs()
+  state.emit_diagnostics(diagnostics)
+}

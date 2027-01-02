@@ -1,0 +1,2193 @@
+///|
+/// BLAKE3 content-fingerprinted incremental build cache for `.gmbt` packages.
+///
+/// Computes a deterministic 256-bit `@blake3` digest covering the active `graft`
+/// executable, all sorted source and test files, package/module/workspace manifests,
+/// resolved `.mbti`/`.gmbti` interfaces, transitive workspace dependencies, active
+/// macro plugin closures, and lowering flags. Stores metadata outside source trees
+/// under `<work_dir>/_build/.graft_cache` (or `<mod_dir>/_build/.graft_cache`,
+/// falling back to `$XDG_CACHE_HOME/graft/incr/` or `$HOME/.cache/graft/incr/`
+/// for standalone directories), verifies every emitted output on cache hit,
+/// and rejects stray `_gmbt_*.mbt` or `pkg.generated.gmbti` files.
+
+///|
+const INCR_CACHE_SCHEMA_VERSION : String = "graft-incr-cache-blake3-v1"
+
+///|
+/// Length-prefixed, domain-separated wrapper around `@blake3.Hasher` preventing
+/// concatenation ambiguity across structured fingerprint inputs.
+priv struct FpHasher {
+  inner : @blake3.Hasher
+}
+
+///|
+fn FpHasher::new(context : String) -> FpHasher {
+  { inner: @blake3.Hasher::new_derive_key(context), }
+}
+
+///|
+fn FpHasher::u64_be(self : FpHasher, v : UInt64) -> Unit {
+  let buf : FixedArray[Byte] = [
+    ((v >> 56) & 0xffUL).to_byte(),
+    ((v >> 48) & 0xffUL).to_byte(),
+    ((v >> 40) & 0xffUL).to_byte(),
+    ((v >> 32) & 0xffUL).to_byte(),
+    ((v >> 24) & 0xffUL).to_byte(),
+    ((v >> 16) & 0xffUL).to_byte(),
+    ((v >> 8) & 0xffUL).to_byte(),
+    (v & 0xffUL).to_byte(),
+  ]
+  self.inner.update(Bytes::from_array(buf)[:])
+}
+
+///|
+fn FpHasher::str_lp(self : FpHasher, s : String) -> Unit {
+  let encoded = @utf8.encode(s)
+  self.u64_be(encoded.length().to_uint64())
+  self.inner.update(encoded[:])
+}
+
+///|
+fn FpHasher::field(self : FpHasher, tag : String, value : String) -> Unit {
+  self.str_lp(tag)
+  self.str_lp(value)
+}
+
+///|
+fn FpHasher::u64_field(self : FpHasher, tag : String, v : UInt64) -> Unit {
+  self.str_lp(tag)
+  self.u64_be(v)
+}
+
+///|
+fn FpHasher::bool_field(self : FpHasher, tag : String, v : Bool) -> Unit {
+  self.str_lp(tag)
+  let b : Bytes = if v { b"\x01" } else { b"\x00" }
+  self.inner.update(b[:])
+}
+
+///|
+fn FpHasher::finalize_hex(self : FpHasher) -> String {
+  self.inner.finalize().to_hex()
+}
+
+///|
+fn blake3_str_hex(s : String) -> String {
+  @blake3.hash_hex(@utf8.encode(s)[:])
+}
+
+///|
+fn blake3_hex_prefix_u64(hex : String) -> UInt64 {
+  let limit = if hex.length() < 16 { hex.length() } else { 16 }
+  let mut acc : UInt64 = 0UL
+  for i in 0..<limit {
+    let d = hex_digit_val(hex.code_unit_at(i).to_int())
+    if d >= 0 {
+      acc = (acc << 4) | d.to_uint64()
+    }
+  }
+  acc
+}
+
+///|
+fn is_no_cache_env_value(raw : String?) -> Bool {
+  match raw {
+    None => false
+    Some(v) => {
+      let t = v.trim().to_owned()
+      !t.is_empty() &&
+      t != "0" &&
+      t != "false" &&
+      t != "FALSE" &&
+      t != "False" &&
+      t != "no" &&
+      t != "NO"
+    }
+  }
+}
+
+///|
+fn incr_cache_disabled() -> Bool {
+  is_no_cache_env_value(@env.get_env_var("GRAFT_NO_CACHE"))
+}
+
+///|
+extern "c" fn cli_getpid() -> Int32 = "mbt_graft_cli_getpid"
+
+///|
+let cli_tmp_file_seq : Ref[UInt64] = { val: 0UL, }
+
+///|
+/// Generates a per-process unique sibling temp-file tag mixing OS PID, wall-clock
+/// time, caller seed, monotonic sequence counter, and retry attempt so concurrent
+/// `graft` processes never collide on identical `.tmp.<tag>` filenames.
+fn next_atomic_tmp_tag(seed : UInt64, attempt : Int32) -> String {
+  cli_tmp_file_seq.val += 1UL
+  let pid = cli_getpid()
+  let pid_u = pid.reinterpret_as_uint().to_uint64()
+  let now_u = @env.now()
+  let seq_u = cli_tmp_file_seq.val
+  let mixed = seed ^
+    (pid_u * 0xd6e8feb86659fd93UL) ^
+    (now_u * 0xa0761d6478bd642fUL) ^
+    (seq_u * 0x9e3779b97f4a7c15UL) ^
+    attempt.to_uint64()
+  @graft_macros.fmt_str!("{}_{:s}", pid, u64_to_hex(mixed))
+}
+
+///|
+let graft_exe_blake3_checked : Ref[Bool] = { val: false, }
+
+///|
+let graft_exe_blake3_cache : Ref[String?] = { val: None, }
+
+///|
+/// Resolves `argv0` to a realpath executable file, searching `PATH` when `argv0`
+/// is a bare command name (e.g. `"graft"` on macOS/BSD where `/proc/self/exe` is absent).
+async fn resolve_exe_path_from(
+  argv0 : String,
+  path_env : String?,
+) -> String? noraise {
+  if argv0.is_empty() {
+    return None
+  }
+  if argv0.contains("/") || argv0.contains("\\") {
+    let real = @fs.realpath(argv0) catch {
+      _ => return None
+    }
+    return Some(real)
+  }
+  guard path_env is Some(raw_path) && !raw_path.is_empty() else { return None }
+  let sep = if raw_path.contains(";") &&
+    (raw_path.contains("\\") ||
+      @env.get_env_var("OS").unwrap_or("") == "Windows_NT" ||
+      !raw_path.contains(":")) {
+    ";"
+  } else {
+    ":"
+  }
+  for part in raw_path.split(sep) {
+    let dir = part.to_owned()
+    if dir.is_empty() {
+      continue
+    }
+    let cand = join_path(dir, argv0)
+    let exists = @fs.exists(cand) catch {
+      _ => false
+    }
+    if exists && !is_dir(cand) {
+      let real = @fs.realpath(cand) catch {
+        _ => cand
+      }
+      return Some(real)
+    }
+  }
+  None
+}
+
+///|
+async fn current_graft_exe_path() -> String? noraise {
+  match (Some(@fs.realpath("/proc/self/exe")) catch { _ => None }) {
+    Some(p) if !p.is_empty() => Some(p)
+    _ => {
+      let argv = @env.args()
+      if argv.is_empty() {
+        None
+      } else {
+        resolve_exe_path_from(argv[0], @env.get_env_var("PATH"))
+      }
+    }
+  }
+}
+
+///|
+/// Computes a process-cached BLAKE3 identity of the active `graft` executable
+/// (schema version + realpath + file size + mtime) so rebuilding `graft` or
+/// running 3-stage bootstrap across Stage 0/1/2 binaries never serves stale cache.
+/// Returns `None` (fail closed) if the active executable cannot be resolved or
+/// statted, preventing false `size=-1` cache hits across rebuilt binaries.
+async fn current_graft_exe_fingerprint() -> String? noraise {
+  if graft_exe_blake3_checked.val {
+    return graft_exe_blake3_cache.val
+  }
+  guard current_graft_exe_path() is Some(exe_path) && !exe_path.is_empty() else {
+    return None
+  }
+  let sz = @fs.file_size(exe_path) catch {
+    _ => -1L
+  }
+  if sz < 0L {
+    return None
+  }
+  let mt_opt : @fs.Timestamp? = Some(@fs.mtime(exe_path)) catch {
+    _ => None
+  }
+  guard mt_opt is Some(mt) else {
+    return None
+  }
+  let h = FpHasher::new("graft exe identity v1")
+  h.field("schema", INCR_CACHE_SCHEMA_VERSION)
+  h.field("exe_path", exe_path)
+  h.u64_field("exe_size", sz.reinterpret_as_uint64())
+  h.u64_field("exe_mtime_sec", mt.sec().reinterpret_as_uint64())
+  h.u64_field(
+    "exe_mtime_nsec",
+    mt.subsec_nanos().to_int64().reinterpret_as_uint64(),
+  )
+  let digest = h.finalize_hex()
+  graft_exe_blake3_checked.val = true
+  graft_exe_blake3_cache.val = Some(digest)
+  Some(digest)
+}
+
+///|
+/// Pure priority resolver for the non-tracked incremental cache directory:
+/// `<work_dir>/_build/.graft_cache` > `<mod_dir>/_build/.graft_cache`
+/// > `$XDG_CACHE_HOME/graft/incr` > `$HOME/.cache/graft/incr`.
+/// Keeps workspace/module build artifacts inside `_build/` (cleaned by `moon clean`
+/// / `graft clean`), falling back to user cache only for standalone directories.
+fn resolve_incr_cache_dir_from(
+  xdg_cache_home : String?,
+  home : String?,
+  mod_dir : String?,
+  work_dir : String?,
+) -> String? {
+  match work_dir {
+    Some(wd) if !wd.is_empty() => return Some(join_path(wd, "_build/.graft_cache"))
+    _ => ()
+  }
+  match mod_dir {
+    Some(md) if !md.is_empty() => return Some(join_path(md, "_build/.graft_cache"))
+    _ => ()
+  }
+  match xdg_cache_home {
+    Some(xdg) if !xdg.is_empty() => return Some(join_path(xdg, "graft/incr"))
+    _ => ()
+  }
+  match home {
+    Some(h) if !h.is_empty() => Some(join_path(h, ".cache/graft/incr"))
+    _ => None
+  }
+}
+
+///|
+/// Resolves the non-tracked incremental cache directory:
+/// `<work_dir>/_build/.graft_cache` > `<mod_dir>/_build/.graft_cache`
+/// > `$XDG_CACHE_HOME/graft/incr` > `$HOME/.cache/graft/incr`.
+fn resolve_incr_cache_dir(mod_dir : String?, work_dir : String?) -> String? {
+  resolve_incr_cache_dir_from(
+    @env.get_env_var("XDG_CACHE_HOME"),
+    @env.get_env_var("HOME"),
+    mod_dir,
+    work_dir,
+  )
+}
+
+///|
+/// Returns the deterministic incremental cache metadata path for a package build,
+/// or `None` if no non-tracked cache directory is available.
+fn incr_cache_file_path(
+  pkg_dir : String,
+  out_dir : String,
+  active_target : String,
+  mod_dir : String?,
+  work_dir : String?,
+  cache_dir_override? : String,
+  include_tests~ : Bool = true,
+) -> String? {
+  let cache_dir = match cache_dir_override {
+    Some(d) if !d.is_empty() => d
+    _ =>
+      match resolve_incr_cache_dir(mod_dir, work_dir) {
+        Some(d) => d
+        None => return None
+      }
+  }
+  let key_h = FpHasher::new("graft incr cache key v1")
+  key_h.field("pkg_dir", pkg_dir)
+  key_h.field("out_dir", out_dir)
+  key_h.field("target", active_target)
+  key_h.bool_field("include_tests", include_tests)
+  let key_hex = key_h.finalize_hex().clamped_view(start=0, end=32).to_owned()
+  let safe_target = sanitize_plugin_cache_alias(active_target)
+  let suffix = if include_tests { "" } else { "_notest" }
+  Some(
+    join_path(
+      cache_dir,
+      @graft_macros.fmt_str!("{:s}_{:s}{:s}.incr", key_hex, safe_target, suffix),
+    ),
+  )
+}
+
+/// Hashes file existence and raw contents into `h`, returning `false` if the
+/// file exists on disk but fails to read so callers never hash read failures as `""`.
+async fn hash_optional_file(
+  h : FpHasher,
+  tag : String,
+  path : String,
+) -> Bool noraise {
+  let exists = @fs.exists(path) catch {
+    _ => return false
+  }
+  h.bool_field(tag + ":exists", exists)
+  if exists {
+    let txt = @fs.read_text(path) catch {
+      _ => return false
+    }
+    h.field(tag + ":content", txt)
+  }
+  true
+}
+
+///|
+/// Computes a deterministic BLAKE3 fingerprint of a resolved dependency package
+/// directory and its transitive workspace dependencies.
+/// Returns `(digest_opt, has_cycle)`: `digest_opt` is `None` if any read failed,
+/// and `has_cycle` is `true` when the digest depended on the active `visiting`
+/// cycle stack (so callers must never memoize it in `dep_fp_cache`).
+async fn fingerprint_dep_pkg_dir(
+  abs_dep : String,
+  active_target : String,
+  root_member_dirs : Map[String, String],
+  root_work_dir : String?,
+  visiting : Map[String, Bool],
+  dep_fp_cache : Map[String, String]?,
+  dep_pkg_path~ : String = "",
+  root_mod_dir~ : String? = None,
+  dep_fp_parents? : Map[String, Array[String]],
+) -> (String?, Bool) noraise {
+  let cache_key = match root_mod_dir {
+    Some(rmd) => abs_dep + "::" + active_target + "::" + rmd
+    None => abs_dep + "::" + active_target + "::"
+  }
+  if dep_fp_cache is Some(cache) {
+    if cache.get(cache_key) is Some(cached) {
+      return (Some(cached), false)
+    }
+  }
+  let h = FpHasher::new("graft dep pkg fingerprint v1")
+  h.field("dep_dir", abs_dep)
+  h.field("dep_target", active_target)
+  let mpkg_path = join_path(abs_dep, "moon.pkg")
+  let gpkg_path = join_path(abs_dep, "graft.pkg")
+  let mpkg_exists = @fs.exists(mpkg_path) catch {
+    _ => return (None, false)
+  }
+  let mpkg_txt = if mpkg_exists {
+    @fs.read_text(mpkg_path) catch {
+      _ => return (None, false)
+    }
+  } else {
+    ""
+  }
+  let gpkg_exists = @fs.exists(gpkg_path) catch {
+    _ => return (None, false)
+  }
+  let gpkg_txt = if gpkg_exists {
+    @fs.read_text(gpkg_path) catch {
+      _ => return (None, false)
+    }
+  } else {
+    ""
+  }
+  h.bool_field("dep_moon_pkg:exists", mpkg_exists)
+  h.field("dep_moon_pkg", mpkg_txt)
+  h.bool_field("dep_graft_pkg:exists", gpkg_exists)
+  h.field("dep_graft_pkg", gpkg_txt)
+  let dep_mod_dir = find_ancestor_with(abs_dep, "moon.mod")
+  let dep_work_dir = match dep_mod_dir {
+    Some(dmd) => find_ancestor_with(dmd, "moon.work")
+    None => root_work_dir
+  }
+  let direct_mbti_path = join_path(abs_dep, "pkg.generated.mbti")
+  let direct_mbti_exists = @fs.exists(direct_mbti_path) catch {
+    _ => return (None, false)
+  }
+  h.bool_field("dep_mbti:exists", direct_mbti_exists)
+  if direct_mbti_exists {
+    let mbti_txt = @fs.read_text(direct_mbti_path) catch {
+      _ => return (None, false)
+    }
+    h.field("dep_mbti:content", mbti_txt)
+  } else {
+    let eff_pkg_path = if !dep_pkg_path.is_empty() &&
+      !is_relative_pkg_ref(dep_pkg_path) {
+      dep_pkg_path
+    } else {
+      package_name_for_dir(abs_dep)
+    }
+    let mut found_build_mbti : (String, String)? = None
+    if !eff_pkg_path.is_empty() {
+      let seg = last_segment(eff_pkg_path)
+      let roots : Array[String] = []
+      for opt_r in [dep_mod_dir, root_mod_dir, dep_work_dir, root_work_dir] {
+        if opt_r is Some(r) && !roots.contains(r) {
+          roots.push(r)
+        }
+      }
+      for r in roots {
+        if found_build_mbti is Some(_) {
+          break
+        }
+        for rel in [
+          "_build/\{active_target}/debug/check/\{eff_pkg_path}/\{seg}.mbti",
+          "_build/\{active_target}/debug/build/\{eff_pkg_path}/\{seg}.mbti",
+          "_build/\{active_target}/release/build/\{eff_pkg_path}/\{seg}.mbti",
+        ] {
+          let cand = join_path(r, rel)
+          let cand_exists = @fs.exists(cand) catch {
+            _ => return (None, false)
+          }
+          if cand_exists {
+            let cand_txt = @fs.read_text(cand) catch {
+              _ => return (None, false)
+            }
+            found_build_mbti = Some((cand, cand_txt))
+            break
+          }
+        }
+      }
+    }
+    match found_build_mbti {
+      Some((cand_path, cand_txt)) => {
+        h.bool_field("dep_build_mbti:exists", true)
+        h.field("dep_build_mbti:path", cand_path)
+        h.field("dep_build_mbti:content", cand_txt)
+      }
+      None => h.bool_field("dep_build_mbti:exists", false)
+    }
+  }
+  if !hash_optional_file(
+    h,
+    "dep_gmbti",
+    join_path(abs_dep, "pkg.generated.gmbti"),
+  ) {
+    return (None, false)
+  }
+  if dep_mod_dir is Some(dmd) {
+    if !hash_optional_file(h, "dep_moon_mod", join_path(dmd, "moon.mod")) {
+      return (None, false)
+    }
+  }
+  let targets_map = if mpkg_txt.is_empty() {
+    Map([])
+  } else {
+    parse_moon_pkg_targets(mpkg_txt)
+  }
+  let entries = @fs.readdir(abs_dep, sort=true) catch {
+    _ => return (None, false)
+  }
+  for name in entries {
+    if is_graft_emitted_mbt(name) || is_test_source_name(name) {
+      continue
+    }
+    if !name.has_suffix(".gmbt") && !name.has_suffix(".mbt") {
+      continue
+    }
+    if !file_matches_target(name, targets_map, active_target) {
+      continue
+    }
+    let full = join_path(abs_dep, name)
+    if is_dir(full) {
+      continue
+    }
+    let src = @fs.read_text(full) catch {
+      _ => return (None, false)
+    }
+    h.field("dep_src:" + name, src)
+  }
+  let child_pkgs : Array[String] = []
+  if !mpkg_txt.is_empty() {
+    for imp in parse_moon_pkg_imports(mpkg_txt, active_target~) {
+      if !imp.package_name.has_prefix("moonbitlang/") &&
+        !child_pkgs.contains(imp.package_name) {
+        child_pkgs.push(imp.package_name)
+      }
+    }
+  }
+  if !gpkg_txt.is_empty() {
+    let (uses_imps, _) = parse_graft_pkg_uses_for_scope(gpkg_txt, "")
+    for imp in uses_imps {
+      if !imp.package_name.has_prefix("moonbitlang/") &&
+        !child_pkgs.contains(imp.package_name) {
+        child_pkgs.push(imp.package_name)
+      }
+    }
+  }
+  child_pkgs.sort()
+  let mut has_cycle = false
+  for child_pkg in child_pkgs {
+    let resolved = if is_relative_pkg_ref(child_pkg) {
+      let cand = normalize_posix_path(join_path(abs_dep, child_pkg))
+      if is_dir(cand) { Some(cand) } else { None }
+    } else {
+      resolve_pkg_dir(
+        child_pkg,
+        dep_mod_dir,
+        dep_work_dir,
+        root_member_dirs,
+      )
+    }
+    if resolved is Some(raw_child) {
+      let abs_child = @fs.realpath(raw_child) catch {
+        _ => raw_child
+      }
+      if visiting.contains(abs_child) {
+        has_cycle = true
+        h.field("dep_cycle", abs_child)
+      } else {
+        if dep_fp_parents is Some(parents_map) {
+          match parents_map.get(abs_child) {
+            Some(ps) => if !ps.contains(abs_dep) { ps.push(abs_dep) }
+            None => parents_map[abs_child] = [abs_dep]
+          }
+        }
+        visiting[abs_child] = true
+        let (child_fp_opt, child_cycle) = fingerprint_dep_pkg_dir(
+          abs_child,
+          active_target,
+          root_member_dirs,
+          dep_work_dir,
+          visiting,
+          dep_fp_cache,
+          dep_pkg_path=child_pkg,
+          root_mod_dir~,
+          dep_fp_parents?,
+        )
+        visiting.remove(abs_child)
+        if child_cycle {
+          has_cycle = true
+        }
+        guard child_fp_opt is Some(child_fp) else { return (None, has_cycle) }
+        h.field("dep_child:" + child_pkg, child_fp)
+      }
+    }
+  }
+  let digest = h.finalize_hex()
+  if !has_cycle {
+    if dep_fp_cache is Some(cache) {
+      cache[cache_key] = digest
+    }
+  }
+  (Some(digest), has_cycle)
+}
+
+let std_elab_fp_cache : Map[String, String] = Map([])
+
+let std_elab_fp_cache_mu : @async.Mutex = @async.Mutex::Mutex()
+
+let std_elab_fp_cache_epoch : Ref[Int64] = { val: 0L, }
+
+///|
+/// Clears cached `graft-lang/std/elab` fingerprints (all entries when `dir` is
+/// empty, or entries for `dir` and `<absent>` when non-empty) and bumps the
+/// monotonic epoch so in-flight computations cannot write back stale entries.
+fn invalidate_std_elab_fp_cache(dir~ : String = "") -> Unit {
+  std_elab_fp_cache_epoch.val += 1L
+  if dir.is_empty() {
+    std_elab_fp_cache.clear()
+    return
+  }
+  std_elab_fp_cache.remove(dir)
+  std_elab_fp_cache.remove("<absent>")
+}
+
+///|
+/// Async mutex-protected wrapper around `invalidate_std_elab_fp_cache`.
+async fn invalidate_std_elab_fp_cache_locked(dir~ : String = "") -> Unit noraise {
+  let canon = if dir.is_empty() {
+    ""
+  } else {
+    @fs.realpath(dir) catch {
+      _ => dir
+    }
+  }
+  std_elab_fp_cache_mu.acquire()
+  invalidate_std_elab_fp_cache(dir~)
+  if !canon.is_empty() && canon != dir {
+    std_elab_fp_cache.remove(canon)
+  }
+  std_elab_fp_cache_mu.release()
+}
+
+///|
+/// Computes a deterministic BLAKE3 fingerprint across `graft-lang/std/elab`
+/// interface files (if discoverable) plus the active `graft` executable identity.
+async fn compute_std_elab_fingerprint(deps : PkgDeps) -> String noraise {
+  guard current_graft_exe_fingerprint() is Some(exe_fp) else { return "" }
+  let resolved = resolve_pkg_dir(
+    "graft-lang/std/elab",
+    deps.mod_dir,
+    deps.work_dir,
+    deps.member_dirs,
+  )
+  let abs_key = match resolved {
+    None => "<absent>"
+    Some(raw_dir) => @fs.realpath(raw_dir) catch { _ => raw_dir }
+  }
+  std_elab_fp_cache_mu.acquire()
+  let start_epoch = std_elab_fp_cache_epoch.val
+  let cached_opt = std_elab_fp_cache.get(abs_key)
+  std_elab_fp_cache_mu.release()
+  if cached_opt is Some(cached) {
+    return cached
+  }
+  let h = FpHasher::new("graft std/elab interface v1")
+  h.field("exe", exe_fp)
+  match resolved {
+    None => h.field("std_elab", "absent")
+    Some(_) => {
+      let abs_dir = abs_key
+      h.field("std_elab_dir", abs_dir)
+      if !hash_optional_file(
+        h,
+        "std_elab_mbti",
+        join_path(abs_dir, "pkg.generated.mbti"),
+      ) {
+        return ""
+      }
+      if !hash_optional_file(
+        h,
+        "std_elab_gmbti",
+        join_path(abs_dir, "pkg.generated.gmbti"),
+      ) {
+        return ""
+      }
+      if !hash_optional_file(h, "std_elab_mpkg", join_path(abs_dir, "moon.pkg")) {
+        return ""
+      }
+      if !hash_optional_file(
+        h,
+        "std_elab_gpkg",
+        join_path(abs_dir, "graft.pkg"),
+      ) {
+        return ""
+      }
+      let entries = @fs.readdir(abs_dir, sort=true) catch {
+        _ => return ""
+      }
+      for name in entries {
+        if is_graft_emitted_mbt(name) || is_test_source_name(name) {
+          continue
+        }
+        if !name.has_suffix(".gmbt") && !name.has_suffix(".mbt") {
+          continue
+        }
+        let full = join_path(abs_dir, name)
+        if is_dir(full) {
+          continue
+        }
+        let src = @fs.read_text(full) catch {
+          _ => return ""
+        }
+        h.field("std_elab_src:" + name, src)
+      }
+    }
+  }
+  let digest = h.finalize_hex()
+  std_elab_fp_cache_mu.acquire()
+  if std_elab_fp_cache_epoch.val == start_epoch {
+    std_elab_fp_cache[abs_key] = digest
+  }
+  std_elab_fp_cache_mu.release()
+  digest
+}
+
+///|
+fn hash_preloaded_optional_text(
+  h : FpHasher,
+  tag : String,
+  content_opt : String?,
+) -> Unit {
+  match content_opt {
+    Some(txt) => {
+      h.bool_field(tag + ":exists", true)
+      h.field(tag + ":content", txt)
+    }
+    None => h.bool_field(tag + ":exists", false)
+  }
+}
+
+///|
+/// Computes a 100% sound BLAKE3 content fingerprint covering every input that
+/// affects `.gmbt` elaboration and `.mbt` / `.gmbti` lowering.
+/// Returns `None` if any input file cannot be read or any `.mbti` lacks raw text,
+/// signaling callers to bypass the incremental cache (fail closed).
+async fn compute_incr_pkg_fingerprint(
+  pkg_dir : String,
+  out_dir : String,
+  pkg_name : String,
+  active_target : String,
+  include_tests : Bool,
+  main_sources : Array[(String, String)],
+  bb_tests : Array[(String, String)],
+  bb_mbt : Array[(String, String)],
+  wb_tests : Array[(String, String)],
+  wb_mbt : Array[(String, String)],
+  pkg_deps : PkgDeps,
+  all_imports : Array[@sema.PkgImport],
+  macro_fingerprints : Array[(String, String)],
+  strict_compat~ : Bool = false,
+  emit_style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  max_match_ty_steps? : Int32,
+  extra_dep_mbti~ : Array[@syn.MbtiFile] = [],
+  extra_dep_mbti_raw~ : Map[String, String] = Map([]),
+  extra_dep_gmbti~ : Array[@iface.GmbtiFile] = [],
+  own_pkg_gmbti_text~ : String = "",
+  own_out_gmbti_text~ : String = "",
+  own_export_macros_fp~ : String = "",
+  dep_fp_cache? : Map[String, String],
+  dep_fp_parents? : Map[String, Array[String]],
+  preloaded_cfg? : PreloadedPkgConfig,
+) -> String? noraise {
+  guard current_graft_exe_fingerprint() is Some(exe_fp) else { return None }
+  let h = FpHasher::new("graft incr pkg fingerprint v1")
+  h.field("schema", INCR_CACHE_SCHEMA_VERSION)
+  h.field("exe", exe_fp)
+  h.field("pkg_dir", pkg_dir)
+  h.field("out_dir", out_dir)
+  h.field("pkg_name", pkg_name)
+  h.field("target", active_target)
+  h.bool_field("include_tests", include_tests)
+  h.bool_field("strict_compat", strict_compat)
+  h.field("emit_style", emit_style.to_string())
+  h.field(
+    "max_match_ty_steps",
+    match max_match_ty_steps {
+      Some(n) => n.to_string()
+      None => "default"
+    },
+  )
+  if !own_export_macros_fp.is_empty() {
+    h.field("own_export_macros_fp", own_export_macros_fp)
+  }
+  let hash_pairs = fn(tag : String, pairs : Array[(String, String)]) {
+    let sorted = pairs.copy()
+    sorted.sort_by(fn(a, b) { a.0.compare(b.0) })
+    h.u64_field(tag + ":count", sorted.length().to_uint64())
+    for pair in sorted {
+      h.field(tag + ":path", pair.0)
+      h.field(tag + ":bytes", pair.1)
+    }
+  }
+  hash_pairs("main", main_sources)
+  hash_pairs("bb_gmbt", bb_tests)
+  hash_pairs("bb_mbt", bb_mbt)
+  hash_pairs("wb_gmbt", wb_tests)
+  hash_pairs("wb_mbt", wb_mbt)
+  match preloaded_cfg {
+    Some(cfg) => {
+      hash_preloaded_optional_text(h, "pkg_moon_pkg", cfg.moon_pkg_src)
+      hash_preloaded_optional_text(h, "pkg_graft_pkg", cfg.graft_pkg_src)
+    }
+    None => {
+      if !hash_optional_file(h, "pkg_moon_pkg", join_path(pkg_dir, "moon.pkg")) {
+        return None
+      }
+      if !hash_optional_file(
+        h,
+        "pkg_graft_pkg",
+        join_path(pkg_dir, "graft.pkg"),
+      ) {
+        return None
+      }
+    }
+  }
+  if pkg_deps.mod_dir is Some(md) {
+    if !hash_optional_file(h, "mod_moon_mod", join_path(md, "moon.mod")) {
+      return None
+    }
+  } else {
+    h.bool_field("mod_dir:exists", false)
+  }
+  if pkg_deps.work_dir is Some(wd) {
+    if !hash_optional_file(h, "work_moon_work", join_path(wd, "moon.work")) {
+      return None
+    }
+  } else {
+    h.bool_field("work_dir:exists", false)
+  }
+  if !bb_tests.is_empty() {
+    h.field("bb_own_pkg_gmbti", own_pkg_gmbti_text)
+    h.field("bb_own_out_gmbti", own_out_gmbti_text)
+  }
+  let mbti_entries : Array[(String, String)] = []
+  for m in pkg_deps.deps_mbti {
+    let raw = pkg_deps.deps_mbti_raw.get(m.package_name).unwrap_or("")
+    if raw.is_empty() {
+      return None
+    }
+    mbti_entries.push(("main:" + m.package_name, raw))
+  }
+  for m in extra_dep_mbti {
+    let raw = match extra_dep_mbti_raw.get(m.package_name) {
+      Some(r) if !r.is_empty() => r
+      _ => pkg_deps.deps_mbti_raw.get(m.package_name).unwrap_or("")
+    }
+    if raw.is_empty() {
+      return None
+    }
+    mbti_entries.push(("test:" + m.package_name, raw))
+  }
+  mbti_entries.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("deps_mbti:count", mbti_entries.length().to_uint64())
+  for entry in mbti_entries {
+    h.field("dep_mbti:" + entry.0, entry.1)
+  }
+  let gmbti_entries : Array[(String, String)] = []
+  for g in pkg_deps.deps_gmbti {
+    gmbti_entries.push(("main:" + g.pkg, g.render()))
+  }
+  for g in extra_dep_gmbti {
+    if pkg_name.is_empty() || g.pkg != pkg_name {
+      gmbti_entries.push(("test:" + g.pkg, g.render()))
+    }
+  }
+  gmbti_entries.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("deps_gmbti:count", gmbti_entries.length().to_uint64())
+  for entry in gmbti_entries {
+    h.field("dep_gmbti:" + entry.0, entry.1)
+  }
+  let imp_pkgs : Array[String] = []
+  for imp in all_imports {
+    if !imp.package_name.has_prefix("moonbitlang/") &&
+      !imp_pkgs.contains(imp.package_name) {
+      imp_pkgs.push(imp.package_name)
+    }
+  }
+  imp_pkgs.sort()
+  h.u64_field("ws_deps:count", imp_pkgs.length().to_uint64())
+  for imp_pkg in imp_pkgs {
+    if resolve_pkg_dir(
+      imp_pkg,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+    ) is Some(raw_dep) {
+      let abs_dep = @fs.realpath(raw_dep) catch {
+        _ => raw_dep
+      }
+      if abs_dep != pkg_dir {
+        let visiting : Map[String, Bool] = Map([(pkg_dir, true), (abs_dep, true)])
+        let (dep_fp_opt, _) = fingerprint_dep_pkg_dir(
+          abs_dep,
+          active_target,
+          pkg_deps.member_dirs,
+          pkg_deps.work_dir,
+          visiting,
+          dep_fp_cache,
+          dep_pkg_path=imp_pkg,
+          root_mod_dir=pkg_deps.mod_dir,
+          dep_fp_parents?,
+        )
+        guard dep_fp_opt is Some(dep_fp) else { return None }
+        h.field("ws_dep:" + imp_pkg, dep_fp)
+      }
+    }
+  }
+  let sorted_macros = macro_fingerprints.copy()
+  sorted_macros.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("macros:count", sorted_macros.length().to_uint64())
+  for mf in sorted_macros {
+    h.field("macro_alias", mf.0)
+    h.field("macro_fp", mf.1)
+  }
+  Some(h.finalize_hex())
+}
+
+fn incr_smap_file_path(cache_path : String) -> String {
+  if cache_path.has_suffix(".incr") {
+    cache_path.clamped_view(start=0, end=cache_path.length() - 5).to_owned() +
+      ".smap"
+  } else {
+    cache_path + ".smap"
+  }
+}
+
+///|
+async fn load_smap_entries_for_cache(
+  cache_path : String,
+  expected_fp : String,
+) -> Map[String, Array[@lower.SegmentEntry]]? noraise {
+  let segs_by_out : Map[String, Array[@lower.SegmentEntry]] = Map([])
+  let smap_path = incr_smap_file_path(cache_path)
+  let exists = @fs.exists(smap_path) catch {
+    _ => false
+  }
+  if !exists {
+    return None
+  }
+  let raw = @fs.read_text(smap_path) catch {
+    _ => return None
+  }
+  let expected_header = "B3S1\t" + expected_fp
+  let mut first = true
+  let mut seg_count : Int32 = 0
+  let mut saw_end = false
+  for part in raw.split("\n") {
+    let trimmed = part.to_owned().trim().to_owned()
+    if trimmed.is_empty() {
+      continue
+    }
+    if first {
+      first = false
+      if trimmed != expected_header {
+        return None
+      }
+      continue
+    }
+    if saw_end {
+      return None
+    }
+    if trimmed.has_prefix("E\t") {
+      let count_str = trimmed.clamped_view(start=2, end=trimmed.length()).to_owned()
+      guard parse_cache_i32(count_str) is Some(expected_count) &&
+        expected_count == seg_count else {
+        return None
+      }
+      saw_end = true
+      continue
+    }
+    guard parse_cache_segment_line(trimmed) is Some((out_name, seg)) else {
+      return None
+    }
+    seg_count += 1
+    match segs_by_out.get(out_name) {
+      Some(list) => list.push(seg)
+      None => segs_by_out[out_name] = [seg]
+    }
+  }
+  if first || !saw_end {
+    return None
+  }
+  Some(segs_by_out)
+}
+
+///|
+/// Reads the persisted `used_macros` (`U\t<alias>\t<abs_dir>`) entries from an
+/// existing `.incr` cache file on disk for Phase-1 pre-elab cache verification
+/// without eagerly compiling unused companion macros.
+/// Returns `None` when the cache file does not exist or has an invalid header.
+async fn read_incr_cache_used_macros(
+  cache_path_opt : String?,
+) -> Array[(String, String)]? noraise {
+  if incr_cache_disabled() {
+    return None
+  }
+  guard cache_path_opt is Some(cache_path) else { return None }
+  let exists = @fs.exists(cache_path) catch {
+    _ => false
+  }
+  if !exists {
+    return None
+  }
+  let raw = @fs.read_text(cache_path) catch {
+    _ => return None
+  }
+  let mut saw_header = false
+  let out : Array[(String, String)] = []
+  for part in raw.split("\n") {
+    let trimmed = part.to_owned().trim().to_owned()
+    if trimmed.is_empty() {
+      continue
+    }
+    if !saw_header {
+      if !trimmed.has_prefix("B3V1\t") {
+        return None
+      }
+      saw_header = true
+      continue
+    }
+    if trimmed.has_prefix("U\t") {
+      let fields : Array[String] = []
+      for seg in trimmed.split("\t") {
+        fields.push(seg.to_owned())
+      }
+      if fields.length() != 3 || fields[1].is_empty() || fields[2].is_empty() {
+        return None
+      }
+      out.push((fields[1], fields[2]))
+    }
+  }
+  if !saw_header {
+    return None
+  }
+  Some(out)
+}
+
+///|
+/// Verifies an incremental cache entry on disk: matches the full BLAKE3 input
+/// fingerprint, checks every recorded emitted output exists with its exact
+/// BLAKE3 content hash, lazily restores `@lower.SegmentMap` entries only when
+/// `load_segment_maps=true` (failing closed as a cache miss if `.smap` is
+/// missing, mismatched, or malformed), and rejects any stray unexpected
+/// `_gmbt_*.mbt` or `pkg.generated.gmbti` files.
+async fn try_hit_incr_cache(
+  cache_path_opt : String?,
+  expected_fp : String,
+  pkg_dir : String,
+  out_dir : String,
+  active_target : String,
+  include_tests : Bool,
+  plugin_aliases : Array[String],
+  all_src : Array[(String, String)],
+  load_segment_maps~ : Bool = true,
+  preloaded_targets? : Map[String, Array[String]],
+) -> SyncReport? noraise {
+  if incr_cache_disabled() {
+    return None
+  }
+  guard cache_path_opt is Some(cache_path) else { return None }
+  let exists = @fs.exists(cache_path) catch {
+    _ => false
+  }
+  if !exists {
+    return None
+  }
+  let raw = @fs.read_text(cache_path) catch {
+    _ => return None
+  }
+  let lines : Array[String] = []
+  for part in raw.split("\n") {
+    let trimmed = part.to_owned().trim().to_owned()
+    if !trimmed.is_empty() {
+      lines.push(trimmed)
+    }
+  }
+  let expected_header = "B3V1\t" + expected_fp
+  if lines.is_empty() || lines[0] != expected_header {
+    return None
+  }
+  let recs : Array[#(
+    out_name : String,
+    src_path : String,
+    expected_hash : String,
+  )] = []
+  for i in 1..<lines.length() {
+    if lines[i].has_prefix("S\t") || lines[i].has_prefix("U\t") {
+      continue
+    }
+    guard parse_cache_record_line(lines[i]) is Some(rec) else { return None }
+    recs.push(rec)
+  }
+  if recs.is_empty() {
+    return None
+  }
+  let verified = map_bounded_ordered_noraise(
+    recs,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(rec) noraise {
+      let full_out = join_path(out_dir, rec.out_name)
+      let out_exists = @fs.exists(full_out) catch {
+        _ => false
+      }
+      if !out_exists {
+        return None
+      }
+      let disk_txt = @fs.read_text(full_out) catch {
+        _ => return None
+      }
+      if blake3_str_hex(disk_txt) != rec.expected_hash {
+        return None
+      }
+      Some((rec, full_out, if load_segment_maps { disk_txt } else { "" }))
+    },
+  )
+  let segs_by_out : Map[String, Array[@lower.SegmentEntry]] = if load_segment_maps {
+    match load_smap_entries_for_cache(cache_path, expected_fp) {
+      Some(m) => m
+      None => return None
+    }
+  } else {
+    Map([])
+  }
+  let expected_names : Map[String, Bool] = Map([])
+  let files : Map[String, SyncedFileMeta] = Map([])
+  for v_opt in verified {
+    guard v_opt is Some((rec, full_out, out_text)) else { return None }
+    expected_names[rec.out_name] = true
+    if is_graft_emitted_mbt(rec.out_name) {
+      let smap = if load_segment_maps {
+        match segs_by_out.get(rec.out_name) {
+          Some(entries) if !entries.is_empty() => @lower.SegmentMap::new(entries)
+          _ => @lower.SegmentMap::empty()
+        }
+      } else {
+        @lower.SegmentMap::empty()
+      }
+      files[full_out] = {
+        src_path: rec.src_path,
+        plugins: plugin_aliases,
+        segment_map: smap,
+        out_text,
+      }
+    }
+  }
+  let targets_map = match preloaded_targets {
+    Some(tm) => tm
+    None => {
+      let mpkg_txt = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+        _ => ""
+      }
+      if mpkg_txt.is_empty() {
+        Map([])
+      } else {
+        parse_moon_pkg_targets(mpkg_txt)
+      }
+    }
+  }
+  let out_entries = @fs.readdir(out_dir, sort=true) catch {
+    _ => return None
+  }
+  for name in out_entries {
+    if name == "pkg.generated.gmbti" && !expected_names.contains(name) {
+      return None
+    }
+    if is_graft_emitted_mbt(name) && !expected_names.contains(name) {
+      match @lsp.emitted_mbt_path_to_gmbt_path(name) {
+        None => return None
+        Some(orig_name) => {
+          let src_path = join_path(pkg_dir, orig_name)
+          let src_exists = @fs.exists(src_path) catch {
+            _ => false
+          }
+          if !src_exists {
+            return None
+          }
+          if file_matches_target(orig_name, targets_map, active_target) &&
+            (include_tests || !is_test_source_name(orig_name)) {
+            return None
+          }
+        }
+      }
+    }
+  }
+  Some(
+    {
+      pkg_count: 1,
+      cache_hits: 1,
+      written_count: 0,
+      active_target,
+      pkg_dirs: [pkg_dir],
+      files,
+      sources: all_src,
+      timings: [],
+    },
+  )
+}
+
+///|
+/// Lazily loads cached `@lower.SegmentMap` entries and disk `_gmbt_*.mbt` text
+/// directly from `<pkg_key>_<target>.incr` + `.smap` without re-elaborating,
+/// verifying each emitted file's BLAKE3 hash against the `.incr` record.
+async fn load_cached_smaps_for_pkg_dir(
+  pkg_dir : String,
+  out_dir : String,
+  active_target : String,
+  files_out : Map[String, SyncedFileMeta],
+) -> Bool noraise {
+  let abs_dir = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  let abs_out = if out_dir == pkg_dir {
+    abs_dir
+  } else {
+    @fs.realpath(out_dir) catch {
+      _ => out_dir
+    }
+  }
+  let mod_dir = find_ancestor_with(abs_dir, "moon.mod")
+  let work_dir = find_ancestor_with(abs_dir, "moon.work")
+  guard incr_cache_file_path(abs_dir, abs_out, active_target, mod_dir, work_dir)
+    is Some(cache_path) else {
+    return false
+  }
+  let exists = @fs.exists(cache_path) catch {
+    _ => false
+  }
+  if !exists {
+    return false
+  }
+  let raw = @fs.read_text(cache_path) catch {
+    _ => return false
+  }
+  let lines : Array[String] = []
+  for part in raw.split("\n") {
+    let trimmed = part.to_owned().trim().to_owned()
+    if !trimmed.is_empty() {
+      lines.push(trimmed)
+    }
+  }
+  if lines.is_empty() || !lines[0].has_prefix("B3V1\t") {
+    return false
+  }
+  let fp = lines[0].clamped_view(start=5, end=lines[0].length()).to_owned()
+  if fp.is_empty() {
+    return false
+  }
+  guard load_smap_entries_for_cache(cache_path, fp) is Some(segs_by_out) else {
+    return false
+  }
+  let plugins : Array[String] = []
+  let recs : Array[#(
+    out_name : String,
+    src_path : String,
+    expected_hash : String,
+  )] = []
+  for i in 1..<lines.length() {
+    let line = lines[i]
+    if line.has_prefix("U\t") {
+      let cols : Array[String] = []
+      for seg in line.split("\t") {
+        cols.push(seg.to_owned())
+      }
+      if cols.length() == 3 && !cols[1].is_empty() && !plugins.contains(cols[1]) {
+        plugins.push(cols[1])
+      }
+      continue
+    }
+    if line.has_prefix("S\t") {
+      continue
+    }
+    guard parse_cache_record_line(line) is Some(rec) else { return false }
+    recs.push(rec)
+  }
+  plugins.sort()
+  let mut loaded_any = false
+  for rec in recs {
+    if !is_graft_emitted_mbt(rec.out_name) {
+      continue
+    }
+    let full_out = join_path(abs_out, rec.out_name)
+    let disk_txt = @fs.read_text(full_out) catch {
+      _ => return false
+    }
+    if blake3_str_hex(disk_txt) != rec.expected_hash {
+      return false
+    }
+    let smap = match segs_by_out.get(rec.out_name) {
+      Some(entries) if !entries.is_empty() => @lower.SegmentMap::new(entries)
+      _ => @lower.SegmentMap::empty()
+    }
+    files_out[full_out] = {
+      src_path: rec.src_path,
+      plugins,
+      segment_map: smap,
+      out_text: disk_txt,
+    }
+    loaded_any = true
+  }
+  loaded_any
+}
+
+///|
+/// Lazily hydrates `sr.files` with `SegmentMap`s and `out_text` ONLY for packages
+/// mentioned in a failing `moon` invocation's output, first attempting fast `.smap`
+/// cache reads and falling back to single-package in-memory re-lowering if `.smap`
+/// is absent (e.g. after `.fidx` partial compile or `GRAFT_NO_CACHE=1`).
+async fn hydrate_sync_report_smaps_for_error(
+  sr : SyncReport,
+  combined_output : String,
+) -> Unit noraise {
+  if !combined_output.contains("_gmbt_") {
+    return
+  }
+  let candidate_dirs : Array[String] = []
+  for d in sr.pkg_dirs {
+    if !candidate_dirs.contains(d) {
+      candidate_dirs.push(d)
+    }
+  }
+  if candidate_dirs.is_empty() {
+    for gp, _ in sr.files {
+      let d = parent_dir(gp)
+      if !d.is_empty() && !candidate_dirs.contains(d) {
+        candidate_dirs.push(d)
+      }
+    }
+  }
+  for pkg_dir in candidate_dirs {
+    let abs_dir = @fs.realpath(pkg_dir) catch {
+      _ => pkg_dir
+    }
+    let entries = @fs.readdir(abs_dir, sort=true) catch {
+      _ => continue
+    }
+    let mentioned : Array[String] = []
+    for name in entries {
+      if is_graft_emitted_mbt(name) && combined_output.contains(name) {
+        mentioned.push(join_path(abs_dir, name))
+      }
+    }
+    if mentioned.is_empty() {
+      continue
+    }
+    let mut needs_hydrate = false
+    for full_out in mentioned {
+      match sr.files.get(full_out) {
+        Some(meta) if !meta.out_text.is_empty() &&
+          !meta.segment_map.entries().is_empty() => ()
+        _ => {
+          needs_hydrate = true
+          break
+        }
+      }
+    }
+    if !needs_hydrate {
+      continue
+    }
+    let loaded = load_cached_smaps_for_pkg_dir(
+      abs_dir,
+      abs_dir,
+      sr.active_target,
+      sr.files,
+    )
+    let mut still_missing = !loaded
+    if !still_missing {
+      for full_out in mentioned {
+        match sr.files.get(full_out) {
+          Some(meta) if !meta.out_text.is_empty() => ()
+          _ => {
+            still_missing = true
+            break
+          }
+        }
+      }
+    }
+    if still_missing {
+      let fallback_rep : SyncReport? = try {
+        let (_, rep) = sync_pkg_dir_unified(
+          abs_dir,
+          active_target=sr.active_target,
+          quiet=true,
+          load_segment_maps=true,
+          collect_info=false,
+          collect_timings=false,
+        )
+        Some(rep)
+      } catch {
+        _ => None
+      }
+      if fallback_rep is Some(rep) {
+        for k, v in rep.files {
+          sr.files[k] = v
+        }
+        for pair in rep.sources {
+          sr.sources.push(pair)
+        }
+      }
+    }
+  }
+}
+
+///|
+async fn write_cache_file_atomic(
+  target_path : String,
+  payload : String,
+  seed_hex : String,
+) -> Bool noraise {
+  let mut tmp_path = ""
+  let mut created = false
+  let fp_u64 = blake3_hex_prefix_u64(seed_hex)
+  for attempt in 0..<16 {
+    let tag = next_atomic_tmp_tag(fp_u64, attempt)
+    let cand = @graft_macros.fmt_str!("{:s}.tmp.{:s}", target_path, tag)
+    let ok = try {
+      @fs.write_text(cand, payload, create_mode=CreateNew)
+      true
+    } catch {
+      _ => false
+    }
+    if ok {
+      tmp_path = cand
+      created = true
+      break
+    }
+  }
+  if !created {
+    return false
+  }
+  let renamed = try {
+    @fs.rename(tmp_path, target_path, replace=true)
+    true
+  } catch {
+    _ => false
+  }
+  if !renamed {
+    @fs.remove(tmp_path, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  renamed
+}
+
+///|
+/// Atomically persists incremental cache metadata via a unique sibling temp file
+/// and rename so concurrent runs or interruptions never leave truncated entries.
+async fn write_incr_cache(
+  cache_path_opt : String?,
+  fp : String,
+  records : Array[(String, String, String, @lower.SegmentMap?)],
+  used_macros~ : Array[(String, String)] = [],
+  write_smap~ : Bool = true,
+) -> Unit noraise {
+  if incr_cache_disabled() {
+    return
+  }
+  guard cache_path_opt is Some(cache_path) else { return }
+  let cache_dir = parent_dir(cache_path)
+  @fs.mkdir(cache_dir, recursive=true, allow_existing=true) catch {
+    _ => return
+  }
+  let sorted = records.copy()
+  sorted.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let buf = StringBuilder()
+  @graft_macros.sb_fmt!(buf, "B3V1\t{:s}\n", fp)
+  let sorted_used = used_macros.copy()
+  sorted_used.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  let mut prev_u : (String, String)? = None
+  for um in sorted_used {
+    if prev_u != Some(um) {
+      @graft_macros.sb_fmt!(buf, "U\t{:s}\t{:s}\n", um.0, um.1)
+      prev_u = Some(um)
+    }
+  }
+  let sbuf = StringBuilder()
+  if write_smap {
+    @graft_macros.sb_fmt!(sbuf, "B3S1\t{:s}\n", fp)
+  }
+  let mut seg_count : Int32 = 0
+  for rec in sorted {
+    let (out_name, src_path, out_content, smap_opt) = rec
+    @graft_macros.sb_fmt!(
+      buf,
+      "R\t{:s}\t{:s}\t{:s}\n",
+      out_name,
+      src_path,
+      blake3_str_hex(out_content),
+    )
+    if write_smap && smap_opt is Some(smap) {
+      for seg in smap.entries() {
+        seg_count += 1
+        let (kind_tag, orig_start, orig_end) = match seg.kind {
+          Exact => (0, 0, 0)
+          Projected => (1, 0, 0)
+          Synthesized(origin~) => (2, origin.start, origin.end)
+        }
+        @graft_macros.sb_fmt!(
+          sbuf,
+          "S\t{:s}\t{:s}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+          out_name,
+          seg.src_file,
+          seg.src_range.start,
+          seg.src_range.end,
+          seg.out_range.start,
+          seg.out_range.end,
+          kind_tag,
+          orig_start,
+          orig_end,
+          seg.caps.bits,
+        )
+      }
+    }
+  }
+  let smap_path = incr_smap_file_path(cache_path)
+  if write_smap {
+    @graft_macros.sb_fmt!(sbuf, "E\t{}\n", seg_count)
+    if !write_cache_file_atomic(smap_path, sbuf.to_string(), fp) {
+      return
+    }
+  } else {
+    @fs.remove(smap_path, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  ignore(write_cache_file_atomic(cache_path, buf.to_string(), fp))
+}
+
+///|
+fn incr_fidx_file_path(cache_path : String) -> String {
+  if cache_path.has_suffix(".incr") {
+    cache_path.clamped_view(start=0, end=cache_path.length() - 5).to_owned() +
+      ".fidx"
+  } else {
+    cache_path + ".fidx"
+  }
+}
+
+///|
+priv struct FidxEntry {
+  src_path : String
+  out_name : String
+  pkg_sig_fp : String
+  file_body_fp : String
+  emitted_mbt_blake3 : String
+}
+
+///|
+priv struct FidxCacheData {
+  entries : Map[String, FidxEntry]
+  gmbti_hash : String
+}
+
+///|
+fn compute_file_body_fp(src_path : String, src_text : String) -> String {
+  let h = FpHasher::new("graft file body fp v1")
+  h.field("path", src_path)
+  h.field("src", src_text)
+  h.finalize_hex()
+}
+
+///|
+fn cst_item_has_special_fidx_attr(
+  item : @coppice.SyntaxNode,
+  allow_decl_macro~ : Bool = false,
+) -> Bool {
+  for child in item.children() {
+    if gkind_is(@cst.GKind::from_raw(child.kind()), .Attr) {
+      let txt = child.text()
+      if (!allow_decl_macro && txt.has_prefix("#@")) ||
+        txt.contains("monomorph") ||
+        txt.contains("specialize") ||
+        txt.contains("export_mbt") ||
+        txt.contains("erased") ||
+        txt.contains("inline") ||
+        txt.contains("cfg") ||
+        txt.contains("intrinsic") ||
+        txt.contains("phantom") {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn cst_item_header_before_block(
+  item : @coppice.SyntaxNode,
+  src : String,
+) -> String {
+  let item_start = item.text_range().start().to_int()
+  let item_end = item.text_range().end().to_int()
+  for child in item.children() {
+    if gkind_is(@cst.GKind::from_raw(child.kind()), .BlockExpr) {
+      let bstart = child.text_range().start().to_int()
+      if bstart >= item_start && bstart <= item_end {
+        return src.clamped_view(start=item_start, end=bstart).to_owned()
+      }
+      break
+    }
+  }
+  src.clamped_view(start=item_start, end=item_end).to_owned()
+}
+
+///|
+fn cst_node_has_direct_child_kind(
+  node : @coppice.SyntaxNode,
+  target : @cst.GKind,
+) -> Bool {
+  for child in node.children() {
+    if gkind_is(@cst.GKind::from_raw(child.kind()), target) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_node_has_direct_token_kind(
+  node : @coppice.SyntaxNode,
+  target : @cst.GKind,
+) -> Bool {
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) =>
+        if gkind_is(@cst.GKind::from_raw(tok.kind()), target) {
+          return true
+        }
+      Node(_) => ()
+    }
+  }
+  false
+}
+
+///|
+fn cst_node_contains_kind(
+  node : @coppice.SyntaxNode,
+  target : @cst.GKind,
+) -> Bool {
+  if gkind_is(@cst.GKind::from_raw(node.kind()), target) {
+    return true
+  }
+  for child in node.children() {
+    if cst_node_contains_kind(child, target) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_node_contains_inline_or_decl_macro(node : @coppice.SyntaxNode) -> Bool {
+  let k = @cst.GKind::from_raw(node.kind())
+  if gkind_is(k, .InlineMatchExpr) {
+    return true
+  }
+  if gkind_is(k, .Attr) && node.text().has_prefix("#@") {
+    return true
+  }
+  for child in node.children() {
+    if cst_node_contains_inline_or_decl_macro(child) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_node_contains_special_type_or_macro(
+  node : @coppice.SyntaxNode,
+  allow_top_decl_attr~ : Bool = false,
+) -> Bool {
+  let k = @cst.GKind::from_raw(node.kind())
+  match k {
+    MatchType
+    | AssocProjType
+    | SpliceType
+    | ConstArgType
+    | ConstLitType
+    | LabelType
+    | MacroCallNode
+    | InlineMatchExpr => return true
+    Attr =>
+      if !allow_top_decl_attr && node.text().has_prefix("#@") {
+        return true
+      }
+    _ => ()
+  }
+  for child in node.children() {
+    if cst_node_contains_special_type_or_macro(child) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn cst_type_param_is_special_fidx(tp : @coppice.SyntaxNode) -> Bool {
+  if cst_node_has_direct_token_kind(tp, .KwConst) ||
+    cst_node_has_direct_child_kind(tp, .BracketGroup) {
+    return true
+  }
+  fn walk_tp(n : @coppice.SyntaxNode) -> Bool {
+    let k = @cst.GKind::from_raw(n.kind())
+    match k {
+      MatchType
+      | AssocProjType
+      | SpliceType
+      | ConstArgType
+      | ConstLitType
+      | LabelType
+      | MacroCallNode => return true
+      _ => ()
+    }
+    for el in n.children_with_tokens() {
+      match el {
+        Token(tok) =>
+          if gkind_is(@cst.GKind::from_raw(tok.kind()), .UpperIdent) {
+            let txt = tok.text()
+            if txt == "Tuple" || txt == "NamedTuple" || txt == "Label" {
+              return true
+            }
+          }
+        Node(ch) => if walk_tp(ch) { return true }
+      }
+    }
+    false
+  }
+
+  walk_tp(tp)
+}
+
+///|
+fn cst_fn_or_impl_header_has_special_fidx(item : @coppice.SyntaxNode) -> Bool {
+  for child in item.children() {
+    let ck = @cst.GKind::from_raw(child.kind())
+    match ck {
+      BlockExpr => continue
+      WhereClause => return true
+      TypeParamList =>
+        for tp in child.children() {
+          if gkind_is(@cst.GKind::from_raw(tp.kind()), .TypeParam) &&
+            cst_type_param_is_special_fidx(tp) {
+            return true
+          }
+        }
+      _ =>
+        if cst_node_contains_special_type_or_macro(child) {
+          return true
+        }
+    }
+  }
+  false
+}
+
+///|
+fn cst_type_decl_has_special_fidx(item : @coppice.SyntaxNode) -> Bool {
+  for child in item.children() {
+    let ck = @cst.GKind::from_raw(child.kind())
+    match ck {
+      Attr => continue
+      WhereClause => return true
+      TypeParamList =>
+        for tp in child.children() {
+          if gkind_is(@cst.GKind::from_raw(tp.kind()), .TypeParam) &&
+            cst_type_param_is_special_fidx(tp) {
+            return true
+          }
+        }
+      _ =>
+        if cst_node_contains_special_type_or_macro(child) {
+          return true
+        }
+    }
+  }
+  false
+}
+
+///|
+/// Extracts a file's signature skeleton for `pkg_sig_fp` and conservatively
+/// determines whether the file is eligible for intra-package `.fidx` file caching.
+///
+/// Ordinary `FnItem` and single-method `ImplItem` (`with`) contribute only their
+/// signature headers (everything before the `BlockExpr` body); all other items
+/// contribute their full source text. Any parse error, `ItemMacroItem`,
+/// `#graft.monomorph`, `#graft.specialize`, `#graft.export_mbt`, `#graft.erased`,
+/// `#graft.intrinsic`, `#graft.phantom`, `#inline`, `#cfg`, `MatchTypeItem`,
+/// `UsingDeclItem`, `WhereClause`, implicitly-monomorphized type params
+/// (`Tuple`/`NamedTuple`/`Label`/`const`/`[_]`), `MatchType`/`SpliceType`/
+/// `AssocProjType`, `AssocTrait`/`HktTrait`, `AssocImpl`/`HktImpl`, or `pub type`
+/// marks the file ineligible so cross-file lowering/pruning/gmbti invariants can
+/// never drift.
+fn extract_file_sig_skeleton(src : String) -> (String, Bool) {
+  let parsed = @cst.parse_cst(src)
+  if !parsed.errors.is_empty() {
+    return (src, false)
+  }
+  let buf = StringBuilder()
+  let mut eligible = true
+  for item in parsed.root.children() {
+    let ik = @cst.GKind::from_raw(item.kind())
+    let item_start = item.text_range().start().to_int()
+    let item_end = item.text_range().end().to_int()
+    let item_text = src.clamped_view(start=item_start, end=item_end).to_owned()
+    let special_attr = cst_item_has_special_fidx_attr(item)
+    match ik {
+      TestItem =>
+        if special_attr || cst_node_contains_inline_or_decl_macro(item) {
+          eligible = false
+          buf.write_string("TEST_FULL:")
+          buf.write_string(item_text)
+          buf.write_string("\n")
+        }
+      ItemMacroItem => {
+        eligible = false
+        buf.write_string("ITEM_MACRO:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      ErrorNode | ErrorItem => {
+        eligible = false
+        buf.write_string("ERR:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      MatchTypeItem | UsingDeclItem => {
+        eligible = false
+        buf.write_string("SPEC:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      TraitItem => {
+        if special_attr ||
+          cst_node_has_direct_child_kind(item, .WhereClause) ||
+          cst_node_has_direct_child_kind(item, .AssocTypeDecl) ||
+          cst_node_has_direct_child_kind(item, .AssocTypeDef) ||
+          cst_node_contains_inline_or_decl_macro(item) ||
+          item_text.contains("type ") {
+          eligible = false
+        }
+        buf.write_string("TRAIT:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      TypeAliasItem => {
+        if special_attr ||
+          cst_node_has_direct_token_kind(item, .KwPub) ||
+          cst_node_contains_special_type_or_macro(item) {
+          eligible = false
+        }
+        buf.write_string("ALIAS:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      FnItem => {
+        let is_special = special_attr ||
+          cst_fn_or_impl_header_has_special_fidx(item) ||
+          cst_node_contains_inline_or_decl_macro(item)
+        if is_special {
+          eligible = false
+          buf.write_string("FN_FULL:")
+          buf.write_string(item_text)
+          buf.write_string("\n")
+        } else {
+          buf.write_string("FN_HDR:")
+          buf.write_string(cst_item_header_before_block(item, src))
+          buf.write_string("\n")
+        }
+      }
+      ImplItem => {
+        let is_single_with = cst_node_has_direct_token_kind(item, .KwWith) &&
+          cst_node_has_direct_child_kind(item, .BlockExpr)
+        let is_special = special_attr ||
+          !is_single_with ||
+          cst_fn_or_impl_header_has_special_fidx(item) ||
+          cst_node_contains_inline_or_decl_macro(item)
+        if is_special {
+          eligible = false
+          buf.write_string("IMPL_FULL:")
+          buf.write_string(item_text)
+          buf.write_string("\n")
+        } else {
+          buf.write_string("IMPL_HDR:")
+          buf.write_string(cst_item_header_before_block(item, src))
+          buf.write_string("\n")
+        }
+      }
+      StructItem | EnumItem => {
+        if cst_item_has_special_fidx_attr(item, allow_decl_macro=true) ||
+          cst_type_decl_has_special_fidx(item) {
+          eligible = false
+        }
+        buf.write_string("ITEM:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+      _ => {
+        if special_attr ||
+          cst_node_contains_inline_or_decl_macro(item) ||
+          cst_node_contains_kind(item, .MacroCallNode) {
+          eligible = false
+        }
+        buf.write_string("ITEM:")
+        buf.write_string(item_text)
+        buf.write_string("\n")
+      }
+    }
+  }
+  (buf.to_string(), eligible)
+}
+
+///|
+/// Computes the package signature fingerprint (`pkg_sig_fp`) and conservative
+/// eligibility flag for the P4 intra-package secondary file cache.
+async fn compute_pkg_sig_fp(
+  pkg_dir : String,
+  out_dir : String,
+  pkg_name : String,
+  active_target : String,
+  main_gmbt : Array[(String, String)],
+  main_mbt : Array[(String, String)],
+  pkg_deps : PkgDeps,
+  strict_compat~ : Bool = false,
+  emit_style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  max_match_ty_steps? : Int32,
+  own_export_macros_fp~ : String = "",
+  macro_fingerprints~ : Array[(String, String)] = [],
+  dep_fp_cache? : Map[String, String],
+  dep_fp_parents? : Map[String, Array[String]],
+  preloaded_cfg? : PreloadedPkgConfig,
+) -> (String, Bool)? noraise {
+  guard current_graft_exe_fingerprint() is Some(exe_fp) else { return None }
+  let h = FpHasher::new("graft pkg sig fp v1")
+  h.field("schema", INCR_CACHE_SCHEMA_VERSION)
+  h.field("exe", exe_fp)
+  h.field("pkg_dir", pkg_dir)
+  h.field("out_dir", out_dir)
+  h.field("pkg_name", pkg_name)
+  h.field("target", active_target)
+  h.bool_field("strict_compat", strict_compat)
+  h.field("emit_style", emit_style.to_string())
+  h.field(
+    "max_match_ty_steps",
+    match max_match_ty_steps {
+      Some(n) => n.to_string()
+      None => "default"
+    },
+  )
+  if !own_export_macros_fp.is_empty() {
+    h.field("own_export_macros_fp", own_export_macros_fp)
+  }
+  match preloaded_cfg {
+    Some(cfg) => {
+      hash_preloaded_optional_text(h, "pkg_moon_pkg", cfg.moon_pkg_src)
+      hash_preloaded_optional_text(h, "pkg_graft_pkg", cfg.graft_pkg_src)
+    }
+    None => {
+      if !hash_optional_file(h, "pkg_moon_pkg", join_path(pkg_dir, "moon.pkg")) {
+        return None
+      }
+      if !hash_optional_file(
+        h,
+        "pkg_graft_pkg",
+        join_path(pkg_dir, "graft.pkg"),
+      ) {
+        return None
+      }
+    }
+  }
+  if pkg_deps.mod_dir is Some(md) {
+    if !hash_optional_file(h, "mod_moon_mod", join_path(md, "moon.mod")) {
+      return None
+    }
+  } else {
+    h.bool_field("mod_dir:exists", false)
+  }
+  if pkg_deps.work_dir is Some(wd) {
+    if !hash_optional_file(h, "work_moon_work", join_path(wd, "moon.work")) {
+      return None
+    }
+  } else {
+    h.bool_field("work_dir:exists", false)
+  }
+  let mbti_entries : Array[(String, String)] = []
+  for m in pkg_deps.deps_mbti {
+    let raw = pkg_deps.deps_mbti_raw.get(m.package_name).unwrap_or("")
+    if raw.is_empty() {
+      return None
+    }
+    mbti_entries.push((m.package_name, raw))
+  }
+  mbti_entries.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("deps_mbti:count", mbti_entries.length().to_uint64())
+  for entry in mbti_entries {
+    h.field("dep_mbti:" + entry.0, entry.1)
+  }
+  let gmbti_entries : Array[(String, String)] = []
+  for g in pkg_deps.deps_gmbti {
+    gmbti_entries.push((g.pkg, g.render()))
+  }
+  gmbti_entries.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("deps_gmbti:count", gmbti_entries.length().to_uint64())
+  for entry in gmbti_entries {
+    h.field("dep_gmbti:" + entry.0, entry.1)
+  }
+  let imp_pkgs : Array[String] = []
+  for imp in pkg_deps.imports {
+    if !imp.package_name.has_prefix("moonbitlang/") &&
+      !imp_pkgs.contains(imp.package_name) {
+      imp_pkgs.push(imp.package_name)
+    }
+  }
+  imp_pkgs.sort()
+  h.u64_field("ws_deps:count", imp_pkgs.length().to_uint64())
+  for imp_pkg in imp_pkgs {
+    if resolve_pkg_dir(
+      imp_pkg,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+    ) is Some(raw_dep) {
+      let abs_dep = @fs.realpath(raw_dep) catch {
+        _ => raw_dep
+      }
+      if abs_dep != pkg_dir {
+        let visiting : Map[String, Bool] = Map([(pkg_dir, true), (abs_dep, true)])
+        let (dep_fp_opt, _) = fingerprint_dep_pkg_dir(
+          abs_dep,
+          active_target,
+          pkg_deps.member_dirs,
+          pkg_deps.work_dir,
+          visiting,
+          dep_fp_cache,
+          dep_pkg_path=imp_pkg,
+          root_mod_dir=pkg_deps.mod_dir,
+          dep_fp_parents?,
+        )
+        guard dep_fp_opt is Some(dep_fp) else { return None }
+        h.field("ws_dep:" + imp_pkg, dep_fp)
+      }
+    }
+  }
+  let sorted_macros = macro_fingerprints.copy()
+  sorted_macros.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("macros:count", sorted_macros.length().to_uint64())
+  for mf in sorted_macros {
+    h.field("macro_alias", mf.0)
+    h.field("macro_fp", mf.1)
+  }
+  let sorted_sib = main_mbt.copy()
+  sorted_sib.sort_by(fn(a, b) { a.0.compare(b.0) })
+  h.u64_field("sib_mbt:count", sorted_sib.length().to_uint64())
+  for pair in sorted_sib {
+    h.field("sib_mbt:path", pair.0)
+    h.field("sib_mbt:bytes", pair.1)
+  }
+  let sorted_gmbt = main_gmbt.copy()
+  sorted_gmbt.sort_by(fn(a, b) { a.0.compare(b.0) })
+  h.u64_field("gmbt_sig:count", sorted_gmbt.length().to_uint64())
+  let mut all_eligible = true
+  for pair in sorted_gmbt {
+    let (skel, file_ok) = extract_file_sig_skeleton(pair.1)
+    if !file_ok {
+      all_eligible = false
+    }
+    h.field("gmbt_sig:path", pair.0)
+    h.field("gmbt_sig:skel", skel)
+  }
+  Some((h.finalize_hex(), all_eligible))
+}
+
+///|
+/// Reads valid `.fidx` entries + persisted `gmbti_hash` matching `expected_pkg_sig_fp`.
+async fn read_fidx_cache(
+  cache_path_opt : String?,
+  expected_pkg_sig_fp : String,
+) -> FidxCacheData noraise {
+  let empty : FidxCacheData = { entries: Map([]), gmbti_hash: "", }
+  if incr_cache_disabled() {
+    return empty
+  }
+  guard cache_path_opt is Some(cache_path) else { return empty }
+  let fidx_path = incr_fidx_file_path(cache_path)
+  let exists = @fs.exists(fidx_path) catch {
+    _ => false
+  }
+  if !exists {
+    return empty
+  }
+  let raw = @fs.read_text(fidx_path) catch {
+    _ => return empty
+  }
+  let expected_header = "B3F1\t" + expected_pkg_sig_fp
+  let out : Map[String, FidxEntry] = Map([])
+  let mut gmbti_hash = ""
+  let mut stage : Int32 = 0
+  for part in raw.split("\n") {
+    let line = strip_trailing_cr(part.to_owned())
+    if line.is_empty() {
+      continue
+    }
+    if stage == 0 {
+      if line != expected_header {
+        return empty
+      }
+      stage = 1
+      continue
+    }
+    let cols : Array[String] = []
+    for c in line.split("\t") {
+      cols.push(c.to_owned())
+    }
+    if stage == 1 {
+      if cols.length() != 3 ||
+        cols[0] != "G" ||
+        cols[1] != expected_pkg_sig_fp {
+        return empty
+      }
+      gmbti_hash = if cols[2] == "-" { "" } else { cols[2] }
+      stage = 2
+      continue
+    }
+    if cols.length() != 6 || cols[0] != "F" {
+      return empty
+    }
+    if cols[3] != expected_pkg_sig_fp {
+      return empty
+    }
+    out[cols[1]] = {
+      src_path: cols[1],
+      out_name: cols[2],
+      pkg_sig_fp: cols[3],
+      file_body_fp: cols[4],
+      emitted_mbt_blake3: cols[5],
+    }
+  }
+  if stage < 2 {
+    return empty
+  }
+  { entries: out, gmbti_hash, }
+}
+
+///|
+/// Atomically persists `<pkg_key>_<target>.fidx` secondary file cache entries
+/// together with the expected BLAKE3 hash of `pkg.generated.gmbti` (or `"-"`).
+async fn write_fidx_cache(
+  cache_path_opt : String?,
+  pkg_sig_fp : String,
+  entries : Array[FidxEntry],
+  gmbti_hash~ : String = "",
+) -> Unit noraise {
+  if incr_cache_disabled() {
+    return
+  }
+  guard cache_path_opt is Some(cache_path) else { return }
+  let fidx_path = incr_fidx_file_path(cache_path)
+  let cache_dir = parent_dir(fidx_path)
+  @fs.mkdir(cache_dir, recursive=true, allow_existing=true) catch {
+    _ => return
+  }
+  let sorted = entries.copy()
+  sorted.sort_by(fn(a, b) { a.src_path.compare(b.src_path) })
+  let g_val = if gmbti_hash.is_empty() { "-" } else { gmbti_hash }
+  let buf = StringBuilder()
+  @graft_macros.sb_fmt!(buf, "B3F1\t{:s}\n", pkg_sig_fp)
+  @graft_macros.sb_fmt!(buf, "G\t{:s}\t{:s}\n", pkg_sig_fp, g_val)
+  for e in sorted {
+    @graft_macros.sb_fmt!(
+      buf,
+      "F\t{:s}\t{:s}\t{:s}\t{:s}\t{:s}\n",
+      e.src_path,
+      e.out_name,
+      e.pkg_sig_fp,
+      e.file_body_fp,
+      e.emitted_mbt_blake3,
+    )
+  }
+  ignore(write_cache_file_atomic(fidx_path, buf.to_string(), pkg_sig_fp))
+}

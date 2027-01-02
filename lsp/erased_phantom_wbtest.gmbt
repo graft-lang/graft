@@ -1,0 +1,985 @@
+///|
+/// Whitebox tests for `#graft.erased` and `#graft.phantom(...)` LSP support:
+/// built-in catalog/hover/completion/signature/badges, `is_erased_item_node`,
+/// local & cross-package `.gmbti` erased type definition/hover, phantom param
+/// definition/hover, and `H-ERASED-CANDIDATE` / `E-UNUSED-TYPE-PARAM` quickfixes.
+
+///|
+fn ep_line_col_of(
+  idx : @coppice.LineIndex,
+  src : String,
+  needle : String,
+  delta~ : Int32 = 0,
+) -> (Int32, Int32) raise {
+  guard src.find(needle) is Some(off) else {
+    fail("needle not found: \{needle}")
+  }
+  let lc = idx.line_col(@coppice.TextSize::from_int(off + delta))
+  (lc.line, lc.col)
+}
+
+///|
+fn ep_apply_single_text_edit(src : String, action : Json) -> String raise {
+  guard action is Object(obj) &&
+    obj.get("edit") is Some(Object(ed)) &&
+    ed.get("changes") is Some(Object(changes)) else {
+    fail("expected CodeAction with edit.changes: \{action.stringify()}")
+  }
+  for _, edits_j in changes {
+    guard edits_j is Array(edits) &&
+      edits.length() == 1 &&
+      edits[0] is Object(eobj) &&
+      eobj.get("range") is Some(rj) &&
+      eobj.get("newText") is Some(String(new_text)) else {
+      fail("expected single TextEdit: \{edits_j.stringify()}")
+    }
+    let sr_opt : SpanRange[Src, Zero]? = range_from_lsp_json(rj)
+    guard sr_opt is Some(sr) else {
+      fail("invalid edit range: \{rj.stringify()}")
+    }
+    let idx = @coppice.LineIndex::new(src)
+    let start_off = idx
+      .offset_clamped(@coppice.LineCol::new(sr.start.line, sr.start.col))
+      .to_int()
+    let end_off = idx
+      .offset_clamped(@coppice.LineCol::new(sr.end.line, sr.end.col))
+      .to_int()
+    let prefix = src.clamped_view(start=0, end=start_off).to_owned()
+    let suffix = src.clamped_view(start=end_off, end=src.length()).to_owned()
+    return prefix + new_text + suffix
+  }
+  fail("no changes entries in CodeAction")
+}
+
+///|
+test "erased/phantom: builtins catalog, hover, completion, signature help, and badges" {
+  let dirs = builtin_graft_directives()
+  assert_true(dirs.any(fn(s) { s.name == "erased" && s.signature == "#graft.erased" }))
+  assert_true(
+    dirs.any(
+      fn(s) {
+        s.name == "phantom" && s.signature == "#graft.phantom(P1, ...)"
+      },
+    ),
+  )
+  assert_false(dirs.any(fn(s) { s.name == "soa" || s.name == "generic" }))
+  let erased_hov = format_builtin_graft_directive_hover("attr", "erased")
+  assert_true(erased_hov.contains("#graft.erased"))
+  assert_true(erased_hov.contains(".gmbti"))
+  let phantom_hov = format_builtin_graft_directive_hover("attr", "phantom")
+  assert_true(phantom_hov.contains("#graft.phantom(P1, ...)"))
+  assert_true(phantom_hov.contains("phantom"))
+
+  let db = LspDb::new()
+  let uri = "file:///repo/app/builtins_ep.gmbt"
+  let src =
+    #|#graft.
+    #|pub type Placeholder
+    #|
+    #|#graft.erased
+    #|pub type Nil
+    #|
+    #|#graft.phantom(Dim)
+    #|pub struct Qty[Dim] {
+    #|  value : Double
+    #|}
+    #|
+  let st = db.set_document(uri, src, version=1)
+  let idx = @coppice.LineIndex::new(src)
+  let (cl, cc) = ep_line_col_of(idx, src, "#graft.", delta=7)
+  ignore(check_completions(db, uri, cl, cc, ["erased", "phantom"]))
+
+  // Signature help inside `#graft.phantom(Dim)`
+  let (sl, sc) = ep_line_col_of(idx, src, "#graft.phantom(Dim)", delta=16)
+  let sig = merge_signature_help_response(db, st, sl, sc, Json::null())
+  assert_true(sig.stringify().contains("#graft.phantom(P1, ...)"))
+
+  // Document symbol badges emit canonical `#graft.erased` and `#graft.phantom`
+  let parsed = db.cst_of(uri)
+  let mut saw_erased_badge = false
+  let mut saw_phantom_badge = false
+  for ch in parsed.root.children() {
+    let badges = collect_graft_attr_badges(ch)
+    if badges.contains("#graft.erased") {
+      saw_erased_badge = true
+    }
+    if badges.contains("#graft.phantom") {
+      saw_phantom_badge = true
+    }
+  }
+  assert_true(saw_erased_badge)
+  assert_true(saw_phantom_badge)
+}
+
+///|
+test "erased/phantom: is_erased_item_node classifies #graft.erased vs #graft.phantom and short-circuits proxy" {
+  let src =
+    #|#graft.erased
+    #|pub type Nil
+    #|
+    #|#graft.erased
+    #|priv type Cons[Car, Cdr]
+    #|
+    #|#graft.phantom(Dim)
+    #|pub struct Qty[Dim] {
+    #|  value : Double
+    #|}
+    #|
+    #|pub type PlainAlias = Int
+    #|
+  let parsed = @cst.parse_cst(src)
+  let results : Array[Bool] = []
+  for ch in parsed.root.children() {
+    let k = @cst.GKind::from_raw(ch.kind())
+    if k == TypeAliasItem || k == StructItem {
+      results.push(is_erased_item_node(ch))
+    }
+  }
+  assert_eq(results, [true, true, false, false])
+
+  // Client request on `#graft.erased` declaration MUST short-circuit (never forwarded to moon lsp)
+  let db = LspDb::new()
+  let uri = "file:///repo/app/erased_gate.gmbt"
+  ignore(db.set_document(uri, src, version=1))
+  let idx = @coppice.LineIndex::new(src)
+  let (nl, nc) = ep_line_col_of(idx, src, "pub type Nil", delta=9)
+  let params : Json = Json::object(
+    {
+      "textDocument": Json::object({ "uri": Json::string(uri) }),
+      "position": lsp_pos_json(nl, nc),
+    },
+  )
+  match rewrite_client_request(db, "textDocument/hover", params) {
+    ShortCircuit(res) => assert_true(res.stringify().contains("#graft.erased"))
+    Forward(_, _) =>
+      fail("expected ShortCircuit for hover on #graft.erased item")
+  }
+  match rewrite_client_request(db, "textDocument/definition", params) {
+    ShortCircuit(_) => ()
+    Forward(_, _) =>
+      fail("expected ShortCircuit for definition on #graft.erased item")
+  }
+}
+
+///|
+test "erased/phantom: local erased type definition and hover (in Match Type, nested pattern, runtime sig, and sibling file)" {
+  let db = LspDb::new()
+  let sib_uri = "file:///repo/app/types.gmbt"
+  let sib_src =
+    #|///| Cross-file erased marker.
+    #|#graft.erased
+    #|pub type RemoteTag[K : Label]
+    #|
+  ignore(db.set_document(sib_uri, sib_src, version=1))
+
+  let uri = "file:///repo/app/main.gmbt"
+  let src =
+    #|///| Empty type-level list.
+    #|#graft.erased
+    #|pub type Nil
+    #|
+    #|#graft.erased
+    #|pub type Cons[Car, Cdr]
+    #|
+    #|type Head[L] = match L {
+    #|  Cons[Car, Nil] => Car
+    #|  Cons[Car, _] => Car
+    #|  Nil => Unit
+    #|}
+    #|
+    #|pub fn sample() -> Head[Cons[Int, Nil]] {
+    #|  0
+    #|}
+    #|
+    #|type TagKey[T] = match T {
+    #|  RemoteTag[K] => K
+    #|}
+    #|
+  ignore(db.set_document(uri, src, version=1))
+  let idx = @coppice.LineIndex::new(src)
+  let (nil_def_l, nil_def_c) = ep_line_col_of(idx, src, "pub type Nil", delta=9)
+  let (cons_def_l, cons_def_c) = ep_line_col_of(
+    idx,
+    src,
+    "pub type Cons",
+    delta=9,
+  )
+
+  // Hover on `#graft.erased` directive head
+  let (el, ec) = ep_line_col_of(idx, src, "#graft.erased", delta=9)
+  let attr_hov = handle_native_hover(db, uri, el, ec)
+  assert_true(attr_hov.stringify().contains("#graft.erased"))
+
+  // Nested `Nil` inside `Cons[Car, Nil] => Car` MUST resolve to `Nil`, not as a pattern binder
+  let (nest_l, nest_c) = ep_line_col_of(idx, src, "Cons[Car, Nil]", delta=10)
+  let nest_def = handle_native_definition(db, uri, nest_l, nest_c)
+  guard nest_def is Some(loc) else {
+    fail("expected definition for nested Nil in Match Type")
+  }
+  assert_eq(loc, lsp_location_json(uri, lsp_range_json(nil_def_l, nil_def_c, nil_def_l, nil_def_c + 3)))
+  let nest_hov = handle_native_hover(db, uri, nest_l, nest_c)
+  assert_true(nest_hov.stringify().contains("#graft.erased"))
+  assert_true(nest_hov.stringify().contains("pub type Nil"))
+  assert_true(nest_hov.stringify().contains("Empty type-level list."))
+
+  // `Cons` and `Nil` inside non-erased runtime fn signature `Head[Cons[Int, Nil]]`
+  let (sig_cons_l, sig_cons_c) = ep_line_col_of(
+    idx,
+    src,
+    "Head[Cons[Int, Nil]]",
+    delta=5,
+  )
+  let sig_cons_def = handle_native_definition(db, uri, sig_cons_l, sig_cons_c)
+  assert_eq(
+    sig_cons_def,
+    Some(
+      lsp_location_json(
+        uri,
+        lsp_range_json(cons_def_l, cons_def_c, cons_def_l, cons_def_c + 4),
+      ),
+    ),
+  )
+  let sig_cons_hov = handle_native_hover(db, uri, sig_cons_l, sig_cons_c)
+  assert_true(sig_cons_hov.stringify().contains("pub type Cons[Car, Cdr]"))
+
+  let (sig_nil_l, sig_nil_c) = ep_line_col_of(
+    idx,
+    src,
+    "Head[Cons[Int, Nil]]",
+    delta=15,
+  )
+  let sig_nil_def = handle_native_definition(db, uri, sig_nil_l, sig_nil_c)
+  assert_eq(
+    sig_nil_def,
+    Some(
+      lsp_location_json(
+        uri,
+        lsp_range_json(nil_def_l, nil_def_c, nil_def_l, nil_def_c + 3),
+      ),
+    ),
+  )
+
+  // Same-package sibling file `pub #graft.erased` type `RemoteTag`
+  let (rt_l, rt_c) = ep_line_col_of(idx, src, "RemoteTag[K]", delta=1)
+  let rt_def = handle_native_definition(db, uri, rt_l, rt_c)
+  guard rt_def is Some(rt_loc) else {
+    fail("expected definition for sibling file erased type RemoteTag")
+  }
+  assert_true(rt_loc.stringify().contains("types.gmbt"))
+  let rt_hov = handle_native_hover(db, uri, rt_l, rt_c)
+  assert_true(rt_hov.stringify().contains("pub type RemoteTag[K : Label]"))
+  assert_true(rt_hov.stringify().contains("Cross-file erased marker."))
+}
+
+///|
+test "erased/phantom: cross-package .gmbti erased_types hover and definition" {
+  let db = LspDb::new()
+  let pkg_dir = "/repo/app"
+  let uri = "file:///repo/app/use_dep.gmbt"
+  let src =
+    #|type Unwrap[T] = match T {
+    #|  @list.Cons[Car, @list.Nil] => Car
+    #|  @tl.RowTag[R, _] => R
+    #|  @list.Hidden => Unit
+    #|}
+    #|
+    #|pub fn f() -> Unwrap[@list.Cons[Int, @list.Nil]] {
+    #|  0
+    #|}
+    #|
+  ignore(db.set_document(uri, src, version=1))
+  let dep_gmbti_src =
+    #|// Generated by graft. DO NOT EDIT.
+    #|// @graft-gmbti-version: 1
+    #|package "acme/list"
+    #|
+    #|pub erased type Nil
+    #|pub erased type Cons[Car, Cdr]
+    #|pub erased type RowTag[Row : NamedTuple, const Strict : Bool]
+    #|priv erased type Hidden
+    #|
+  // Populate via `set_dep_mbti` using the exact `gmbti:<pkg>\n...` format from `cli/lsp_sync.gmbt`
+  db.set_dep_mbti(pkg_dir, "gmbti:acme/list\n" + dep_gmbti_src)
+  db.set_pkg_aliases(pkg_dir, [("tl", "acme/list")])
+  let dep_uri = "file:///repo/list/tlist.gmbt"
+  db.set_pkg_item_locs(
+    pkg_dir,
+    [
+      {
+        pkg: "acme/list",
+        item: "Nil",
+        member_name: "",
+        uri: dep_uri,
+        start_line: 1,
+        start_col: 9,
+        end_line: 1,
+        end_col: 12,
+      },
+      {
+        pkg: "acme/list",
+        item: "Cons",
+        member_name: "",
+        uri: dep_uri,
+        start_line: 4,
+        start_col: 9,
+        end_line: 4,
+        end_col: 13,
+      },
+      {
+        pkg: "acme/list",
+        item: "RowTag",
+        member_name: "",
+        uri: dep_uri,
+        start_line: 7,
+        start_col: 9,
+        end_line: 7,
+        end_col: 15,
+      },
+    ],
+  )
+  let idx = @coppice.LineIndex::new(src)
+
+  // Default last-segment alias `@list.Cons` in Match Type
+  let (cl, cc) = ep_line_col_of(idx, src, "@list.Cons[Car", delta=6)
+  let c_hov = handle_native_hover(db, uri, cl, cc)
+  assert_true(c_hov.stringify().contains("pub erased type Cons[Car, Cdr]"))
+  assert_true(c_hov.stringify().contains("acme/list"))
+  let c_def = handle_native_definition(db, uri, cl, cc)
+  assert_eq(
+    c_def,
+    Some(lsp_location_json(dep_uri, lsp_range_json(4, 9, 4, 13))),
+  )
+
+  // `@list.Nil` in runtime signature
+  let (nl, nc) = ep_line_col_of(idx, src, "@list.Nil]]", delta=6)
+  let n_hov = handle_native_hover(db, uri, nl, nc)
+  assert_true(n_hov.stringify().contains("pub erased type Nil"))
+  let n_def = handle_native_definition(db, uri, nl, nc)
+  assert_eq(
+    n_def,
+    Some(lsp_location_json(dep_uri, lsp_range_json(1, 9, 1, 12))),
+  )
+
+  // Custom alias `@tl.RowTag` with kinded & const params
+  let (rl, rc) = ep_line_col_of(idx, src, "@tl.RowTag", delta=4)
+  let r_hov = handle_native_hover(db, uri, rl, rc)
+  assert_true(
+    r_hov
+      .stringify()
+      .contains("pub erased type RowTag[Row : NamedTuple, const Strict : Bool]"),
+  )
+  let r_def = handle_native_definition(db, uri, rl, rc)
+  assert_eq(
+    r_def,
+    Some(lsp_location_json(dep_uri, lsp_range_json(7, 9, 7, 15))),
+  )
+
+  // Private transitive `priv erased type Hidden` MUST NOT resolve across packages
+  let (hl, hc) = ep_line_col_of(idx, src, "@list.Hidden", delta=6)
+  assert_eq(handle_native_hover(db, uri, hl, hc), Json::null())
+  assert_eq(handle_native_definition(db, uri, hl, hc), None)
+}
+
+///|
+test "erased/phantom: #graft.phantom(...) hover & definition on attr, phantom params, and annotated struct/enum" {
+  let db = LspDb::new()
+  let uri = "file:///repo/app/phantom.gmbt"
+  let src =
+    #|#graft.phantom(Dim)
+    #|pub struct Qty[Dim] {
+    #|  value : Double
+    #|}
+    #|
+    #|#graft.phantom(Dim, Tag)
+    #|pub enum Handle[Dim, Tag] {
+    #|  Id(Int)
+    #|}
+    #|
+    #|type ExtractDim[T] = match T {
+    #|  Qty[D] => D
+    #|}
+    #|
+    #|pub fn make(v : Double) -> Qty[Int] {
+    #|  { value: v }
+    #|}
+    #|
+  ignore(db.set_document(uri, src, version=1))
+  let idx = @coppice.LineIndex::new(src)
+
+  // Hover on `phantom` directive name
+  let (pl, pc) = ep_line_col_of(idx, src, "#graft.phantom(Dim)", delta=9)
+  let p_hov = handle_native_hover(db, uri, pl, pc)
+  assert_true(p_hov.stringify().contains("#graft.phantom(P1, ...)"))
+
+  // Hover & definition on `Dim` inside `#graft.phantom(Dim)` -> jumps to `Dim` in `Qty[Dim]`
+  let (d_attr_l, d_attr_c) = ep_line_col_of(
+    idx,
+    src,
+    "#graft.phantom(Dim)",
+    delta=16,
+  )
+  let (d_decl_l, d_decl_c) = ep_line_col_of(idx, src, "Qty[Dim]", delta=4)
+  let d_hov = handle_native_hover(db, uri, d_attr_l, d_attr_c)
+  assert_true(d_hov.stringify().contains("Dim  // phantom type parameter"))
+  let d_def = handle_native_definition(db, uri, d_attr_l, d_attr_c)
+  assert_eq(
+    d_def,
+    Some(
+      lsp_location_json(
+        uri,
+        lsp_range_json(d_decl_l, d_decl_c, d_decl_l, d_decl_c + 3),
+      ),
+    ),
+  )
+
+  // Definition on `Tag` inside `#graft.phantom(Dim, Tag)` -> jumps to `Tag` in `Handle[Dim, Tag]`
+  let (t_attr_l, t_attr_c) = ep_line_col_of(
+    idx,
+    src,
+    "#graft.phantom(Dim, Tag)",
+    delta=21,
+  )
+  let (t_decl_l, t_decl_c) = ep_line_col_of(
+    idx,
+    src,
+    "Handle[Dim, Tag]",
+    delta=12,
+  )
+  assert_eq(
+    handle_native_definition(db, uri, t_attr_l, t_attr_c),
+    Some(
+      lsp_location_json(
+        uri,
+        lsp_range_json(t_decl_l, t_decl_c, t_decl_l, t_decl_c + 3),
+      ),
+    ),
+  )
+
+  // Hover & definition on `Qty` inside Match Type resolves cleanly
+  let (mq_l, mq_c) = ep_line_col_of(idx, src, "Qty[D]", delta=1)
+  let (q_decl_l, q_decl_c) = ep_line_col_of(idx, src, "pub struct Qty", delta=11)
+  let mq_hov = handle_native_hover(db, uri, mq_l, mq_c)
+  assert_true(mq_hov.stringify().contains("#graft.phantom(Dim)"))
+  assert_true(mq_hov.stringify().contains("pub struct Qty[Dim]"))
+  assert_eq(
+    handle_native_definition(db, uri, mq_l, mq_c),
+    Some(
+      lsp_location_json(
+        uri,
+        lsp_range_json(q_decl_l, q_decl_c, q_decl_l, q_decl_c + 3),
+      ),
+    ),
+  )
+
+  // Runtime reference `Qty[Int]` in `pub fn make` is left to `moon lsp` (`None` natively)
+  let (rq_l, rq_c) = ep_line_col_of(idx, src, "Qty[Int]", delta=1)
+  assert_eq(handle_native_definition(db, uri, rq_l, rq_c), None)
+}
+
+///|
+test "erased/phantom: Quickfix code actions for H-ERASED-CANDIDATE and E-UNUSED-TYPE-PARAM" {
+  // 1. Live elaboration -> H-ERASED-CANDIDATE quickfix on empty priv enum & parameterized priv struct
+  let cand_src =
+    #|///| Unit marker.
+    #|priv enum Meter {}
+    #|
+    #|///| Type-level pair.
+    #|priv struct Pair[A, B] {}
+    #|
+    #|pub type Unwrap[T] = match T {
+    #|  Meter => Int
+    #|  Pair[A, _] => A
+    #|  _ => Unit
+    #|}
+    #|
+  let cand_uri = "file:///repo/app/cand.gmbt"
+  let cand_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand.gmbt", cand_src)],
+  )
+  let cand_diags = cand_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, cand_uri, src_text=cand_src) },
+  )
+  assert_true(cand_diags.any(fn(d) { d.stringify().contains("H-ERASED-CANDIDATE") }))
+
+  let db = LspDb::new()
+  let st = db.set_document(cand_uri, cand_src, version=1)
+  db.update_analysis(
+    cand_uri,
+    @lower.SegmentMap::empty(),
+    [],
+    cand_diags,
+  )
+  let idx = @coppice.LineIndex::new(cand_src)
+
+  // Quickfix for `priv enum Meter {}`
+  let (ml, _) = ep_line_col_of(idx, cand_src, "priv enum Meter")
+  let m_res = merge_code_actions_response(
+    db,
+    st,
+    Some(src_range_zero(ml, 0, ml, 18)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard m_res is Array(m_acts) && !m_acts.is_empty() else {
+    fail("expected H-ERASED-CANDIDATE quickfix for Meter, got \{m_res.stringify()}")
+  }
+  assert_true(
+    m_acts[0].stringify().contains("Convert to `#graft.erased priv type Meter`"),
+  )
+  let m_patched = ep_apply_single_text_edit(cand_src, m_acts[0])
+  assert_true(m_patched.contains("///| Unit marker.\n#graft.erased\npriv type Meter\n"))
+
+  // Quickfix for `priv struct Pair[A, B] {}`
+  let (pl, _) = ep_line_col_of(idx, cand_src, "priv struct Pair")
+  let p_res = merge_code_actions_response(
+    db,
+    st,
+    Some(src_range_zero(pl, 0, pl, 25)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard p_res is Array(p_acts) && !p_acts.is_empty() else {
+    fail("expected H-ERASED-CANDIDATE quickfix for Pair, got \{p_res.stringify()}")
+  }
+  assert_true(
+    p_acts[0]
+      .stringify()
+      .contains("Convert to `#graft.erased priv type Pair[A, B]`"),
+  )
+  let p_patched = ep_apply_single_text_edit(cand_src, p_acts[0])
+  assert_true(
+    p_patched.contains("///| Type-level pair.\n#graft.erased\npriv type Pair[A, B]\n"),
+  )
+
+  // 2. Live elaboration -> E-UNUSED-TYPE-PARAM quickfix on `#graft.phantom(A) pub struct Tagged[A, B]`
+  let unused_src =
+    #|///| Quantity wrapper.
+    #|pub struct Qty[Dim] {
+    #|  value : Double
+    #|}
+    #|
+    #|#graft.phantom(A)
+    #|pub struct Tagged[A, B] {
+    #|  value : Int
+    #|}
+    #|
+  let unused_uri = "file:///repo/app/unused.gmbt"
+  let unused_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/unused.gmbt", unused_src)],
+  )
+  let unused_diags = unused_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, unused_uri, src_text=unused_src) },
+  )
+  assert_true(
+    unused_diags.any(fn(d) { d.stringify().contains("E-UNUSED-TYPE-PARAM") }),
+  )
+  let uidx = @coppice.LineIndex::new(unused_src)
+
+  // Case B (live elab): existing `#graft.phantom(A)` attr -> appends `, B`
+  let ust = db.set_document(unused_uri, unused_src, version=1)
+  db.update_analysis(
+    unused_uri,
+    @lower.SegmentMap::empty(),
+    [],
+    unused_diags,
+  )
+  let (tl, _) = ep_line_col_of(uidx, unused_src, "pub struct Tagged")
+  let t_res = merge_code_actions_response(
+    db,
+    ust,
+    Some(src_range_zero(tl - 1, 0, tl + 1, 24)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard t_res is Array(t_acts) && !t_acts.is_empty() else {
+    fail("expected E-UNUSED-TYPE-PARAM quickfix for Tagged, got \{t_res.stringify()}")
+  }
+  assert_true(
+    t_acts[0].stringify().contains("Add `B` to `#graft.phantom(...)`"),
+  )
+  let t_patched = ep_apply_single_text_edit(unused_src, t_acts[0])
+  assert_true(
+    t_patched.contains("#graft.phantom(A, B)\npub struct Tagged[A, B]"),
+  )
+
+  // Case A (no existing `#graft.phantom` attr): inserts `#graft.phantom(Dim)\n` preserving doc comment
+  let (ql, _) = ep_line_col_of(uidx, unused_src, "pub struct Qty")
+  let qty_diag : Json = Json::object(
+    {
+      "range": lsp_range_json(ql, 0, ql, 19),
+      "severity": Json::number(1.0),
+      "code": Json::string("E-UNUSED-TYPE-PARAM"),
+      "message": Json::string(
+        "unused type parameter `Dim` on `Qty` is not listed in `#graft.phantom(...)`",
+      ),
+    },
+  )
+  db.update_analysis(
+    unused_uri,
+    @lower.SegmentMap::empty(),
+    [],
+    [qty_diag],
+  )
+  let q_res = merge_code_actions_response(
+    db,
+    ust,
+    Some(src_range_zero(ql, 0, ql, 20)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard q_res is Array(q_acts) && !q_acts.is_empty() else {
+    fail("expected E-UNUSED-TYPE-PARAM quickfix for Qty, got \{q_res.stringify()}")
+  }
+  assert_true(q_acts[0].stringify().contains("Add `#graft.phantom(Dim)`"))
+  let q_patched = ep_apply_single_text_edit(unused_src, q_acts[0])
+  assert_true(
+    q_patched.contains(
+      "///| Quantity wrapper.\n#graft.phantom(Dim)\npub struct Qty[Dim]",
+    ),
+  )
+}
+
+///|
+test "erased/phantom: H-ERASED-CANDIDATE quickfix drops #derive and other attrs while preserving doc comments" {
+  // 1. `#derive(Eq, Debug)\npriv struct Foo {}` -> NO `#derive(...)`, valid `#graft.erased\npriv type Foo`
+  let foo_src =
+    #|#derive(Eq, Debug)
+    #|priv struct Foo {}
+    #|
+    #|pub type UseFoo[T] = match T {
+    #|  Foo => Int
+    #|  _ => Unit
+    #|}
+    #|
+  let foo_uri = "file:///repo/app/cand_derive_foo.gmbt"
+  let foo_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_foo.gmbt", foo_src)],
+  )
+  let foo_diags = foo_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, foo_uri, src_text=foo_src) },
+  )
+  assert_true(
+    foo_diags.any(fn(d) { d.stringify().contains("H-ERASED-CANDIDATE") }),
+  )
+  let db = LspDb::new()
+  let foo_st = db.set_document(foo_uri, foo_src, version=1)
+  db.update_analysis(foo_uri, @lower.SegmentMap::empty(), [], foo_diags)
+  let foo_idx = @coppice.LineIndex::new(foo_src)
+  let (fl, _) = ep_line_col_of(foo_idx, foo_src, "priv struct Foo")
+  let foo_res = merge_code_actions_response(
+    db,
+    foo_st,
+    Some(src_range_zero(fl, 0, fl, 18)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard foo_res is Array(foo_acts) && !foo_acts.is_empty() else {
+    fail(
+      "expected H-ERASED-CANDIDATE quickfix for Foo, got \{foo_res.stringify()}",
+    )
+  }
+  let foo_patched = ep_apply_single_text_edit(foo_src, foo_acts[0])
+  assert_false(foo_patched.contains("#derive"))
+  assert_true(foo_patched.has_prefix("#graft.erased\npriv type Foo\n"))
+  // Verify the patched file elaborates cleanly with ZERO errors (no E-ERASED-DERIVE)
+  let foo_reelab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_foo.gmbt", foo_patched)],
+  )
+  assert_false(foo_reelab.diagnostics.any(fn(d) { d.severity is Error }))
+
+  // 2. `/// doc\n#derive(Eq)\npriv enum Bar {}` -> preserves `/// doc`, drops `#derive(Eq)`
+  let bar_src =
+    #|/// doc
+    #|#derive(Eq)
+    #|priv enum Bar {}
+    #|
+    #|///|
+    #|/// multi-line doc
+    #|#derive(Eq, Debug)
+    #|#warnings("-unused_type_variable")
+    #|priv struct Baz[A] {}
+    #|
+    #|#derive(Eq)
+    #|/// interleaved doc
+    #|priv enum Qux {}
+    #|
+    #|pub type UseAll[T] = match T {
+    #|  Bar => Int
+    #|  Baz[A] => A
+    #|  Qux => String
+    #|  _ => Unit
+    #|}
+    #|
+  let bar_uri = "file:///repo/app/cand_derive_bar.gmbt"
+  let bar_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_bar.gmbt", bar_src)],
+  )
+  let bar_diags = bar_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, bar_uri, src_text=bar_src) },
+  )
+  assert_true(
+    bar_diags.any(fn(d) { d.stringify().contains("H-ERASED-CANDIDATE") }),
+  )
+  let bar_st = db.set_document(bar_uri, bar_src, version=1)
+  db.update_analysis(bar_uri, @lower.SegmentMap::empty(), [], bar_diags)
+  let bar_idx = @coppice.LineIndex::new(bar_src)
+
+  // Bar: leading `/// doc` before `#derive(Eq)`
+  let (bl, _) = ep_line_col_of(bar_idx, bar_src, "priv enum Bar")
+  let bar_res = merge_code_actions_response(
+    db,
+    bar_st,
+    Some(src_range_zero(bl, 0, bl, 16)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard bar_res is Array(bar_acts) && !bar_acts.is_empty() else {
+    fail(
+      "expected H-ERASED-CANDIDATE quickfix for Bar, got \{bar_res.stringify()}",
+    )
+  }
+  let bar_patched = ep_apply_single_text_edit(bar_src, bar_acts[0])
+  assert_true(bar_patched.has_prefix("/// doc\n#graft.erased\npriv type Bar\n"))
+  assert_false(
+    bar_patched.contains("/// doc\n#derive(Eq)"),
+  )
+  let bar_reelab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_bar.gmbt", bar_patched)],
+  )
+  assert_false(bar_reelab.diagnostics.any(fn(d) { d.severity is Error }))
+
+  // Baz: `///|` + `/// multi-line doc` + multiple attrs (`#derive` and `#warnings`)
+  let (zl, _) = ep_line_col_of(bar_idx, bar_src, "priv struct Baz")
+  let baz_res = merge_code_actions_response(
+    db,
+    bar_st,
+    Some(src_range_zero(zl, 0, zl, 21)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard baz_res is Array(baz_acts) && !baz_acts.is_empty() else {
+    fail(
+      "expected H-ERASED-CANDIDATE quickfix for Baz, got \{baz_res.stringify()}",
+    )
+  }
+  let baz_patched = ep_apply_single_text_edit(bar_src, baz_acts[0])
+  assert_true(
+    baz_patched.contains(
+      "///|\n/// multi-line doc\n#graft.erased\npriv type Baz[A]\n",
+    ),
+  )
+  assert_false(baz_patched.contains("#warnings(\"-unused_type_variable\")"))
+  let baz_reelab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_bar.gmbt", baz_patched)],
+  )
+  assert_false(baz_reelab.diagnostics.any(fn(d) { d.severity is Error }))
+
+  // Qux: interleaved `/// interleaved doc` after `#derive(Eq)`
+  let (ql, _) = ep_line_col_of(bar_idx, bar_src, "priv enum Qux")
+  let qux_res = merge_code_actions_response(
+    db,
+    bar_st,
+    Some(src_range_zero(ql, 0, ql, 16)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard qux_res is Array(qux_acts) && !qux_acts.is_empty() else {
+    fail(
+      "expected H-ERASED-CANDIDATE quickfix for Qux, got \{qux_res.stringify()}",
+    )
+  }
+  let qux_patched = ep_apply_single_text_edit(bar_src, qux_acts[0])
+  assert_true(
+    qux_patched.contains(
+      "/// interleaved doc\n#graft.erased\npriv type Qux\n",
+    ),
+  )
+  let qux_reelab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/cand_derive_bar.gmbt", qux_patched)],
+  )
+  assert_false(qux_reelab.diagnostics.any(fn(d) { d.severity is Error }))
+}
+
+///|
+test "erased/phantom: E-UNUSED-TYPE-PARAM quickfix trims trailing horizontal whitespace before ')'" {
+  let db = LspDb::new()
+  let src =
+    #|#graft.phantom(A )
+    #|pub struct Spaced[A, B] {
+    #|  value : Int
+    #|}
+    #|
+    #|#graft.phantom(A   	 )
+    #|pub struct TabSpaced[A, B] {
+    #|  value : Int
+    #|}
+    #|
+  let uri = "file:///repo/app/phantom_ws.gmbt"
+  let elab_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/phantom_ws.gmbt", src)],
+  )
+  let diags = elab_res.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, uri, src_text=src) },
+  )
+  assert_true(diags.any(fn(d) { d.stringify().contains("E-UNUSED-TYPE-PARAM") }))
+  let st = db.set_document(uri, src, version=1)
+  db.update_analysis(uri, @lower.SegmentMap::empty(), [], diags)
+  let idx = @coppice.LineIndex::new(src)
+
+  // `#graft.phantom(A )` -> `#graft.phantom(A, B)` (no space before comma)
+  let (sl, _) = ep_line_col_of(idx, src, "pub struct Spaced")
+  let s_res = merge_code_actions_response(
+    db,
+    st,
+    Some(src_range_zero(sl - 1, 0, sl + 1, 24)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard s_res is Array(s_acts) && !s_acts.is_empty() else {
+    fail(
+      "expected E-UNUSED-TYPE-PARAM quickfix for Spaced, got \{s_res.stringify()}",
+    )
+  }
+  let s_patched = ep_apply_single_text_edit(src, s_acts[0])
+  assert_true(
+    s_patched.contains("#graft.phantom(A, B)\npub struct Spaced[A, B]"),
+  )
+  assert_false(s_patched.contains("#graft.phantom(A , B)"))
+
+  // `#graft.phantom(A   \t )` -> `#graft.phantom(A, B)`
+  let (tl, _) = ep_line_col_of(idx, src, "pub struct TabSpaced")
+  let t_res = merge_code_actions_response(
+    db,
+    st,
+    Some(src_range_zero(tl - 1, 0, tl + 1, 27)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard t_res is Array(t_acts) && !t_acts.is_empty() else {
+    fail(
+      "expected E-UNUSED-TYPE-PARAM quickfix for TabSpaced, got \{t_res.stringify()}",
+    )
+  }
+  let t_patched = ep_apply_single_text_edit(src, t_acts[0])
+  assert_true(
+    t_patched.contains("#graft.phantom(A, B)\npub struct TabSpaced[A, B]"),
+  )
+  assert_false(t_patched.contains("A   \t , B"))
+
+  // Verify patching both structs produces a cleanly elaborating file with zero errors
+  let both_src =
+    #|#graft.phantom(A )
+    #|pub struct OnlySpaced[A, B] {
+    #|  value : Int
+    #|}
+    #|
+  let both_uri = "file:///repo/app/phantom_ws_single.gmbt"
+  let both_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/phantom_ws_single.gmbt", both_src)],
+  )
+  let both_diags = both_elab.diagnostics.map(
+    fn(d) { elab_diagnostic_to_lsp(d, both_uri, src_text=both_src) },
+  )
+  let both_st = db.set_document(both_uri, both_src, version=1)
+  db.update_analysis(both_uri, @lower.SegmentMap::empty(), [], both_diags)
+  let both_res = merge_code_actions_response(
+    db,
+    both_st,
+    Some(src_range_zero(0, 0, 2, 20)),
+    Some(["quickfix"]),
+    Json::array([]),
+  )
+  guard both_res is Array(both_acts) && !both_acts.is_empty() else {
+    fail("expected quickfix for OnlySpaced, got \{both_res.stringify()}")
+  }
+  let both_patched = ep_apply_single_text_edit(both_src, both_acts[0])
+  assert_true(both_patched.has_prefix("#graft.phantom(A, B)\n"))
+  let both_reelab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/app",
+    files=[("/repo/app/phantom_ws_single.gmbt", both_patched)],
+  )
+  assert_false(both_reelab.diagnostics.any(fn(d) { d.severity is Error }))
+
+  // Direct edge-case checks on `phantom_attr_append_edit`: trailing comma & empty parens
+  let tc_src = "#graft.phantom(A, )"
+  assert_eq(phantom_attr_append_edit(tc_src, 18, "B"), (17, 18, " B"))
+  let empty_src = "#graft.phantom( )"
+  assert_eq(phantom_attr_append_edit(empty_src, 16, "B"), (15, 16, "B"))
+}
+
+///|
+test "erased/phantom/monomorph: new #graft.* syntax works across hover, signature, badges, cst_nav, item_tree, semantic tokens" {
+  let db = LspDb::new()
+  let uri = "file:///repo/app/new_graft_attrs.gmbt"
+  let src =
+    #|#graft.erased
+    #|pub type Zero
+    #|
+    #|#graft.phantom(Dim)
+    #|pub struct Meter[Dim] {
+    #|  val : Double
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[T] id_mono(x : T) -> T {
+    #|  x
+    #|}
+    #|
+  let st = db.set_document(uri, src, version=1)
+  let idx = @coppice.LineIndex::new(src)
+  let parsed = db.cst_of(uri)
+
+  // Hover on `#graft.erased` and `#graft.phantom`
+  let (el, ec) = ep_line_col_of(idx, src, "#graft.erased", delta=8)
+  let ehov = handle_native_hover(db, uri, el, ec)
+  assert_true(ehov.stringify().contains("#graft.erased"))
+
+  let (pl, pc) = ep_line_col_of(idx, src, "#graft.phantom(Dim)", delta=8)
+  let phov = handle_native_hover(db, uri, pl, pc)
+  assert_true(phov.stringify().contains("#graft.phantom(P1, ...)"))
+
+  // Signature help inside `#graft.phantom(Dim)`
+  let (sl, sc) = ep_line_col_of(idx, src, "#graft.phantom(Dim)", delta=15)
+  let sig = merge_signature_help_response(db, st, sl, sc, Json::null())
+  assert_true(sig.stringify().contains("#graft.phantom(P1, ...)"))
+
+  // CST classification: is_erased_item_node, fn_item_body_affects_pkg, badges
+  let mut saw_erased = false
+  let mut saw_phantom = false
+  let mut saw_mono = false
+  for ch in parsed.root.children() {
+    let badges = collect_graft_attr_badges(ch)
+    if badges.contains("#graft.erased") {
+      saw_erased = true
+      assert_true(is_erased_item_node(ch))
+    }
+    if badges.contains("#graft.phantom") {
+      saw_phantom = true
+      assert_false(is_erased_item_node(ch))
+    }
+    if badges.contains("#graft.monomorph") {
+      saw_mono = true
+      assert_true(is_erased_item_node(ch))
+      assert_true(fn_item_body_affects_pkg(ch))
+    }
+  }
+  assert_true(saw_erased)
+  assert_true(saw_phantom)
+  assert_true(saw_mono)
+
+  // Semantic tokens highlight `#graft.*` as decorator
+  let sem = handle_native_semantic_tokens(db, uri)
+  assert_true(sem.stringify().contains("\"data\":["))
+}
+
+

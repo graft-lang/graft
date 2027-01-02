@@ -1,0 +1,2761 @@
+///|
+/// Pass-4 transactional `body_elab` & `term_elab` execution inside `BodyElabCtx`,
+/// implementing full `HostOp` 0..27 `HostSession` dispatch, 4-upgrade `postpone_on`,
+/// nested `M1 -> elab_expr -> M2` postponement boundary isolation, `TermOut::Recovered`,
+/// non-speculative (`speculation_depth == 0`) annotation-retention guardrail, and
+/// direct CST token-stream Quote lowering (zero `rollback_probe_state` / `__graft_splice_0`).
+
+///|
+fn dec_macro_depth() using (ctx : BodyElabCtx) -> Unit {
+  ctx.macro_depth -= 1
+}
+
+///|
+fn cst_is_macro_ws_cu(cu : Int32) -> Bool {
+  cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d
+}
+
+///|
+fn cst_lookup_offset_table(offs : Array[Int32], idx : Int32) -> Int32 {
+  if offs.is_empty() {
+    return 0
+  }
+  let clamped = if idx < 0 {
+    0
+  } else if idx >= offs.length() { offs.length() - 1 } else { idx }
+  offs[clamped]
+}
+
+///|
+priv struct MacroCallParts {
+  head_txt : String
+  alias_ : String
+  name : String
+  open_delim : String
+  close_delim : String
+  delim_name : String
+  inner_untrimmed : String
+  inner_trimmed : String
+  body_base_off_untrimmed : Int32
+  body_base_off_trimmed : Int32
+  arg_container : @coppice.SyntaxNode?
+}
+
+///|
+fn split_macro_head(head_txt : String) -> #(alias_ : String, name : String) {
+  if head_txt.has_prefix("@") && head_txt.contains(".") {
+    let dot = head_txt.find(".").unwrap()
+    #(
+      alias_ = head_txt.clamped_view(start=1, end=dot).to_owned(),
+      name = head_txt.clamped_view(
+        start=dot + 1,
+        end=head_txt.length(),
+      ).to_owned(),
+    )
+  } else {
+    #(alias_ = "", name = head_txt)
+  }
+}
+
+///|
+fn parse_macro_delims(ac : @coppice.SyntaxNode) -> #(
+  open_delim : String,
+  close_delim : String,
+  delim_name : String,
+  inner_untrimmed : String,
+  inner_trimmed : String,
+  body_base_off_untrimmed : Int32,
+  body_base_off_trimmed : Int32,
+) {
+  let full_container = ac.text()
+  let container_start = ac.text_range().start().to_int()
+  let mut lead_ws : Int32 = 0
+  while lead_ws < full_container.length() &&
+    cst_is_macro_ws_cu(full_container.code_unit_at(lead_ws).to_int()) {
+    lead_ws += 1
+  }
+  let raw_full = full_container.trim().to_owned()
+  let mut open_delim = "("
+  let mut close_delim = ")"
+  let mut delim_name = "paren"
+  let mut inner_untrimmed = raw_full
+  let mut inner_trimmed = raw_full
+  let mut body_base_off_untrimmed = container_start + lead_ws
+  let mut body_base_off_trimmed = body_base_off_untrimmed
+  if raw_full.length() >= 2 &&
+    ((raw_full.has_prefix("(") && raw_full.has_suffix(")")) ||
+      (raw_full.has_prefix("[") && raw_full.has_suffix("]")) ||
+      (raw_full.has_prefix("{") && raw_full.has_suffix("}"))) {
+    if raw_full.has_prefix("[") {
+      open_delim = "["
+      close_delim = "]"
+      delim_name = "bracket"
+    } else if raw_full.has_prefix("{") {
+      open_delim = "{"
+      close_delim = "}"
+      delim_name = "brace"
+    }
+    inner_untrimmed = raw_full.clamped_view(
+      start=1,
+      end=raw_full.length() - 1,
+    ).to_owned()
+    body_base_off_untrimmed = container_start + lead_ws + 1
+    let mut inner_ws : Int32 = 0
+    while inner_ws < inner_untrimmed.length() &&
+      cst_is_macro_ws_cu(inner_untrimmed.code_unit_at(inner_ws).to_int()) {
+      inner_ws += 1
+    }
+    body_base_off_trimmed = body_base_off_untrimmed + inner_ws
+    inner_trimmed = inner_untrimmed.trim().to_owned()
+  }
+  #(
+    open_delim~,
+    close_delim~,
+    delim_name~,
+    inner_untrimmed~,
+    inner_trimmed~,
+    body_base_off_untrimmed~,
+    body_base_off_trimmed~,
+  )
+}
+
+///|
+fn cst_parse_macro_call_parts(node : @coppice.SyntaxNode) -> MacroCallParts? {
+  let chs = cst_child_nodes(node)
+  if chs.is_empty() {
+    return None
+  }
+  let head_txt = chs[0].text().trim().to_owned()
+  let #(alias_~, name~) = split_macro_head(head_txt)
+  let base_off : Int32 = node.text_range().start().to_int()
+  if chs.length() >= 2 {
+    let ac = chs[1]
+    let #(
+      open_delim~,
+      close_delim~,
+      delim_name~,
+      inner_untrimmed~,
+      inner_trimmed~,
+      body_base_off_untrimmed~,
+      body_base_off_trimmed~,
+    ) = parse_macro_delims(ac)
+    Some(
+      {
+        head_txt,
+        alias_,
+        name,
+        open_delim,
+        close_delim,
+        delim_name,
+        inner_untrimmed,
+        inner_trimmed,
+        body_base_off_untrimmed,
+        body_base_off_trimmed,
+        arg_container: Some(ac),
+      },
+    )
+  } else {
+    Some(
+      {
+        head_txt,
+        alias_,
+        name,
+        open_delim: "(",
+        close_delim: ")",
+        delim_name: "paren",
+        inner_untrimmed: "",
+        inner_trimmed: "",
+        body_base_off_untrimmed: base_off,
+        body_base_off_trimmed: base_off,
+        arg_container: None,
+      },
+    )
+  }
+}
+
+///|
+priv struct TaggedStrParts {
+  vmap : @cst.VirtualTextMap
+  alias_ : String
+  name : String
+  delim : String
+  body_start : Int32
+  body_end : Int32
+  parts : Array[String]
+  splice_ranges : Array[(String, Int32, Int32)]
+}
+
+///|
+fn cst_parse_tagged_str_parts(node : @coppice.SyntaxNode) -> TaggedStrParts? {
+  guard @cst.VirtualTextMap::from_node(node) is Some(vmap) else { return None }
+  let parts = vmap.parts.map(fn(p) { p.text })
+  let splice_ranges = vmap.splices.map(
+    fn(s) {
+      (s.expr_src, s.expr_range.start().to_int(), s.expr_range.end().to_int())
+    },
+  )
+  Some(
+    {
+      vmap,
+      alias_: vmap.alias_,
+      name: vmap.name,
+      delim: vmap.delim,
+      body_start: vmap.body_range.start().to_int(),
+      body_end: vmap.body_range.end().to_int(),
+      parts,
+      splice_ranges,
+    },
+  )
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum ConstMacroRhsKind {
+  Tagged(TaggedStrParts)
+  Call(MacroCallParts)
+}
+
+///|
+priv struct ConstMacroRhs {
+  const_name : String
+  is_pub : Bool
+  rhs : ConstMacroRhsKind
+}
+
+///|
+fn cst_parse_const_macro_rhs(item : @coppice.SyntaxNode) -> ConstMacroRhs? {
+  if @cst.GKind::from_raw(item.kind()) != ConstItem {
+    return None
+  }
+  let is_pub = match cst_parse_visibility(item) {
+    PubReadonly | PubOpen | PubAll => true
+    _ => false
+  }
+  let mut const_name = ""
+  let mut saw_kw = false
+  let mut saw_colon = false
+  let mut saw_eq = false
+  let mut val_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwConst {
+          saw_kw = true
+        } else if tk == Colon && !saw_eq {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if saw_kw &&
+          !saw_colon &&
+          !saw_eq &&
+          const_name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          const_name = tok.text()
+        }
+      }
+      Node(sub) => if saw_eq { val_node = Some(sub) }
+    }
+  }
+  guard !const_name.is_empty() && val_node is Some(vn) else { return None }
+  let vk = @cst.GKind::from_raw(vn.kind())
+  if vk == TaggedStrNode {
+    match cst_parse_tagged_str_parts(vn) {
+      Some(tp) => Some({ const_name, is_pub, rhs: Tagged(tp), })
+      None => None
+    }
+  } else if vk == MacroCallNode {
+    match cst_parse_macro_call_parts(vn) {
+      Some(mp) =>
+        if (mp.alias_.is_empty() && mp.name == "format") ||
+          (mp.alias_ == "graft" && mp.name == "compile_error") {
+          None
+        } else {
+          Some({ const_name, is_pub, rhs: Call(mp), })
+        }
+      None => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+/// Builds the `IdeAliasTable` for this `BodyElabCtx`.
+fn BodyElabCtx::alias_table(self : BodyElabCtx) -> IdeAliasTable {
+  {
+    own_pkg: self.pkg_name,
+    alias_to_pkg: self.pkg_aliases,
+    local_types: Map([]),
+  }
+}
+
+///|
+/// Validates a `WakeCond` passed to `HOST_OP_POSTPONE` against the 4-upgrade contract:
+/// rejects empty sets, out-of-bounds / rolled-back (`meta_id >= meta_mark`) / tombstoned
+/// metavariables, and already-ready conditions.
+fn validate_postpone_wake_cond(
+  meta_ctx : MetaCtx,
+  wake_is_all : Bool,
+  meta_ids : Array[Int32],
+  meta_mark : Int32,
+) -> Result[WakeCond, String] {
+  if meta_ids.is_empty() {
+    return Err("`postpone_on` requires at least one pending type to wait on")
+  }
+  let mids : Array[MetaId] = []
+  let mut solved_count : Int32 = 0
+  for raw in meta_ids {
+    if raw < 0 || raw >= meta_ctx.slot_count() {
+      return Err("`postpone_on` received an invalid type variable reference")
+    }
+    if raw >= meta_mark {
+      return Err(
+        "`postpone_on` cannot wait on a local type variable created inside the rolled-back macro invocation",
+      )
+    }
+    let mid = @sema.MetaId::from_raw(raw)
+    if meta_ctx.is_tombstone(mid) {
+      return Err(
+        "`postpone_on` cannot wait on a rolled-back type variable",
+      )
+    }
+    if meta_ctx.is_solved(mid) {
+      solved_count += 1
+    }
+    if !mids.contains(mid) {
+      mids.push(mid)
+    }
+  }
+  if wake_is_all {
+    if solved_count == meta_ids.length() {
+      return Err("postpone_on WaitAll condition is already satisfied")
+    }
+    Ok(WaitAll(mids))
+  } else {
+    if solved_count > 0 {
+      return Err("postpone_on WaitAny condition is already satisfied")
+    }
+    Ok(WaitAny(mids))
+  }
+}
+
+///|
+/// Splits a macro call's argument container (`(...)`, `[...]`, `{...}`) into
+/// structured `HostSyntax` items (0 items for empty `foo!()`, N items for `foo!(a, b)`).
+fn extract_macro_call_arg_syntaxes(
+  mp : MacroCallParts,
+  file_id~ : Int32 = 0,
+  alloc_node? : (@coppice.SyntaxNode) -> Int32,
+) -> Array[HostSyntax] {
+  let out : Array[HostSyntax] = []
+  let push_node = fn(n : @coppice.SyntaxNode) -> Unit {
+    let hnode : Int32 = match alloc_node {
+      Some(f) => f(n)
+      None => -1
+    }
+    out.push(cst_node_to_host_syntax(n, Expr, file_id~, host_node=hnode))
+  }
+  if mp.arg_container is Some(arg_container) {
+    for ach in cst_child_nodes(arg_container) {
+      let ak = @cst.GKind::from_raw(ach.kind())
+      if ak == Arg {
+        let mut has_label_tok = false
+        for el in cst_sig_elements(ach) {
+          if el is Token(tok) {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == Eq || tk == Tilde || tk == Question {
+              has_label_tok = true
+              break
+            }
+          }
+        }
+        if has_label_tok {
+          push_node(ach)
+        } else {
+          match cst_child_nodes(ach) {
+            [e_node, ..] => push_node(e_node)
+            _ => push_node(ach)
+          }
+        }
+      } else if !ach.text().trim().is_empty() {
+        push_node(ach)
+      }
+    }
+  } else if !mp.inner_trimmed.is_empty() {
+    let bstart = mp.body_base_off_trimmed
+    let bend = bstart + mp.inner_trimmed.length()
+    out.push(
+      raw_text_to_host_syntax(
+        mp.inner_trimmed,
+        Expr,
+        HostSpan::file(file_id, bstart, bend),
+      ),
+    )
+  }
+  out
+}
+
+///|
+/// Rolls back to `entry_depth`, retaining pre-failure diagnostics and IDE annotations
+/// strictly at non-speculative top-level boundaries (`entry_spec_depth == 0`).
+fn BodyElabCtx::rollback_retaining_if_top(
+  self : BodyElabCtx,
+  entry_depth : Int32,
+  entry_cp : ElabCheckpoint,
+  entry_spec_depth : Int32,
+) -> Unit {
+  if entry_spec_depth != 0 {
+    self.rollback_to_depth(entry_depth)
+    return
+  }
+  let kept_diags : Array[Diagnostic] = []
+  for i in entry_cp.diag_mark..<self.diagnostics.length() {
+    kept_diags.push(self.diagnostics[i])
+  }
+  let kept_hl : Array[MacroHighlight] = []
+  for i in entry_cp.macro_highlights_mark..<self.macro_highlights.length() {
+    kept_hl.push(self.macro_highlights[i])
+  }
+  let kept_hov : Array[MacroHoverTip] = []
+  for i in entry_cp.macro_hovers_mark..<self.macro_hovers.length() {
+    kept_hov.push(self.macro_hovers[i])
+  }
+  let kept_warn : Array[MacroWarning] = []
+  for i in entry_cp.macro_warnings_mark..<self.macro_warnings.length() {
+    kept_warn.push(self.macro_warnings[i])
+  }
+  let kept_refs : Array[MacroSymbolRef] = []
+  for i in entry_cp.macro_symbol_refs_mark..<self.macro_symbol_refs.length() {
+    kept_refs.push(self.macro_symbol_refs[i])
+  }
+  let kept_emb : Array[EmbeddedLangRegion] = []
+  for i in entry_cp.embedded_languages_mark..<self.embedded_languages.length() {
+    kept_emb.push(self.embedded_languages[i])
+  }
+  self.rollback_to_depth(entry_depth)
+  for d in kept_diags {
+    self.diagnostics.push(d)
+  }
+  for h in kept_hl {
+    self.macro_highlights.push(h)
+  }
+  for hv in kept_hov {
+    self.macro_hovers.push(hv)
+  }
+  for w in kept_warn {
+    self.macro_warnings.push(w)
+  }
+  for sr in kept_refs {
+    self.macro_symbol_refs.push(sr)
+  }
+  for em in kept_emb {
+    self.embedded_languages.push(em)
+  }
+}
+
+///|
+/// Builds a full `HostSession` (`HostOp` 0..4, 6..33) bound to this `BodyElabCtx` for
+/// Pass-4 `term_elab` or `body_elab` execution.
+fn BodyElabCtx::build_term_host_session(
+  self : BodyElabCtx,
+  expected_opt : @sema.Ty?,
+  res_meta_id : MetaId,
+  min_vm_cp_depth : Int32,
+  entry_meta_mark : Int32,
+  body_start : Int32,
+  body_end : Int32,
+  site_span : @syn.Span,
+  opaque_tys~ : Array[@sema.Ty] = [],
+) -> @vm.HostSession {
+  let sid = self.next_session_id.val
+  self.next_session_id.val = sid + 1L
+  let alias_table = self.alias_table()
+  let vmap_lookup = fn(vsid : Int32) -> @cst.VirtualTextMap? {
+    self.site_vmaps.get(vsid)
+  }
+  {
+    session_id: sid,
+    call: fn(op_id, args) raise @vm.VmError {
+      if dispatch_query_view_op(
+        op_id,
+        args,
+        self.pkg_name,
+        self.sema_env,
+        alias_table,
+        self.pkg_decls,
+        Some(self.meta_ctx),
+        Some(self.match_env),
+        self.active_type_params(),
+        Some(self.abi_deps),
+        site_span,
+        opaque_tys~,
+        macro_meta=self.macro_meta,
+      ) is Some(res) {
+        return res
+      }
+      match op_id {
+        6 => {
+          let mark = self.next_expansion_mark.val
+          self.next_expansion_mark.val = mark + 1
+          scope_id_to_vm(mark)
+        }
+        7 => {
+          if args.get(0) is Some(dv) && decode_vm_diag(dv) is Some(d) {
+            record_decoded_diag(
+              d,
+              self.file_path,
+              self.line_index,
+              vmap_lookup,
+              body_start,
+              body_end,
+              site_span,
+              self.diagnostics,
+              self.macro_warnings,
+            )
+          }
+          @vm.Value::Unit
+        }
+        8 => {
+          if args.get(0) is Some(hv) {
+            record_vm_hover_op(
+              hv,
+              self.file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              self.macro_hovers,
+            )
+          }
+          @vm.Value::Unit
+        }
+        9 => {
+          if args.get(0) is Some(sv) {
+            record_vm_symref_op(
+              sv,
+              self.file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              self.macro_symbol_refs,
+            )
+          }
+          @vm.Value::Unit
+        }
+        10 => {
+          if args.get(0) is Some(tv) {
+            record_vm_semtok_op(
+              tv,
+              self.file_path,
+              vmap_lookup,
+              body_start,
+              body_end,
+              self.macro_highlights,
+            )
+          }
+          @vm.Value::Unit
+        }
+        11 =>
+          match expected_opt {
+            Some(exp) =>
+              vm_some(sema_ty_to_vm(exp, Some(self.meta_ctx), opaque_tys~))
+            None => {
+              let zres = self.meta_ctx.zonk(@sema.Ty::Meta(res_meta_id))
+              if !(zres is Meta(_)) && !(zres is Error) {
+                vm_some(sema_ty_to_vm(zres, Some(self.meta_ctx), opaque_tys~))
+              } else {
+                vm_none()
+              }
+            }
+          }
+        12 => Int32(res_meta_id.raw())
+        13 => {
+          // HOST_OP_ELAB_EXPR(stx, expected?)
+          let #(raw~, span = stx_span, scope = _, host_node~) = match args.get(
+            0,
+          ) {
+            Some(sv) => vm_to_host_syntax_raw(sv)
+            None =>
+              #(raw = "", span = HostSpan::empty(), scope = 0, host_node = -1)
+          }
+          let exp_ty : @sema.Ty? = match args.get(1) {
+            Some(ev) => vm_to_opt_sema_ty(ev, opaque_tys~)
+            None => None
+          }
+          let (expr_res, expr_sp, orig_src, orig_start, orig_end) : (
+            CoreExpr,
+            @syn.Span,
+            String,
+            Int32,
+            Int32,
+          ) = if host_node >= 0 &&
+            self.get_cst_node(host_node) is Some(
+              (cst_node, orig_scope, orig_sp, is_detached)
+            ) {
+            let prev_scope = self.cur_macro_scope
+            let prev_span = self.span_override
+            self.cur_macro_scope = orig_scope
+            self.span_override = if is_detached {
+              Some(orig_sp)
+            } else if orig_sp.file.is_empty() { prev_span } else { None }
+            defer {
+              self.cur_macro_scope = prev_scope
+              self.span_override = prev_span
+            }
+            let target_node = if @cst.GKind::from_raw(cst_node.kind()) == Arg {
+              match cst_child_nodes(cst_node) {
+                [inner, ..] => inner
+                _ => cst_node
+              }
+            } else {
+              cst_node
+            }
+            let e = self.lower_expr(target_node, exp_ty) catch {
+              err =>
+                raise @vm.VmError::UnhandledRaise(
+                  value=mk_elab_fail_vm(err.to_string(), stx_span),
+                  trace=[],
+                )
+            }
+            let (osrc, ostart, oend) = if is_detached {
+              let t = raw.trim().to_owned()
+              let (ss, se) = resolve_host_span_offsets(
+                stx_span,
+                vmap_lookup,
+                body_start,
+                body_end,
+              )
+              if se > ss && !t.is_empty() {
+                (t, ss, se)
+              } else {
+                ("", -1, -1)
+              }
+            } else {
+              let tr = cst_trimmed_non_trivia_range(target_node)
+              let t = target_node.text().trim().to_owned()
+              if tr.end().to_int() > tr.start().to_int() && !t.is_empty() {
+                (t, tr.start().to_int(), tr.end().to_int())
+              } else {
+                ("", -1, -1)
+              }
+            }
+            (e, orig_sp, osrc, ostart, oend)
+          } else {
+            let trimmed = raw.trim().to_owned()
+            if trimmed.is_empty() {
+              let hid = self.fresh_hole_id()
+              let hty = exp_ty.unwrap_or_else(
+                fn() { self.fresh_meta(span=site_span, hint="splice_hole") },
+              )
+              let (ss, se) = resolve_host_span_offsets(
+                stx_span,
+                vmap_lookup,
+                body_start,
+                body_end,
+              )
+              let sp = offsets_to_syn_span(
+                self.file_path,
+                self.line_index,
+                ss,
+                se,
+                site_span,
+              )
+              if ss >= 0 {
+                self.record_hole_context_at_utf16_range(
+                  ss,
+                  se,
+                  hid,
+                  hty,
+                  MacroSplice(macro_name="", splice_idx=0),
+                )
+              }
+              (CoreExpr::Hole(id=hid, ty=hty, span=sp), sp, "", -1, -1)
+            } else {
+              let parsed = @cst.parse_expr_tokens(@cst.lex_cst(trimmed))
+              if !parsed.errors.is_empty() {
+                raise @vm.VmError::UnhandledRaise(
+                  value=mk_elab_fail_vm(parsed.errors[0].message, stx_span),
+                  trace=[],
+                )
+              }
+              let (ss, se) = resolve_host_span_offsets(
+                stx_span,
+                vmap_lookup,
+                body_start,
+                body_end,
+              )
+              let sp = if stx_span.origin is Empty {
+                site_span
+              } else {
+                offsets_to_syn_span(
+                  self.file_path,
+                  self.line_index,
+                  ss,
+                  se,
+                  site_span,
+                )
+              }
+              let prev_span = self.span_override
+              self.span_override = Some(sp)
+              defer {
+                self.span_override = prev_span
+              }
+              let chs = cst_child_nodes(parsed.root)
+              let (osrc, ostart, oend) = if se > ss {
+                (trimmed, ss, se)
+              } else {
+                ("", -1, -1)
+              }
+              if chs.is_empty() {
+                (
+                  CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp),
+                  sp,
+                  osrc,
+                  ostart,
+                  oend,
+                )
+              } else {
+                let e = self.lower_expr(chs[0], exp_ty) catch {
+                  err =>
+                    raise @vm.VmError::UnhandledRaise(
+                      value=mk_elab_fail_vm(err.to_string(), stx_span),
+                      trace=[],
+                    )
+                }
+                (e, sp, osrc, ostart, oend)
+              }
+            }
+          }
+          let is_postponed = core_expr_contains_hole(expr_res)
+          let handle = self.alloc_arena_expr(
+            expr_res,
+            expr_sp,
+            is_postponed~,
+            orig_src~,
+            orig_start~,
+            orig_end~,
+          )
+          elab_expr_to_vm(
+            handle,
+            expr_res.ty(),
+            stx_span,
+            is_postponed,
+            Some(self.meta_ctx),
+            opaque_tys~,
+          )
+        }
+        14 => {
+          // HOST_OP_ELAB_TYPE(stx)
+          let #(raw~, span = stx_span, ..) = match args.get(0) {
+            Some(sv) => vm_to_host_syntax_raw(sv)
+            None =>
+              #(raw = "", span = HostSpan::empty(), scope = 0, host_node = -1)
+          }
+          let parsed = @cst.parse_type_tokens(
+            @cst.lex_cst(raw.trim().to_owned()),
+          )
+          if !parsed.errors.is_empty() {
+            raise @vm.VmError::UnhandledRaise(
+              value=mk_elab_fail_vm(parsed.errors[0].message, stx_span),
+              trace=[],
+            )
+          }
+          let chs = cst_child_nodes(parsed.root)
+          if chs.is_empty() {
+            return sema_ty_to_vm(.Error, Some(self.meta_ctx), opaque_tys~)
+          }
+          let lowered = self.lower_ty(chs[0]) catch {
+            err =>
+              raise @vm.VmError::UnhandledRaise(
+                value=mk_elab_fail_vm(err.to_string(), stx_span),
+                trace=[],
+              )
+          }
+          sema_ty_to_vm(lowered, Some(self.meta_ctx), opaque_tys~)
+        }
+        15 => {
+          let hint = match args.get(0) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let m = self.fresh_meta(span=site_span, hint~)
+          sema_ty_to_vm(m, Some(self.meta_ctx), opaque_tys~)
+        }
+        16 => {
+          let ty = match args.get(0) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          sema_ty_to_vm(self.meta_ctx.zonk(ty), Some(self.meta_ctx), opaque_tys~)
+        }
+        17 => {
+          let a = match args.get(0) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          let b = match args.get(1) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          let sp_val = match args.get(2) {
+            Some(sv) => vm_to_host_span(sv)
+            None => HostSpan::empty()
+          }
+          let (ss, se) = resolve_host_span_offsets(
+            sp_val,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let usp = if sp_val.origin is Empty {
+            site_span
+          } else {
+            offsets_to_syn_span(
+              self.file_path,
+              self.line_index,
+              ss,
+              se,
+              site_span,
+            )
+          }
+          self.unify(a, b, span=usp) catch {
+            err =>
+              raise @vm.VmError::UnhandledRaise(
+                value=mk_elab_fail_vm(err.to_string(), sp_val),
+                trace=[],
+              )
+          }
+          @vm.Value::Unit
+        }
+        18 => {
+          let a = match args.get(0) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          let b = match args.get(1) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          let ok = self.try_unify(a, b, span=site_span) catch {
+            _ => false
+          }
+          @vm.Value::Bool(ok)
+        }
+        19 => {
+          let cp = self.checkpoint()
+          self.speculation_depth += 1
+          @vm.Value::Int32(cp.depth)
+        }
+        20 => {
+          let cp_depth = match args.get(0) {
+            Some(Int32(n)) => n
+            _ => -1
+          }
+          if cp_depth <= min_vm_cp_depth {
+            raise @vm.VmError::HostStaleHandle(
+              message="cannot commit host entry checkpoint from macro VM",
+            )
+          }
+          self.commit_by_depth(cp_depth, span=site_span) catch {
+            err => raise @vm.VmError::HostStaleHandle(message=err.to_string())
+          }
+          if self.speculation_depth > 0 {
+            self.speculation_depth -= 1
+          }
+          @vm.Value::Unit
+        }
+        21 => {
+          let cp_depth = match args.get(0) {
+            Some(Int32(n)) => n
+            _ => -1
+          }
+          if cp_depth <= min_vm_cp_depth {
+            raise @vm.VmError::HostStaleHandle(
+              message="cannot rollback host entry checkpoint from macro VM",
+            )
+          }
+          self.rollback_by_depth(cp_depth, span=site_span) catch {
+            err => raise @vm.VmError::HostStaleHandle(message=err.to_string())
+          }
+          if self.speculation_depth > 0 {
+            self.speculation_depth -= 1
+          }
+          @vm.Value::Unit
+        }
+        22 => {
+          // HOST_OP_POSTPONE(cond, known_ty?, span, reason)
+          let cond_val = args.get(0).unwrap_or(Unit)
+          let known_ty_val = args.get(1).unwrap_or(vm_none())
+          let span_val = args.get(2).unwrap_or(
+            host_span_to_vm(HostSpan::empty()),
+          )
+          let reason = match args.get(3) {
+            Some(Str(s)) => s
+            _ => "waiting on type inference"
+          }
+          guard decode_vm_wake_cond(cond_val) is Some(
+            (wake_is_all, meta_ids)
+          ) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="`postpone_on` received an invalid postponement condition",
+            )
+          }
+          match validate_postpone_wake_cond(
+            self.meta_ctx,
+            wake_is_all,
+            meta_ids,
+            entry_meta_mark,
+          ) {
+            Ok(_) =>
+              raise @vm.VmError::HostPostponed(
+                wake_is_all~,
+                meta_ids~,
+                known_ty=known_ty_val,
+                span=span_val,
+                reason~,
+              )
+            Err(msg) => raise @vm.VmError::HostStaleHandle(message=msg)
+          }
+        }
+        23 => {
+          let locals = self.snapshot_local_binding_views()
+          let out = locals.map(
+            fn(lb) {
+              std_elab_rec(
+                "LocalBinding",
+                Map(
+                  [
+                    ("name", Str(lb.0)),
+                    (
+                      "ty",
+                      sema_ty_to_vm(lb.1, Some(self.meta_ctx), opaque_tys~),
+                    ),
+                    ("mutable", Bool(lb.2)),
+                    ("span", host_span_to_vm(HostSpan::empty())),
+                  ],
+                ),
+              )
+            },
+          )
+          @vm.Value::Arr(out)
+        }
+        24 => {
+          let target_ty = match args.get(0) {
+            Some(tv) => vm_to_sema_ty(tv, opaque_tys~)
+            None => .Error
+          }
+          match self.probe_given_status(target_ty, span=site_span) {
+            Found(binding) => {
+              let lexpr : CoreExpr = CoreExpr::Local(
+                binding.id,
+                ty=self.meta_ctx.zonk(binding.ty),
+                span=site_span,
+              )
+              let h = self.alloc_arena_expr(lexpr, site_span)
+              let ev = elab_expr_to_vm(
+                h,
+                lexpr.ty(),
+                HostSpan::empty(),
+                false,
+                Some(self.meta_ctx),
+                opaque_tys~,
+              )
+              std_elab_ctor("GivenLookup", "Found", pos=[ev])
+            }
+            NotFound => std_elab_ctor("GivenLookup", "NotFound")
+            Ambiguous(_) => std_elab_ctor("GivenLookup", "Ambiguous")
+            Stuck(metas) =>
+              std_elab_ctor(
+                "GivenLookup",
+                "Stuck",
+                pos=[Arr(metas.map(fn(m) { @vm.Value::Int32(m.raw()) }))],
+              )
+          }
+        }
+        25 => {
+          let target_ty = match args.get(0) {
+            Some(tv) => self.meta_ctx.zonk(vm_to_sema_ty(tv, opaque_tys~))
+            None => .Error
+          }
+          let (tpkg, tname) = match args.get(1) {
+            Some(trv) => vm_to_type_ref(trv)
+            None => ("", "")
+          }
+          let unsolved = self.meta_ctx.collect_unsolved_metas(target_ty)
+          if !unsolved.is_empty() {
+            return std_elab_ctor(
+              "ImplStatus",
+              "Stuck",
+              pos=[Arr(unsolved.map(fn(m) { @vm.Value::Int32(m.raw()) }))],
+            )
+          }
+          let tid : @sema.TraitId = if tpkg.is_empty() {
+            self.sema_env.resolve_trait(tname, pkg=self.pkg_name)
+          } else {
+            { pkg: tpkg, name: tname, }
+          }
+          let has_local = self.local_bounds.any(
+            fn(lb) { lb.0 == target_ty && @sema.same_trait_id(lb.1, tid) },
+          )
+          if has_local {
+            std_elab_ctor("ImplStatus", "Found")
+          } else {
+            match self.sema_env.search_instance(
+              tid,
+              target_ty,
+              local_bounds=self.local_bounds,
+            ) {
+              Unique(_) => std_elab_ctor("ImplStatus", "Found")
+              _ => std_elab_ctor("ImplStatus", "NotFound")
+            }
+          }
+        }
+        26 => {
+          let ty_opt = match args.get(0) {
+            Some(tv) => vm_to_opt_sema_ty(tv, opaque_tys~)
+            None => None
+          }
+          let sp_val = match args.get(1) {
+            Some(sv) => vm_to_host_span(sv)
+            None => HostSpan::empty()
+          }
+          let (ss, se) = resolve_host_span_offsets(
+            sp_val,
+            vmap_lookup,
+            body_start,
+            body_end,
+          )
+          let hsp = if sp_val.origin is Empty {
+            site_span
+          } else {
+            offsets_to_syn_span(
+              self.file_path,
+              self.line_index,
+              ss,
+              se,
+              site_span,
+            )
+          }
+          let hid = self.fresh_hole_id()
+          let hty = ty_opt.unwrap_or(Error)
+          let hole_expr : CoreExpr = CoreExpr::Hole(id=hid, ty=hty, span=hsp)
+          let handle = self.alloc_arena_expr(hole_expr, hsp)
+          expr_handle_to_vm(handle)
+        }
+        27 => {
+          let handle_opt = match args.get(0) {
+            Some(ev) => vm_to_expr_handle(ev)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="discard_expr received invalid ExprId",
+            )
+          }
+          match self.discard_arena_expr(h, site_span) {
+            Ok(_) => .Unit
+            Err(("stale", msg)) =>
+              raise @vm.VmError::HostStaleHandle(message=msg)
+            Err((_, msg)) =>
+              raise @vm.VmError::UnhandledRaise(
+                value=mk_elab_fail_vm(msg, HostSpan::empty()),
+                trace=[],
+              )
+          }
+        }
+        28 => {
+          let handle_opt = match args.get(0) {
+            Some(ev) => vm_to_expr_handle(ev)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="inspect_expr received invalid ExprId",
+            )
+          }
+          match self.reflect_expr_view(h) {
+            Some(view) =>
+              host_expr_view_to_vm(view, Some(self.meta_ctx), opaque_tys~)
+            None =>
+              raise @vm.VmError::HostStaleHandle(
+                message="inspect_expr received stale or cross-body ExprId",
+              )
+          }
+        }
+        29 => {
+          let handle_opt = match args.get(0) {
+            Some(ev) => vm_to_expr_handle(ev)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="free_vars received invalid ExprId",
+            )
+          }
+          match self.collect_free_vars(h) {
+            Some(fvs) =>
+              @vm.Value::Arr(
+                fvs.map(
+                  fn(fv) {
+                    host_free_var_to_vm(fv, Some(self.meta_ctx), opaque_tys~)
+                  },
+                ),
+              )
+            None =>
+              raise @vm.VmError::HostStaleHandle(
+                message="free_vars received stale or cross-body ExprId",
+              )
+          }
+        }
+        30 => {
+          let handle_opt = match args.get(0) {
+            Some(ev) => vm_to_expr_handle(ev)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="expr_effects received invalid ExprId",
+            )
+          }
+          match self.compute_expr_effects(h) {
+            Some(eff) => host_expr_effects_to_vm(eff)
+            None =>
+              raise @vm.VmError::HostStaleHandle(
+                message="expr_effects received stale or cross-body ExprId",
+              )
+          }
+        }
+        31 => {
+          let handle_opt = match args.get(0) {
+            Some(ev) => vm_to_expr_handle(ev)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="expr_info received invalid ExprId",
+            )
+          }
+          match self.reflect_expr_info(h) {
+            Some(info) =>
+              host_elab_expr_to_vm(info, Some(self.meta_ctx), opaque_tys~)
+            None =>
+              raise @vm.VmError::HostStaleHandle(
+                message="expr_info received stale or cross-body ExprId",
+              )
+          }
+        }
+        33 => {
+          let handle_opt = match args.get(0) {
+            Some(pv) => vm_to_pat_handle(pv)
+            None => None
+          }
+          guard handle_opt is Some(h) else {
+            raise @vm.VmError::HostStaleHandle(
+              message="inspect_pat received invalid PatId",
+            )
+          }
+          match self.reflect_pat_view(h) {
+            Some(view) =>
+              host_pat_view_to_vm(view, Some(self.meta_ctx), opaque_tys~)
+            None =>
+              raise @vm.VmError::HostStaleHandle(
+                message="inspect_pat received stale or cross-body PatId",
+              )
+          }
+        }
+        37 => {
+          // HOST_OP_POSTPONE_ON_META(pkg, ns, key, span, reason)
+          // All package metadata is sealed before Pass 4; report a structured postponement
+          // failure cleanly instead of crashing with unknown HostOp.
+          let req_pkg = match args.get(0) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let ns = match args.get(1) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let key = match args.get(2) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let span_val = args.get(3).unwrap_or(
+            host_span_to_vm(HostSpan::empty()),
+          )
+          let reason = match args.get(4) {
+            Some(Str(s)) => s
+            _ => ""
+          }
+          let meta_ref = if req_pkg.is_empty() {
+            "\{ns}::\{key}"
+          } else {
+            "@\{req_pkg}.\{ns}::\{key}"
+          }
+          let msg = if reason.is_empty() {
+            "unresolved compile-time metadata `\{meta_ref}`"
+          } else {
+            "unresolved compile-time metadata `\{meta_ref}`: \{reason}"
+          }
+          raise @vm.VmError::HostPostponed(
+            wake_is_all=true,
+            meta_ids=[],
+            known_ty=vm_none(),
+            span=span_val,
+            reason=msg,
+          )
+        }
+        _ =>
+          raise @vm.VmError::HostStaleHandle(
+            message=@graft_macros.fmt_str!(
+              "unknown HostOp {} in term_elab session",
+              op_id,
+            ),
+          )
+      }
+    },
+  }
+}
+
+///|
+/// Lowers an assembled `Quote` expression via `@cst.parse_expr_tokens` with
+/// `PreElabExpr` / `PreElabTy` / `PreElabLocal` / `PreElabPat` slot arrays,
+/// fresh macro scope, and `G0702` check.
+fn BodyElabCtx::lower_assembled_quote_expr(
+  self : BodyElabCtx,
+  assembled : AssembledQuote,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  macro_tag~ : String = "",
+) -> CoreExpr raise ElabError {
+  given ctx : BodyElabCtx = self
+  if assembled.tokens.is_empty() {
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Prim(Unit)), span=sp)
+  }
+  if self.macro_depth >= MAX_MACRO_DEPTH {
+    let msg = @graft_macros.fmt_str!(
+      "macro expansion depth exceeded maximum limit ({})",
+      MAX_MACRO_DEPTH,
+    )
+    if self.speculation_depth > 0 {
+      raise Custom(message=msg, span=sp)
+    }
+    let diag = Diagnostic::error(
+      span=sp,
+      code="G0703",
+      message=msg,
+      primary_label="macro expansion depth limit exceeded",
+      help="check for recursive macro invocations that never terminate",
+    )
+    self.diagnostics.push(diag)
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+  }
+  self.macro_depth += 1
+  defer dec_macro_depth()
+  let parsed = @cst.parse_expr_tokens(assembled.tokens)
+  if source_contains_forbidden_import(parsed.root) {
+    let lbl = if macro_tag.is_empty() {
+      "forbidden `import` emitted by expression macro"
+    } else {
+      "forbidden `import` emitted by `\{macro_tag}`"
+    }
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=sp,
+        code="G0702",
+        message="macro staging error: expression macros cannot emit `import` declarations",
+        primary_label=lbl,
+        help="declare package imports in `moon.pkg` or `graft.pkg` instead of emitting them from a macro",
+      ),
+    )
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Prim(Unit)), span=sp)
+  }
+  if !parsed.errors.is_empty() {
+    let vmap_lookup = fn(vsid : Int32) -> @cst.VirtualTextMap? {
+      self.site_vmaps.get(vsid)
+    }
+    for err in parsed.normalized_errors() {
+      let (err_sp, sec_labels) = map_quote_diag_span(
+        assembled,
+        err.range,
+        sp,
+        fn(fid, s, e) {
+          if fid >= 0 {
+            Some(offsets_to_syn_span(self.file_path, self.line_index, s, e, sp))
+          } else {
+            match assembled.decode_virtual_part(fid) {
+              Some((vsid, pidx)) => {
+                let (fs, fe) = resolve_host_span_offsets(
+                  HostSpan::virtual_part(vsid, pidx, s, e),
+                  vmap_lookup,
+                  0,
+                  0,
+                )
+                Some(
+                  offsets_to_syn_span(
+                    self.file_path,
+                    self.line_index,
+                    fs,
+                    fe,
+                    sp,
+                  ),
+                )
+              }
+              None => None
+            }
+          }
+        },
+        macro_tag~,
+      )
+      let msg = if macro_tag.is_empty() {
+        @graft_macros.fmt_str!(
+          "macro expression quote parse error: {:s}",
+          err.message,
+        )
+      } else {
+        @graft_macros.fmt_str!(
+          "macro `{:s}` output parse error: {:s}",
+          macro_tag,
+          err.message,
+        )
+      }
+      let help_txt = err.help.unwrap_or(
+        "check the expression syntax emitted by the macro's `Quote` output",
+      )
+      self.diagnostics.push(
+        Diagnostic::error(
+          span=err_sp,
+          code="G0701",
+          message=msg,
+          primary_label=err.primary_label,
+          secondary_labels=sec_labels,
+          help=help_txt,
+        ),
+      )
+    }
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Prim(Unit)), span=sp)
+  }
+  let m_call = self.cur_macro_scope
+  let m_macro = self.fresh_macro_scope()
+  let prev_span = self.span_override
+  let prev_expr_slots = self.quote_expr_slots
+  let prev_ty_slots = self.quote_ty_slots
+  let prev_local_slots = self.quote_local_slots
+  let prev_pat_slots = self.quote_pat_slots
+  let prev_metas = self.quote_token_metas
+  let prev_token_spans = self.quote_token_spans
+  let prev_virtual_parts = self.quote_virtual_parts
+  let prev_macro_tag = self.quote_macro_tag
+  let prev_scope_by_offset = self.quote_scope_by_offset
+  let prev_quote_call_scope = self.quote_call_scope
+  let prev_barriers = self.active_effect_barriers
+  let scope_by_offset : Map[Int32, Int32] = Map([])
+  let token_spans : Array[(Int32, Int32, @cst.QuoteTokenMeta)] = []
+  let mut tok_off : Int32 = 0
+  for i, tok in assembled.tokens {
+    let t_end = tok_off + tok.1.length()
+    if i < assembled.metas.length() {
+      let m = assembled.metas[i]
+      if m.scope_id != 0 {
+        scope_by_offset[tok_off] = m.scope_id
+      }
+      if !cst_is_trivia_kind(tok.0) {
+        token_spans.push((tok_off, t_end, m))
+      }
+    }
+    tok_off = t_end
+  }
+  self.cur_macro_scope = m_macro
+  self.quote_call_scope = m_call
+  self.span_override = Some(sp)
+  self.quote_expr_slots = assembled.expr_slots
+  self.quote_ty_slots = assembled.ty_slots
+  self.quote_local_slots = assembled.local_slots
+  self.quote_pat_slots = assembled.pat_slots
+  self.quote_token_metas = assembled.metas
+  self.quote_token_spans = token_spans
+  self.quote_virtual_parts = assembled.virtual_parts
+  self.quote_macro_tag = macro_tag
+  self.quote_scope_by_offset = scope_by_offset
+  self.active_effect_barriers = EFFECT_NONE
+  defer {
+    self.cur_macro_scope = m_call
+    self.quote_call_scope = prev_quote_call_scope
+    self.span_override = prev_span
+    self.quote_expr_slots = prev_expr_slots
+    self.quote_ty_slots = prev_ty_slots
+    self.quote_local_slots = prev_local_slots
+    self.quote_pat_slots = prev_pat_slots
+    self.quote_token_metas = prev_metas
+    self.quote_token_spans = prev_token_spans
+    self.quote_virtual_parts = prev_virtual_parts
+    self.quote_macro_tag = prev_macro_tag
+    self.quote_scope_by_offset = prev_scope_by_offset
+    self.active_effect_barriers = prev_barriers
+  }
+  let chs = cst_child_nodes(parsed.root)
+  if chs.is_empty() {
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Prim(Unit)), span=sp)
+  }
+  self.lower_expr(chs[0], expected)
+}
+
+///|
+/// Runs a Pass-4 `#graft.body_elab` attribute on a `FnItem`, returning optional
+/// replacement `BlockExpr` CST node + slots (`BodyOut::Replace`) or `None` (`Unchanged`).
+/// Supports transactional `HostPostponed` (`ctx.postpone_on`) and two-phase
+/// pre-registration of `BodyOut::ReplaceWithHelpers` (types before function signatures).
+fn BodyElabCtx::run_fn_body_elabs(
+  self : BodyElabCtx,
+  fn_node : @coppice.SyntaxNode,
+  body_node : @coppice.SyntaxNode?,
+  ret_ty : @sema.Ty,
+  sp : @syn.Span,
+  attempt~ : Int32 = 0,
+  start_attr_idx~ : Int32 = 0,
+  prev_replacement~ : (AssembledQuote, MacroScopeSetId)? = None,
+) -> (AssembledQuote, MacroScopeSetId)? raise ElabError {
+  guard self.macro_expander is Some(expander) else { return None }
+  let body_attrs : Array[(String, String, String, Int32, Int32)] = []
+  for ch in fn_node.children() {
+    if @cst.GKind::from_raw(ch.kind()) != Attr {
+      continue
+    }
+    let attr_raw = ch.text().trim().to_owned()
+    if parse_graft_macro_attr(attr_raw) is Some(#(alias_~, name~, raw_args~)) {
+      if expander.has_body_elab(alias_, name) {
+        let tr = cst_trimmed_non_trivia_range(ch)
+        body_attrs.push(
+          (alias_, name, raw_args, tr.start().to_int(), tr.end().to_int()),
+        )
+      }
+    }
+  }
+  if body_attrs.is_empty() {
+    return prev_replacement
+  }
+  let alias_table = self.alias_table()
+  guard extract_cst_fn_sig_view(self.pkg_name, fn_node, alias_table) is Some(
+    fn_sig
+  ) else {
+    return prev_replacement
+  }
+  let body_stx : HostSyntax = match body_node {
+    Some(bn) => {
+      let hnode = self.alloc_cst_node(bn, self.cur_macro_scope, sp)
+      cst_node_to_host_syntax(bn, Block, host_node=hnode)
+    }
+    None => HostSyntax::empty()
+  }
+  let mut replacement : (AssembledQuote, MacroScopeSetId)? = prev_replacement
+  for attr_idx in start_attr_idx..<body_attrs.length() {
+    let entry = body_attrs[attr_idx]
+    let (alias_, name, raw_args, astart, aend) = entry
+    let (resolved_alias, snap) = match lookup_macro_snapshot(
+      expander.snapshots,
+      alias_,
+      name,
+      BodyElab,
+    ) {
+      Found(alias_=ra, snap=s) => (ra, s)
+      Ambiguous(name=mn, aliases=als) => {
+        emit_ambiguous_macro_diag(mn, als, sp, self.diagnostics)
+        continue
+      }
+      UnknownAlias | NotFound => {
+        emit_unknown_macro_attr_diag(
+          alias_,
+          name,
+          Some(expander),
+          allow_decl=false,
+          allow_body=true,
+          sp,
+          self.diagnostics,
+        )
+        continue
+      }
+    }
+    let (res_meta_id, res_meta_ty) = self.fresh_meta_id(
+      span=sp,
+      hint="body_elab",
+    )
+    let entry_depth = self.open_depth
+    let entry_spec_depth = self.speculation_depth
+    let entry_cp = self.checkpoint()
+    let entry_meta_mark = entry_cp.meta.state_mark
+    let prev_abi_prefix = active_abi_ctor_prefix.val
+    active_abi_ctor_prefix.val = snap_abi_ctor_prefix(snap)
+    let mut committed = false
+    defer {
+      active_abi_ctor_prefix.val = prev_abi_prefix
+      self.speculation_depth = entry_spec_depth
+      if !committed {
+        self.rollback_to_depth(entry_depth)
+      }
+    }
+    let opaque_tys : Array[@sema.Ty] = []
+    let session = self.build_term_host_session(
+      Some(ret_ty),
+      res_meta_id,
+      entry_cp.depth,
+      entry_meta_mark,
+      astart,
+      aend,
+      sp,
+      opaque_tys~,
+    )
+    let ctx_val = build_term_ctx_record(session)
+    let args_stx = raw_text_to_host_syntax(
+      raw_args,
+      AttrArgs,
+      HostSpan::file(0, astart, aend),
+    )
+    let site_val = std_elab_rec(
+      "BodySite",
+      Map(
+        [
+          ("macro_alias", Str(resolved_alias)),
+          ("name", Str(name)),
+          ("fn_sig", fn_sig_view_to_vm(fn_sig, Some(self.meta_ctx), opaque_tys~)),
+          ("args", host_syntax_to_vm(args_stx)),
+          ("body", host_syntax_to_vm(body_stx)),
+          ("span", host_span_to_vm(HostSpan::file(0, astart, aend))),
+        ],
+      ),
+    )
+    let vm = snap.spawn_vm(host=session, fuel_budget=self.body_fuel)
+    let out_val = vm.call_macro(
+      BodyElab,
+      name,
+      [ctx_val, site_val],
+      host=session,
+    ) catch {
+      @vm.VmError::HostPostponed(
+        wake_is_all~,
+        meta_ids~,
+        known_ty=known_ty_val,
+        span=_,
+        reason~,
+      ) => {
+        self.rollback_to_depth(entry_depth)
+        committed = true
+        if meta_ids.is_empty() {
+          self.diagnostics.push(
+            Diagnostic::error(
+              span=sp,
+              code="G0703",
+              message=@graft_macros.fmt_str!(
+                "body_elab `{:s}` postponed: {:s}",
+                name,
+                reason,
+              ),
+              primary_label="unresolved dependency in `body_elab`",
+              help="ensure required declaration metadata or types are produced by a declaration macro before `body_elab` runs",
+            ),
+          )
+          continue
+        }
+        let cond : WakeCond = match validate_postpone_wake_cond(
+          self.meta_ctx,
+          wake_is_all,
+          meta_ids,
+          entry_meta_mark,
+        ) {
+          Ok(c) => c
+          Err(msg) => {
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=msg,
+                primary_label="invalid `body_elab` postponement condition",
+                help="postpone only on outer pending types rather than freshly created local types",
+              ),
+            )
+            continue
+          }
+        }
+        if attempt >= MAX_POSTPONE_ATTEMPTS {
+          raise Custom(
+            message=@graft_macros.fmt_str!(
+              "body_elab `{:s}` postponement did not converge within the retry limit ({}): {:s}",
+              name,
+              MAX_POSTPONE_ATTEMPTS,
+              reason,
+            ),
+            span=sp,
+          )
+        }
+        if vm_to_opt_sema_ty(known_ty_val, opaque_tys~) is Some(kt) {
+          self.unify(res_meta_ty, kt, span=sp)
+          if !(ret_ty is Error) {
+            self.unify(ret_ty, kt, span=sp)
+          }
+        }
+        let hole_ty = self.meta_ctx.zonk(ret_ty)
+        let (hid, hole_expr) = self.fresh_hole(hole_ty, span=sp)
+        let hole_handle = self.alloc_arena_expr(hole_expr, sp)
+        let next_attempt = attempt + 1
+        let resume_idx = attr_idx
+        let saved_replacement = replacement
+        self.postpone(
+          cond~,
+          span=sp,
+          reason~,
+          fn(c) raise ElabError {
+            let replayed_expr : CoreExpr = match c.run_fn_body_elabs(
+              fn_node,
+              body_node,
+              ret_ty,
+              sp,
+              attempt=next_attempt,
+              start_attr_idx=resume_idx,
+              prev_replacement=saved_replacement,
+            ) {
+              Some((rep_assembled, _)) =>
+                c.lower_assembled_quote_expr(rep_assembled, Some(ret_ty), sp)
+              None =>
+                match body_node {
+                  Some(bn) => c.lower_block(bn, Some(ret_ty))
+                  None => CoreExpr::Lit(Unit, ty=ret_ty, span=sp)
+                }
+            }
+            c.fill_hole(hid, replayed_expr)
+            PostponeOutcome::Done
+          },
+        )
+        let hole_assembled = flatten_host_quote(
+          [SpliceExpr(hole_handle)],
+          current_pkg=self.pkg_name,
+          rev_pkg_aliases=self.rev_pkg_aliases,
+          is_blackbox_test=is_blackbox_test_path(self.file_path),
+          fallback_span=sp,
+          diagnostics=self.diagnostics,
+        )
+        return Some((hole_assembled, self.cur_macro_scope))
+      }
+      @vm.VmError::UnhandledRaise(value=err_v, ..) => {
+        self.rollback_retaining_if_top(entry_depth, entry_cp, entry_spec_depth)
+        committed = true
+        match err_v {
+          Ctor(name="Failed", pos=[dv], ..) =>
+            if decode_vm_diag(dv) is Some(d) {
+              record_decoded_diag(
+                d,
+                self.file_path,
+                self.line_index,
+                fn(vsid) { self.site_vmaps.get(vsid) },
+                astart,
+                aend,
+                sp,
+                self.diagnostics,
+                self.macro_warnings,
+              )
+            }
+          _ =>
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "body_elab `{:s}` failed: {:s}",
+                  name,
+                  err_v.display(),
+                ),
+                primary_label="body_elab execution failed",
+                help="check the macro arguments or return `ElabFail::Failed(...)` with a structured diagnostic",
+              ),
+            )
+        }
+        continue
+      }
+      e => {
+        self.rollback_retaining_if_top(entry_depth, entry_cp, entry_spec_depth)
+        committed = true
+        self.diagnostics.push(format_macro_vm_error_diag(name, e, sp))
+        continue
+      }
+    }
+    match decode_vm_body_out(out_val, opaque_tys~) {
+      Some(Unchanged) => {
+        // Roll back speculative `elab_expr` state (metas, holes, arena, InfoTree, body type diags)
+        // while keeping macro-emitted diagnostics (`G0712`/`G0703`/`G0704`) and IDE annotations
+        // so the subsequent body elaboration never double-reports diagnostics or triggers false `G0709`.
+        let kept_diags : Array[Diagnostic] = []
+        for i in entry_cp.diag_mark..<self.diagnostics.length() {
+          let d = self.diagnostics[i]
+          if d.code == "G0712" || d.code == "G0703" || d.code == "G0704" {
+            kept_diags.push(d)
+          }
+        }
+        let kept_hl : Array[MacroHighlight] = []
+        for i in entry_cp.macro_highlights_mark..<self.macro_highlights.length() {
+          kept_hl.push(self.macro_highlights[i])
+        }
+        let kept_hov : Array[MacroHoverTip] = []
+        for i in entry_cp.macro_hovers_mark..<self.macro_hovers.length() {
+          kept_hov.push(self.macro_hovers[i])
+        }
+        let kept_warn : Array[MacroWarning] = []
+        for i in entry_cp.macro_warnings_mark..<self.macro_warnings.length() {
+          kept_warn.push(self.macro_warnings[i])
+        }
+        let kept_refs : Array[MacroSymbolRef] = []
+        for i in entry_cp.macro_symbol_refs_mark..<self.macro_symbol_refs.length() {
+          kept_refs.push(self.macro_symbol_refs[i])
+        }
+        let kept_emb : Array[EmbeddedLangRegion] = []
+        for i in entry_cp.embedded_languages_mark..<self.embedded_languages.length() {
+          kept_emb.push(self.embedded_languages[i])
+        }
+        self.rollback_to_depth(entry_depth)
+        for d in kept_diags {
+          self.diagnostics.push(d)
+        }
+        for h in kept_hl {
+          self.macro_highlights.push(h)
+        }
+        for hv in kept_hov {
+          self.macro_hovers.push(hv)
+        }
+        for w in kept_warn {
+          self.macro_warnings.push(w)
+        }
+        for r in kept_refs {
+          self.macro_symbol_refs.push(r)
+        }
+        for emb in kept_emb {
+          self.embedded_languages.push(emb)
+        }
+        committed = true
+      }
+      Some(Replace(body=qnodes, helpers=helper_quotes)) => {
+        if replacement is Some(_) {
+          self.rollback_retaining_if_top(
+            entry_depth,
+            entry_cp,
+            entry_spec_depth,
+          )
+          committed = true
+          self.diagnostics.push(
+            Diagnostic::error(
+              span=sp,
+              code="G0704",
+              message=@graft_macros.fmt_str!(
+                "multiple `#graft.body_elab` macros cannot replace the body of the same `fn` (`@{:s}.{:s}`)",
+                resolved_alias,
+                name,
+              ),
+              primary_label="conflicting body replacement",
+              help="at most one `body_elab` on a `fn` may return `BodyOut::Replace` / `BodyOut::ReplaceWithHelpers`; others may return `BodyOut::Unchanged`",
+            ),
+          )
+          continue
+        }
+        if body_node is None {
+          self.rollback_retaining_if_top(
+            entry_depth,
+            entry_cp,
+            entry_spec_depth,
+          )
+          committed = true
+          self.diagnostics.push(
+            Diagnostic::error(
+              span=sp,
+              code="G0704",
+              message=@graft_macros.fmt_str!(
+                "body_elab `@{:s}.{:s}` requires a block-bodied `fn` declaration",
+                resolved_alias,
+                name,
+              ),
+              primary_label="`body_elab` requires a `{ ... }` function body",
+              help="attach this `body_elab` attribute only to a function with a `{ ... }` block body",
+            ),
+          )
+          continue
+        }
+        // Wrap quote in `{ ... }` if not already a brace-delimited block so both
+        // bare statement sequences and block expressions parse cleanly as `BlockExpr`.
+        let wrapped_nodes : Array[HostQuoteNode] = [Tokens("{\n")]
+        for qn in qnodes {
+          wrapped_nodes.push(qn)
+        }
+        wrapped_nodes.push(Tokens("\n}"))
+        let assembled = flatten_host_quote(
+          wrapped_nodes,
+          current_pkg=self.pkg_name,
+          rev_pkg_aliases=self.rev_pkg_aliases,
+          is_blackbox_test=is_blackbox_test_path(self.file_path),
+          fallback_span=sp,
+          diagnostics=self.diagnostics,
+        )
+        let m_scope = self.fresh_macro_scope()
+        // Two-phase pre-registration for sibling helper declarations emitted via
+        // `BodyOut::ReplaceWithHelpers`:
+        // Phase A: parse all helpers and register helper types/aliases first.
+        // Phase B: register all helper `FnItem` signatures second so mutually
+        // recursive helper groups and the replaced body can call each other cleanly.
+        let parsed_helpers : Array[
+          (@coppice.SyntaxNode, @coppice.LineIndex, Map[Int32, Int32]),
+        ] = []
+        for hq in helper_quotes {
+          let h_assembled = flatten_host_quote(
+            hq,
+            current_pkg=self.pkg_name,
+            rev_pkg_aliases=self.rev_pkg_aliases,
+            render_tys_inline=true,
+            is_blackbox_test=is_blackbox_test_path(self.file_path),
+            fallback_span=sp,
+            diagnostics=self.diagnostics,
+          )
+          if h_assembled.rendered_code.trim().is_empty() {
+            continue
+          }
+          let h_cst = @cst.parse_decls_tokens(h_assembled.tokens)
+          if source_contains_forbidden_import(h_cst.root) {
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0702",
+                message="macro staging error: macros are forbidden from emitting 'import' declarations",
+                primary_label="forbidden `import` in `body_elab` helper",
+                help="declare package imports in `moon.pkg` / `graft.pkg` instead of emitting them from a macro",
+              ),
+            )
+            continue
+          }
+          if !h_cst.errors.is_empty() {
+            for err in h_cst.normalized_errors() {
+              self.diagnostics.push(
+                Diagnostic::error(
+                  span=sp,
+                  code="G0701",
+                  message=@graft_macros.fmt_str!(
+                    "body_elab `{:s}` helper parse error: {:s}",
+                    name,
+                    err.message,
+                  ),
+                  primary_label=err.primary_label,
+                  help="check the helper declaration syntax emitted by `BodyOut::ReplaceWithHelpers`",
+                ),
+              )
+            }
+            continue
+          }
+          let h_scope_map = build_quote_scope_by_offset(h_assembled)
+          for hitem in cst_child_nodes(h_cst.root) {
+            parsed_helpers.push((hitem, h_cst.line_index, h_scope_map))
+          }
+        }
+        // Phase A: Register helper nominal types and type aliases first.
+        for ph in parsed_helpers {
+          let (hitem, _, _) = ph
+          let hik = @cst.GKind::from_raw(hitem.kind())
+          if hik == StructItem {
+            self.register_gmbt_struct_item(hitem)
+          } else if hik == EnumItem || hik == SuberrorItem {
+            self.register_gmbt_enum_item(hitem)
+          } else if hik == TypeAliasItem {
+            ignore(self.register_type_alias_item(hitem))
+          }
+        }
+        // Phase B: Pre-register all helper `FnItem` signatures and queue lowering.
+        for ph in parsed_helpers {
+          let (hitem, hli, h_scope_map) = ph
+          if @cst.GKind::from_raw(hitem.kind()) == FnItem {
+            self.register_helper_fn_sig(hitem)
+          }
+          self.pending_body_helpers.push((hitem, hli, m_scope, sp, h_scope_map))
+        }
+        replacement = Some((assembled, m_scope))
+        self.commit(entry_cp)
+        committed = true
+      }
+      None => {
+        self.rollback_retaining_if_top(entry_depth, entry_cp, entry_spec_depth)
+        committed = true
+        self.diagnostics.push(
+          Diagnostic::error(
+            span=sp,
+            code="G0703",
+            message=@graft_macros.fmt_str!(
+              "body_elab `{:s}` must return BodyOut, got {:s}",
+              name,
+              out_val.kind_name(),
+            ),
+            primary_label="invalid `body_elab` return value",
+            help="return `BodyOut::Unchanged`, `BodyOut::Replace(quote)`, or `BodyOut::ReplaceWithHelpers(...)` from `#graft.body_elab`",
+          ),
+        )
+      }
+    }
+  }
+  replacement
+}
+
+///|
+/// Records auto-tracked `Exact` (`caps: 31U`) `MacroSpanMapping` entries for spliced
+/// `ExprHandle` expressions whose source range is not already covered by an explicit
+/// `Spanned` entry from this expansion.
+fn BodyElabCtx::record_auto_exact_splice_spans(
+  self : BodyElabCtx,
+  handles : Array[ExprHandle],
+  out_code : String,
+  before_spans : Int32,
+) -> Unit {
+  for h in handles {
+    if h.body_gen != self.body_gen ||
+      h.index < 0 ||
+      h.index >= self.expr_arena.length() {
+      continue
+    }
+    let slot = self.expr_arena[h.index]
+    if slot.slot_gen != h.slot_gen ||
+      slot.orig_end <= slot.orig_start ||
+      slot.orig_src.is_empty() {
+      continue
+    }
+    let mut covered = false
+    for i in before_spans..<self.macro_spans.length() {
+      let existing = self.macro_spans[i]
+      if existing.src_start == slot.orig_start &&
+        existing.src_end == slot.orig_end {
+        covered = true
+        break
+      }
+    }
+    if !covered {
+      self.macro_spans.push(
+        {
+          file: self.file_path,
+          src_start: slot.orig_start,
+          src_end: slot.orig_end,
+          out_start: 0,
+          out_end: slot.orig_src.length(),
+          out_code: if out_code.is_empty() { slot.orig_src } else { out_code },
+          out_slice: slot.orig_src,
+          exact: true,
+          caps: 31U,
+        },
+      )
+    }
+  }
+}
+
+///|
+/// Core transactional Pass-4 `term_elab` runner supporting:
+/// - Pre-allocated persistent outer `result_meta` (for unannotated `let` sites)
+/// - 4-upgrade `postpone_on(WakeCond, known_ty?)` with atomic rollback -> commit `known_ty`
+/// - Nested `M1 -> elab_expr -> M2` boundary isolation (returns postponed `Hole`)
+/// - `TermOut::{Expr, Quoted, Recovered}`
+/// - Non-speculative (`speculation_depth == 0`) annotation-retention guardrail!
+fn BodyElabCtx::run_term_elab_site(
+  self : BodyElabCtx,
+  alias_ : String,
+  name : String,
+  site_kind_label : String,
+  build_site : (String) -> @vm.Value,
+  expected : @sema.Ty?,
+  res_meta_id : MetaId,
+  res_meta_ty : @sema.Ty,
+  body_start : Int32,
+  body_end : Int32,
+  sp : @syn.Span,
+  node_opt : @coppice.SyntaxNode?,
+  attempt~ : Int32 = 0,
+) -> CoreExpr raise ElabError {
+  guard self.macro_expander is Some(expander) else {
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(res_meta_ty), span=sp)
+  }
+  let (resolved_alias, snap) = match lookup_macro_snapshot(
+    expander.snapshots,
+    alias_,
+    name,
+    TermElab,
+  ) {
+    Found(alias_=ra, snap=s) => (ra, s)
+    Ambiguous(name=mn, aliases=als) => {
+      emit_ambiguous_macro_diag(mn, als, sp, self.diagnostics)
+      return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+    }
+    UnknownAlias | NotFound => {
+      if !alias_.is_empty() || site_kind_label != "tag" {
+        let inv = if site_kind_label == "tag" {
+          "@\{alias_}.\{name}$|..."
+        } else if alias_.is_empty() {
+          "\{name}!"
+        } else {
+          "@\{alias_}.\{name}!"
+        }
+        emit_unknown_macro_call_diag(
+          alias_,
+          name,
+          Some(expander),
+          TermElab,
+          inv,
+          sp,
+          self.diagnostics,
+        )
+        return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+      return match node_opt {
+        Some(n) =>
+          Passthrough(
+            code=n.text().trim().to_owned(),
+            ty=expected.unwrap_or(Error),
+            span=sp,
+          )
+        None => CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+    }
+  }
+  let entry_depth = self.open_depth
+  let entry_spec_depth = self.speculation_depth
+  let entry_cp = self.checkpoint()
+  let entry_meta_mark = entry_cp.meta.state_mark
+  let prev_abi_prefix = active_abi_ctor_prefix.val
+  active_abi_ctor_prefix.val = snap_abi_ctor_prefix(snap)
+  let mut committed = false
+  defer {
+    active_abi_ctor_prefix.val = prev_abi_prefix
+    self.speculation_depth = entry_spec_depth
+    if !committed {
+      self.rollback_to_depth(entry_depth)
+    }
+  }
+  let opaque_tys : Array[@sema.Ty] = []
+  let session = self.build_term_host_session(
+    expected,
+    res_meta_id,
+    entry_cp.depth,
+    entry_meta_mark,
+    body_start,
+    body_end,
+    sp,
+    opaque_tys~,
+  )
+  let ctx_val = build_term_ctx_record(session)
+  let site_val = build_site(resolved_alias)
+  let vm = snap.spawn_vm(host=session, fuel_budget=self.body_fuel)
+  let out_val = vm.call_macro(
+    TermElab,
+    name,
+    [ctx_val, site_val],
+    host=session,
+  ) catch {
+    @vm.VmError::HostPostponed(
+      wake_is_all~,
+      meta_ids~,
+      known_ty=known_ty_val,
+      span=_,
+      reason~,
+    ) => {
+      // Atomic rollback of speculative macro state FIRST.
+      self.rollback_to_depth(entry_depth)
+      committed = true
+      if meta_ids.is_empty() {
+        self.diagnostics.push(
+          Diagnostic::error(
+            span=sp,
+            code="G0703",
+            message=@graft_macros.fmt_str!(
+              "term_elab `{:s}` postponed: {:s}",
+              name,
+              reason,
+            ),
+            primary_label="unresolved dependency in `term_elab`",
+            help="ensure required declaration metadata or types are produced by a declaration macro before `term_elab` runs",
+          ),
+        )
+        return CoreExpr::Lit(
+          Unit,
+          ty=expected.unwrap_or(res_meta_ty),
+          span=sp,
+        )
+      }
+      // Validate WakeCond BEFORE committing `known_ty` so `known_ty` solving a
+      // wake meta schedules as ready instead of falsely tripping "already satisfied".
+      let cond : WakeCond = match validate_postpone_wake_cond(
+        self.meta_ctx,
+        wake_is_all,
+        meta_ids,
+        entry_meta_mark,
+      ) {
+        Ok(c) => c
+        Err(msg) => {
+          self.diagnostics.push(
+            Diagnostic::error(
+              span=sp,
+              code="G0703",
+              message=msg,
+              primary_label="invalid macro postponement condition",
+              help="postpone only on outer pending types rather than freshly created local types",
+            ),
+          )
+          return CoreExpr::Lit(
+            Unit,
+            ty=expected.unwrap_or(res_meta_ty),
+            span=sp,
+          )
+        }
+      }
+      // Enforce bounded re-postponement across macro replay chains.
+      if attempt >= MAX_POSTPONE_ATTEMPTS {
+        raise Custom(
+          message=@graft_macros.fmt_str!(
+            "macro postponement did not converge within the retry limit ({}): {:s}",
+            MAX_POSTPONE_ATTEMPTS,
+            reason,
+          ),
+          span=sp,
+        )
+      }
+      // Commit `known_ty` (if supplied) onto persistent outer `res_meta` & `expected`,
+      // propagating any mismatch rather than swallowing it.
+      if vm_to_opt_sema_ty(known_ty_val, opaque_tys~) is Some(kt) {
+        self.unify(res_meta_ty, kt, span=sp)
+        if expected is Some(exp) && !(exp is Error) {
+          self.unify(exp, kt, span=sp)
+        }
+      }
+      let hole_ty = self.meta_ctx.zonk(res_meta_ty)
+      let (hid, hole_expr) = self.fresh_hole(hole_ty, span=sp)
+      let next_attempt = attempt + 1
+      self.postpone(
+        cond~,
+        span=sp,
+        reason~,
+        fn(c) raise ElabError {
+          let replayed = c.run_term_elab_site(
+            alias_,
+            name,
+            site_kind_label,
+            build_site,
+            expected,
+            res_meta_id,
+            res_meta_ty,
+            body_start,
+            body_end,
+            sp,
+            node_opt,
+            attempt=next_attempt,
+          )
+          c.fill_hole(hid, replayed)
+          PostponeOutcome::Done
+        },
+      )
+      return hole_expr
+    }
+    @vm.VmError::UnhandledRaise(value=err_v, ..) => {
+      let err_diag_opt : DecodedMacroDiag? = match err_v {
+        Ctor(name="Failed", pos=[dv], ..) => decode_vm_diag(dv)
+        _ => None
+      }
+      // Red-Team Guardrail #1: retain pre-failure diags & IDE annotations ONLY
+      // at non-speculative top-level boundaries (`entry_spec_depth == 0`).
+      if entry_spec_depth == 0 {
+        self.rollback_retaining_if_top(entry_depth, entry_cp, entry_spec_depth)
+        committed = true
+        match err_diag_opt {
+          Some(d) =>
+            record_decoded_diag(
+              d,
+              self.file_path,
+              self.line_index,
+              fn(vsid) { self.site_vmaps.get(vsid) },
+              body_start,
+              body_end,
+              sp,
+              self.diagnostics,
+              self.macro_warnings,
+            )
+          None =>
+            self.diagnostics.push(
+              Diagnostic::error(
+                span=sp,
+                code="G0703",
+                message=@graft_macros.fmt_str!(
+                  "term_elab `{:s}` failed: {:s}",
+                  name,
+                  err_v.display(),
+                ),
+                primary_label="term_elab execution failed",
+                help="check the macro invocation arguments or return a structured `ElabFail::Failed` diagnostic",
+              ),
+            )
+        }
+        return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      } else {
+        // Speculative context: roll back EVERYTHING cleanly so zero ghost annotations leak!
+        self.rollback_to_depth(entry_depth)
+        committed = true
+        let msg = match err_diag_opt {
+          Some(d) => d.message
+          None => err_v.display()
+        }
+        raise Custom(message=msg, span=sp)
+      }
+    }
+    e => {
+      self.rollback_to_depth(entry_depth)
+      committed = true
+      let diag = format_macro_vm_error_diag(name, e, sp)
+      if entry_spec_depth == 0 {
+        self.diagnostics.push(diag)
+        return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+      }
+      raise Custom(message=diag.message, span=sp)
+    }
+  }
+  guard decode_vm_term_out(out_val, opaque_tys~) is Some(term_out) else {
+    self.rollback_to_depth(entry_depth)
+    committed = true
+    self.diagnostics.push(
+      Diagnostic::error(
+        span=sp,
+        code="G0703",
+        message=@graft_macros.fmt_str!(
+          "term_elab `{:s}` must return TermOut, found {:s}",
+          name,
+          out_val.kind_name(),
+        ),
+        primary_label="invalid `term_elab` return value",
+        help="return `TermOut::Quoted(...)`, `TermOut::Expr(...)`, or `TermOut::Recovered(...)` from `#graft.term_elab`",
+      ),
+    )
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+  }
+  let vmap_lookup = fn(vsid : Int32) -> @cst.VirtualTextMap? {
+    self.site_vmaps.get(vsid)
+  }
+  let final_expr : CoreExpr = match term_out {
+    Expr(handle) => {
+      if node_opt is Some(n) {
+        self.record_node_info(
+          n,
+          MacroExpanded(
+            alias_=resolved_alias,
+            name~,
+            kind=site_kind_label,
+            summary="<expr>",
+          ),
+        )
+      }
+      if self.span_override is None {
+        self.record_auto_exact_splice_spans(
+          [handle],
+          "",
+          self.macro_spans.length(),
+        )
+      }
+      let expr = self.consume_arena_expr(handle, sp)
+      self.enforce_term_elab_expected_ty(expected, res_meta_ty, expr.ty(), sp)
+      expr
+    }
+    Quoted(quote~, ty=out_ty, detail~, embedded_language~) => {
+      if embedded_language is Some(lang) &&
+        !lang.is_empty() &&
+        body_end > body_start &&
+        self.span_override is None {
+        self.embedded_languages.push(
+          {
+            file: self.file_path,
+            start: body_start,
+            end: body_end,
+            language: lang,
+          },
+        )
+      }
+      let assembled = flatten_host_quote(
+        quote,
+        current_pkg=self.pkg_name,
+        rev_pkg_aliases=self.rev_pkg_aliases,
+        is_blackbox_test=is_blackbox_test_path(self.file_path),
+        fallback_span=sp,
+        diagnostics=self.diagnostics,
+      )
+      if self.span_override is None {
+        let before_spans = self.macro_spans.length()
+        record_assembled_quote_spans(
+          assembled,
+          self.file_path,
+          vmap_lookup,
+          body_start,
+          body_end,
+          self.macro_spans,
+        )
+        self.record_auto_exact_splice_spans(
+          assembled.expr_slots,
+          assembled.rendered_code,
+          before_spans,
+        )
+      }
+      if node_opt is Some(n) {
+        let sum = if !detail.is_empty() {
+          detail
+        } else {
+          summarize_macro_output(assembled.rendered_code)
+        }
+        self.record_node_info(
+          n,
+          MacroExpanded(
+            alias_=resolved_alias,
+            name~,
+            kind=site_kind_label,
+            summary=sum,
+          ),
+        )
+      }
+      let eff_exp = match out_ty {
+        Some(ot) => Some(ot)
+        None => expected
+      }
+      let macro_tag = "@\{resolved_alias}.\{name}"
+      let lowered = self.lower_assembled_quote_expr(
+        assembled,
+        eff_exp,
+        sp,
+        macro_tag~,
+      )
+      let final_ty = match out_ty {
+        Some(ot) => ot
+        None => lowered.ty()
+      }
+      self.enforce_term_elab_expected_ty(expected, res_meta_ty, final_ty, sp)
+      lowered
+    }
+    Recovered(fallback_ty~, keep_splices~, embedded_language~) => {
+      if embedded_language is Some(lang) &&
+        !lang.is_empty() &&
+        body_end > body_start &&
+        self.span_override is None {
+        self.embedded_languages.push(
+          {
+            file: self.file_path,
+            start: body_start,
+            end: body_end,
+            language: lang,
+          },
+        )
+      }
+      let ret_ty = match fallback_ty {
+        Some(ft) => ft
+        None => expected.unwrap_or(res_meta_ty)
+      }
+      let stmts : Array[CoreExpr] = []
+      for kh in keep_splices {
+        let kept = self.consume_arena_expr(kh, sp) catch {
+          _ => CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+        }
+        stmts.push(kept)
+      }
+      ignore(
+        self.try_unify(res_meta_ty, ret_ty, span=sp) catch {
+          _ => false
+        },
+      )
+      if stmts.is_empty() {
+        CoreExpr::Lit(Unit, ty=ret_ty, span=sp)
+      } else {
+        CoreExpr::Block(
+          stmts~,
+          last=CoreExpr::Lit(Unit, ty=ret_ty, span=sp),
+          ty=ret_ty,
+          span=sp,
+        )
+      }
+    }
+  }
+  self.commit(entry_cp)
+  committed = true
+  final_expr
+}
+
+///|
+/// Enforces bidirectional type unification between a `term_elab` result type,
+/// its persistent `res_meta_ty`, and the call-site `expected` type:
+/// - In speculative contexts (`speculation_depth > 0`), raises on mismatch so
+///   `try_speculate` rolls back cleanly.
+/// - At top-level (`speculation_depth == 0`), records a structured type-mismatch
+///   diagnostic (and records `first_eval_err` for non-tolerant builds) instead
+///   of silently discarding unification failures.
+///|
+/// Checks MoonBit's implicit view and subtyping coercions (`String -> StringView`,
+/// `Bytes -> BytesView`, `Array/FixedArray/ReadOnlyArray[T] -> ArrayView[T]`,
+/// and `suberror <: Error` / trait-object `&Trait`) when verifying a `term_elab`
+/// expansion's inferred type against an expected context type.
+fn BodyElabCtx::accepts_term_elab_coercion(
+  self : BodyElabCtx,
+  actual_ty : @sema.Ty,
+  expected_ty : @sema.Ty,
+  sp : @syn.Span,
+) -> Bool {
+  match (actual_ty, expected_ty) {
+    (Prim(String), Named(def~, args=[])) if def.name == "StringView" &&
+      (def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg)) => true
+    (Prim(Bytes), Named(def~, args=[])) if def.name == "BytesView" &&
+      (def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg)) => true
+    (Named(def=adef, args=[ae]), Named(def=edef, args=[ee])) if (
+        adef.name == "Array" ||
+        adef.name == "FixedArray" ||
+        adef.name == "ReadOnlyArray"
+      ) &&
+      (adef.pkg.is_empty() || @sema.is_builtin_pkg(adef.pkg)) &&
+      edef.name == "ArrayView" &&
+      (edef.pkg.is_empty() || @sema.is_builtin_pkg(edef.pkg)) =>
+      self.try_unify(ee, ae, span=sp) catch {
+        _ => false
+      }
+    (_, TraitObj(def=trait_id)) => {
+      if actual_ty is Error || actual_ty is Meta(_) {
+        return true
+      }
+      if actual_ty == expected_ty {
+        return true
+      }
+      match actual_ty {
+        TraitObj(def=actual_tid) =>
+          self.sema_env.trait_entails(actual_tid, trait_id)
+        _ => {
+          let bounds = combined_sealed_bounds_for_ctx(self)
+          self.sema_env.search_instance(
+            trait_id,
+            actual_ty,
+            local_bounds=bounds,
+          ) is Unique(_)
+        }
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn BodyElabCtx::enforce_term_elab_expected_ty(
+  self : BodyElabCtx,
+  expected : @sema.Ty?,
+  res_meta_ty : @sema.Ty,
+  actual_ty : @sema.Ty,
+  sp : @syn.Span,
+) -> Unit raise ElabError {
+  let z_act = self.meta_ctx.zonk(actual_ty)
+  if z_act is Error {
+    return
+  }
+  self.unify(res_meta_ty, z_act, span=sp) catch {
+    e =>
+      if self.speculation_depth > 0 {
+        raise e
+      } else {
+        self.record_error_diagnostic(e)
+        if self.first_eval_err.val is None {
+          self.first_eval_err.val = Some(e)
+        }
+      }
+  }
+  if expected is Some(exp) {
+    let z_exp = self.meta_ctx.zonk(exp)
+    if !(z_exp is Error) &&
+      !self.accepts_term_elab_coercion(z_act, z_exp, sp) {
+      self.unify(z_exp, z_act, span=sp) catch {
+        e =>
+          if self.speculation_depth > 0 {
+            raise e
+          } else {
+            self.record_error_diagnostic(e)
+            if self.first_eval_err.val is None {
+              self.first_eval_err.val = Some(e)
+            }
+          }
+      }
+    }
+  }
+}
+
+///|
+/// Lowers an expression macro call `@alias.name!(arg0, ...)` via Pass-4 `term_elab`.
+fn BodyElabCtx::lower_macro_call_node(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  piped_lhs? : (String, @sema.Ty, @syn.Span),
+  piped_lhs_node? : @coppice.SyntaxNode,
+) -> CoreExpr raise ElabError {
+  guard cst_parse_macro_call_parts(node) is Some(mp) else {
+    return Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Error),
+      span=sp,
+    )
+  }
+  let head_txt = mp.head_txt
+  let alias_ = mp.alias_
+  let name = mp.name
+  let open_delim = mp.open_delim
+  let close_delim = mp.close_delim
+  if alias_ == "graft" && name == "compile_error" {
+    if piped_lhs is Some(_) {
+      raise InvalidPipe(
+        reason="E-PIPE-COMPILE-ERROR-FORBIDDEN: pipe '|>' cannot target `@graft.compile_error!(...)`; pass a string literal directly",
+        span=sp,
+      )
+    }
+    if open_delim != "(" {
+      raise Custom(
+        message="E-COMPILE-ERROR-SYNTAX: `@graft.compile_error!(...)` requires parenthesized string literal argument",
+        span=sp,
+      )
+    }
+    let mut inner = mp.inner_trimmed
+    if inner.has_suffix(",") {
+      inner = inner.clamped_view(
+        start=0,
+        end=inner.length() - 1,
+      ).trim().to_owned()
+    }
+    let msg = cst_strip_quotes(inner)
+    return TuplePrim(
+      op=CompileError(message=msg),
+      ty=expected.unwrap_or(Prim(Unit)),
+      span=sp,
+    )
+  }
+  let raw_args = mp.inner_trimmed
+  let body_base_off = mp.body_base_off_trimmed
+  guard self.macro_expander is Some(_) else {
+    let inv = if alias_.is_empty() {
+      "\{name}!"
+    } else {
+      "@\{alias_}.\{name}!"
+    }
+    emit_unknown_macro_call_diag(
+      alias_,
+      name,
+      None,
+      TermElab,
+      inv,
+      sp,
+      self.diagnostics,
+    )
+    let _ = (head_txt, close_delim)
+    return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+  }
+  let host_args : Array[HostSyntax] = []
+  if piped_lhs_node is Some(ln) {
+    let nid = self.alloc_cst_node(ln, self.cur_macro_scope, self.span_of(ln))
+    host_args.push(cst_node_to_host_syntax(ln, Expr, file_id=0, host_node=nid))
+  } else if piped_lhs is Some((lhs_src, _, _)) {
+    host_args.push(raw_text_to_host_syntax(lhs_src, Expr, HostSpan::empty()))
+  }
+  for a in extract_macro_call_arg_syntaxes(
+    mp,
+    alloc_node=fn(n) {
+      self.alloc_cst_node(n, self.cur_macro_scope, self.span_of(n))
+    },
+  ) {
+    host_args.push(a)
+  }
+  // Pre-allocate persistent outer result_meta BEFORE entry_cp!
+  let (res_meta_id, res_meta_ty) = self.fresh_meta_id(
+    span=sp,
+    hint=@graft_macros.fmt_str!("macro_{:s}", name),
+  )
+  let site_tr = cst_trimmed_non_trivia_range(node)
+  let site_hspan = HostSpan::file(
+    0,
+    site_tr.start().to_int(),
+    site_tr.end().to_int(),
+  )
+  let delim = mp.delim_name
+  self.run_term_elab_site(
+    alias_,
+    name,
+    "expr",
+    fn(resolved_alias) {
+      std_elab_ctor(
+        "TermSite",
+        "Expr",
+        named=Map(
+          [
+            ("macro_alias", Str(resolved_alias)),
+            ("name", Str(name)),
+            ("delim", Str(delim)),
+            ("args", Arr(host_args.map(host_syntax_to_vm))),
+            ("raw_body", Str(raw_args)),
+            ("span", host_span_to_vm(site_hspan)),
+          ],
+        ),
+      )
+    },
+    expected,
+    res_meta_id,
+    res_meta_ty,
+    body_base_off,
+    body_base_off + raw_args.length(),
+    sp,
+    Some(node),
+  )
+}
+
+///|
+/// Lowers a tagged-string macro (`@alias.tag$|...` etc.) via Pass-4 `term_elab`.
+fn BodyElabCtx::lower_tagged_str_node(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) -> CoreExpr raise ElabError {
+  guard cst_parse_tagged_str_parts(node) is Some(tp) else {
+    return Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Error),
+      span=sp,
+    )
+  }
+  guard self.macro_expander is Some(_) else {
+    if !tp.alias_.is_empty() {
+      emit_unknown_macro_call_diag(
+        tp.alias_,
+        tp.name,
+        None,
+        TermElab,
+        "@\{tp.alias_}.\{tp.name}$|...",
+        sp,
+        self.diagnostics,
+      )
+      return CoreExpr::Lit(Unit, ty=expected.unwrap_or(Error), span=sp)
+    }
+    return Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Error),
+      span=sp,
+    )
+  }
+  let site_id = self.next_site_id.val
+  self.next_site_id.val = site_id + 1
+  self.site_vmaps[site_id] = tp.vmap
+  let host_parts : Array[HostTextPart] = tp.vmap.parts.mapi(
+    fn(i, p) {
+      {
+        site_id,
+        part_idx: i,
+        text: p.text,
+        span: HostSpan::virtual_part(site_id, i, 0, p.text.length()),
+      }
+    },
+  )
+  let host_splices : Array[HostSyntax] = tp.vmap.splices.map(
+    fn(s) {
+      let s_start = s.expr_range.start().to_int()
+      let s_end = s.expr_range.end().to_int()
+      let trimmed = s.expr_src.trim().to_owned()
+      let mut lead_ws = 0
+      while lead_ws < s.expr_src.length() {
+        let cu = s.expr_src.code_unit_at(lead_ws)
+        if cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d {
+          lead_ws += 1
+        } else {
+          break
+        }
+      }
+      let trim_start = s_start + lead_ws
+      let trim_end = if !trimmed.is_empty() &&
+        trim_start + trimmed.length() <= s_end {
+        trim_start + trimmed.length()
+      } else {
+        s_end
+      }
+      let s_span = HostSpan::file(0, trim_start, trim_end)
+      let hnode : Int32 = if !trimmed.is_empty() {
+        let parsed = @cst.parse_expr_tokens(@cst.lex_cst(trimmed))
+        let chs = cst_child_nodes(parsed.root)
+        if parsed.errors.is_empty() && !chs.is_empty() {
+          let ssp = offsets_to_syn_span(
+            self.file_path,
+            self.line_index,
+            trim_start,
+            trim_end,
+            sp,
+          )
+          self.alloc_cst_node(chs[0], self.cur_macro_scope, ssp, detached=true)
+        } else {
+          -1
+        }
+      } else {
+        -1
+      }
+      raw_text_to_host_syntax(trimmed, Expr, s_span, host_node=hnode)
+    },
+  )
+  let (res_meta_id, res_meta_ty) = self.fresh_meta_id(
+    span=sp,
+    hint=@graft_macros.fmt_str!("tag_{:s}", tp.name),
+  )
+  let site_tr = cst_trimmed_non_trivia_range(node)
+  let site_hspan = HostSpan::file(
+    0,
+    site_tr.start().to_int(),
+    site_tr.end().to_int(),
+  )
+  self.run_term_elab_site(
+    tp.alias_,
+    tp.name,
+    "tag",
+    fn(resolved_alias) {
+      std_elab_ctor(
+        "TermSite",
+        "Tag",
+        named=Map(
+          [
+            ("macro_alias", Str(resolved_alias)),
+            ("name", Str(tp.name)),
+            ("delim", Str(tp.delim)),
+            ("parts", Arr(host_parts.map(text_part_to_vm))),
+            ("splices", Arr(host_splices.map(host_syntax_to_vm))),
+            ("span", host_span_to_vm(site_hspan)),
+          ],
+        ),
+      )
+    },
+    expected,
+    res_meta_id,
+    res_meta_ty,
+    tp.body_start,
+    tp.body_end,
+    sp,
+    Some(node),
+  )
+}
+
+///|
+/// Validates `#graft.decl_elab(...)`, `#graft.term_elab(...)`, `#graft.body_elab(...)`,
+/// and `#graft.ide_elab(...)` attributes on `item`, raising a compile error at the exact
+/// attribute span instead of silently ignoring malformed directives.
+fn validate_elab_directive_attrs(
+  item : @coppice.SyntaxNode,
+  node_span : (@coppice.SyntaxNode) -> @syn.Span,
+) -> Unit raise ElabError {
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) != Attr {
+      continue
+    }
+    let raw = ch.text().trim().to_owned()
+    if raw.has_prefix("#graft.") &&
+      (raw.contains("decl_elab") ||
+        raw.contains("term_elab") ||
+        raw.contains("body_elab") ||
+        raw.contains("ide_elab")) {
+      let _ = @attr.parse_elab_directive(raw) catch {
+        err =>
+          raise Custom(
+            message=format_structured_custom_msg(
+              "G0703",
+              "invalid macro attribute `\{raw}`: \{err}",
+              Some("expected `#graft.<kind>_elab(\"name\")`"),
+            ),
+            span=node_span(ch),
+          )
+      }
+    }
+  }
+}

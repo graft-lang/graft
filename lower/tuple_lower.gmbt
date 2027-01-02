@@ -1,0 +1,1172 @@
+///|
+priv struct AnfBinding {
+  id : @elab.LocalId
+  ty : @sema.Ty
+  val : @elab.CoreExpr
+  span : @syn.Span
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum ReducedVal {
+  Expr(@elab.CoreExpr)
+  TupleElems(elems~ : Array[ReducedVal], ty~ : @sema.Ty, span~ : @syn.Span)
+  NamedElems(
+    fields~ : Array[(String, ReducedVal)],
+    ty~ : @sema.Ty,
+    span~ : @syn.Span,
+  )
+}
+
+///|
+priv struct ActiveInlineFrame {
+  fn_name : String
+  origin_pkg : String
+  origin_pkg_prefix : String
+  symbol_refs : Map[String, @iface.IfaceSymbolRef]
+  alias_to_pkg : Map[String, String]
+  arg_sizes : Array[Int32]
+  scrutinee_param_indices : Array[Int32]
+  resolved_maybe_err : @sema.ErrTy?
+}
+
+///|
+priv struct PendingMonoSpec {
+  tmpl : MonoFnTemplate
+  key : @elab.MonoKey
+  origin_pkg : String
+  origin_pkg_prefix : String
+  resolved_maybe_err : @sema.ErrTy?
+  span : @syn.Span
+  mut owner_file : String
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum BoundMonoArg {
+  Provided(ReducedVal, Bool)
+  OmitOptional
+  OmitDefault(@elab.CoreExpr)
+}
+
+///|
+const MAX_INLINE_STEPS : Int32 = 4096
+
+///|
+priv struct TupleLowerCtx {
+  mono_fns : Map[String, MonoFnTemplate]
+  mono_fns_by_pkg : Map[(String, String), MonoFnTemplate]
+  match_env : @sema.MatchTypeEnv?
+  sema_env : @sema.Env?
+  assoc_hkt_env : AssocHktEnv?
+  pending_specs : Map[String, PendingMonoSpec]?
+  current_pkg : String
+  pkg_aliases : Map[String, String]
+  blackbox_pkg_alias : String
+  blackbox_base_pkg : String
+  max_arity : Int32
+  mangle_non_inlined : Bool
+  info_sink : Array[@elab.InfoEntry]?
+  mut next_local_id : Int32
+  mut next_tmp_idx : Int32
+  mut inline_steps : Int32
+  mut_locals : Map[Int32, Bool]
+  inlined_locals : Map[Int32, Bool]
+  originally_used_locals : Map[Int32, Bool]
+  active_calls : Array[ActiveInlineFrame]
+  active_impl_inlines : Array[String]
+  type_param_bounds : Map[String, Array[@sema.TraitId]]
+  call_site_spans : Array[@syn.Span]
+  decl_file : String
+  spec_owner_file : String
+  error_call_site_out : Ref[@syn.Span?]?
+}
+
+///|
+/// Captures the active call-site span when an error unwinds out of an inlined
+/// `#graft.monomorph` or impl method body whose raw span lies in another file.
+fn TupleLowerCtx::capture_error_call_site(self : TupleLowerCtx) -> Unit {
+  guard self.error_call_site_out is Some(out_ref) && out_ref.val is None else {
+    return
+  }
+  if !self.decl_file.is_empty() {
+    for sp in self.call_site_spans {
+      if !sp.file.is_empty() && sp.line > 0 && sp.file == self.decl_file {
+        out_ref.val = Some(sp)
+        return
+      }
+    }
+  }
+  for sp in self.call_site_spans {
+    if !sp.file.is_empty() && sp.line > 0 {
+      out_ref.val = Some(sp)
+      return
+    }
+  }
+}
+
+///|
+fn format_match_ty_pat_short(pat : @sema.MatchTyPat) -> String {
+  match pat {
+    Wildcard => "_"
+    Var(name~, bound=Some(b)) => @graft_macros.fmt_str!("{:s} : {:s}", name, b)
+    Var(name~, bound=None) => name
+    Prim(p) => @sema.Ty::Prim(p).to_gmbt_source()
+    Nominal(def~, args~) =>
+      if args.is_empty() {
+        def.name
+      } else {
+        let rendered = args.map(format_match_ty_pat_short).join(", ")
+        @graft_macros.fmt_str!("{:s}[{:s}]", def.name, rendered)
+      }
+    Option(inner) =>
+      @graft_macros.fmt_str!("{:s}?", format_match_ty_pat_short(inner))
+    Label(s) => @quote.escape_string(s)
+    ConstBool(true) => "true"
+    ConstBool(false) => "false"
+    ConstInt(v) => v.to_string()
+    TupleEmpty => "()"
+    TupleCons(head~, tail~) =>
+      @graft_macros.fmt_str!(
+        "({:s}, ..{:s})",
+        format_match_ty_pat_short(head),
+        format_match_ty_pat_short(tail),
+      )
+    TupleExact(items) => {
+      let rendered = items.map(format_match_ty_pat_short).join(", ")
+      @graft_macros.fmt_str!("({:s})", rendered)
+    }
+    NamedEmpty => "#()"
+    NamedCons(key~, val~, rest~) =>
+      @graft_macros.fmt_str!(
+        "#({:s} : {:s}, ..{:s})",
+        format_match_ty_pat_short(key),
+        format_match_ty_pat_short(val),
+        format_match_ty_pat_short(rest),
+      )
+    NamedExact(fields) => {
+      let rendered = fields.map(
+        fn(f) {
+          @graft_macros.fmt_str!(
+            "{:s} : {:s}",
+            f.0,
+            format_match_ty_pat_short(f.1),
+          )
+        },
+      ).join(", ")
+      @graft_macros.fmt_str!("#({:s})", rendered)
+    }
+  }
+}
+
+///|
+fn ty_is_reducible_for_info(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(..)
+    | FromStructApp(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | TupleSpine(_)
+    | RowSpine(_) => true
+    _ => false
+  }
+}
+
+///|
+fn TupleLowerCtx::record_info(
+  self : TupleLowerCtx,
+  span : @syn.Span,
+  kind : @elab.InfoKind,
+) -> Unit {
+  if self.info_sink is Some(sink) && !span.file.is_empty() && span.line > 0 {
+    sink.push({ span, kind, })
+  }
+}
+
+///|
+fn TupleLowerCtx::fresh_tmp(self : TupleLowerCtx) -> @elab.LocalId {
+  let id = self.next_local_id
+  self.next_local_id += 1
+  let idx = self.next_tmp_idx
+  self.next_tmp_idx += 1
+  @elab.LocalId::synthetic(id~, hint=@graft_macros.fmt_str!("__t{}", idx))
+}
+
+///|
+fn TupleLowerCtx::fresh_clone_local(
+  self : TupleLowerCtx,
+  orig : @elab.LocalId,
+) -> @elab.LocalId {
+  let id = self.next_local_id
+  self.next_local_id += 1
+  self.inlined_locals[id] = true
+  @elab.LocalId::synthetic(id~, hint=orig.hint())
+}
+
+///|
+type RenamePatState = #(
+  renamed : Map[Int32, @elab.LocalId],
+  env : Map[Int32, ReducedVal],
+  sp : @syn.Span,
+)
+
+///|
+fn reduced_expr(e : @elab.CoreExpr) -> ReducedVal {
+  .Expr(e)
+}
+
+///|
+fn reduced_local(
+  id : @elab.LocalId,
+  ty~ : @sema.Ty,
+  span~ : @syn.Span,
+) -> ReducedVal {
+  reduced_expr(.Local(id, ty~, span~))
+}
+
+///|
+fn TupleLowerCtx::clone_pat_binders(
+  self : TupleLowerCtx,
+  pat : @elab.CorePat,
+  env : Map[Int32, ReducedVal],
+  sp : @syn.Span,
+) -> @elab.CorePat {
+  if self.active_calls.is_empty() {
+    let pbs : Array[(@elab.LocalId, @sema.Ty)] = []
+    collect_pat_binders(pat, pbs)
+    for pb in pbs {
+      let (bid, bty) = pb
+      if !ty_contains_error(bty) && ty_is_concrete(bty) {
+        env[bid.id()] = reduced_local(bid, ty=bty, span=sp)
+      } else {
+        env.remove(bid.id())
+      }
+    }
+    return pat
+  }
+  given ctx : TupleLowerCtx = self
+  given state : RenamePatState = #(renamed = Map([]), env~, sp~)
+  rename_pat_binders_inner(pat)
+}
+
+///|
+fn rename_pat_binders_inner(pat : @elab.CorePat) using (
+  ctx : TupleLowerCtx,
+  state : RenamePatState,
+) -> @elab.CorePat {
+  let #(renamed~, env~, sp~) = state
+  let get_or_clone = fn(id : @elab.LocalId, ty : @sema.Ty) -> @elab.LocalId {
+    match renamed.get(id.id()) {
+      Some(fid) => fid
+      None => {
+        let fid = ctx.fresh_clone_local(id)
+        renamed[id.id()] = fid
+        env[id.id()] = reduced_local(fid, ty~, span=sp)
+        fid
+      }
+    }
+  }
+  match pat {
+    Wildcard | Lit(_) => pat
+    Bind(id, ty~) => .Bind(get_or_clone(id, ty), ty~)
+    Tuple(ps) => .Tuple(ps.map(fn(p) { rename_pat_binders_inner(p) }))
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      .NamedTuple(
+        fields=fields.map(fn(f) { (f.0, rename_pat_binders_inner(f.1)) }),
+        has_rest~,
+        expected_labels~,
+      )
+    Array(prefix~, rest~, suffix~) =>
+      .Array(
+        prefix=prefix.map(fn(p) { rename_pat_binders_inner(p) }),
+        rest=rest.map(
+          fn(rid) { get_or_clone(rid, @sema.Ty::Prim(@sema.PrimTy::Unit)) },
+        ),
+        suffix=suffix.map(fn(p) { rename_pat_binders_inner(p) }),
+      )
+    Range(lhs~, rhs~, inclusive~) =>
+      .Range(
+        lhs=rename_pat_binders_inner(lhs),
+        rhs=rename_pat_binders_inner(rhs),
+        inclusive~,
+      )
+    Ctor(def~, name~, args~) =>
+      .Ctor(
+        def~,
+        name~,
+        args=args.map(fn(a) { (a.0, rename_pat_binders_inner(a.1)) }),
+      )
+    Record(def~, fields~, is_closed~) =>
+      .Record(
+        def~,
+        fields=fields.map(fn(f) { (f.0, rename_pat_binders_inner(f.1)) }),
+        is_closed~,
+      )
+    Or(a, b) => .Or(rename_pat_binders_inner(a), rename_pat_binders_inner(b))
+    Alias(pat=inner, binder~, ty~) =>
+      .Alias(
+        pat=rename_pat_binders_inner(inner),
+        binder=get_or_clone(binder, ty),
+        ty~,
+      )
+  }
+}
+
+///|
+fn bump_max_local(id : @elab.LocalId) using (acc : Ref[Int32]) -> Unit {
+  if id.id() > acc.val {
+    acc.val = id.id()
+  }
+}
+
+///|
+fn scan_max_local_pat(pat : @elab.CorePat) using (acc : Ref[Int32]) -> Unit {
+  match pat {
+    Bind(id, ..) => bump_max_local(id)
+    Array(rest=Some(rid), ..) => bump_max_local(rid)
+    Alias(binder~, ..) => bump_max_local(binder)
+    _ => ()
+  }
+  visit_core_pat_children(pat, fn(p) { scan_max_local_pat(p) })
+}
+
+///|
+fn scan_max_local_expr(expr : @elab.CoreExpr) using (acc : Ref[Int32]) -> Unit {
+  match expr {
+    Local(id, ..) => bump_max_local(id)
+    IsPat(pat~, ..) | LetPat(pat~, ..) => scan_max_local_pat(pat)
+    Lambda(params~, ..) =>
+      for p in params {
+        bump_max_local(p.id)
+      }
+    Let(binder~, ..) => bump_max_local(binder)
+    LetFn(binder~, params~, ..) => {
+      bump_max_local(binder)
+      for p in params {
+        bump_max_local(p.id)
+      }
+    }
+    Match(arms~, ..) =>
+      for a in arms {
+        scan_max_local_pat(a.pat)
+      }
+    For(inits~, ..) =>
+      for init in inits {
+        bump_max_local(init.0)
+      }
+    ForEach(pats~, ..) =>
+      for p in pats {
+        scan_max_local_pat(p)
+      }
+    Try(catch_~, noraise_~, ..) => {
+      for a in catch_ {
+        scan_max_local_pat(a.pat)
+      }
+      if noraise_ is Some(nr) {
+        for a in nr {
+          scan_max_local_pat(a.pat)
+        }
+      }
+    }
+    _ => ()
+  }
+  visit_core_expr_children(expr, fn(c) { scan_max_local_expr(c) })
+}
+
+///|
+fn make_lower_ctx(
+  expr : @elab.CoreExpr,
+  mono_fns : Map[String, MonoFnTemplate],
+  match_env : @sema.MatchTypeEnv?,
+  sema_env : @sema.Env?,
+  max_arity : Int32,
+  mangle_non_inlined : Bool,
+  info_sink : Array[@elab.InfoEntry]?,
+  assoc_hkt_env? : AssocHktEnv,
+  pending_specs? : Map[String, PendingMonoSpec],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  originally_used_locals~ : Map[Int32, Bool] = Map([]),
+  decl_file~ : String = "",
+  spec_owner_file~ : String = "",
+  error_call_site_out? : Ref[@syn.Span?],
+) -> TupleLowerCtx {
+  given max_id : Ref[Int32] = { val: 0, }
+  scan_max_local_expr(expr)
+  for _, tmpl in mono_fns {
+    for p in tmpl.params {
+      bump_max_local(p.id)
+      if p.kind is Defaulted(de) {
+        scan_max_local_expr(de)
+      }
+    }
+    scan_max_local_expr(tmpl.body)
+  }
+  if assoc_hkt_env is Some(ahe) {
+    for entry in ahe.assoc_impls {
+      for _, mb in entry.method_bodies {
+        for p in mb.params {
+          bump_max_local(p.id)
+          if p.kind is Defaulted(de) {
+            scan_max_local_expr(de)
+          }
+        }
+        scan_max_local_expr(mb.body)
+      }
+    }
+    for entry in ahe.hkt_impls {
+      for _, mb in entry.method_bodies {
+        for p in mb.params {
+          bump_max_local(p.id)
+          if p.kind is Defaulted(de) {
+            scan_max_local_expr(de)
+          }
+        }
+        scan_max_local_expr(mb.body)
+      }
+    }
+  }
+  let mono_fns_by_pkg = build_mono_fns_by_pkg(
+    mono_fns,
+    sema_env,
+    current_pkg,
+    pkg_aliases,
+  )
+  {
+    mono_fns,
+    mono_fns_by_pkg,
+    match_env,
+    sema_env,
+    assoc_hkt_env,
+    pending_specs,
+    current_pkg,
+    pkg_aliases,
+    blackbox_pkg_alias,
+    blackbox_base_pkg,
+    max_arity,
+    mangle_non_inlined,
+    info_sink,
+    next_local_id: max_id.val + 1000,
+    next_tmp_idx: 0,
+    inline_steps: 0,
+    mut_locals: Map([]),
+    inlined_locals: Map([]),
+    originally_used_locals,
+    active_calls: [],
+    active_impl_inlines: [],
+    type_param_bounds: Map([]),
+    call_site_spans: [],
+    decl_file,
+    spec_owner_file,
+    error_call_site_out,
+  }
+}
+
+///|
+fn build_inline_symbol_maps(
+  refs : Array[@iface.IfaceSymbolRef],
+) -> #(
+  symbol_refs : Map[String, @iface.IfaceSymbolRef],
+  alias_to_pkg : Map[String, String],
+) {
+  let symbol_refs : Map[String, @iface.IfaceSymbolRef] = Map([])
+  let alias_to_pkg : Map[String, String] = Map([])
+  for r in refs {
+    if !r.local_name.is_empty() && !r.pkg.is_empty() {
+      symbol_refs[r.local_name] = r
+      if r.local_name.has_prefix("@") {
+        if r.local_name.find(".") is Some(dot) && dot > 1 {
+          let al = r.local_name.clamped_view(start=1, end=dot).to_owned()
+          if !alias_to_pkg.contains(al) {
+            alias_to_pkg[al] = r.pkg
+          }
+        }
+      }
+    }
+  }
+  #(symbol_refs~, alias_to_pkg~)
+}
+
+///|
+fn split_pkg_qualified_key(key : String) -> (String, String) {
+  if key.has_prefix("@") {
+    match key.find(".") {
+      Some(dot) if dot > 1 && dot + 1 < key.length() =>
+        (
+          key.clamped_view(start=1, end=dot).to_owned(),
+          key.clamped_view(start=dot + 1, end=key.length()).to_owned(),
+        )
+      _ => ("", key)
+    }
+  } else {
+    ("", key)
+  }
+}
+
+///|
+fn build_mono_fns_by_pkg(
+  mono_fns : Map[String, MonoFnTemplate],
+  sema_env : @sema.Env?,
+  current_pkg : String,
+  pkg_aliases : Map[String, String],
+) -> Map[(String, String), MonoFnTemplate] {
+  let out : Map[(String, String), MonoFnTemplate] = Map([])
+  let resolve_alias = fn(raw_pkg : String) -> String {
+    if raw_pkg.is_empty() {
+      return ""
+    }
+    if sema_env is Some(senv) {
+      if senv.resolve_pkg_alias_opt(current_pkg, raw_pkg) is Some(p) {
+        return p
+      }
+    }
+    for p, al in pkg_aliases {
+      if al == raw_pkg {
+        return p
+      }
+    }
+    raw_pkg
+  }
+  for k, tmpl in mono_fns {
+    let (k_pkg_raw, k_bare) = split_pkg_qualified_key(k)
+    let (t_pkg_raw, t_bare) = split_pkg_qualified_key(tmpl.key())
+    let canon_pkg = if !tmpl.origin_pkg.is_empty() {
+      tmpl.origin_pkg
+    } else if !k_pkg_raw.is_empty() {
+      resolve_alias(k_pkg_raw)
+    } else if !t_pkg_raw.is_empty() {
+      resolve_alias(t_pkg_raw)
+    } else {
+      ""
+    }
+    out[(canon_pkg, k_bare)] = tmpl
+    if t_bare != k_bare {
+      out[(canon_pkg, t_bare)] = tmpl
+    }
+    if !k_pkg_raw.is_empty() && k_pkg_raw != canon_pkg {
+      out[(k_pkg_raw, k_bare)] = tmpl
+    }
+  }
+  out
+}
+
+///|
+fn resolve_constraint_trait_id(
+  constraint : String,
+  current_pkg : String,
+  sema_env : @sema.Env?,
+  pkg_aliases : Map[String, String],
+) -> @sema.TraitId {
+  let trimmed = constraint.trim().to_owned()
+  if trimmed.has_prefix("@") {
+    match trimmed.find(".") {
+      Some(dot) if dot > 1 && dot + 1 < trimmed.length() => {
+        let al = trimmed.clamped_view(start=1, end=dot).to_owned()
+        let name = trimmed.clamped_view(
+          start=dot + 1,
+          end=trimmed.length(),
+        ).to_owned()
+        let pkg = match sema_env {
+          Some(senv) =>
+            match senv.resolve_pkg_alias_opt(current_pkg, al) {
+              Some(p) => p
+              None => {
+                let mut found = al
+                for p, a in pkg_aliases {
+                  if a == al {
+                    found = p
+                    break
+                  }
+                }
+                found
+              }
+            }
+          None => {
+            let mut found = al
+            for p, a in pkg_aliases {
+              if a == al {
+                found = p
+                break
+              }
+            }
+            found
+          }
+        }
+        return { pkg, name, }
+      }
+      _ => ()
+    }
+  }
+  match sema_env {
+    Some(senv) => senv.resolve_trait(trimmed, pkg=current_pkg)
+    None => { pkg: current_pkg, name: trimmed, }
+  }
+}
+
+///|
+fn TupleLowerCtx::populate_type_param_bounds(
+  self : TupleLowerCtx,
+  type_params : Array[@syn.TypeParam],
+  pkg~ : String = "",
+) -> Unit {
+  let eff_pkg = if pkg.is_empty() { self.current_pkg } else { pkg }
+  for tp in type_params {
+    if tp.constraints.is_empty() {
+      continue
+    }
+    let resolved : Array[@sema.TraitId] = []
+    for c in tp.constraints {
+      let tid = resolve_constraint_trait_id(
+        c,
+        eff_pkg,
+        self.sema_env,
+        self.pkg_aliases,
+      )
+      if !resolved.contains(tid) {
+        resolved.push(tid)
+      }
+    }
+    if !resolved.is_empty() {
+      self.type_param_bounds[tp.name] = resolved
+    }
+  }
+}
+
+///|
+fn param_used_in_params_or_body(
+  params : Array[@elab.CoreParam],
+  idx : Int32,
+  body : @elab.CoreExpr,
+  target : Int32,
+) -> Bool {
+  given t : Int32 = target
+  for j in (idx + 1)..<params.length() {
+    if params[j].kind is Defaulted(de) && count_local_uses(de) > 0 {
+      return true
+    }
+    if params[j].id.id() == target {
+      return false
+    }
+  }
+  count_local_uses(body) > 0
+}
+
+///|
+/// Lowers a `CoreExpr` through Graft's ANF evaluation-order-preserving
+/// `split_head`/`cons_head` β-reducer and structurally-decreasing `InlineMatch`
+/// inliner:
+/// - Tracks flat `TupleElems` / `NamedElems` of pure SSA atoms (`Local`, `Lit`,
+///   `Global`, `TupleIndex`/`NamedTupleField` of an atom).
+/// - Hoists non-atom expressions into sequential `let __tN = expr` bindings in
+///   exact left-to-right source evaluation order.
+/// - Eliminates concrete `InlineMatch` branches via `@sema.match_ty_pat` & `@sema.apart`.
+/// - Stops inlining on non-decreasing runtime recursion (emitting a normal `.mbt` call).
+pub fn lower_tuple_ir(
+  expr : @elab.CoreExpr,
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  ty_subst~ : Map[String, @sema.Ty] = Map([]),
+  max_arity~ : Int32 = @elab.MAX_TUPLE_ARITY,
+  mangle_non_inlined~ : Bool = false,
+  info_sink? : Array[@elab.InfoEntry],
+) -> @elab.CoreExpr raise TupleLowerError {
+  given ctx : TupleLowerCtx = make_lower_ctx(
+    expr,
+    mono_fns,
+    match_env,
+    sema_env,
+    max_arity,
+    mangle_non_inlined,
+    info_sink,
+  )
+  given subst : Map[String, @sema.Ty] = ty_subst
+  lower_root_expr(expr)
+}
+
+///|
+fn lower_root_expr(expr : @elab.CoreExpr) using (
+  ctx : TupleLowerCtx,
+  ty_subst : Map[String, @sema.Ty],
+) -> @elab.CoreExpr raise TupleLowerError {
+  let bindings : Array[AnfBinding] = []
+  let reduced = ctx.reduce_expr(expr, Map([]), ty_subst, Map([]), bindings)
+  wrap_anf_bindings(
+    bindings,
+    materialize(reduced),
+    inlined_locals=ctx.inlined_locals,
+  )
+}
+
+///|
+fn lower_err_ty_with_subst(err : @sema.ErrTy, span : @syn.Span) using (
+  ctx : TupleLowerCtx,
+  ty_subst : Map[String, @sema.Ty],
+) -> @sema.ErrTy raise TupleLowerError {
+  match err {
+    Typed(t) => .Typed(ctx.subst_and_eval_ty(t, ty_subst, Map([]), span))
+    MaybeError(t) =>
+      .MaybeError(ctx.subst_and_eval_ty(t, ty_subst, Map([]), span))
+    other => other
+  }
+}
+
+///|
+fn expr_may_raise(expr : @elab.CoreExpr) -> Bool {
+  expr_raises_with_mode(expr, .Conservative)
+}
+
+///|
+/// Lowers a `CoreDecl` through `lower_tuple_ir`, evaluating Match Types in parameter/return
+/// signatures and rewriting erased structural tuple/row `CoreDecl::Impl` declarations into
+/// `#doc(hidden)` standalone functions named with `mangle_mono_name`, while preserving native
+/// MoonBit `impl` declarations for plain 2..16-tuples.
+pub fn lower_tuple_decl(
+  decl : @elab.CoreDecl,
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  ty_subst~ : Map[String, @sema.Ty] = Map([]),
+  max_arity~ : Int32 = @elab.MAX_TUPLE_ARITY,
+  mangle_non_inlined~ : Bool = false,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  info_sink? : Array[@elab.InfoEntry],
+) -> @elab.CoreDecl raise TupleLowerError {
+  lower_tuple_decl_internal(
+    decl,
+    mono_fns~,
+    match_env?,
+    sema_env?,
+    ty_subst~,
+    max_arity~,
+    mangle_non_inlined~,
+    current_pkg~,
+    pkg_aliases~,
+    blackbox_pkg_alias~,
+    blackbox_base_pkg~,
+    info_sink?,
+  )
+}
+
+///|
+fn lower_tuple_decl_internal(
+  decl : @elab.CoreDecl,
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  assoc_hkt_env? : AssocHktEnv,
+  pending_specs? : Map[String, PendingMonoSpec],
+  ty_subst~ : Map[String, @sema.Ty] = Map([]),
+  max_arity~ : Int32 = @elab.MAX_TUPLE_ARITY,
+  mangle_non_inlined~ : Bool = false,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  info_sink? : Array[@elab.InfoEntry],
+  originally_used_out~ : Map[Int32, Bool] = Map([]),
+  error_call_site_out? : Ref[@syn.Span?],
+  preserve_declared_err~ : Bool = false,
+  resolved_maybe_err? : @sema.ErrTy,
+  origin_pkg~ : String = "",
+  origin_pkg_prefix~ : String = "",
+  origin_symbol_refs~ : Array[@iface.IfaceSymbolRef] = [],
+  enclosing_impl_inline_key~ : String? = None,
+  spec_owner_file~ : String = "",
+) -> @elab.CoreDecl raise TupleLowerError {
+  given subst : Map[String, @sema.Ty] = ty_subst
+  let decl_file = decl.span().file
+  let build_ctx = fn(root : @elab.CoreExpr) -> TupleLowerCtx {
+    let c = make_lower_ctx(
+      root,
+      mono_fns,
+      match_env,
+      sema_env,
+      max_arity,
+      mangle_non_inlined,
+      info_sink,
+      assoc_hkt_env?,
+      pending_specs?,
+      current_pkg~,
+      pkg_aliases~,
+      blackbox_pkg_alias~,
+      blackbox_base_pkg~,
+      originally_used_locals=originally_used_out,
+      decl_file~,
+      spec_owner_file~,
+      error_call_site_out?,
+    )
+    if enclosing_impl_inline_key is Some(k) && !k.is_empty() {
+      c.active_impl_inlines.push(k)
+    }
+    c
+  }
+  match decl {
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      given ctx : TupleLowerCtx = build_ctx(body)
+      ctx.populate_type_param_bounds(type_params, pkg=origin_pkg)
+      let fn_key = match owner {
+        Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+        None => name
+      }
+      let pkg_fn_key = if !current_pkg.is_empty() && !fn_key.has_prefix("@") {
+        @graft_macros.fmt_str!("@{:s}.{:s}", current_pkg, fn_key)
+      } else {
+        fn_key
+      }
+      if !ty_subst.is_empty() ||
+        mono_fns.contains(fn_key) ||
+        mono_fns.contains(pkg_fn_key) ||
+        !origin_pkg.is_empty() ||
+        !origin_pkg_prefix.is_empty() ||
+        !origin_symbol_refs.is_empty() {
+        let concrete_args : Array[@sema.Ty] = []
+        let tparam_names : Array[String] = []
+        for tp in type_params {
+          tparam_names.push(tp.name)
+          match ty_subst.get(tp.name) {
+            Some(t) => concrete_args.push(ctx.eval_ty(t, span))
+            None => ()
+          }
+        }
+        let scrut_indices : Array[Int32] = []
+        collect_scrutinee_param_indices(body, tparam_names, scrut_indices)
+        let sym_maps = build_inline_symbol_maps(origin_symbol_refs)
+        let eff_prefix = if !origin_pkg_prefix.is_empty() {
+          origin_pkg_prefix
+        } else {
+          extract_pkg_prefix(name)
+        }
+        ctx.active_calls.push(
+          {
+            fn_name: fn_key,
+            origin_pkg,
+            origin_pkg_prefix: eff_prefix,
+            symbol_refs: sym_maps.symbol_refs,
+            alias_to_pkg: sym_maps.alias_to_pkg,
+            arg_sizes: concrete_args.map(ty_structural_size),
+            scrutinee_param_indices: scrut_indices,
+            resolved_maybe_err,
+          },
+        )
+      }
+      let lparams : Array[@elab.CoreParam] = []
+      for i, p in params {
+        if p.kind is Positional &&
+          !p.id.hint().has_prefix("_") &&
+          param_used_in_params_or_body(params, i, body, p.id.id()) {
+          ctx.originally_used_locals[p.id.id()] = true
+        }
+        let raw_pty = ctx.subst_and_eval_ty(p.ty, ty_subst, Map([]), span)
+        let pty = match resolved_maybe_err {
+          Some(rerr) => instantiate_maybe_err_ty(raw_pty, rerr)
+          Option::None => raw_pty
+        }
+        let lkind : @elab.CoreParamKind = match p.kind {
+          Defaulted(de) => .Defaulted(lower_root_expr(de))
+          other => other
+        }
+        lparams.push({ id: p.id, ty: pty, kind: lkind, })
+      }
+      let raw_lret = ctx.subst_and_eval_ty(ret, ty_subst, Map([]), span)
+      let lret = match resolved_maybe_err {
+        Some(rerr) => instantiate_maybe_err_ty(raw_lret, rerr)
+        Option::None => raw_lret
+      }
+      let raw_lerr = lower_err_ty_with_subst(err, span)
+      let lerr : @sema.ErrTy = match (raw_lerr, resolved_maybe_err) {
+        (MaybeError(_), Some(rerr)) => rerr
+        _ => raw_lerr
+      }
+      let lbody = lower_root_expr(body)
+      let is_synth_mono = mangle_non_inlined || name.has_prefix("_gmbt_")
+      let final_err : @sema.ErrTy = if !preserve_declared_err &&
+        is_synth_mono &&
+        has_doc_hidden_attr(attrs) &&
+        !(lerr is None) &&
+        !expr_may_raise(lbody) {
+        .None
+      } else {
+        lerr
+      }
+      let rem_tparams = type_params.filter(
+        fn(tp) { !ty_subst.contains(tp.name) },
+      )
+      return @elab.CoreDecl::Func(
+        vis~,
+        owner~,
+        name~,
+        type_params=rem_tparams,
+        where_bounds~,
+        params=lparams,
+        ret=lret,
+        err=final_err,
+        is_async~,
+        is_nocancel~,
+        body=lbody,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Impl(
+      vis~,
+      type_params~,
+      where_bounds~,
+      trait_name~,
+      self_ty~,
+      method_name~,
+      params~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      given ctx : TupleLowerCtx = build_ctx(body)
+      ctx.populate_type_param_bounds(type_params, pkg=origin_pkg)
+      let eval_self = ctx.subst_and_eval_ty(self_ty, ty_subst, Map([]), span)
+      let lparams : Array[@elab.CoreParam] = []
+      for i, p in params {
+        if p.kind is Positional &&
+          !p.id.hint().has_prefix("_") &&
+          param_used_in_params_or_body(params, i, body, p.id.id()) {
+          ctx.originally_used_locals[p.id.id()] = true
+        }
+        let pty = ctx.subst_and_eval_ty(p.ty, ty_subst, Map([]), span)
+        let lkind : @elab.CoreParamKind = match p.kind {
+          Defaulted(de) => .Defaulted(lower_root_expr(de))
+          other => other
+        }
+        lparams.push({ id: p.id, ty: pty, kind: lkind, })
+      }
+      let lerr : @sema.ErrTy? = match err {
+        Some(e) => .Some(lower_err_ty_with_subst(e, span))
+        None => .None
+      }
+      let lbody = lower_root_expr(body)
+      if is_erased_tuple_impl_target(eval_self, type_params, sema_env) {
+        let mangled = mangle_erased_tuple_impl_name(
+          trait_name,
+          method_name,
+          eval_self,
+        )
+        let rem_tparams = filter_erased_type_params(
+          type_params.filter(fn(tp) { !ty_subst.contains(tp.name) }),
+        )
+        return @elab.CoreDecl::Func(
+          vis~,
+          owner=.None,
+          name=mangled,
+          type_params=rem_tparams,
+          where_bounds~,
+          params=lparams,
+          ret=lbody.ty(),
+          err=lerr.unwrap_or(.None),
+          is_async~,
+          is_nocancel~,
+          body=lbody,
+          attrs=ensure_doc_hidden(attrs),
+          docs~,
+          span~,
+        )
+      } else {
+        .Impl(
+          vis~,
+          type_params~,
+          where_bounds~,
+          trait_name~,
+          self_ty=eval_self,
+          method_name~,
+          params=lparams,
+          err=lerr,
+          is_async~,
+          is_nocancel~,
+          body=lbody,
+          attrs~,
+          docs~,
+          span~,
+        )
+      }
+    }
+    Const(vis~, name~, ty~, value~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(value)
+      let lty = ctx.subst_and_eval_ty(ty, ty_subst, Map([]), span)
+      let lval = lower_root_expr(value)
+      return @elab.CoreDecl::Const(
+        vis~,
+        name~,
+        ty=lty,
+        value=lval,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Let(vis~, name~, ty~, value~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(value)
+      let lty = match ty {
+        Some(t) => .Some(ctx.subst_and_eval_ty(t, ty_subst, Map([]), span))
+        None => .None
+      }
+      let lval = lower_root_expr(value)
+      return @elab.CoreDecl::Let(
+        vis~,
+        name~,
+        ty=lty,
+        value=lval,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Test(name~, params~, err~, is_async~, body~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(body)
+      let lparams = params.map(
+        fn(p) {
+          { ..p, ty: ctx.subst_and_eval_ty(p.ty, ty_subst, Map([]), span), }
+        },
+      )
+      let lbody = lower_root_expr(body)
+      return @elab.CoreDecl::Test(
+        name~,
+        params=lparams,
+        err~,
+        is_async~,
+        body=lbody,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Struct(vis~, name~, type_params~, fields~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(
+        @elab.CoreExpr::Lit(.Unit, ty=.Prim(.Unit), span~),
+      )
+      let lfields = fields.map(
+        fn(f) {
+          { ..f, ty: ctx.subst_and_eval_ty(f.ty, ty_subst, Map([]), span), }
+        },
+      )
+      return @elab.CoreDecl::Struct(
+        vis~,
+        name~,
+        type_params~,
+        fields=lfields,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    TupleStruct(vis~, name~, type_params~, elems~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(
+        @elab.CoreExpr::Lit(.Unit, ty=.Prim(.Unit), span~),
+      )
+      let lelems = elems.map(
+        fn(e) { ctx.subst_and_eval_ty(e, ty_subst, Map([]), span) },
+      )
+      return @elab.CoreDecl::TupleStruct(
+        vis~,
+        name~,
+        type_params~,
+        elems=lelems,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Enum(
+      vis~,
+      name~,
+      type_params~,
+      variants~,
+      is_error~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      given ctx : TupleLowerCtx = build_ctx(
+        @elab.CoreExpr::Lit(.Unit, ty=.Prim(.Unit), span~),
+      )
+      let lvariants = variants.map(
+        fn(v) {
+          {
+            ..v,
+            params: v.params.map(
+              fn(p) {
+                {
+                  ..p,
+                  ty: ctx.subst_and_eval_ty(p.ty, ty_subst, Map([]), span),
+                }
+              },
+            ),
+          }
+        },
+      )
+      return @elab.CoreDecl::Enum(
+        vis~,
+        name~,
+        type_params~,
+        variants=lvariants,
+        is_error~,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    ExternFunc(vis~, abi~, name~, params~, ret~, symbol~, attrs~, docs~, span~) => {
+      given ctx : TupleLowerCtx = build_ctx(
+        @elab.CoreExpr::Lit(.Unit, ty=.Prim(.Unit), span~),
+      )
+      let lparams = params.map(
+        fn(p) {
+          { ..p, ty: ctx.subst_and_eval_ty(p.ty, ty_subst, Map([]), span), }
+        },
+      )
+      let lret = ctx.subst_and_eval_ty(ret, ty_subst, Map([]), span)
+      return @elab.CoreDecl::ExternFunc(
+        vis~,
+        abi~,
+        name~,
+        params=lparams,
+        ret=lret,
+        symbol~,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    Using(..)
+    | TypeAlias(..)
+    | AssocTrait(..)
+    | AssocImpl(..)
+    | HktTrait(..)
+    | HktImpl(..)
+    | RawBlock(..) => decl
+  }
+}

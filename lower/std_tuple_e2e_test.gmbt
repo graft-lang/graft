@@ -1,0 +1,2745 @@
+///|
+/// End-to-end lowering test (`cst -> sema -> elab -> lower`) on all 5 real
+/// `graft-lang/std/tuple/*.gmbt` files.
+
+///|
+type E2ECodeExpect = #(must_contain : Array[String], must_omit : Array[String])
+
+///|
+type E2EConsumerEnv = #(
+  pkg_name : String,
+  imports : Array[@sema.PkgImport],
+  deps_mbti : Array[@syn.MbtiFile],
+  imported_mono : Array[@elab.CoreDecl],
+  imported_match_env : @sema.MatchTypeEnv,
+  imported_pkg_aliases : Array[String],
+)
+
+///|
+type E2ENegativeCase = #(file : String, src : String, err_substr : String)
+
+///|
+fn e2e_assert_code(code : String, path : String) using (
+  expect : E2ECodeExpect,
+) -> Unit raise {
+  assert_valid_mbt(code, path)
+  let #(must_contain~, must_omit~) = expect
+  for needle in must_contain {
+    if !code.contains(needle) {
+      let sb = StringBuilder()
+      @graft_macros.sb_fmt!(
+        sb,
+        "expected '{:s}' in {:s}\n{:s}",
+        needle,
+        path,
+        code,
+      )
+      fail(sb.to_string())
+    }
+  }
+  for forbid in must_omit {
+    if code.contains(forbid) {
+      fail(
+        @graft_macros.fmt_str!(
+          "unexpected '{:s}' in {:s}\n{:s}",
+          forbid,
+          path,
+          code,
+        ),
+      )
+    }
+  }
+}
+
+///|
+fn e2e_elab_consumer(file_name : String, src : String) using (
+  env : E2EConsumerEnv,
+) -> @elab.ElabPackageResult raise {
+  let #(
+    pkg_name~,
+    imports~,
+    deps_mbti~,
+    imported_mono~,
+    imported_match_env~,
+    imported_pkg_aliases~,
+  ) = env
+  @elab.elaborate_gmbt_package(
+    pkg_name~,
+    files=[(file_name, src)],
+    imports~,
+    deps_mbti~,
+    imported_mono~,
+    imported_match_env~,
+    imported_pkg_aliases~,
+  )
+}
+
+///|
+fn e2e_assert_compile_error(tc : E2ENegativeCase) using (
+  env : E2EConsumerEnv,
+) -> Unit raise {
+  let #(file~, src~, err_substr~) = tc
+  let elab = e2e_elab_consumer(file, src)
+  let lowered = @lower.lower_gmbt_package(
+    elab,
+    header="",
+    validate=false,
+    tolerant=true,
+  )
+  let diags = lowered.files[0].diagnostics
+  assert_true(
+    diags.length() >= 1,
+    msg=@graft_macros.fmt_str!("expected compile error in {:s}", file),
+  )
+  assert_true(
+    diags[0].message.contains(err_substr),
+    msg=@graft_macros.fmt_str!(
+      "expected '{:s}' in {:s}, got: {:s}",
+      err_substr,
+      file,
+      diags[0].message,
+    ),
+  )
+}
+
+///|
+fn e2e_check_mono_owners(
+  mono_map : Map[String, @lower.MonoFnTemplate],
+  checks : Array[#(key : String, owner : String?)],
+) -> Unit raise {
+  for entry in checks {
+    let #(key~, owner~) = entry
+    assert_true(
+      mono_map.contains(key),
+      msg=@graft_macros.fmt_str!("missing mono template {:s}", key),
+    )
+    if owner is Some(_) {
+      assert_eq(mono_map.get(key).unwrap().owner, owner)
+    }
+  }
+}
+
+///|
+const STD_TUPLE_TUPLE_SRC : String =
+  #|///|
+  #|/// Generic-method transformation witness for mapping a unary type constructor `F[_]`
+  #|/// across heterogeneous positional tuples or named tuples without Rank-2 closures.
+  #|pub(open) trait FieldTransform[F[_]] {
+  #|  fn[A] apply(self : Self, value : A) -> F[A]
+  #|}
+  #|
+  #|///|
+  #|/// Sound compiler-builtin type equality predicate evaluating to `true` or `false`
+  #|/// when both `A` and `B` reduce to ground canonical types (expanding transparent
+  #|/// aliases and Match Types and comparing nominal `TypeId`s strictly). Remains
+  #|/// stuck on abstract type parameters, skolems, or unsolved metavariables.
+  #|#graft.intrinsic("type_eq")
+  #|pub type TypeEq[A, B]
+  #|
+  #|///|
+  #|/// Result pair `(Head, Tail)` produced by splitting the first element or field
+  #|/// off a non-empty positional `Tuple` or `NamedTuple`.
+  #|pub type SplitHead[X] = match X {
+  #|  () => CompileError["cannot split_head of empty tuple"]
+  #|  (H, ..Tail) => (H, Tail)
+  #|  #() => CompileError["cannot split_head of empty NamedTuple"]
+  #|  #(K : V, ..Rest) => (V, Rest)
+  #|  Other => CompileError["split_head expects a non-empty Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|/// Splits a non-empty `Tuple` or `NamedTuple` into its leading element/field
+  #|/// value and remaining tail (eliminated at compile time by ANF β-reduction).
+  #|#graft.monomorph
+  #|#graft.intrinsic("split_head")
+  #|pub fn[X] split_head(x : X) -> SplitHead[X] = "%graft.split_head"
+  #|
+  #|///|
+  #|/// Prepends `head` onto positional `Tuple` `tail` (eliminated at compile time
+  #|/// by ANF `TupleElems` β-reduction).
+  #|#graft.monomorph
+  #|#graft.intrinsic("cons_head")
+  #|pub fn[H, Tail : Tuple] cons_head(head : H, tail : Tail) -> (
+  #|  H,
+  #|  ..Tail
+  #|) = "%graft.cons_head"
+  #|
+  #|///|
+  #|/// Prepends labeled field `K : V` onto `NamedTuple` `rest`. Eagerly rejects
+  #|/// concrete duplicate labels (`E-ROW-DUPLICATE-LABEL`) and verifies abstract
+  #|/// tails at monomorphization time.
+  #|#graft.monomorph
+  #|#graft.intrinsic("cons_named")
+  #|pub fn[K : Label, V, Rest : NamedTuple] cons_named(value : V, rest : Rest) -> #(
+  #|  K : V,
+  #|  ..Rest
+  #|) = "%graft.cons_named"
+  #|
+  #|///|
+  #|/// Invokes a positional multi-argument callable `f` with argument tuple `args`,
+  #|/// lowering directly to `f(args.0, args.1, ...)`.
+  #|#graft.monomorph
+  #|#graft.intrinsic("call_tupled")
+  #|pub fn[Args : Tuple, R] call_tupled(
+  #|  f : Fn[Args, R] raise?,
+  #|  args : Args,
+  #|) -> R raise? = "%graft.call_tupled"
+  #|
+  #|///|
+  #|/// Wraps a unary function accepting a positional tuple `Args` into a native
+  #|/// multi-argument function `Fn[Args, R] raise?`.
+  #|#graft.monomorph
+  #|#graft.intrinsic("untuple")
+  #|pub fn[Args : Tuple, R] untuple(
+  #|  f : (Args) -> R raise?,
+  #|) -> Fn[Args, R] raise? = "%graft.untuple"
+  #|
+  #|///|
+  #|/// Materializes a type-level `Label` `K` as a runtime `String` literal at
+  #|/// monomorphization time.
+  #|#graft.monomorph
+  #|#graft.intrinsic("label_name")
+  #|pub fn[K : Label] label_name() -> String = "%graft.label_name"
+  #|
+  #|///|
+  #|/// Concatenates two positional `Tuple`s or two disjoint `NamedTuple`s,
+  #|/// preserving element/field order and rejecting duplicate `NamedTuple` labels.
+  #|#graft.fast_path("concat")
+  #|pub type Concat[A, B] = match (A, B) {
+  #|  ((), B : Tuple) => B
+  #|  ((H, ..Tail), B : Tuple) => (H, ..Concat[Tail, B])
+  #|  (#(), R2 : NamedTuple) => R2
+  #|  (#(K : V, ..Rest), R2 : NamedTuple) => match HasKey[R2, K] {
+  #|    true => CompileError["duplicate field ", K, " in Concat"]
+  #|    false => #(K : V, ..Concat[Rest, R2])
+  #|  }
+  #|  (
+  #|    _,
+  #|    _,
+  #|  ) => CompileError["Concat expects two Tuples or two NamedTuples, got ", A, " and ", B]
+  #|}
+  #|
+  #|///|
+  #|/// Maps a unary type constructor `F[_]` (or 1-arg Match Type) across every element
+  #|/// of a positional `Tuple` or every field value of a `NamedTuple`.
+  #|#graft.fast_path("map")
+  #|pub type Map[X, F[_]] = match X {
+  #|  () => ()
+  #|  (H, ..Tail) => (F[H], ..Map[Tail, F])
+  #|  #() => #()
+  #|  #(K : V, ..Rest) => #(K : F[V], ..Map[Rest, F])
+  #|  Other => CompileError["Map expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|/// Computes the static arity of a positional `Tuple` or `NamedTuple` as a
+  #|/// compile-time integer.
+  #|#graft.fast_path("size")
+  #|pub type Size[X] = match X {
+  #|  () => 0
+  #|  (_, ..Tail) => 1 + Size[Tail]
+  #|  #() => 0
+  #|  #(K : _, ..Rest) => 1 + Size[Rest]
+  #|  Other => CompileError["Size expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|/// Projects the first element type of a non-empty positional tuple.
+  #|pub type Head[T : Tuple] = match T {
+  #|  () => CompileError["cannot take head of empty tuple"]
+  #|  (H, .._) => H
+  #|}
+  #|
+  #|///|
+  #|/// Projects all elements after the first of a non-empty positional tuple.
+  #|pub type Tail[T : Tuple] = match T {
+  #|  () => CompileError["cannot take tail of empty tuple"]
+  #|  (_, ..Rest) => Rest
+  #|}
+  #|
+  #|///|
+  #|/// Projects all elements except the last of a non-empty positional tuple.
+  #|pub type Init[T : Tuple] = match T {
+  #|  () => CompileError["cannot take init of empty tuple"]
+  #|  (_,) => ()
+  #|  (H, ..Tail) => (H, ..Init[Tail])
+  #|}
+  #|
+  #|///|
+  #|/// Projects the final element type of a non-empty positional tuple.
+  #|pub type Last[T : Tuple] = match T {
+  #|  () => CompileError["cannot take last of empty tuple"]
+  #|  (H,) => H
+  #|  (_, ..Tail) => Last[Tail]
+  #|}
+  #|
+  #|///|
+  #|/// Pairs corresponding elements of two equal-length positional `Tuple`s or two
+  #|/// `NamedTuple`s with identical labels and order.
+  #|pub type Zip[A, B] = match (A, B) {
+  #|  ((), ()) => ()
+  #|  ((HA, ..TailA), (HB, ..TailB)) => ((HA, HB), ..Zip[TailA, TailB])
+  #|  (#(), #()) => #()
+  #|  (#(K1 : V1, ..Rest1), #(K2 : V2, ..Rest2)) => match LabelEq[K1, K2] {
+  #|    true => #(K1 : (V1, V2), ..Zip[Rest1, Rest2])
+  #|    false => CompileError["cannot zip NamedTuples with mismatched field labels: ", K1, " vs ", K2]
+  #|  }
+  #|  (
+  #|    _,
+  #|    _,
+  #|  ) => CompileError["cannot zip mismatched tuples or rows: ", A, " and ", B]
+  #|}
+  #|
+  #|///|
+  #|type UnzipLeft[OrigX, CurX] = match CurX {
+  #|  () => ()
+  #|  ((A, _), ..Tail) => (A, ..UnzipLeft[OrigX, Tail])
+  #|  (
+  #|    Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair element ", Other, " in ", OrigX]
+  #|  #() => #()
+  #|  #(K : (A, _), ..Rest) => #(K : A, ..UnzipLeft[OrigX, Rest])
+  #|  #(
+  #|    K : Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair field ", K, " of type ", Other, " in ", OrigX]
+  #|  Other => CompileError["Unzip expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type UnzipRight[OrigX, CurX] = match CurX {
+  #|  () => ()
+  #|  ((_, B), ..Tail) => (B, ..UnzipRight[OrigX, Tail])
+  #|  (
+  #|    Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair element ", Other, " in ", OrigX]
+  #|  #() => #()
+  #|  #(K : (_, B), ..Rest) => #(K : B, ..UnzipRight[OrigX, Rest])
+  #|  #(
+  #|    K : Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair field ", K, " of type ", Other, " in ", OrigX]
+  #|  Other => CompileError["Unzip expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type UnzipCheck[OrigX, CurX] = match CurX {
+  #|  () => true
+  #|  ((_, _), ..Tail) => UnzipCheck[OrigX, Tail]
+  #|  (
+  #|    Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair element ", Other, " in ", OrigX]
+  #|  #() => true
+  #|  #(K : (_, _), ..Rest) => UnzipCheck[OrigX, Rest]
+  #|  #(
+  #|    K : Other,
+  #|    .._
+  #|  ) => CompileError["cannot unzip non-pair field ", K, " of type ", Other, " in ", OrigX]
+  #|  Other => CompileError["Unzip expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|/// Splits a positional `Tuple` of pairs `((A0, B0), ...)` or a `NamedTuple` of
+  #|/// pairs `#(k0 : (A0, B0), ...)` into a pair of parallel tuples or rows.
+  #|pub type Unzip[X] = match UnzipCheck[X, X] {
+  #|  true => (UnzipLeft[X, X], UnzipRight[X, X])
+  #|}
+  #|
+  #|///|
+  #|type TakeTuplePos[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] = match (
+  #|  CurT,
+  #|  N,
+  #|) {
+  #|  (_, 0) => ()
+  #|  ((H, ..Tail), _) => (H, ..TakeTuplePos[OrigT, OrigN, Tail, N - 1])
+  #|  ((), _) => CompileError["cannot take ", OrigN, " elements from tuple ", OrigT]
+  #|}
+  #|
+  #|///|
+  #|type TakeRowPos[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] = match (
+  #|  CurR,
+  #|  N,
+  #|) {
+  #|  (_, 0) => #()
+  #|  (#(K : V, ..Rest), _) => #(K : V, ..TakeRowPos[OrigR, OrigN, Rest, N - 1])
+  #|  (
+  #|    #(),
+  #|    _,
+  #|  ) => CompileError["cannot take ", OrigN, " fields from NamedTuple ", OrigR]
+  #|}
+  #|
+  #|///|
+  #|/// Takes the leading `N` elements of a positional `Tuple` or leading `N` fields
+  #|/// of a `NamedTuple`.
+  #|pub type Take[X, const N : Int] = match X {
+  #|  T : Tuple => match N < 0 {
+  #|    true => CompileError["take count must be non-negative, got ", N]
+  #|    false => TakeTuplePos[T, N, T, N]
+  #|  }
+  #|  R : NamedTuple => match N < 0 {
+  #|    true => CompileError["take count must be non-negative, got ", N]
+  #|    false => TakeRowPos[R, N, R, N]
+  #|  }
+  #|  Other => CompileError["Take expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type DropNTuplePos[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] = match (
+  #|  CurT,
+  #|  N,
+  #|) {
+  #|  (_, 0) => CurT
+  #|  ((_, ..Tail), _) => DropNTuplePos[OrigT, OrigN, Tail, N - 1]
+  #|  ((), _) => CompileError["cannot drop ", OrigN, " elements from tuple ", OrigT]
+  #|}
+  #|
+  #|///|
+  #|type DropNRowPos[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] = match (
+  #|  CurR,
+  #|  N,
+  #|) {
+  #|  (_, 0) => CurR
+  #|  (#(K : _, ..Rest), _) => DropNRowPos[OrigR, OrigN, Rest, N - 1]
+  #|  (
+  #|    #(),
+  #|    _,
+  #|  ) => CompileError["cannot drop ", OrigN, " fields from NamedTuple ", OrigR]
+  #|}
+  #|
+  #|///|
+  #|/// Drops the leading `N` elements of a positional `Tuple` or leading `N` fields
+  #|/// of a `NamedTuple`.
+  #|pub type DropN[X, const N : Int] = match X {
+  #|  T : Tuple => match N < 0 {
+  #|    true => CompileError["drop_n count must be non-negative, got ", N]
+  #|    false => DropNTuplePos[T, N, T, N]
+  #|  }
+  #|  R : NamedTuple => match N < 0 {
+  #|    true => CompileError["drop_n count must be non-negative, got ", N]
+  #|    false => DropNRowPos[R, N, R, N]
+  #|  }
+  #|  Other => CompileError["DropN expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type SplitAtTupleLeft[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] = match (
+  #|  CurT,
+  #|  N,
+  #|) {
+  #|  (_, 0) => ()
+  #|  ((H, ..Tail), _) => (H, ..SplitAtTupleLeft[OrigT, OrigN, Tail, N - 1])
+  #|  ((), _) => CompileError["cannot split_at ", OrigN, " on tuple ", OrigT]
+  #|}
+  #|
+  #|///|
+  #|type SplitAtTupleRight[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] = match (
+  #|  CurT,
+  #|  N,
+  #|) {
+  #|  (_, 0) => CurT
+  #|  ((_, ..Tail), _) => SplitAtTupleRight[OrigT, OrigN, Tail, N - 1]
+  #|  ((), _) => CompileError["cannot split_at ", OrigN, " on tuple ", OrigT]
+  #|}
+  #|
+  #|///|
+  #|type SplitAtRowLeft[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] = match (
+  #|  CurR,
+  #|  N,
+  #|) {
+  #|  (_, 0) => #()
+  #|  (#(K : V, ..Rest), _) => #(K : V, ..SplitAtRowLeft[OrigR, OrigN, Rest, N - 1])
+  #|  (#(), _) => CompileError["cannot split_at ", OrigN, " on NamedTuple ", OrigR]
+  #|}
+  #|
+  #|///|
+  #|type SplitAtRowRight[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] = match (
+  #|  CurR,
+  #|  N,
+  #|) {
+  #|  (_, 0) => CurR
+  #|  (#(K : _, ..Rest), _) => SplitAtRowRight[OrigR, OrigN, Rest, N - 1]
+  #|  (#(), _) => CompileError["cannot split_at ", OrigN, " on NamedTuple ", OrigR]
+  #|}
+  #|
+  #|///|
+  #|/// Splits a positional `Tuple` or `NamedTuple` `X` at 0-based index `N` into a
+  #|/// pair `(Left, Right)` where `Left` holds the leading `N` elements or fields
+  #|/// and `Right` holds the remaining suffix.
+  #|pub type SplitAt[X, const N : Int] = match X {
+  #|  T : Tuple => match N < 0 {
+  #|    true => CompileError["split_at index must be non-negative, got ", N]
+  #|    false => match N > Size[T] {
+  #|      true => CompileError["cannot split_at ", N, " on tuple ", T]
+  #|      false => (SplitAtTupleLeft[T, N, T, N], SplitAtTupleRight[T, N, T, N])
+  #|    }
+  #|  }
+  #|  R : NamedTuple => match N < 0 {
+  #|    true => CompileError["split_at index must be non-negative, got ", N]
+  #|    false => match N > Size[R] {
+  #|      true => CompileError["cannot split_at ", N, " on NamedTuple ", R]
+  #|      false => (SplitAtRowLeft[R, N, R, N], SplitAtRowRight[R, N, R, N])
+  #|    }
+  #|  }
+  #|  Other => CompileError["SplitAt expects a Tuple or NamedTuple, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|/// Reverses the element order of a positional tuple.
+  #|pub type Reverse[T : Tuple] = match T {
+  #|  () => ()
+  #|  (H, ..Tail) => Concat[Reverse[Tail], (H,)]
+  #|}
+  #|
+  #|///|
+  #|type AtPos[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] = match (
+  #|  CurT,
+  #|  N,
+  #|) {
+  #|  ((H, .._), 0) => H
+  #|  ((_, ..Tail), _) => AtPos[OrigT, OrigN, Tail, N - 1]
+  #|  ((), _) => CompileError["tuple index ", OrigN, " out of bounds for ", OrigT]
+  #|}
+  #|
+  #|///|
+  #|/// Projects the `N`-th element type (0-based) of a positional tuple `T`.
+  #|pub type At[T : Tuple, const N : Int] = match N < 0 {
+  #|  true => CompileError["tuple index must be non-negative, got ", N]
+  #|  false => AtPos[T, N, T, N]
+  #|}
+  #|
+  #|///|
+  #|/// Concatenates two positional `Tuple`s or two disjoint `NamedTuple`s at zero
+  #|/// runtime overhead.
+  #|#graft.monomorph
+  #|pub fn[A, B] concat(a : A, b : B) -> Concat[A, B] {
+  #|  #inline match (A, B) {
+  #|    ((), B : Tuple) => b
+  #|    ((H, ..Tail), B : Tuple) => {
+  #|      let (h, tail) = split_head(a)
+  #|      cons_head(h, concat(tail, b))
+  #|    }
+  #|    (#(), R2 : NamedTuple) => b
+  #|    (#(K : V, ..Rest), R2 : NamedTuple) =>
+  #|      #inline match HasKey[R2, K] {
+  #|        true => @graft.compile_error!("duplicate field in concat")
+  #|        false => {
+  #|          let (v, rest) = split_head(a)
+  #|          cons_named[K](v, concat(rest, b))
+  #|        }
+  #|      }
+  #|    (_, _) =>
+  #|      @graft.compile_error!("concat expects two Tuples or two NamedTuples")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Maps a `FieldTransform[F]` witness across every element of a positional
+  #|/// `Tuple` or every field of a `NamedTuple`.
+  #|#graft.monomorph
+  #|pub fn[X, F[_], Tr : FieldTransform[F]] map(x : X, tr : Tr) -> Map[X, F] {
+  #|  #inline match X {
+  #|    () => ()
+  #|    (H, ..Tail) => {
+  #|      let (h, tail) = split_head(x)
+  #|      cons_head(tr.apply(h), map[Tail, F, Tr](tail, tr))
+  #|    }
+  #|    #() => #()
+  #|    #(K : V, ..Rest) => {
+  #|      let (v, rest) = split_head(x)
+  #|      cons_named[K](tr.apply(v), map[Rest, F, Tr](rest, tr))
+  #|    }
+  #|    _ => @graft.compile_error!("map expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns the static arity of positional `Tuple` or `NamedTuple` type `X` as a
+  #|/// compile-time `Int`.
+  #|#graft.monomorph
+  #|pub fn[X] size_of() -> Int {
+  #|  #inline match X {
+  #|    () => 0
+  #|    (_, ..Tail) => 1 + size_of[Tail]()
+  #|    #() => 0
+  #|    #(K : _, ..Rest) => 1 + size_of[Rest]()
+  #|    _ => @graft.compile_error!("size_of expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns the static element or field count of `Tuple` or `NamedTuple` value `x`.
+  #|#graft.monomorph
+  #|pub fn[X] size(x : X) -> Int {
+  #|  let _ = x
+  #|  size_of[X]()
+  #|}
+  #|
+  #|///|
+  #|/// Returns the first element of a non-empty positional tuple.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple] head(t : T) -> Head[T] {
+  #|  #inline match T {
+  #|    () => @graft.compile_error!("cannot take head of empty tuple")
+  #|    (H, .._) => split_head(t).0
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns all elements after the first of a non-empty positional tuple.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple] tail(t : T) -> Tail[T] {
+  #|  #inline match T {
+  #|    () => @graft.compile_error!("cannot take tail of empty tuple")
+  #|    (_, ..Rest) => split_head(t).1
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns all elements except the last of a non-empty positional tuple.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple] init(t : T) -> Init[T] {
+  #|  #inline match T {
+  #|    () => @graft.compile_error!("cannot take init of empty tuple")
+  #|    (_,) => ()
+  #|    (H, ..Tail) => {
+  #|      let (h, rest) = split_head(t)
+  #|      cons_head(h, init(rest))
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns the final element of a non-empty positional tuple.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple] last(t : T) -> Last[T] {
+  #|  #inline match T {
+  #|    () => @graft.compile_error!("cannot take last of empty tuple")
+  #|    (H,) => split_head(t).0
+  #|    (_, ..Tail) => last(split_head(t).1)
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Zips two equal-length positional `Tuple`s or two `NamedTuple`s with matching
+  #|/// labels and order into a single tuple or row of pairs.
+  #|#graft.monomorph
+  #|pub fn[A, B] zip(a : A, b : B) -> Zip[A, B] {
+  #|  #inline match (A, B) {
+  #|    ((), ()) => ()
+  #|    ((HA, ..TailA), (HB, ..TailB)) => {
+  #|      let (ha, ta) = split_head(a)
+  #|      let (hb, tb) = split_head(b)
+  #|      cons_head((ha, hb), zip(ta, tb))
+  #|    }
+  #|    (#(), #()) => #()
+  #|    (#(K1 : V1, ..Rest1), #(K2 : V2, ..Rest2)) =>
+  #|      #inline match LabelEq[K1, K2] {
+  #|        true => {
+  #|          let (v1, rest1) = split_head(a)
+  #|          let (v2, rest2) = split_head(b)
+  #|          cons_named[K1]((v1, v2), zip(rest1, rest2))
+  #|        }
+  #|        false =>
+  #|          @graft.compile_error!(
+  #|            "cannot zip NamedTuples with mismatched field labels",
+  #|          )
+  #|      }
+  #|    (_, _) => @graft.compile_error!("cannot zip mismatched tuples or rows")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Unzips a positional `Tuple` of pairs or a `NamedTuple` of pairs into a pair
+  #|/// of parallel tuples or rows.
+  #|#graft.monomorph
+  #|pub fn[X] unzip(x : X) -> Unzip[X] {
+  #|  #inline match X {
+  #|    () => ((), ())
+  #|    ((A, B), ..Tail) => {
+  #|      let ((a, b), rest) = split_head(x)
+  #|      let (ls, rs) = unzip(rest)
+  #|      (cons_head(a, ls), cons_head(b, rs))
+  #|    }
+  #|    (_, .._) =>
+  #|      @graft.compile_error!("cannot unzip tuple containing non-pair element")
+  #|    #() => (#(), #())
+  #|    #(K : (A, B), ..Rest) => {
+  #|      let ((a, b), rest) = split_head(x)
+  #|      let (ls, rs) = unzip(rest)
+  #|      (cons_named[K](a, ls), cons_named[K](b, rs))
+  #|    }
+  #|    #(K : _, .._) =>
+  #|      @graft.compile_error!("cannot unzip NamedTuple containing non-pair field")
+  #|    _ => @graft.compile_error!("unzip expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] take_tuple_pos(
+  #|  t : CurT,
+  #|) -> TakeTuplePos[OrigT, OrigN, CurT, N] {
+  #|  #inline match (CurT, N) {
+  #|    (_, 0) => ()
+  #|    ((H, ..Tail), _) => {
+  #|      let (h, rest) = split_head(t)
+  #|      cons_head(h, take_tuple_pos[OrigT, OrigN, Tail, N - 1](rest))
+  #|    }
+  #|    ((), _) => @graft.compile_error!("take count exceeds tuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] take_row_pos(
+  #|  r : CurR,
+  #|) -> TakeRowPos[OrigR, OrigN, CurR, N] {
+  #|  #inline match (CurR, N) {
+  #|    (_, 0) => #()
+  #|    (#(K : V, ..Rest), _) => {
+  #|      let (v, rest) = split_head(r)
+  #|      cons_named[K](v, take_row_pos[OrigR, OrigN, Rest, N - 1](rest))
+  #|    }
+  #|    (#(), _) => @graft.compile_error!("take count exceeds NamedTuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Takes the first `N` elements of positional `Tuple` or first `N` fields of
+  #|/// `NamedTuple` `x`.
+  #|#graft.monomorph
+  #|pub fn[X, const N : Int] take(x : X) -> Take[X, N] {
+  #|  #inline match X {
+  #|    T : Tuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("take count must be non-negative")
+  #|        false => take_tuple_pos[T, N, T, N](x)
+  #|      }
+  #|    R : NamedTuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("take count must be non-negative")
+  #|        false => take_row_pos[R, N, R, N](x)
+  #|      }
+  #|    _ => @graft.compile_error!("take expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] drop_n_tuple_pos(
+  #|  t : CurT,
+  #|) -> DropNTuplePos[OrigT, OrigN, CurT, N] {
+  #|  #inline match (CurT, N) {
+  #|    (_, 0) => t
+  #|    ((_, ..Tail), _) =>
+  #|      drop_n_tuple_pos[OrigT, OrigN, Tail, N - 1](split_head(t).1)
+  #|    ((), _) => @graft.compile_error!("drop_n count exceeds tuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] drop_n_row_pos(
+  #|  r : CurR,
+  #|) -> DropNRowPos[OrigR, OrigN, CurR, N] {
+  #|  #inline match (CurR, N) {
+  #|    (_, 0) => r
+  #|    (#(K : _, ..Rest), _) =>
+  #|      drop_n_row_pos[OrigR, OrigN, Rest, N - 1](split_head(r).1)
+  #|    (#(), _) => @graft.compile_error!("drop_n count exceeds NamedTuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Drops the first `N` elements of positional `Tuple` or first `N` fields of
+  #|/// `NamedTuple` `x`.
+  #|#graft.monomorph
+  #|pub fn[X, const N : Int] drop_n(x : X) -> DropN[X, N] {
+  #|  #inline match X {
+  #|    T : Tuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("drop_n count must be non-negative")
+  #|        false => drop_n_tuple_pos[T, N, T, N](x)
+  #|      }
+  #|    R : NamedTuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("drop_n count must be non-negative")
+  #|        false => drop_n_row_pos[R, N, R, N](x)
+  #|      }
+  #|    _ => @graft.compile_error!("drop_n expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] split_at_tuple(
+  #|  t : CurT,
+  #|) -> (
+  #|  SplitAtTupleLeft[OrigT, OrigN, CurT, N],
+  #|  SplitAtTupleRight[OrigT, OrigN, CurT, N],
+  #|) {
+  #|  #inline match (CurT, N) {
+  #|    (_, 0) => ((), t)
+  #|    ((H, ..Tail), _) => {
+  #|      let (h, rest) = split_head(t)
+  #|      let (ls, rs) = split_at_tuple[OrigT, OrigN, Tail, N - 1](rest)
+  #|      (cons_head(h, ls), rs)
+  #|    }
+  #|    ((), _) => @graft.compile_error!("split_at index exceeds tuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, const OrigN : Int, CurR : NamedTuple, const N : Int] split_at_row(
+  #|  r : CurR,
+  #|) -> (
+  #|  SplitAtRowLeft[OrigR, OrigN, CurR, N],
+  #|  SplitAtRowRight[OrigR, OrigN, CurR, N],
+  #|) {
+  #|  #inline match (CurR, N) {
+  #|    (_, 0) => (#(), r)
+  #|    (#(K : V, ..Rest), _) => {
+  #|      let (v, rest) = split_head(r)
+  #|      let (ls, rs) = split_at_row[OrigR, OrigN, Rest, N - 1](rest)
+  #|      (cons_named[K](v, ls), rs)
+  #|    }
+  #|    (#(), _) =>
+  #|      @graft.compile_error!("split_at index exceeds NamedTuple length")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Splits a positional `Tuple` or `NamedTuple` `x` at 0-based index `N` into
+  #|/// `(left, right)` at zero runtime overhead.
+  #|#graft.monomorph
+  #|pub fn[X, const N : Int] split_at(x : X) -> SplitAt[X, N] {
+  #|  #inline match X {
+  #|    T : Tuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("split_at index must be non-negative")
+  #|        false => split_at_tuple[T, N, T, N](x)
+  #|      }
+  #|    R : NamedTuple =>
+  #|      #inline match N < 0 {
+  #|        true => @graft.compile_error!("split_at index must be non-negative")
+  #|        false => split_at_row[R, N, R, N](x)
+  #|      }
+  #|    _ => @graft.compile_error!("split_at expects a Tuple or NamedTuple")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Reverses the element order of positional tuple `t`.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple] reverse(t : T) -> Reverse[T] {
+  #|  #inline match T {
+  #|    () => ()
+  #|    (H, ..Tail) => {
+  #|      let (h, rest) = split_head(t)
+  #|      concat(reverse(rest), (h,))
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigT : Tuple, const OrigN : Int, CurT : Tuple, const N : Int] at_pos(
+  #|  t : CurT,
+  #|) -> AtPos[OrigT, OrigN, CurT, N] {
+  #|  #inline match (CurT, N) {
+  #|    ((H, .._), 0) => split_head(t).0
+  #|    ((_, ..Tail), _) => at_pos[OrigT, OrigN, Tail, N - 1](split_head(t).1)
+  #|    ((), _) => @graft.compile_error!("tuple index out of bounds")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the `N`-th element (0-based) of positional tuple `t`.
+  #|#graft.monomorph
+  #|pub fn[T : Tuple, const N : Int] at(t : T) -> At[T, N] {
+  #|  #inline match N < 0 {
+  #|    true => @graft.compile_error!("tuple index must be non-negative")
+  #|    false => at_pos[T, N, T, N](t)
+  #|  }
+  #|}
+
+///|
+const STD_TUPLE_NAMED_SRC : String =
+  #|///|
+  #|/// Evaluates to `true` if `NamedTuple` `R` contains a field labeled `K`, else `false`.
+  #|#graft.fast_path("has_key")
+  #|pub type HasKey[R : NamedTuple, K : Label] = match R {
+  #|  #() => false
+  #|  #(K2 : _, ..Rest) => match LabelEq[K, K2] {
+  #|    true => true
+  #|    false => HasKey[Rest, K]
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|type FieldTypeIn[OrigR : NamedTuple, CurR : NamedTuple, K : Label] = match CurR {
+  #|  #() => CompileError["field ", K, " not found in ", OrigR]
+  #|  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+  #|    true => V
+  #|    false => FieldTypeIn[OrigR, Rest, K]
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the field type for label `K` in `NamedTuple` `R`, or emits a
+  #|/// compile-time `CompileError` naming the original `R` when `K` is absent.
+  #|#graft.fast_path("field_type")
+  #|pub type FieldType[R : NamedTuple, K : Label] = FieldTypeIn[R, R, K]
+  #|
+  #|///|
+  #|/// Returns `true` if `NamedTuple` `R` contains field `K` (resolved at compile time).
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, K : Label] has_key(r : R) -> Bool {
+  #|  let _ = r
+  #|  #inline match HasKey[R, K] {
+  #|    true => true
+  #|    false => false
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects field `K` from `NamedTuple` `r` at zero runtime overhead.
+  #|#graft.monomorph
+  #|#graft.intrinsic("field_get")
+  #|pub fn[R : NamedTuple, K : Label] field_get(r : R) -> FieldType[R, K] = "%graft.field_get"
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, CurR : NamedTuple, K : Label] field_set_in(
+  #|  r : CurR,
+  #|  value : FieldTypeIn[OrigR, CurR, K],
+  #|) -> CurR {
+  #|  #inline match CurR {
+  #|    #() => @graft.compile_error!("field not found in NamedTuple")
+  #|    #(K2 : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r)
+  #|      #inline match LabelEq[K, K2] {
+  #|        true => cons_named[K2](value, rest)
+  #|        false => cons_named[K2](v, field_set_in[OrigR, Rest, K](rest, value))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Functionally updates field `K` in `NamedTuple` `r` to `value` at zero
+  #|/// runtime overhead, preserving all other fields and their order.
+  #|/// Fails at compile time with `CompileError` when `K` is absent from `R`.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, K : Label] field_set(
+  #|  r : R,
+  #|  value : FieldType[R, K],
+  #|) -> R {
+  #|  field_set_in[R, R, K](r, value)
+  #|}
+  #|
+  #|///|
+  #|/// Materializes a type-level integer constant `N` as a runtime `Int` literal
+  #|/// at monomorphization time (e.g. `const_int[Size[R]]()`).
+  #|/// Rejects values outside the signed 32-bit `Int` range (`-2147483648..=2147483647`).
+  #|#graft.monomorph
+  #|#graft.intrinsic("const_int")
+  #|pub fn[const N : Int] const_int() -> Int = "%graft.const_int"
+  #|
+  #|///|
+  #|/// Materializes a type-level integer constant `N` as a runtime `Int64` literal
+  #|/// at monomorphization time without 32-bit range truncation.
+  #|#graft.monomorph
+  #|#graft.intrinsic("const_int64")
+  #|pub fn[const N : Int] const_int64() -> Int64 = "%graft.const_int64"
+  #|
+  #|///|
+  #|/// Materializes a type-level boolean constant `B` as a runtime `Bool` literal
+  #|/// at monomorphization time (e.g. `const_bool[HasKey[R, "id"]]()`).
+  #|#graft.monomorph
+  #|#graft.intrinsic("const_bool")
+  #|pub fn[const B : Bool] const_bool() -> Bool = "%graft.const_bool"
+  #|
+  #|///|
+  #|/// Erases a `NamedTuple` into its underlying positional value tuple at zero cost.
+  #|#graft.monomorph
+  #|#graft.intrinsic("to_tuple")
+  #|pub fn[R : NamedTuple] to_tuple(r : R) -> R::Values {
+  #|  #inline match R {
+  #|    #() => ()
+  #|    #(K : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r)
+  #|      cons_head(v, to_tuple(rest))
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Attaches distinct `Label` tuple `N` onto positional value tuple `v` at zero cost.
+  #|#graft.monomorph
+  #|#graft.intrinsic("from_tuple")
+  #|pub fn[N : Tuple, V : Tuple] from_tuple(
+  #|  v : V,
+  #|) -> NamedTuple[N, V] where All[N, Label], AllDistinct[N], Size[N] == Size[V] {
+  #|  #inline match (N, V) {
+  #|    ((), ()) => #()
+  #|    ((K : Label, ..RestN), (H, ..RestV)) => {
+  #|      let (h, rest) = split_head(v)
+  #|      cons_named[K](h, from_tuple[RestN, RestV](rest))
+  #|    }
+  #|    (_, _) =>
+  #|      @graft.compile_error!("from_tuple label and value tuple lengths mismatch")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[R : NamedTuple] push_field_names(out : Array[String]) -> Unit {
+  #|  #inline match R {
+  #|    #() => ()
+  #|    #(K : _, ..Rest) => {
+  #|      out.push(label_name[K]())
+  #|      push_field_names[Rest](out)
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the positional tuple of `Label` keys of `NamedTuple` `R` in
+  #|/// declaration order (e.g. `Keys[#(id : Int, name : String)] = ("id", "name")`).
+  #|pub type Keys[R : NamedTuple] = match R {
+  #|  #() => ()
+  #|  #(K : _, ..Rest) => (K, ..Keys[Rest])
+  #|}
+  #|
+  #|///|
+  #|/// Projects the positional tuple of field value types of `NamedTuple` `R` in
+  #|/// declaration order (symmetric counterpart to `Keys[R]`, e.g.
+  #|/// `Values[#(id : Int, name : String)] = (Int, String)`).
+  #|pub type Values[R : NamedTuple] = match R {
+  #|  #() => ()
+  #|  #(_ : V, ..Rest) => (V, ..Values[Rest])
+  #|}
+  #|
+  #|///|
+  #|type FieldIndexIn[OrigR : NamedTuple, CurR : NamedTuple, K : Label, const Idx : Int] = match CurR {
+  #|  #() => CompileError["field ", K, " not found in ", OrigR]
+  #|  #(K2 : _, ..Rest) => match LabelEq[K, K2] {
+  #|    true => Idx
+  #|    false => FieldIndexIn[OrigR, Rest, K, Idx + 1]
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the 0-based declaration-order slot index of field `K` in
+  #|/// `NamedTuple` `R`, failing with `CompileError` naming `R` if absent.
+  #|pub type FieldIndex[R : NamedTuple, K : Label] = FieldIndexIn[R, R, K, 0]
+  #|
+  #|///|
+  #|/// Returns the 0-based slot index of field `K` in `NamedTuple` `R` as a
+  #|/// compile-time `Int` literal.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, K : Label] field_index() -> Int {
+  #|  const_int[FieldIndex[R, K]]()
+  #|}
+  #|
+  #|///|
+  #|/// Returns the runtime field label names of `NamedTuple` `R` in declaration order.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple] field_names() -> Array[String] {
+  #|  let out : Array[String] = Array(capacity=const_int[Size[R]]())
+  #|  push_field_names[R](out)
+  #|  out
+  #|}
+  #|
+  #|///|
+  #|/// Projects an accessible nominal `struct` `T` into its canonical structural
+  #|/// representation: a `NamedTuple` for record structs or a positional `Tuple`
+  #|/// for tuple structs.
+  #|///
+  #|/// Parametricity and visibility gates (`Env::resolve_from_struct`):
+  #|/// - Same-package structs: allowed regardless of field visibility.
+  #|/// - Cross-package structs: requires `pub(all) struct`; any `priv` or abstract
+  #|///   `pub struct` hits `OpaqueSealed` -> `E-FROM-STRUCT-OPAQUE`.
+  #|/// - Abstract generic type parameters (`Skolem` / `Meta`): remains stuck as
+  #|///   `FromStruct[T]` until monomorphized (preserving parametricity).
+  #|/// - Non-struct concrete types (`enum`, primitives, closures): rejected with
+  #|///   `E-FROM-STRUCT-OPAQUE`.
+  #|#graft.intrinsic("from_struct")
+  #|pub type FromStruct[T]
+  #|
+  #|///|
+  #|/// Deconstructs an accessible record or tuple `struct` `s` into its canonical
+  #|/// `FromStruct[T]` structural representation at zero runtime overhead.
+  #|/// Strictly honors `OpaqueSealed` / `Skolem` parametricity gates; `mut` fields
+  #|/// are copied by value.
+  #|#graft.monomorph
+  #|#graft.intrinsic("from_struct")
+  #|pub fn[T] from_struct(s : T) -> FromStruct[T] = "%graft.from_struct"
+  #|
+  #|///|
+  #|/// Reconstructs an accessible record or tuple `struct` `T` from its canonical
+  #|/// `FromStruct[T]` structural representation at zero runtime overhead.
+  #|/// Strictly honors `OpaqueSealed` / `Skolem` parametricity gates.
+  #|#graft.monomorph
+  #|#graft.intrinsic("to_struct")
+  #|pub fn[T] to_struct(r : FromStruct[T]) -> T = "%graft.to_struct"
+  #|
+  #|///|
+  #|/// Returns the runtime field label names of an accessible record `struct` `T`
+  #|/// in declaration order (materialized at monomorphization time via
+  #|/// `field_names`).
+  #|#graft.monomorph
+  #|pub fn[T] struct_field_names() -> Array[String] {
+  #|  #inline match FromStruct[T] {
+  #|    R : NamedTuple => field_names[R]()
+  #|    _ =>
+  #|      @graft.compile_error!(
+  #|        "struct_field_names requires a record struct whose FromStruct[T] is a NamedTuple",
+  #|      )
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns the static field count of an accessible record or tuple `struct` `T`
+  #|/// as a compile-time `Int` literal.
+  #|#graft.monomorph
+  #|pub fn[T] struct_size() -> Int {
+  #|  #inline match FromStruct[T] {
+  #|    R : NamedTuple => const_int[Size[R]]()
+  #|    P : Tuple => const_int[Size[P]]()
+  #|    _ =>
+  #|      @graft.compile_error!(
+  #|        "struct_size requires an accessible struct whose FromStruct[T] is a Tuple or NamedTuple",
+  #|      )
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Returns `true` if accessible record `struct` `T` declares field label `K`
+  #|/// (resolved to a compile-time `Bool` literal).
+  #|#graft.monomorph
+  #|pub fn[T, K : Label] struct_has_field() -> Bool {
+  #|  #inline match FromStruct[T] {
+  #|    R : NamedTuple => const_bool[HasKey[R, K]]()
+  #|    _ =>
+  #|      @graft.compile_error!(
+  #|        "struct_has_field requires a record struct whose FromStruct[T] is a NamedTuple",
+  #|      )
+  #|  }
+  #|}
+
+///|
+const STD_TUPLE_ROW_SRC : String =
+  #|///|
+  #|type TupleHasLabel[Ks : Tuple, K : Label] = match Ks {
+  #|  () => false
+  #|  (K2 : Label, ..Rest) => match LabelEq[K, K2] {
+  #|    true => true
+  #|    false => TupleHasLabel[Rest, K]
+  #|  }
+  #|  (_, .._) => false
+  #|}
+  #|
+  #|///|
+  #|type PickInsert[R : NamedTuple, K : Label, Picked : NamedTuple] = match Picked {
+  #|  P : NamedTuple => match HasKey[P, K] {
+  #|    true => CompileError["duplicate field ", K, " in Pick"]
+  #|    false => #(K : FieldType[R, K], ..P)
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the fields listed in `Ks` from `NamedTuple` `R`, emitting fields in
+  #|/// `Ks`'s declared order. Missing or duplicate labels fail with `CompileError`
+  #|/// carrying original `R`.
+  #|#graft.subset_op("pick")
+  #|pub type Pick[R : NamedTuple, Ks : Tuple] = match Ks {
+  #|  () => #()
+  #|  (K : Label, ..RestKs) => PickInsert[R, K, Pick[R, RestKs]]
+  #|  (Bad, .._) => CompileError["Pick expects Label keys, got ", Bad]
+  #|}
+  #|
+  #|///|
+  #|type DropOneIn[OrigR : NamedTuple, CurR : NamedTuple, K : Label] = match CurR {
+  #|  #() => CompileError["cannot drop missing field ", K, " from ", OrigR]
+  #|  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+  #|    true => Rest
+  #|    false => #(K2 : V, ..DropOneIn[OrigR, Rest, K])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|type DropManyIn[OrigR : NamedTuple, CurR : NamedTuple, Ks : Tuple] = match Ks {
+  #|  () => CurR
+  #|  (K : Label, ..RestKs) => match TupleHasLabel[RestKs, K] {
+  #|    true => CompileError["duplicate field ", K, " in Drop"]
+  #|    false => DropManyIn[OrigR, DropOneIn[OrigR, CurR, K], RestKs]
+  #|  }
+  #|  (Bad, .._) => CompileError["Drop expects Label keys, got ", Bad]
+  #|}
+  #|
+  #|///|
+  #|/// Removes a single `Label` or a `Tuple` of `Label`s from `NamedTuple` `R`.
+  #|/// Missing or duplicate keys fail with `CompileError` naming the original row
+  #|/// `R`; dropping all keys produces `#()`.
+  #|#graft.subset_op("drop")
+  #|pub type Drop[R : NamedTuple, Ks] = match Ks {
+  #|  () => R
+  #|  (K : Label, ..RestKs) => DropManyIn[R, R, (K, ..RestKs)]
+  #|  K : Label => DropOneIn[R, R, K]
+  #|  Other => CompileError["Drop expects a Label or Tuple of Labels, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type DropOneIfPresent[R : NamedTuple, K : Label] = match R {
+  #|  #() => #()
+  #|  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+  #|    true => Rest
+  #|    false => #(K2 : V, ..DropOneIfPresent[Rest, K])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Removes a single `Label` or a `Tuple` of `Label`s from `NamedTuple` `R`,
+  #|/// silently ignoring any keys that are not present.
+  #|#graft.subset_op("drop_if_present")
+  #|pub type DropIfPresent[R : NamedTuple, Ks] = match Ks {
+  #|  () => R
+  #|  (K : Label, ..RestKs) => DropIfPresent[DropOneIfPresent[R, K], RestKs]
+  #|  K : Label => DropOneIfPresent[R, K]
+  #|  Other => CompileError["DropIfPresent expects a Label or Tuple of Labels, got ", Other]
+  #|}
+  #|
+  #|///|
+  #|type RenameInPlaceIn[OrigR : NamedTuple, CurR : NamedTuple, From : Label, To : Label] = match CurR {
+  #|  #() => CompileError["cannot rename missing field ", From, " in ", OrigR]
+  #|  #(K : V, ..Rest) => match LabelEq[K, From] {
+  #|    true => #(To : V, ..Rest)
+  #|    false => #(K : V, ..RenameInPlaceIn[OrigR, Rest, From, To])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|type RenameInPlace[R : NamedTuple, From : Label, To : Label] = RenameInPlaceIn[R, R, From, To]
+  #|
+  #|///|
+  #|/// Renames field `From` to `To` in-place within `NamedTuple` `R`, preserving
+  #|/// slot position. Fails with `CompileError` naming `R` if `From` is missing or
+  #|/// `To` already exists on a different field.
+  #|pub type Rename[R : NamedTuple, From : Label, To : Label] = match LabelEq[From, To] {
+  #|  true => match HasKey[R, From] {
+  #|    true => R
+  #|    false => CompileError["cannot rename missing field ", From, " in ", R]
+  #|  }
+  #|  false => match HasKey[R, To] {
+  #|    true => CompileError["cannot rename field ", From, " to existing field ", To, " in ", R]
+  #|    false => RenameInPlace[R, From, To]
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Keeps fields of `R1` whose labels do not appear in `R2`, preserving `R1`'s
+  #|/// declaration order.
+  #|#graft.subset_op("diff")
+  #|pub type Diff[R1 : NamedTuple, R2 : NamedTuple] = match R1 {
+  #|  #() => #()
+  #|  #(K : V, ..Rest) => match HasKey[R2, K] {
+  #|    true => Diff[Rest, R2]
+  #|    false => #(K : V, ..Diff[Rest, R2])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|type MergeOverride[R1 : NamedTuple, R2 : NamedTuple] = match R1 {
+  #|  #() => #()
+  #|  #(K : V, ..Rest) => match HasKey[R2, K] {
+  #|    true => #(K : FieldType[R2, K], ..MergeOverride[Rest, R2])
+  #|    false => #(K : V, ..MergeOverride[Rest, R2])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Right-biased union of `R1` and `R2`: preserves `R1`'s slot positions
+  #|/// (overriding shared keys with `R2`'s field types) and appends new keys from `R2`.
+  #|pub type Merge[R1 : NamedTuple, R2 : NamedTuple] = Concat[MergeOverride[R1, R2], Diff[R2, R1]]
+  #|
+  #|///|
+  #|fn[R : NamedTuple, K : Label, Picked : NamedTuple] pick_insert(
+  #|  r : R,
+  #|  picked : Picked,
+  #|) -> PickInsert[R, K, Picked] {
+  #|  #inline match Picked {
+  #|    P : NamedTuple =>
+  #|      #inline match HasKey[P, K] {
+  #|        true => @graft.compile_error!("duplicate field in pick")
+  #|        false => cons_named[K](field_get[R, K](r), picked)
+  #|      }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Projects the fields listed in `Ks` from `r` in `Ks`'s declared order.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, Ks : Tuple] pick(r : R) -> Pick[R, Ks] {
+  #|  #inline match Ks {
+  #|    () => #()
+  #|    (K : Label, ..RestKs) =>
+  #|      pick_insert[R, K, Pick[R, RestKs]](r, pick[R, RestKs](r))
+  #|    (_, .._) => @graft.compile_error!("pick expects Label keys")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, CurR : NamedTuple, K : Label] drop_one_in(
+  #|  r : CurR,
+  #|) -> DropOneIn[OrigR, CurR, K] {
+  #|  #inline match CurR {
+  #|    #() => @graft.compile_error!("cannot drop missing field from NamedTuple")
+  #|    #(K2 : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r)
+  #|      #inline match LabelEq[K, K2] {
+  #|        true => rest
+  #|        false => cons_named[K2](v, drop_one_in[OrigR, Rest, K](rest))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, CurR : NamedTuple, Ks : Tuple] drop_many_in(
+  #|  r : CurR,
+  #|) -> DropManyIn[OrigR, CurR, Ks] {
+  #|  #inline match Ks {
+  #|    () => r
+  #|    (K : Label, ..RestKs) =>
+  #|      #inline match TupleHasLabel[RestKs, K] {
+  #|        true => @graft.compile_error!("duplicate field in drop")
+  #|        false =>
+  #|          drop_many_in[OrigR, DropOneIn[OrigR, CurR, K], RestKs](
+  #|            drop_one_in[OrigR, CurR, K](r),
+  #|          )
+  #|      }
+  #|    (_, .._) => @graft.compile_error!("drop expects Label keys")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Removes a single `Label` or `Tuple` of `Label`s `Ks` from `NamedTuple` `r`.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, Ks] drop(r : R) -> Drop[R, Ks] {
+  #|  #inline match Ks {
+  #|    () => r
+  #|    (K : Label, ..RestKs) => drop_many_in[R, R, (K, ..RestKs)](r)
+  #|    K : Label => drop_one_in[R, R, K](r)
+  #|    _ => @graft.compile_error!("drop expects a Label or Tuple of Labels")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[R : NamedTuple, K : Label] drop_one_if_present(
+  #|  r : R,
+  #|) -> DropOneIfPresent[R, K] {
+  #|  #inline match R {
+  #|    #() => #()
+  #|    #(K2 : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r)
+  #|      #inline match LabelEq[K, K2] {
+  #|        true => rest
+  #|        false => cons_named[K2](v, drop_one_if_present[Rest, K](rest))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Removes a single `Label` or `Tuple` of `Label`s `Ks` from `r`, ignoring
+  #|/// any absent keys.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, Ks] drop_if_present(r : R) -> DropIfPresent[R, Ks] {
+  #|  #inline match Ks {
+  #|    () => r
+  #|    (K : Label, ..RestKs) =>
+  #|      drop_if_present[DropOneIfPresent[R, K], RestKs](
+  #|        drop_one_if_present[R, K](r),
+  #|      )
+  #|    K : Label => drop_one_if_present[R, K](r)
+  #|    _ =>
+  #|      @graft.compile_error!(
+  #|        "drop_if_present expects a Label or Tuple of Labels",
+  #|      )
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, CurR : NamedTuple, From : Label, To : Label] rename_in_place_in(
+  #|  r : CurR,
+  #|) -> RenameInPlaceIn[OrigR, CurR, From, To] {
+  #|  #inline match CurR {
+  #|    #() => @graft.compile_error!("cannot rename missing field in NamedTuple")
+  #|    #(K : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r)
+  #|      #inline match LabelEq[K, From] {
+  #|        true => cons_named[To](v, rest)
+  #|        false =>
+  #|          cons_named[K](v, rename_in_place_in[OrigR, Rest, From, To](rest))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[R : NamedTuple, From : Label, To : Label] rename_in_place(
+  #|  r : R,
+  #|) -> RenameInPlace[R, From, To] {
+  #|  rename_in_place_in[R, R, From, To](r)
+  #|}
+  #|
+  #|///|
+  #|/// Renames field `From` to `To` in-place within `r`, preserving slot order.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, From : Label, To : Label] rename(
+  #|  r : R,
+  #|) -> Rename[R, From, To] {
+  #|  #inline match LabelEq[From, To] {
+  #|    true =>
+  #|      #inline match HasKey[R, From] {
+  #|        true => r
+  #|        false => @graft.compile_error!("cannot rename missing field in NamedTuple")
+  #|      }
+  #|    false =>
+  #|      #inline match HasKey[R, To] {
+  #|        true =>
+  #|          @graft.compile_error!("cannot rename field to an existing label")
+  #|        false => rename_in_place[R, From, To](r)
+  #|      }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Extracts fields of `r1` whose labels do not appear in schema `R2`,
+  #|/// preserving `R1`'s slot order without requiring a runtime `R2` value.
+  #|#graft.monomorph
+  #|pub fn[R1 : NamedTuple, R2 : NamedTuple] diff_keys(r1 : R1) -> Diff[R1, R2] {
+  #|  #inline match R1 {
+  #|    #() => #()
+  #|    #(K : V, ..Rest) => {
+  #|      let (v, rest) = split_head(r1)
+  #|      #inline match HasKey[R2, K] {
+  #|        true => diff_keys[Rest, R2](rest)
+  #|        false => cons_named[K](v, diff_keys[Rest, R2](rest))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|fn[R1 : NamedTuple, R2 : NamedTuple] merge_override(
+  #|  r1 : R1,
+  #|  r2 : R2,
+  #|) -> MergeOverride[R1, R2] {
+  #|  #inline match R1 {
+  #|    #() => #()
+  #|    #(K : V, ..Rest) => {
+  #|      let (v1, rest1) = split_head(r1)
+  #|      #inline match HasKey[R2, K] {
+  #|        true => cons_named[K](field_get[R2, K](r2), merge_override(rest1, r2))
+  #|        false => cons_named[K](v1, merge_override(rest1, r2))
+  #|      }
+  #|    }
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Computes the right-biased union of `r1` and `r2`, keeping `r1`'s slot order
+  #|/// for shared keys (taking values from `r2`) and appending new keys from `r2`.
+  #|#graft.monomorph
+  #|pub fn[R1 : NamedTuple, R2 : NamedTuple] merge(
+  #|  r1 : R1,
+  #|  r2 : R2,
+  #|) -> Merge[R1, R2] {
+  #|  concat(merge_override(r1, r2), diff_keys[R2, R1](r2))
+  #|}
+  #|
+  #|///|
+  #|type LabelsEqual[R1 : NamedTuple, R2 : NamedTuple] = match (R1, R2) {
+  #|  (#(), #()) => true
+  #|  (#(K1 : _, ..Rest1), #(K2 : _, ..Rest2)) => match LabelEq[K1, K2] {
+  #|    true => LabelsEqual[Rest1, Rest2]
+  #|    false => false
+  #|  }
+  #|  _ => false
+  #|}
+  #|
+  #|///|
+  #|type AlignFields[OrigR : NamedTuple, Target : NamedTuple] = match Target {
+  #|  #() => #()
+  #|  #(K : _, ..Rest) => #(K : FieldType[OrigR, K], ..AlignFields[OrigR, Rest])
+  #|}
+  #|
+  #|///|
+  #|/// Reorders the fields of `NamedTuple` `R` into `Target`'s label order,
+  #|/// preserving `R`'s field value types. Enforces an exact key bijection in O(N)
+  #|/// via the Pigeonhole Principle (`Size[R] == Size[Target]` plus every key of
+  #|/// `Target` present in `R`).
+  #|#graft.subset_op("diff")
+  #|pub type Align[R : NamedTuple, Target : NamedTuple] = match Size[R] == Size[Target] {
+  #|  true => match LabelsEqual[R, Target] {
+  #|    true => R
+  #|    false => AlignFields[R, Target]
+  #|  }
+  #|  false => CompileError["cannot align rows of different sizes: ", R, " vs ", Target]
+  #|}
+  #|
+  #|///|
+  #|fn[OrigR : NamedTuple, Target : NamedTuple] align_fields(
+  #|  r : OrigR,
+  #|) -> AlignFields[OrigR, Target] {
+  #|  #inline match Target {
+  #|    #() => #()
+  #|    #(K : _, ..Rest) =>
+  #|      cons_named[K](field_get[OrigR, K](r), align_fields[OrigR, Rest](r))
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Reorders `NamedTuple` `r` into `Target`'s field order at zero runtime
+  #|/// overhead (requires an exact key bijection between `R` and `Target`).
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple, Target : NamedTuple] align(
+  #|  r : R,
+  #|) -> Align[R, Target] {
+  #|  #inline match Size[R] == Size[Target] {
+  #|    true =>
+  #|      #inline match LabelsEqual[R, Target] {
+  #|        true => r
+  #|        false => align_fields[R, Target](r)
+  #|      }
+  #|    false =>
+  #|      @graft.compile_error!("cannot align NamedTuples of different sizes")
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|type InsertSorted[K : Label, V, R : NamedTuple] = match R {
+  #|  #() => #(K : V)
+  #|  #(K2 : V2, ..Rest) => match LabelLt[K, K2] {
+  #|    true => #(K : V, K2 : V2, ..Rest)
+  #|    false => #(K2 : V2, ..InsertSorted[K, V, Rest])
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|/// Sorts the fields of `NamedTuple` `R` into canonical Unicode scalar
+  #|/// lexicographic order (identical to UTF-8 byte order).
+  #|#graft.fast_path("canonical")
+  #|#graft.subset_op("canonical")
+  #|pub type Canonical[R : NamedTuple] = match R {
+  #|  #() => #()
+  #|  #(K : V, ..Rest) => InsertSorted[K, V, Canonical[Rest]]
+  #|}
+  #|
+  #|///|
+  #|/// Reorders `NamedTuple` `r` into canonical Unicode scalar field order at
+  #|/// zero runtime overhead.
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple] canonical(r : R) -> Canonical[R] {
+  #|  align[R, Canonical[R]](r)
+  #|}
+
+///|
+const STD_TUPLE_TEST_SRC : String =
+  #|///|
+  #|struct WrapSome {}
+  #|
+  #|///|
+  #|impl @tuple.FieldTransform[Option[_]] for WrapSome {
+  #|  fn[A] apply(_self : WrapSome, value : A) -> A? {
+  #|    Some(value)
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|suberror DivZeroErr {
+  #|  DivZeroErr
+  #|}
+  #|
+  #|///|
+  #|fn safe_div_tuple(a : Int, b : Int) -> Int raise DivZeroErr {
+  #|  if b == 0 {
+  #|    raise DivZeroErr
+  #|  }
+  #|  a / b
+  #|}
+  #|
+  #|///|
+  #|#derive(Eq, Debug)
+  #|pub(all) struct UserRecord {
+  #|  id : Int
+  #|  name : String
+  #|  age : Int
+  #|}
+  #|
+  #|///|
+  #|#derive(Eq, Debug)
+  #|pub(all) struct PointPair(Int, Int)
+  #|
+  #|///|
+  #|#derive(Eq, Debug)
+  #|struct NominalA {
+  #|  x : Int
+  #|}
+  #|
+  #|///|
+  #|#derive(Eq, Debug)
+  #|struct NominalB {
+  #|  x : Int
+  #|}
+  #|
+  #|///|
+  #|type IntAlias = Int
+  #|
+  #|///|
+  #|#graft.monomorph
+  #|fn[A, B] is_same_type() -> Bool {
+  #|  #inline match @tuple.TypeEq[A, B] {
+  #|    true => true
+  #|    false => false
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|test "tuple: positional primitives, Concat, Map, Size, Head, Tail, Init, Last, At, Take, DropN, SplitAt, Reverse, Zip, Unzip" {
+  #|  let a = (1, "x")
+  #|  let b = (true, 2.5)
+  #|  let c = @tuple.concat(a, b)
+  #|  assert_eq(c, (1, "x", true, 2.5))
+  #|  assert_eq(@tuple.size(c), 4)
+  #|  assert_eq(@tuple.size_of[(Int, String, Bool, Double)](), 4)
+  #|  assert_eq(@tuple.size(()), 0)
+  #|
+  #|  let (hd, tl) = @tuple.split_head(c)
+  #|  assert_eq(hd, 1)
+  #|  assert_eq(tl, ("x", true, 2.5))
+  #|  assert_eq(@tuple.cons_head(hd, tl), c)
+  #|
+  #|  assert_eq(@tuple.head(c), 1)
+  #|  assert_eq(@tuple.tail(c), ("x", true, 2.5))
+  #|  assert_eq(@tuple.init(c), (1, "x", true))
+  #|  assert_eq(@tuple.last(c), 2.5)
+  #|  assert_eq(@tuple.take[(Int, String, Bool, Double), 0](c), ())
+  #|  assert_eq(@tuple.take[(Int, String, Bool, Double), 2](c), (1, "x"))
+  #|  assert_eq(@tuple.drop_n[(Int, String, Bool, Double), 2](c), (true, 2.5))
+  #|  assert_eq(@tuple.drop_n[(Int, String, Bool, Double), 4](c), ())
+  #|
+  #|  let (left_split, right_split) = @tuple.split_at[(Int, String, Bool, Double), 2](
+  #|    c,
+  #|  )
+  #|  assert_eq(left_split, (1, "x"))
+  #|  assert_eq(right_split, (true, 2.5))
+  #|
+  #|  assert_eq(@tuple.reverse((1, "a", true)), (true, "a", 1))
+  #|  assert_eq(@tuple.at[(Int, String, Bool, Double), 0](c), 1)
+  #|  assert_eq(@tuple.at[(Int, String, Bool, Double), 1](c), "x")
+  #|  assert_eq(@tuple.at[(Int, String, Bool, Double), 3](c), 2.5)
+  #|
+  #|  let zipped = @tuple.zip((1, 2), ("a", "b"))
+  #|  assert_eq(zipped, ((1, "a"), (2, "b")))
+  #|  let (ls, rs) = @tuple.unzip(zipped)
+  #|  assert_eq(ls, (1, 2))
+  #|  assert_eq(rs, ("a", "b"))
+  #|
+  #|  let mapped = @tuple.map((10, "hi"), WrapSome::{ })
+  #|  assert_eq(mapped, (Some(10), Some("hi")))
+  #|
+  #|  // Nested nominal placeholders in Map
+  #|  let nested_arr_opt : @tuple.Map[(Int, Bool), Array[Option[_]]] = (
+  #|    [Some(7), None],
+  #|    [Some(true)],
+  #|  )
+  #|  assert_eq(nested_arr_opt.0, [Some(7), None])
+  #|  assert_eq(nested_arr_opt.1, [Some(true)])
+  #|}
+  #|
+  #|///|
+  #|test "tuple: call_tupled and untuple including error polymorphism" {
+  #|  let add3 = fn(x : Int, y : Int, z : Int) -> Int { x + y + z }
+  #|  assert_eq(@tuple.call_tupled(add3, (10, 20, 12)), 42)
+  #|
+  #|  let untup0 = @tuple.untuple(fn(_u : ()) { 99 })
+  #|  assert_eq(untup0(), 99)
+  #|  let untup1 = @tuple.untuple(fn(x : (Int,)) { x.0 + 1 })
+  #|  assert_eq(untup1(41), 42)
+  #|  let untup2 = @tuple.untuple(
+  #|    fn(pair : (Int, String)) { pair.1 + ":" + pair.0.to_string() },
+  #|  )
+  #|  assert_eq(untup2(7, "ok"), "ok:7")
+  #|
+  #|  let ok_div = try {
+  #|    @tuple.call_tupled(safe_div_tuple, (10, 2))
+  #|  } catch {
+  #|    DivZeroErr => -1
+  #|  }
+  #|  assert_eq(ok_div, 5)
+  #|  let err_div = try {
+  #|    @tuple.call_tupled(safe_div_tuple, (10, 0))
+  #|  } catch {
+  #|    DivZeroErr => -1
+  #|  }
+  #|  assert_eq(err_div, -1)
+  #|
+  #|  let untup_div = @tuple.untuple(
+  #|    fn(pair : (Int, Int)) -> Int raise DivZeroErr {
+  #|      safe_div_tuple(pair.0, pair.1)
+  #|    },
+  #|  )
+  #|  let ok_untup = try {
+  #|    untup_div(10, 2)
+  #|  } catch {
+  #|    DivZeroErr => -1
+  #|  }
+  #|  assert_eq(ok_untup, 5)
+  #|  let err_untup = try {
+  #|    untup_div(10, 0)
+  #|  } catch {
+  #|    DivZeroErr => -1
+  #|  }
+  #|  assert_eq(err_untup, -1)
+  #|}
+  #|
+  #|///|
+  #|test "tuple: FromStruct, from_struct, to_struct, struct_field_names, struct_size, struct_has_field" {
+  #|  let u : UserRecord = { id: 7, name: "grace", age: 35, }
+  #|  let row : @tuple.FromStruct[UserRecord] = @tuple.from_struct(u)
+  #|  assert_eq(row.id, 7)
+  #|  assert_eq(row.name, "grace")
+  #|  assert_eq(row.age, 35)
+  #|  assert_eq(@tuple.to_struct(row), u)
+  #|  assert_eq(@tuple.to_tuple(row), (7, "grace", 35))
+  #|  assert_eq(@tuple.struct_field_names[UserRecord](), ["id", "name", "age"])
+  #|  assert_eq(@tuple.struct_size[UserRecord](), 3)
+  #|  assert_eq(@tuple.struct_has_field[UserRecord, "name"](), true)
+  #|  assert_eq(@tuple.struct_has_field[UserRecord, "missing"](), false)
+  #|
+  #|  let pt = PointPair(3, 4)
+  #|  let pair_tup : @tuple.FromStruct[PointPair] = @tuple.from_struct(pt)
+  #|  assert_eq(pair_tup, (3, 4))
+  #|  assert_eq(@tuple.to_struct(pair_tup), pt)
+  #|  assert_eq(@tuple.struct_size[PointPair](), 2)
+  #|}
+  #|
+  #|///|
+  #|test "tuple: sound compiler-builtin TypeEq[A, B]" {
+  #|  // Primitives and transparent aliases
+  #|  assert_eq(@tuple.const_bool[@tuple.TypeEq[Int, Int]](), true)
+  #|  assert_eq(@tuple.const_bool[@tuple.TypeEq[Int, String]](), false)
+  #|  assert_eq(@tuple.const_bool[@tuple.TypeEq[Int, IntAlias]](), true)
+  #|  let _ : IntAlias = 0
+  #|
+  #|  // Distinct nominal structs with identical shapes MUST compare false (no OpaqueEqual bug)
+  #|  assert_eq(is_same_type[NominalA, NominalA](), true)
+  #|  assert_eq(is_same_type[NominalA, NominalB](), false)
+  #|  assert_eq(is_same_type[UserRecord, PointPair](), false)
+  #|  let _a : NominalA = { x: 1, }
+  #|  let _b : NominalB = { x: 1, }
+  #|  assert_eq(_a.x, _b.x)
+  #|
+  #|  // Structural types and Match Type results
+  #|  assert_eq(
+  #|    @tuple.const_bool[
+  #|      @tuple.TypeEq[
+  #|        @tuple.Concat[(Int,), (String,)],
+  #|        (Int, String),
+  #|      ],
+  #|    ](),
+  #|    true,
+  #|  )
+  #|  assert_eq(
+  #|    @tuple.const_bool[
+  #|      @tuple.TypeEq[
+  #|        @tuple.Values[#(a : Int, b : Bool)],
+  #|        (Int, Bool),
+  #|      ],
+  #|    ](),
+  #|    true,
+  #|  )
+  #|  assert_eq(
+  #|    is_same_type[#(a : Int, b : String), #(a : Int, b : Bool)](),
+  #|    false,
+  #|  )
+  #|}
+
+///|
+const STD_TUPLE_ROW_OPS_TEST_SRC : String =
+  #|///|
+  #|struct WrapOptRow {}
+  #|
+  #|///|
+  #|impl @tuple.FieldTransform[Option[_]] for WrapOptRow {
+  #|  fn[A] apply(_self : WrapOptRow, value : A) -> A? {
+  #|    Some(value)
+  #|  }
+  #|}
+  #|
+  #|///|
+  #|test "tuple/row: NamedTuple concat, map, size, zip, unzip, field_get, field_set, has_key, Keys, Values, FieldIndex, field_names, to_tuple, from_tuple" {
+  #|  let r1 = #(id = 1, name = "ada")
+  #|  let r2 = #(active = true, score = 99)
+  #|  let joined = @tuple.concat(r1, r2)
+  #|  assert_eq(@tuple.size(joined), 4)
+  #|  assert_eq(
+  #|    @tuple.size_of[#(id : Int, name : String, active : Bool, score : Int)](),
+  #|    4,
+  #|  )
+  #|  assert_eq(@tuple.size(#()), 0)
+  #|  assert_eq(@tuple.const_int[@tuple.Size[#(id : Int, name : String)]](), 2)
+  #|  assert_eq(@tuple.const_int64[@tuple.Size[#(id : Int, name : String)]](), 2L)
+  #|  assert_eq(
+  #|    @tuple.const_bool[@tuple.HasKey[#(id : Int, name : String), "id"]](),
+  #|    true,
+  #|  )
+  #|  assert_eq(@tuple.label_name["name"](), "name")
+  #|
+  #|  assert_eq(@tuple.has_key[#(id : Int, name : String), "id"](r1), true)
+  #|  assert_eq(@tuple.has_key[#(id : Int, name : String), "missing"](r1), false)
+  #|  assert_eq(@tuple.field_get[#(id : Int, name : String), "name"](r1), "ada")
+  #|  assert_eq(@tuple.field_names[#(id : Int, name : String)](), ["id", "name"])
+  #|  assert_eq(@tuple.field_index[#(id : Int, name : String), "id"](), 0)
+  #|  assert_eq(@tuple.field_index[#(id : Int, name : String), "name"](), 1)
+  #|
+  #|  let updated = @tuple.field_set[#(id : Int, name : String), "name"](
+  #|    r1,
+  #|    "grace",
+  #|  )
+  #|  assert_eq(updated.id, 1)
+  #|  assert_eq(updated.name, "grace")
+  #|  assert_eq(r1.name, "ada")
+  #|
+  #|  let r_mapped = @tuple.map(r1, WrapOptRow::{ })
+  #|  assert_eq(r_mapped.id, Some(1))
+  #|  assert_eq(r_mapped.name, Some("ada"))
+  #|
+  #|  let r_zipped = @tuple.zip(#(a = 1, b = "x"), #(a = 2, b = "y"))
+  #|  assert_eq(r_zipped.a, (1, 2))
+  #|  assert_eq(r_zipped.b, ("x", "y"))
+  #|  let (r_left, r_right) = @tuple.unzip(r_zipped)
+  #|  assert_eq(r_left.a, 1)
+  #|  assert_eq(r_left.b, "x")
+  #|  assert_eq(r_right.a, 2)
+  #|  assert_eq(r_right.b, "y")
+  #|
+  #|  let raw : @tuple.Values[#(id : Int, name : String)] = @tuple.to_tuple(r1)
+  #|  assert_eq(raw, (1, "ada"))
+  #|  let restored = @tuple.from_tuple[
+  #|    @tuple.Keys[#(id : Int, name : String)],
+  #|    (Int, String),
+  #|  ](raw)
+  #|  assert_eq(restored.id, 1)
+  #|  assert_eq(restored.name, "ada")
+  #|}
+  #|
+  #|///|
+  #|test "tuple/row: Take, DropN, SplitAt on NamedTuple" {
+  #|  let row = #(id = 1, name = "ada", active = true, score = 9.5)
+  #|  let t0 = @tuple.take[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 0](row)
+  #|  assert_eq(@tuple.size(t0), 0)
+  #|
+  #|  let t2 : @tuple.Take[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 2] = @tuple.take[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 2](row)
+  #|  assert_eq(t2.id, 1)
+  #|  assert_eq(t2.name, "ada")
+  #|
+  #|  let d2 : @tuple.DropN[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 2] = @tuple.drop_n[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 2](row)
+  #|  assert_eq(d2.active, true)
+  #|  assert_eq(d2.score, 9.5)
+  #|
+  #|  let (sp_l, sp_r) = @tuple.split_at[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    active : Bool,
+  #|    score : Double,
+  #|  ), 2](row)
+  #|  assert_eq(sp_l.id, 1)
+  #|  assert_eq(sp_l.name, "ada")
+  #|  assert_eq(sp_r.active, true)
+  #|  assert_eq(sp_r.score, 9.5)
+  #|}
+  #|
+  #|///|
+  #|test "tuple/row: Pick, Drop, DropIfPresent, Rename, Diff/diff_keys, Merge, Align, Canonical" {
+  #|  let user = #(id = 1, name = "ada", email = "a@b.c", secret = "shh")
+  #|
+  #|  let pub_view = @tuple.pick[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    email : String,
+  #|    secret : String,
+  #|  ), ("name", "id")](user)
+  #|  assert_eq(pub_view.name, "ada")
+  #|  assert_eq(pub_view.id, 1)
+  #|
+  #|  let no_secret = @tuple.drop[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    email : String,
+  #|    secret : String,
+  #|  ), "secret"](user)
+  #|  assert_eq(no_secret.email, "a@b.c")
+  #|  assert_eq(@tuple.size(no_secret), 3)
+  #|
+  #|  let minimal = @tuple.drop[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    email : String,
+  #|    secret : String,
+  #|  ), ("email", "secret")](user)
+  #|  assert_eq(@tuple.size(minimal), 2)
+  #|  assert_eq(minimal.name, "ada")
+  #|
+  #|  let empty_row = @tuple.drop[#(a : Int), "a"](#(a = 1))
+  #|  assert_eq(@tuple.size(empty_row), 0)
+  #|
+  #|  let safe_drop = @tuple.drop_if_present[#(id : Int, name : String), (
+  #|    "missing",
+  #|    "id",
+  #|  )](#(id = 1, name = "ada"))
+  #|  assert_eq(safe_drop.name, "ada")
+  #|
+  #|  let renamed = @tuple.rename[#(id : Int, name : String), "id", "user_id"](
+  #|    #(id = 42, name = "ada"),
+  #|  )
+  #|  assert_eq(renamed.user_id, 42)
+  #|  assert_eq(renamed.name, "ada")
+  #|
+  #|  let same_rename = @tuple.rename[#(id : Int, name : String), "id", "id"](
+  #|    #(id = 42, name = "ada"),
+  #|  )
+  #|  assert_eq(same_rename.id, 42)
+  #|
+  #|  let only_left = @tuple.diff_keys[#(
+  #|    id : Int,
+  #|    name : String,
+  #|    extra : Int,
+  #|  ), #(id : Int, name : String)](#(id = 1, name = "ada", extra = 9))
+  #|  assert_eq(only_left.extra, 9)
+  #|  assert_eq(@tuple.size(only_left), 1)
+  #|
+  #|  let merged = @tuple.merge(
+  #|    #(id = 1, role = "guest"),
+  #|    #(role = 42, active = true),
+  #|  )
+  #|  assert_eq(merged.id, 1)
+  #|  assert_eq(merged.role, 42)
+  #|  assert_eq(merged.active, true)
+  #|
+  #|  let reordered = @tuple.align[#(z : Int, a : String, m : Bool), #(
+  #|    a : Int,
+  #|    m : Int,
+  #|    z : Int,
+  #|  )](#(z = 3, a = "hi", m = true))
+  #|  assert_eq(@tuple.to_tuple(reordered), ("hi", true, 3))
+  #|
+  #|  let canon = @tuple.canonical(#(z = 3, a = "hi", m = true))
+  #|  assert_eq(@tuple.to_tuple(canon), ("hi", true, 3))
+  #|  assert_eq(@tuple.field_names[@tuple.Canonical[#(z : Int, a : String, m : Bool)]](), [
+  #|    "a",
+  #|    "m",
+  #|    "z",
+  #|  ])
+  #|}
+
+///|
+test "E2E: cst -> sema -> elab -> lower compiles all 5 real std/tuple/*.gmbt files into valid zero-overhead MoonBit" {
+  let lib_elab = @elab.elaborate_gmbt_package(
+    pkg_name="graft-lang/std/tuple",
+    files=[
+      ("tuple.gmbt", STD_TUPLE_TUPLE_SRC),
+      ("named.gmbt", STD_TUPLE_NAMED_SRC),
+      ("row.gmbt", STD_TUPLE_ROW_SRC),
+    ],
+  )
+  assert_eq(lib_elab.diagnostics, [])
+  let lib_lowered = @lower.lower_gmbt_package(lib_elab, validate=true)
+  assert_eq(lib_lowered.files.length(), 3)
+  for f in lib_lowered.files {
+    assert_true(f.mbt_path.has_prefix("_gmbt_"))
+    assert_true(!f.code.contains("abort(\"graft: unlowered"))
+    if !f.code.trim().is_empty() {
+      assert_valid_mbt(f.code, f.mbt_path)
+    }
+  }
+  let gmbti_rendered = @iface.render_gmbti(lib_lowered.gmbti)
+  let gmbti_parsed = @iface.parse_gmbti(gmbti_rendered, path="std/tuple/pkg.generated.gmbti")
+  if !gmbti_parsed.verify_hash() {
+    let mut diff_msg = "gmbti hash mismatch: "
+    for i in 0..<lib_lowered.gmbti.match_types.length() {
+      if i < gmbti_parsed.match_types.length() &&
+        lib_lowered.gmbti.match_types[i] != gmbti_parsed.match_types[i] {
+        diff_msg = diff_msg + "mt[\{i}]=\{lib_lowered.gmbti.match_types[i].name} "
+      }
+    }
+    for i in 0..<lib_lowered.gmbti.funcs.length() {
+      if i < gmbti_parsed.funcs.length() &&
+        lib_lowered.gmbti.funcs[i] != gmbti_parsed.funcs[i] {
+        diff_msg = diff_msg +
+          "fn[\{i}]=\{lib_lowered.gmbti.funcs[i].name}\nEMIT=\{lib_lowered.gmbti.funcs[i].to_repr()}\nPARSE=\{gmbti_parsed.funcs[i].to_repr()}\n"
+      }
+    }
+    fail(diff_msg)
+  }
+
+  given env : E2EConsumerEnv = #(
+    pkg_name = "graft-lang/std/tuple_blackbox_test",
+    imports = [{ alias_: "tuple", package_name: "graft-lang/std/tuple", }],
+    deps_mbti = [],
+    imported_mono = lib_elab.mono_templates,
+    imported_match_env = lib_elab.match_env,
+    imported_pkg_aliases = ["tuple"],
+  )
+
+  let test_elab = e2e_elab_consumer("tuple_test.gmbt", STD_TUPLE_TEST_SRC)
+  assert_eq(test_elab.diagnostics, [])
+  let test_lowered = @lower.lower_gmbt_package(
+    test_elab,
+    header="",
+    validate=true,
+  )
+  assert_eq(test_lowered.files.length(), 1)
+  let tf = test_lowered.files[0]
+  assert_eq(tf.mbt_path, "_gmbt_tuple_test.mbt")
+  assert_true(tf.is_test_file)
+  assert_true(!tf.segment_map.is_empty())
+  {
+    given expect : E2ECodeExpect = #(
+      must_contain = [
+        "struct WrapSome",
+        "fn[A] WrapSome::apply",
+        "test \"tuple: positional primitives",
+        "test \"tuple: call_tupled and untuple",
+        "test \"tuple: FromStruct",
+        "test \"tuple: sound compiler-builtin TypeEq[A, B]\"",
+        "[\"id\", \"name\", \"age\"]",
+      ],
+      must_omit = [
+        "abort(\"graft: unlowered",
+        "@tuple.",
+        "<error>",
+        "_?",
+        "?m",
+        "split_head(",
+        "cons_named",
+      ],
+    )
+    e2e_assert_code(tf.code, tf.mbt_path)
+  }
+
+  let row_test_elab = e2e_elab_consumer(
+    "row_ops_test.gmbt",
+    STD_TUPLE_ROW_OPS_TEST_SRC,
+  )
+  assert_eq(row_test_elab.diagnostics, [])
+  let row_test_lowered = @lower.lower_gmbt_package(
+    row_test_elab,
+    header="",
+    validate=true,
+  )
+  assert_eq(row_test_lowered.files.length(), 1)
+  let rtf = row_test_lowered.files[0]
+  assert_eq(rtf.mbt_path, "_gmbt_row_ops_test.mbt")
+  assert_true(rtf.is_test_file)
+  assert_true(!rtf.segment_map.is_empty())
+  {
+    given expect : E2ECodeExpect = #(
+      must_contain = [
+        "struct WrapOptRow",
+        "test \"tuple/row: NamedTuple concat",
+        "test \"tuple/row: Take, DropN, SplitAt",
+        "test \"tuple/row: Pick, Drop, DropIfPresent",
+        "[\"a\", \"m\", \"z\"]",
+      ],
+      must_omit = [
+        "abort(\"graft: unlowered",
+        "@tuple.",
+        "<error>",
+        "_?",
+        "?m",
+        "split_head(",
+        "cons_named",
+      ],
+    )
+    e2e_assert_code(rtf.code, rtf.mbt_path)
+  }
+}
+
+///|
+const FLUENT_SQL_LIB_SRC : String =
+  #|pub(all) struct Scalar {}
+  #|pub(all) struct Col {}
+  #|pub(all) struct Agg {}
+  #|pub(all) struct Combined[L, R] {
+  #|  left : L
+  #|  right : R
+  #|}
+  #|
+  #|pub struct Expr[T, K] {
+  #|  sql : String
+  #|  _ty : T?
+  #|  _kind : K?
+  #|}
+  #|
+  #|pub struct AggCol[T] {
+  #|  sql : String
+  #|  _ty : T?
+  #|}
+  #|
+  #|pub struct RowQuery[S] {
+  #|  tables : Array[String]
+  #|  clauses : Array[String]
+  #|  _schema : S?
+  #|}
+  #|
+  #|pub struct GroupedRowQuery[S, G] {
+  #|  tables : Array[String]
+  #|  clauses : Array[String]
+  #|  _schema : S?
+  #|  _group : G?
+  #|}
+  #|
+  #|pub type Cols[R : NamedTuple] = @tuple.Map[R, Expr[_, Col]]
+  #|pub type AggCols[R : NamedTuple] = @tuple.Map[R, AggCol[_]]
+  #|
+  #|pub type AsScope[S] = match S {
+  #|  R : NamedTuple => (R,)
+  #|  T : Tuple => T
+  #|}
+  #|
+  #|pub type JoinScope[L, R] = @tuple.Concat[AsScope[L], AsScope[R]]
+  #|
+  #|pub type ScopeCols[S] = match S {
+  #|  R : NamedTuple => (Cols[R],)
+  #|  () => ()
+  #|  (Head, ..Tail) => (Cols[Head], ..ScopeCols[Tail])
+  #|  _ => ()
+  #|}
+  #|
+  #|pub type ScopeAggCols[S] = match S {
+  #|  R : NamedTuple => (AggCols[R],)
+  #|  () => ()
+  #|  (Head, ..Tail) => (AggCols[Head], ..ScopeAggCols[Tail])
+  #|  _ => ()
+  #|}
+  #|
+  #|pub type GroupedArgs[S, G : NamedTuple] = match G {
+  #|  #() => ScopeAggCols[S]
+  #|  _ => (Cols[G], ..ScopeAggCols[S])
+  #|}
+  #|
+  #|pub type IsFilterable[K] = match K {
+  #|  Scalar => true
+  #|  Col => true
+  #|  Combined[L, R] => match IsFilterable[L] {
+  #|    true => IsFilterable[R]
+  #|    _ => false
+  #|  }
+  #|  _ => false
+  #|}
+  #|
+  #|pub type SelectRow[P : NamedTuple] = match P {
+  #|  #() => #()
+  #|  #(K : Expr[V, Kind], ..Rest) => match IsFilterable[Kind] {
+  #|    true => #(K : V, ..SelectRow[Rest])
+  #|    _ => CompileError["RowQuery::select forbids aggregate column ", K]
+  #|  }
+  #|  #(K : _, .._) => CompileError["RowQuery::select expects Expr field for ", K]
+  #|}
+  #|
+  #|pub type GroupedSelectRow[P : NamedTuple] = match P {
+  #|  #() => #()
+  #|  #(K : Expr[V, _], ..Rest) => #(K : V, ..GroupedSelectRow[Rest])
+  #|  #(K : AggCol[_], .._) => CompileError["GroupedRowQuery::select forbids raw AggCol ", K]
+  #|}
+  #|
+  #|pub type OperandKind[Rhs] = match Rhs {
+  #|  Expr[_, K] => K
+  #|  _ => Scalar
+  #|}
+  #|
+  #|pub fn[T] mk_col(sql : String) -> Expr[T, Col] {
+  #|  { sql, _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T] mk_agg_col(sql : String) -> AggCol[T] {
+  #|  { sql, _ty: None }
+  #|}
+  #|
+  #|pub fn count_all() -> Expr[Int64, Agg] {
+  #|  { sql: "COUNT(*)", _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T] AggCol::sum(self : AggCol[T]) -> Expr[T, Agg] {
+  #|  { sql: "SUM(" + self.sql + ")", _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T, K1, K2] expr_eq_expr(a : Expr[T, K1], b : Expr[T, K2]) -> Expr[Bool, Combined[K1, K2]] {
+  #|  { sql: a.sql + " = " + b.sql, _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T, K1] expr_eq_val(a : Expr[T, K1], _v : T) -> Expr[Bool, Combined[K1, Scalar]] {
+  #|  { sql: a.sql + " = ?", _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T, K1, K2] expr_ge_expr(a : Expr[T, K1], b : Expr[T, K2]) -> Expr[Bool, Combined[K1, K2]] {
+  #|  { sql: a.sql + " >= " + b.sql, _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T, K1] expr_ge_val(a : Expr[T, K1], _v : T) -> Expr[Bool, Combined[K1, Scalar]] {
+  #|  { sql: a.sql + " >= ?", _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[K1, K2] Expr::and_(self : Expr[Bool, K1], other : Expr[Bool, K2]) -> Expr[Bool, Combined[K1, K2]] {
+  #|  { sql: "(" + self.sql + " AND " + other.sql + ")", _ty: None, _kind: None }
+  #|}
+  #|
+  #|pub fn[T, K] Expr::desc(self : Expr[T, K]) -> String {
+  #|  self.sql + " DESC"
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[T, K1, Rhs] Expr::eq(self : Expr[T, K1], rhs : Rhs) -> Expr[Bool, Combined[K1, OperandKind[Rhs]]] {
+  #|  #inline match Rhs {
+  #|    Expr[_, K2] => expr_eq_expr(self, (rhs : Expr[T, K2]))
+  #|    _ => expr_eq_val(self, (rhs : T))
+  #|  }
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[T, K1, Rhs] Expr::ge(self : Expr[T, K1], rhs : Rhs) -> Expr[Bool, Combined[K1, OperandKind[Rhs]]] {
+  #|  #inline match Rhs {
+  #|    Expr[_, K2] => expr_ge_expr(self, (rhs : Expr[T, K2]))
+  #|    _ => expr_ge_val(self, (rhs : T))
+  #|  }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S] rq_from(table : String) -> RowQuery[S] {
+  #|  { tables: [table], clauses: ["FROM " + table], _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[L, R, Out, K] rq_join(l : RowQuery[L], r : RowQuery[R], on : Expr[Bool, K]) -> RowQuery[Out] {
+  #|  let ts = l.tables.copy()
+  #|  for t in r.tables { ts.push(t) }
+  #|  let cs = l.clauses.copy()
+  #|  cs.push("JOIN ON " + on.sql)
+  #|  { tables: ts, clauses: cs, _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, K] rq_filter(q : RowQuery[S], pred : Expr[Bool, K]) -> RowQuery[S] {
+  #|  let cs = q.clauses.copy()
+  #|  cs.push("WHERE " + pred.sql)
+  #|  { tables: q.tables, clauses: cs, _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, G] rq_group_by(q : RowQuery[S], keys : Array[String]) -> GroupedRowQuery[S, G] {
+  #|  let cs = q.clauses.copy()
+  #|  cs.push("GROUP BY " + keys.join(", "))
+  #|  { tables: q.tables, clauses: cs, _schema: None, _group: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, G, K] gq_having(g : GroupedRowQuery[S, G], pred : Expr[Bool, K]) -> GroupedRowQuery[S, G] {
+  #|  let cs = g.clauses.copy()
+  #|  cs.push("HAVING " + pred.sql)
+  #|  { tables: g.tables, clauses: cs, _schema: None, _group: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, Out] rq_select(q : RowQuery[S], items : Array[String]) -> RowQuery[Out] {
+  #|  let cs = q.clauses.copy()
+  #|  cs.push("SELECT " + items.join(", "))
+  #|  { tables: q.tables, clauses: cs, _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, G, Out] gq_select(g : GroupedRowQuery[S, G], items : Array[String]) -> RowQuery[Out] {
+  #|  let cs = g.clauses.copy()
+  #|  cs.push("SELECT " + items.join(", "))
+  #|  { tables: g.tables, clauses: cs, _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S] rq_order_by(q : RowQuery[S], items : Array[String]) -> RowQuery[S] {
+  #|  let cs = q.clauses.copy()
+  #|  cs.push("ORDER BY " + items.join(", "))
+  #|  { tables: q.tables, clauses: cs, _schema: None }
+  #|}
+  #|
+  #|#doc(hidden)
+  #|pub fn[S, T] rq_decode_tags(q : RowQuery[S], tags : Array[String]) -> Array[T] {
+  #|  ignore(q)
+  #|  ignore(tags)
+  #|  []
+  #|}
+  #|
+  #|fn[CurR : NamedTuple] build_cols(prefix : String) -> Cols[CurR] {
+  #|  #inline match CurR {
+  #|    #() => #()
+  #|    #(K : V, ..Rest) =>
+  #|      @tuple.cons_named[K](
+  #|        (mk_col(prefix + "." + @tuple.label_name[K]()) : Expr[V, Col]),
+  #|        build_cols[Rest](prefix),
+  #|      )
+  #|  }
+  #|}
+  #|
+  #|fn[CurR : NamedTuple] build_agg_cols(prefix : String) -> AggCols[CurR] {
+  #|  #inline match CurR {
+  #|    #() => #()
+  #|    #(K : V, ..Rest) =>
+  #|      @tuple.cons_named[K](
+  #|        (mk_agg_col(prefix + "." + @tuple.label_name[K]()) : AggCol[V]),
+  #|        build_agg_cols[Rest](prefix),
+  #|      )
+  #|  }
+  #|}
+  #|
+  #|fn[S] build_scope_cols(tables : Array[String], idx : Int) -> ScopeCols[S] {
+  #|  #inline match S {
+  #|    R : NamedTuple => (build_cols[R](tables[idx]),)
+  #|    () => ()
+  #|    (Head, ..Tail) =>
+  #|      @tuple.cons_head(
+  #|        build_cols[Head](tables[idx]),
+  #|        build_scope_cols[Tail](tables, idx + 1),
+  #|      )
+  #|    _ => abort("unreachable")
+  #|  }
+  #|}
+  #|
+  #|fn[S] build_scope_agg_cols(tables : Array[String], idx : Int) -> ScopeAggCols[S] {
+  #|  #inline match S {
+  #|    R : NamedTuple => (build_agg_cols[R](tables[idx]),)
+  #|    () => ()
+  #|    (Head, ..Tail) =>
+  #|      @tuple.cons_head(
+  #|        build_agg_cols[Head](tables[idx]),
+  #|        build_scope_agg_cols[Tail](tables, idx + 1),
+  #|      )
+  #|    _ => abort("unreachable")
+  #|  }
+  #|}
+  #|
+  #|fn[P : NamedTuple] collect_items(p : P, out : Array[String]) -> Unit {
+  #|  #inline match P {
+  #|    #() => ()
+  #|    #(K : Expr[_, _], ..Rest) => {
+  #|      let (expr, rest) = @tuple.split_head(p)
+  #|      out.push(expr.sql + " AS " + @tuple.label_name[K]())
+  #|      collect_items[Rest](rest, out)
+  #|    }
+  #|    _ => abort("unreachable")
+  #|  }
+  #|}
+  #|
+  #|fn[S] collect_scope_tags(out : Array[String]) -> Unit {
+  #|  #inline match S {
+  #|    R : NamedTuple => {
+  #|      let names = @tuple.field_names[R]()
+  #|      out.push(names.join(","))
+  #|    }
+  #|    () => ()
+  #|    (Head, ..Tail) => {
+  #|      collect_scope_tags[Head](out)
+  #|      collect_scope_tags[Tail](out)
+  #|    }
+  #|    _ => abort("unreachable")
+  #|  }
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[R : NamedTuple] from_row(table : String) -> RowQuery[R] {
+  #|  (rq_from(table) : RowQuery[R])
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[L, R, K] RowQuery::inner_join(
+  #|  self : RowQuery[L],
+  #|  right : RowQuery[R],
+  #|  on : Fn[ScopeCols[JoinScope[L, R]], Expr[Bool, K]],
+  #|) -> RowQuery[JoinScope[L, R]] {
+  #|  let ts = self.tables.copy()
+  #|  for t in right.tables { ts.push(t) }
+  #|  let sc = build_scope_cols[JoinScope[L, R]](ts, 0)
+  #|  let pred = @tuple.call_tupled(on, sc)
+  #|  (rq_join(self, right, pred) : RowQuery[JoinScope[L, R]])
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S, K] RowQuery::filter(
+  #|  self : RowQuery[S],
+  #|  pred : Fn[ScopeCols[S], Expr[Bool, K]],
+  #|) -> RowQuery[S] {
+  #|  let sc = build_scope_cols[S](self.tables, 0)
+  #|  rq_filter(self, @tuple.call_tupled(pred, sc))
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S, P : NamedTuple] RowQuery::select(
+  #|  self : RowQuery[S],
+  #|  proj : Fn[ScopeCols[S], P],
+  #|) -> RowQuery[SelectRow[P]] {
+  #|  let sc = build_scope_cols[S](self.tables, 0)
+  #|  let p = @tuple.call_tupled(proj, sc)
+  #|  let items : Array[String] = []
+  #|  collect_items[P](p, items)
+  #|  (rq_select(self, items) : RowQuery[SelectRow[P]])
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S, G : NamedTuple] RowQuery::group_by(
+  #|  self : RowQuery[S],
+  #|  keys : Fn[ScopeCols[S], G],
+  #|) -> GroupedRowQuery[S, SelectRow[G]] {
+  #|  let sc = build_scope_cols[S](self.tables, 0)
+  #|  let g = @tuple.call_tupled(keys, sc)
+  #|  let items : Array[String] = []
+  #|  collect_items[G](g, items)
+  #|  (rq_group_by(self, items) : GroupedRowQuery[S, SelectRow[G]])
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S, G : NamedTuple, K] GroupedRowQuery::having(
+  #|  self : GroupedRowQuery[S, G],
+  #|  pred : Fn[GroupedArgs[S, G], Expr[Bool, K]],
+  #|) -> GroupedRowQuery[S, G] {
+  #|  let g_cols = build_cols[G]("g")
+  #|  let a_cols = build_scope_agg_cols[S](self.tables, 0)
+  #|  let args = @tuple.cons_head(g_cols, a_cols)
+  #|  gq_having(self, @tuple.call_tupled(pred, args))
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S, G : NamedTuple, P : NamedTuple] GroupedRowQuery::select(
+  #|  self : GroupedRowQuery[S, G],
+  #|  proj : Fn[GroupedArgs[S, G], P],
+  #|) -> RowQuery[GroupedSelectRow[P]] {
+  #|  let g_cols = build_cols[G]("g")
+  #|  let a_cols = build_scope_agg_cols[S](self.tables, 0)
+  #|  let args = @tuple.cons_head(g_cols, a_cols)
+  #|  let p = @tuple.call_tupled(proj, args)
+  #|  let items : Array[String] = []
+  #|  collect_items[P](p, items)
+  #|  (gq_select(self, items) : RowQuery[GroupedSelectRow[P]])
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[S] RowQuery::order_by(
+  #|  self : RowQuery[S],
+  #|  items : Fn[ScopeCols[S], Array[String]],
+  #|) -> RowQuery[S] {
+  #|  let sc = build_scope_cols[S](self.tables, 0)
+  #|  rq_order_by(self, @tuple.call_tupled(items, sc))
+  #|}
+  #|
+  #|#graft.monomorph
+  #|pub fn[T, S] RowQuery::fetch_structs(self : RowQuery[S]) -> Array[T] {
+  #|  let tags : Array[String] = []
+  #|  collect_scope_tags[S](tags)
+  #|  (rq_decode_tags(self, tags) : Array[T])
+  #|}
+
+///|
+test "E2E: chained #graft.monomorph inherent methods, Fn[ScopeCols[S], Ret] closure inference, CallTupled deforestation, and #inline match Rhs .eq/.ge" {
+  // Compile std/tuple dependency first.
+  let tuple_elab = @elab.elaborate_gmbt_package(
+    pkg_name="graft-lang/std/tuple",
+    files=[
+      ("tuple.gmbt", STD_TUPLE_TUPLE_SRC),
+      ("named.gmbt", STD_TUPLE_NAMED_SRC),
+      ("row.gmbt", STD_TUPLE_ROW_SRC),
+    ],
+  )
+  assert_eq(tuple_elab.diagnostics, [])
+
+  // Compile fluent SQL library defining RowQuery::select + GroupedRowQuery::select + Expr::eq/ge.
+  let lib_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/sqlrow",
+    files=[("sqlrow.gmbt", FLUENT_SQL_LIB_SRC)],
+    imports=[{ alias_: "tuple", package_name: "graft-lang/std/tuple", }],
+    imported_mono=tuple_elab.mono_templates,
+    imported_match_env=tuple_elab.match_env,
+    imported_pkg_aliases=["tuple"],
+  )
+  assert_eq(lib_elab.diagnostics, [])
+  let mono_map = @lower.mono_templates_map(lib_elab.mono_templates)
+  e2e_check_mono_owners(
+    mono_map,
+    [
+      #(key = "RowQuery::select", owner = .Some("RowQuery")),
+      #(key = "GroupedRowQuery::select", owner = .Some("GroupedRowQuery")),
+      #(key = "RowQuery::inner_join", owner = .None),
+      #(key = "RowQuery::filter", owner = .None),
+      #(key = "Expr::eq", owner = .None),
+      #(key = "Expr::ge", owner = .None),
+    ],
+  )
+
+  // Compile blackbox consumer exercising a chained query with duplicate `id`.
+  let test_src =
+    #|pub(all) struct Summary {
+    #|  customer : String
+    #|  total : Int64
+    #|}
+    #|
+    #|test "fluent chained query with duplicate id join, group_by, having, select, order_by, and fetch_structs[T]" {
+    #|  let people = @sqlrow.from_row[#(id : Int64, name : String)]("p")
+    #|  let sales = @sqlrow.from_row[#(id : Int64, person : Int64, amount : Int64)]("s")
+    #|  let q = people
+    #|    .inner_join(sales, (p, s) => p.id.eq(s.person))
+    #|    .filter((p, s) => s.amount.ge(5L))
+    #|    .group_by((p, s) => #(id = p.id, name = p.name))
+    #|    .having((g, _p, _s) => @sqlrow.count_all().ge(0L).and_(g.name.eq("ada")))
+    #|    .select((g, _p, s) => #(
+    #|      customer = g.name,
+    #|      total = s.amount.sum(),
+    #|      sales = @sqlrow.count_all(),
+    #|    ))
+    #|    .order_by(r => [r.total.desc()])
+    #|  let out = q.fetch_structs[Summary]()
+    #|  let projected = people.select(p => #(who = p.name))
+    #|  let pairs = people.inner_join(sales, (p, s) => p.id.eq(s.person)).fetch_structs[Summary]()
+    #|  ignore(out)
+    #|  ignore(projected)
+    #|  ignore(pairs)
+    #|}
+  let combined_mono = tuple_elab.mono_templates.copy()
+  for d in lib_elab.mono_templates {
+    combined_mono.push(d)
+  }
+  let sqlrow_mbti_src =
+    #|package "acme/sqlrow"
+    #|
+    #|pub(all) struct Scalar {}
+    #|pub(all) struct Col {}
+    #|pub(all) struct Agg {}
+    #|pub(all) struct Combined[L, R] {
+    #|  left : L
+    #|  right : R
+    #|}
+    #|type Expr[T, K]
+    #|type AggCol[T]
+    #|type RowQuery[S]
+    #|type GroupedRowQuery[S, G]
+    #|pub fn count_all() -> Expr[Int64, Agg]
+    #|pub fn[T] AggCol::sum(AggCol[T]) -> Expr[T, Agg]
+    #|pub fn[K1, K2] Expr::and_(Expr[Bool, K1], Expr[Bool, K2]) -> Expr[Bool, Combined[K1, K2]]
+    #|pub fn[T, K] Expr::desc(Expr[T, K]) -> String
+  let sqlrow_mbti = @syn.parse_mbti(sqlrow_mbti_src, path="sqlrow.mbti")
+  given env : E2EConsumerEnv = #(
+    pkg_name = "acme/sqlrow_blackbox_test",
+    imports = [{ alias_: "sqlrow", package_name: "acme/sqlrow", }],
+    deps_mbti = [sqlrow_mbti],
+    imported_mono = combined_mono,
+    imported_match_env = lib_elab.match_env,
+    imported_pkg_aliases = ["sqlrow"],
+  )
+  let test_elab = e2e_elab_consumer("sqlrow_test.gmbt", test_src)
+  assert_eq(test_elab.diagnostics, [])
+  let mut saw_named_param_info = 0
+  for entry in test_elab.info_entries() {
+    if entry.kind is TermTy(NamedTuple(fs)) &&
+      (fs.any(fn(f) { f.0 == "amount" }) ||
+        fs.any(fn(f) { f.0 == "total" }) ||
+        fs.any(fn(f) { f.0 == "name" })) {
+      saw_named_param_info += 1
+    }
+  }
+  assert_true(saw_named_param_info >= 4)
+
+  let lowered = @lower.lower_gmbt_package(test_elab, header="", validate=true)
+  assert_eq(lowered.files.length(), 1)
+  {
+    given expect : E2ECodeExpect = #(
+      must_contain = [
+        "@sqlrow.rq_join(",
+        "@sqlrow.rq_filter(",
+        "@sqlrow.rq_group_by(",
+        "@sqlrow.gq_having(",
+        "@sqlrow.gq_select(",
+        "@sqlrow.rq_select(",
+        "@sqlrow.rq_order_by(",
+        "@sqlrow.expr_eq_expr(",
+        "@sqlrow.expr_ge_val(",
+        "@sqlrow.rq_decode_tags(",
+        "\"customer\"",
+        "\"total\"",
+        "\"sales\"",
+        "\"person\"",
+        "\"amount\"",
+      ],
+      must_omit = [
+        ".inner_join(",
+        ".filter(",
+        ".group_by(",
+        ".having(",
+        ".select(",
+        ".order_by(",
+        ".fetch_structs(",
+        ".eq(",
+        ".ge(",
+        "fn(",
+        "call_tupled",
+        "split_head",
+        "<error>",
+      ],
+    )
+    e2e_assert_code(lowered.files[0].code, "_gmbt_sqlrow_test.mbt")
+  }
+
+  // 4 & 5. Negative CompileError tests: Agg and Combined[Col, Agg] are rejected in ungrouped select.
+  let bad_src =
+    #|test "rejects aggregate in ungrouped select" {
+    #|  let people = @sqlrow.from_row[#(id : Int64, name : String)]("p")
+    #|  let _ = people.select(_p => #(cnt = @sqlrow.count_all()))
+    #|}
+  let bad_combined_src =
+    #|test "rejects Combined[Col, Agg] in ungrouped select" {
+    #|  let people = @sqlrow.from_row[#(id : Int64, name : String)]("p")
+    #|  let _ = people.select(p => #(flag = p.id.eq(@sqlrow.count_all())))
+    #|}
+  let neg_cases : Array[E2ENegativeCase] = [
+    #(
+      file = "bad_test.gmbt",
+      src = bad_src,
+      err_substr = "RowQuery::select forbids aggregate column",
+    ),
+    #(
+      file = "bad_comb_test.gmbt",
+      src = bad_combined_src,
+      err_substr = "RowQuery::select forbids aggregate column",
+    ),
+  ]
+  for tc in neg_cases {
+    e2e_assert_compile_error(tc)
+  }
+
+  // 3-table join + caller local helper hygiene inside β-reduced closure.
+  let multi_src =
+    #|fn local_min() -> Int64 { 5L }
+    #|
+    #|test "3-table join and caller local helper hygiene inside beta-reduced closure" {
+    #|  let people = @sqlrow.from_row[#(id : Int64, name : String)]("p")
+    #|  let sales = @sqlrow.from_row[#(id : Int64, person : Int64, amount : Int64)]("s")
+    #|  let depts = @sqlrow.from_row[#(id : Int64, label : String)]("d")
+    #|  let q3 = people
+    #|    .inner_join(sales, (p, s) => p.id.eq(s.person))
+    #|    .inner_join(depts, (p, _s, d) => p.id.eq(d.id))
+    #|    .filter((_p, s, _d) => s.amount.ge(local_min()))
+    #|    .select((p, s, d) => #(who = p.name, amt = s.amount, dept = d.label))
+    #|  ignore(q3)
+    #|}
+  let multi_elab = e2e_elab_consumer("multi_test.gmbt", multi_src)
+  assert_eq(multi_elab.diagnostics, [])
+  let multi_lowered = @lower.lower_gmbt_package(
+    multi_elab,
+    header="",
+    validate=true,
+  )
+  {
+    given expect : E2ECodeExpect = #(
+      must_contain = ["local_min()", "\"dept\""],
+      must_omit = ["fn(", "@sqlrow.local_min"],
+    )
+    e2e_assert_code(multi_lowered.files[0].code, "_gmbt_multi_test.mbt")
+  }
+}
+
+///|
+test "e2e: out-of-order NamedTuple literal ANF lowering and const_int/const_int64" {
+  let src =
+    #|fn side_eff(n : Int) -> Int { n }
+    #|
+    #|pub fn pure_reordered() -> #(a : Int, b : String) {
+    #|  #(b = "hi", a = 42)
+    #|}
+    #|
+    #|pub fn eff_reordered() -> #(a : Int, b : Int) {
+    #|  #(b = side_eff(1), a = side_eff(2))
+    #|}
+    #|
+    #|pub fn alias_reordered() -> #(b : Int, a : Int) {
+    #|  let mut x = 1
+    #|  #(a = x, b = { x = 2; 10 })
+    #|}
+    #|
+    #|pub fn big_const() -> Int64 {
+    #|  const_int64[9000000000]()
+    #|}
+    #|
+  let elab_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/e2ent",
+    files=[("e2ent.gmbt", src)],
+  )
+  assert_eq(elab_res.diagnostics, [])
+  let lowered = @lower.lower_gmbt_package(
+    elab_res,
+    header="",
+    validate=true,
+  )
+  let code = lowered.files[0].code
+  given expect : E2ECodeExpect = #(
+    must_contain = [
+      "(42, \"hi\")",
+      "side_eff(1)",
+      "side_eff(2)",
+      "9000000000L",
+    ],
+    must_omit = ["const_int64"],
+  )
+  e2e_assert_code(code, "_gmbt_e2ent.mbt")
+  // Verify side_eff(1) appears strictly BEFORE side_eff(2) in emitted MoonBit code.
+  let idx1 = code.find("side_eff(1)").unwrap_or(-1)
+  let idx2 = code.find("side_eff(2)").unwrap_or(-1)
+  assert_true(idx1 >= 0 && idx2 > idx1)
+
+  // Out-of-range const_int[2147483648]() fails cleanly at lowering time.
+  let bad_ci_src =
+    #|pub fn overflow_i32() -> Int {
+    #|  const_int[2147483648]()
+    #|}
+    #|
+  let bad_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/badci",
+    files=[("badci.gmbt", bad_ci_src)],
+  )
+  assert_eq(bad_elab.diagnostics, [])
+  let bad_err = try {
+    let _ = @lower.lower_gmbt_package(bad_elab, header="", validate=false)
+    ""
+  } catch {
+    e => e.to_string()
+  }
+  assert_true(bad_err.contains("exceeds signed 32-bit Int range"))
+}
+

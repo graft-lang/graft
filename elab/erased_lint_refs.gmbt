@@ -1,0 +1,967 @@
+///|
+/// CST and CoreIR reference collectors powering package-level dead-code reachability
+/// (`W-UNUSED-ERASED-TYPE`, `W-UNUSED-MATCH-TYPE`) and runtime usage analysis
+/// (`H-ERASED-CANDIDATE`).
+
+///|
+fn is_public_vis(vis : @syn.Visibility) -> Bool {
+  match vis {
+    PubReadonly | PubAll | PubOpen => true
+    _ => false
+  }
+}
+
+///|
+fn collect_cst_local_type_refs(
+  node : @coppice.SyntaxNode,
+  out : Array[String],
+) -> Unit {
+  let kind = @cst.GKind::from_raw(node.kind())
+  if kind == NamedType {
+    let (pkg_opt, name, arg_nodes) = cst_parse_named_type_parts(node)
+    if pkg_opt is None && !name.is_empty() && !out.contains(name) {
+      out.push(name)
+    }
+    for a in arg_nodes {
+      collect_cst_local_type_refs(a, out)
+    }
+    return
+  }
+  for ch in node.children() {
+    collect_cst_local_type_refs(ch, out)
+  }
+}
+
+///|
+fn collect_cst_ident_refs(
+  node : @coppice.SyntaxNode,
+  out : Array[String],
+) -> Unit {
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Ident || tk == UpperIdent {
+          let txt = tok.text()
+          if !txt.is_empty() && !out.contains(txt) {
+            out.push(txt)
+          }
+        }
+      }
+      Node(sub) => collect_cst_ident_refs(sub, out)
+    }
+  }
+}
+
+///|
+fn record_local_type_id(
+  pkg_name : String,
+  def : @sema.TypeId,
+  ty_out : Array[String],
+) -> Unit {
+  if (def.pkg == pkg_name || def.pkg.is_empty()) &&
+    !def.name.is_empty() &&
+    !ty_out.contains(def.name) {
+    ty_out.push(def.name)
+  }
+}
+
+///|
+fn collect_local_ty_names_from_ty(
+  pkg_name : String,
+  ty : @sema.Ty,
+  out : Array[String],
+) -> Unit {
+  match ty {
+    Named(def~, args~) | MatchTypeApp(def~, args~) => {
+      record_local_type_id(pkg_name, def, out)
+      for a in args {
+        collect_local_ty_names_from_ty(pkg_name, a, out)
+      }
+    }
+    Option(inner) | FromStructApp(inner) =>
+      collect_local_ty_names_from_ty(pkg_name, inner, out)
+    Tuple(es) =>
+      for e in es {
+        collect_local_ty_names_from_ty(pkg_name, e, out)
+      }
+    NamedTuple(fs) =>
+      for f in fs {
+        collect_local_ty_names_from_ty(pkg_name, f.1, out)
+      }
+    TupleSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Elem(t) | Splice(t) =>
+            collect_local_ty_names_from_ty(pkg_name, t, out)
+          Mapped(r, f) => {
+            collect_local_ty_names_from_ty(pkg_name, r, out)
+            collect_local_ty_names_from_ty(pkg_name, f, out)
+          }
+        }
+      }
+    RowSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Field(k, v) => {
+            collect_local_ty_names_from_ty(pkg_name, k, out)
+            collect_local_ty_names_from_ty(pkg_name, v, out)
+          }
+          Splice(t) => collect_local_ty_names_from_ty(pkg_name, t, out)
+          Mapped(r, f) => {
+            collect_local_ty_names_from_ty(pkg_name, r, out)
+            collect_local_ty_names_from_ty(pkg_name, f, out)
+          }
+        }
+      }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p, out)
+      }
+      for u in using_tys {
+        collect_local_ty_names_from_ty(pkg_name, u, out)
+      }
+      collect_local_ty_names_from_ty(pkg_name, ret, out)
+      match err {
+        Typed(t) | MaybeError(t) =>
+          collect_local_ty_names_from_ty(pkg_name, t, out)
+        _ => ()
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      collect_local_ty_names_from_ty(pkg_name, args, out)
+      collect_local_ty_names_from_ty(pkg_name, ret, out)
+      match err {
+        Typed(t) | MaybeError(t) =>
+          collect_local_ty_names_from_ty(pkg_name, t, out)
+        _ => ()
+      }
+    }
+    AssocProj(base~, args~, ..) => {
+      collect_local_ty_names_from_ty(pkg_name, base, out)
+      for a in args {
+        collect_local_ty_names_from_ty(pkg_name, a, out)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn collect_local_ty_names_from_pat(
+  pkg_name : String,
+  pat : @sema.MatchTyPat,
+  out : Array[String],
+) -> Unit {
+  match pat {
+    Nominal(def~, args~) => {
+      record_local_type_id(pkg_name, def, out)
+      for a in args {
+        collect_local_ty_names_from_pat(pkg_name, a, out)
+      }
+    }
+    Option(inner) => collect_local_ty_names_from_pat(pkg_name, inner, out)
+    TupleExact(ps) =>
+      for p in ps {
+        collect_local_ty_names_from_pat(pkg_name, p, out)
+      }
+    TupleCons(head~, tail~) => {
+      collect_local_ty_names_from_pat(pkg_name, head, out)
+      collect_local_ty_names_from_pat(pkg_name, tail, out)
+    }
+    NamedExact(fs) =>
+      for f in fs {
+        collect_local_ty_names_from_pat(pkg_name, f.1, out)
+      }
+    NamedCons(key~, val~, rest~) => {
+      collect_local_ty_names_from_pat(pkg_name, key, out)
+      collect_local_ty_names_from_pat(pkg_name, val, out)
+      collect_local_ty_names_from_pat(pkg_name, rest, out)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn collect_local_refs_from_expr(
+  pkg_name : String,
+  expr : CoreExpr,
+  ty_out : Array[String],
+  fn_out : Array[String],
+) -> Unit {
+  collect_local_ty_names_from_ty(pkg_name, expr.ty(), ty_out)
+  match expr {
+    Global(name~, ..) | MethodCall(name~, ..) =>
+      if !name.is_empty() && !fn_out.contains(name) {
+        fn_out.push(name)
+      }
+    MethodRef(owner~, name~, ..) =>
+      if (owner.pkg == pkg_name || owner.pkg.is_empty()) &&
+        !owner.name.is_empty() {
+        let mkey = "\{owner.name}::\{name}"
+        if !fn_out.contains(mkey) {
+          fn_out.push(mkey)
+        }
+        if !ty_out.contains(owner.name) {
+          ty_out.push(owner.name)
+        }
+      }
+    Ctor(def~, ..) | Record(def~, ..) | RecordUpdate(def~, ..) =>
+      record_local_type_id(pkg_name, def, ty_out)
+    DotVariant(expected_enum=Some(def), ..) =>
+      record_local_type_id(pkg_name, def, ty_out)
+    InlineMatch(scrutinee~, arms~, ..) => {
+      collect_local_ty_names_from_ty(pkg_name, scrutinee, ty_out)
+      for arm in arms {
+        collect_local_ty_names_from_pat(pkg_name, arm.pat, ty_out)
+      }
+    }
+    Let(ty=ann, ..) => collect_local_ty_names_from_ty(pkg_name, ann, ty_out)
+    LetFn(params~, ret~, ..) => {
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+      }
+      collect_local_ty_names_from_ty(pkg_name, ret, ty_out)
+    }
+    Lambda(params~, ..) =>
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+      }
+    For(inits~, ..) =>
+      for init in inits {
+        collect_local_ty_names_from_ty(pkg_name, init.1, ty_out)
+      }
+    TuplePrim(op~, ..) =>
+      match op {
+        FromStruct(struct_ty~, ..) | ToStruct(struct_ty~, ..) =>
+          collect_local_ty_names_from_ty(pkg_name, struct_ty, ty_out)
+        ConsHead(label=Some(lt), ..) =>
+          collect_local_ty_names_from_ty(pkg_name, lt, ty_out)
+        FromTuple(names~, ..) =>
+          collect_local_ty_names_from_ty(pkg_name, names, ty_out)
+        LabelName(label~) | FieldGet(label~, ..) =>
+          collect_local_ty_names_from_ty(pkg_name, label, ty_out)
+        _ => ()
+      }
+    Ascribe(target_ty~, ..) =>
+      collect_local_ty_names_from_ty(pkg_name, target_ty, ty_out)
+    ConstValue(ty=cty, ..) =>
+      collect_local_ty_names_from_ty(pkg_name, cty, ty_out)
+    _ => ()
+  }
+  visit_core_expr_children(
+    expr,
+    fn(child) { collect_local_refs_from_expr(pkg_name, child, ty_out, fn_out) },
+  )
+}
+
+///|
+fn collect_local_refs_from_where(
+  pkg_name : String,
+  wbs : Array[CoreWhereBound],
+  ty_out : Array[String],
+) -> Unit {
+  for wb in wbs {
+    match wb {
+      All(target~, ..) | AllDistinct(target~) =>
+        collect_local_ty_names_from_ty(pkg_name, target, ty_out)
+      ConstEq(lhs~, rhs~) => {
+        collect_local_ty_names_from_ty(pkg_name, lhs, ty_out)
+        collect_local_ty_names_from_ty(pkg_name, rhs, ty_out)
+      }
+      AssocBound(proj~, ..) =>
+        collect_local_ty_names_from_ty(pkg_name, proj, ty_out)
+      AssocEq(proj~, rhs~) => {
+        collect_local_ty_names_from_ty(pkg_name, proj, ty_out)
+        collect_local_ty_names_from_ty(pkg_name, rhs, ty_out)
+      }
+    }
+  }
+}
+
+///|
+fn collect_local_refs_from_decl(
+  pkg_name : String,
+  decl : CoreDecl,
+  ty_out : Array[String],
+  fn_out : Array[String],
+) -> Unit {
+  match decl {
+    Struct(fields~, ..) =>
+      for f in fields {
+        collect_local_ty_names_from_ty(pkg_name, f.ty, ty_out)
+      }
+    TupleStruct(elems~, ..) =>
+      for e in elems {
+        collect_local_ty_names_from_ty(pkg_name, e, ty_out)
+      }
+    Enum(variants~, ..) =>
+      for v in variants {
+        for p in v.params {
+          collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+        }
+      }
+    TypeAlias(target~, ..) =>
+      collect_local_ty_names_from_ty(pkg_name, target, ty_out)
+    Const(ty~, value~, ..) => {
+      collect_local_ty_names_from_ty(pkg_name, ty, ty_out)
+      collect_local_refs_from_expr(pkg_name, value, ty_out, fn_out)
+    }
+    Let(ty~, value~, ..) => {
+      if ty is Some(t) {
+        collect_local_ty_names_from_ty(pkg_name, t, ty_out)
+      }
+      collect_local_refs_from_expr(pkg_name, value, ty_out, fn_out)
+    }
+    Func(where_bounds~, params~, ret~, err~, body~, ..) => {
+      collect_local_refs_from_where(pkg_name, where_bounds, ty_out)
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+      }
+      collect_local_ty_names_from_ty(pkg_name, ret, ty_out)
+      match err {
+        Typed(t) | MaybeError(t) =>
+          collect_local_ty_names_from_ty(pkg_name, t, ty_out)
+        _ => ()
+      }
+      collect_local_refs_from_expr(pkg_name, body, ty_out, fn_out)
+    }
+    AssocTrait(assoc_types~, methods~, ..) => {
+      for at in assoc_types {
+        if at.default_ty is Some(dt) {
+          collect_local_ty_names_from_ty(pkg_name, dt, ty_out)
+        }
+      }
+      for m in methods {
+        for p in m.params {
+          collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+        }
+        collect_local_ty_names_from_ty(pkg_name, m.ret, ty_out)
+      }
+    }
+    HktTrait(methods~, ..) =>
+      for m in methods {
+        for p in m.params {
+          collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+        }
+        collect_local_ty_names_from_ty(pkg_name, m.ret, ty_out)
+      }
+    AssocImpl(where_bounds~, self_ty~, assoc_bindings~, methods~, ..) => {
+      collect_local_refs_from_where(pkg_name, where_bounds, ty_out)
+      collect_local_ty_names_from_ty(pkg_name, self_ty, ty_out)
+      for ab in assoc_bindings {
+        collect_local_ty_names_from_ty(pkg_name, ab.1, ty_out)
+      }
+      for m in methods {
+        collect_local_refs_from_decl(pkg_name, m, ty_out, fn_out)
+      }
+    }
+    HktImpl(where_bounds~, template~, methods~, ..) => {
+      collect_local_refs_from_where(pkg_name, where_bounds, ty_out)
+      collect_local_ty_names_from_ty(pkg_name, template, ty_out)
+      for m in methods {
+        collect_local_refs_from_decl(pkg_name, m, ty_out, fn_out)
+      }
+    }
+    Impl(where_bounds~, self_ty~, params~, err~, body~, ..) => {
+      collect_local_refs_from_where(pkg_name, where_bounds, ty_out)
+      collect_local_ty_names_from_ty(pkg_name, self_ty, ty_out)
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+      }
+      if err is Some(Typed(t) | MaybeError(t)) {
+        collect_local_ty_names_from_ty(pkg_name, t, ty_out)
+      }
+      collect_local_refs_from_expr(pkg_name, body, ty_out, fn_out)
+    }
+    ExternFunc(params~, ret~, ..) => {
+      for p in params {
+        collect_local_ty_names_from_ty(pkg_name, p.ty, ty_out)
+      }
+      collect_local_ty_names_from_ty(pkg_name, ret, ty_out)
+    }
+    Test(body~, ..) =>
+      collect_local_refs_from_expr(pkg_name, body, ty_out, fn_out)
+    RawBlock(code~, ..) => {
+      let parsed = @cst.parse_cst(code)
+      collect_cst_ident_refs(parsed.root, ty_out)
+      for id in ty_out {
+        if !fn_out.contains(id) {
+          fn_out.push(id)
+        }
+      }
+    }
+    Using(vis~, items~, ..) =>
+      if is_public_vis(vis) {
+        for pair in items {
+          let mut sym = pair.0.trim().to_owned()
+          if sym.has_prefix("type ") {
+            sym = sym.clamped_view(start=5, end=sym.length()).to_owned()
+          }
+          if sym.find(" as ") is Some(ai) {
+            sym = sym.clamped_view(start=0, end=ai).to_owned()
+          }
+          if !sym.is_empty() && !ty_out.contains(sym) {
+            ty_out.push(sym)
+          }
+        }
+      }
+  }
+}
+
+///|
+/// Walks a CST subtree, categorizing `NamedType` references into
+/// `used_in_type_level` (inside `MatchType` or `InlineMatchExpr` scrutinee/arm pattern)
+/// vs `used_in_runtime` (all other runtime positions).
+fn classify_cst_refs_for_empty_hint(
+  node : @coppice.SyntaxNode,
+  in_type_level : Bool,
+  used_in_type_level : Map[String, Bool],
+  used_in_runtime : Map[String, Bool],
+) -> Unit {
+  let kind = @cst.GKind::from_raw(node.kind())
+  if kind == MatchType {
+    for ch in node.children() {
+      classify_cst_refs_for_empty_hint(
+        ch,
+        true,
+        used_in_type_level,
+        used_in_runtime,
+      )
+    }
+    return
+  }
+  if kind == InlineMatchExpr {
+    let chs = cst_child_nodes(node)
+    if !chs.is_empty() {
+      // Scrutinee type is type-level
+      classify_cst_refs_for_empty_hint(
+        chs[0],
+        true,
+        used_in_type_level,
+        used_in_runtime,
+      )
+      for i in 1..<chs.length() {
+        let arm = chs[i]
+        if @cst.GKind::from_raw(arm.kind()) == InlineMatchArm {
+          let achs = cst_child_nodes(arm)
+          if achs.length() >= 1 {
+            classify_cst_refs_for_empty_hint(
+              achs[0],
+              true,
+              used_in_type_level,
+              used_in_runtime,
+            )
+          }
+          if achs.length() >= 2 {
+            classify_cst_refs_for_empty_hint(
+              achs[1],
+              false,
+              used_in_type_level,
+              used_in_runtime,
+            )
+          }
+        }
+      }
+    }
+    return
+  }
+  if kind == NamedType {
+    let (pkg_opt, name, arg_nodes) = cst_parse_named_type_parts(node)
+    if pkg_opt is None && !name.is_empty() {
+      if in_type_level {
+        used_in_type_level[name] = true
+      } else {
+        used_in_runtime[name] = true
+      }
+    }
+    for a in arg_nodes {
+      classify_cst_refs_for_empty_hint(
+        a,
+        in_type_level,
+        used_in_type_level,
+        used_in_runtime,
+      )
+    }
+    return
+  }
+  for ch in node.children() {
+    classify_cst_refs_for_empty_hint(
+      ch,
+      in_type_level,
+      used_in_type_level,
+      used_in_runtime,
+    )
+  }
+}
+
+///|
+fn extract_match_type_name(node : @coppice.SyntaxNode) -> String {
+  let mut saw_kw = false
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwType {
+        saw_kw = true
+      } else if saw_kw && (tk == UpperIdent || tk == Ident) {
+        return tok.text()
+      }
+    }
+  }
+  ""
+}
+
+///|
+fn extract_empty_priv_candidate(
+  item : @coppice.SyntaxNode,
+  sp : @syn.Span,
+) -> #(name : String, kind_word : String, type_params : Array[String], span : @syn.Span)? {
+  let ik = @cst.GKind::from_raw(item.kind())
+  if ik != StructItem && ik != EnumItem {
+    return None
+  }
+  if is_public_vis(cst_parse_visibility(item)) {
+    return None
+  }
+  let attrs = cst_extract_attrs(item)
+  if attrs.any(attr_is_phantom) ||
+    attrs_suppress_warning(attrs, "unused_erased_type") ||
+    attrs_suppress_warning(attrs, "unannotated_erased_type") {
+    return None
+  }
+  let mut name = ""
+  let mut saw_kw = false
+  let mut tps : Array[String] = []
+  let mut has_body_items = false
+  let mut in_tuple_parens = false
+  for el in cst_sig_elements(item) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwStruct || tk == KwEnum {
+          saw_kw = true
+        } else if saw_kw &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        } else if ik == StructItem && tk == LParen && saw_kw {
+          in_tuple_parens = true
+        } else if tk == RParen && in_tuple_parens {
+          in_tuple_parens = false
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList {
+          let (parsed_tps, _, _) = cst_parse_type_param_list(sub)
+          tps = parsed_tps.map(fn(tp) { tp.name })
+        } else if sk == FieldDecl || sk == VariantDecl || in_tuple_parens {
+          has_body_items = true
+        }
+      }
+    }
+  }
+  if name.is_empty() || has_body_items {
+    return None
+  }
+  let kind_word = if ik == StructItem { "struct" } else { "enum" }
+  Some(#(name~, kind_word~, type_params = tps, span = sp))
+}
+
+///|
+priv struct RuntimeRefCtx {
+  pkg_name : String
+  sema_env : @sema.Env
+  match_env : @sema.MatchTypeEnv
+  used_in_runtime : Map[String, Bool]
+}
+
+///|
+fn RuntimeRefCtx::mark_type_id(
+  self : RuntimeRefCtx,
+  def : @sema.TypeId,
+) -> Unit {
+  if (def.pkg == self.pkg_name || def.pkg.is_empty()) && !def.name.is_empty() {
+    self.used_in_runtime[def.name] = true
+  }
+}
+
+///|
+/// Records local runtime type references from an elaborated `@sema.Ty`,
+/// evaluating Match Types and expanding plain aliases so types returned through
+/// Match Types (e.g. `fn make() -> Pick[Int]`) are recognized as runtime-used.
+fn RuntimeRefCtx::collect_ty(
+  self : RuntimeRefCtx,
+  ty : @sema.Ty,
+  depth~ : Int32 = 0,
+) -> Unit {
+  if depth >= 64 {
+    return
+  }
+  let next = depth + 1
+  let cur = if ty_has_reducible_type_level(ty) {
+    self.match_env.eval(ty, sema_env=self.sema_env) catch {
+      _ => ty
+    }
+  } else {
+    ty
+  }
+  match cur {
+    Named(def~, args~) => {
+      self.mark_type_id(def)
+      if self.sema_env.expand_alias_app(def, args) is Some(expanded) {
+        self.collect_ty(expanded, depth=next)
+      }
+      for a in args {
+        self.collect_ty(a, depth=next)
+      }
+    }
+    MatchTypeApp(args~, ..) =>
+      for a in args {
+        self.collect_ty(a, depth=next)
+      }
+    Option(inner) | FromStructApp(inner) => self.collect_ty(inner, depth=next)
+    Tuple(es) =>
+      for e in es {
+        self.collect_ty(e, depth=next)
+      }
+    NamedTuple(fs) =>
+      for f in fs {
+        self.collect_ty(f.1, depth=next)
+      }
+    TupleSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Elem(t) | Splice(t) => self.collect_ty(t, depth=next)
+          Mapped(r, f) => {
+            self.collect_ty(r, depth=next)
+            self.collect_ty(f, depth=next)
+          }
+        }
+      }
+    RowSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Field(k, v) => {
+            self.collect_ty(k, depth=next)
+            self.collect_ty(v, depth=next)
+          }
+          Splice(t) => self.collect_ty(t, depth=next)
+          Mapped(r, f) => {
+            self.collect_ty(r, depth=next)
+            self.collect_ty(f, depth=next)
+          }
+        }
+      }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        self.collect_ty(p, depth=next)
+      }
+      for u in using_tys {
+        self.collect_ty(u, depth=next)
+      }
+      self.collect_ty(ret, depth=next)
+      self.collect_err_ty(err, depth=next)
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      self.collect_ty(args, depth=next)
+      self.collect_ty(ret, depth=next)
+      self.collect_err_ty(err, depth=next)
+    }
+    AssocProj(base~, args~, ..) => {
+      self.collect_ty(base, depth=next)
+      for a in args {
+        self.collect_ty(a, depth=next)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_err_ty(
+  self : RuntimeRefCtx,
+  err : @sema.ErrTy,
+  depth~ : Int32 = 0,
+) -> Unit {
+  match err {
+    Typed(t) | MaybeError(t) => self.collect_ty(t, depth~)
+    _ => ()
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_params(
+  self : RuntimeRefCtx,
+  params : Array[CoreParam],
+) -> Unit {
+  for p in params {
+    self.collect_ty(p.ty)
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_pat(self : RuntimeRefCtx, pat : CorePat) -> Unit {
+  match pat {
+    Bind(_, ty~) | Alias(ty~, ..) => self.collect_ty(ty)
+    Ctor(def~, ..) | Record(def~, ..) => self.mark_type_id(def)
+    _ => ()
+  }
+  visit_core_pat_children(pat, fn(child) { self.collect_pat(child) })
+}
+
+///|
+fn RuntimeRefCtx::collect_expr_metadata(
+  self : RuntimeRefCtx,
+  expr : CoreExpr,
+) -> Unit {
+  match expr {
+    MethodRef(owner~, ..) => self.mark_type_id(owner)
+    Ctor(def~, ..) | Record(def~, ..) | RecordUpdate(def~, ..) =>
+      self.mark_type_id(def)
+    DotVariant(expected_enum=Some(def), ..) => self.mark_type_id(def)
+    IsPat(pat~, ..) | LetPat(pat~, ..) => self.collect_pat(pat)
+    Match(arms~, ..) =>
+      for arm in arms {
+        self.collect_pat(arm.pat)
+      }
+    Try(catch_~, noraise_~, ..) => {
+      for a in catch_ {
+        self.collect_pat(a.pat)
+      }
+      if noraise_ is Some(narms) {
+        for a in narms {
+          self.collect_pat(a.pat)
+        }
+      }
+    }
+    Let(ty=ann, ..) => self.collect_ty(ann)
+    LetFn(params~, ret~, ..) => {
+      self.collect_params(params)
+      self.collect_ty(ret)
+    }
+    Lambda(params~, ..) => self.collect_params(params)
+    For(inits~, ..) =>
+      for init in inits {
+        self.collect_ty(init.1)
+      }
+    ForEach(pats~, ..) =>
+      for p in pats {
+        self.collect_pat(p)
+      }
+    TuplePrim(op=FromStruct(struct_ty~, ..), ..)
+    | TuplePrim(op=ToStruct(struct_ty~, ..), ..) => self.collect_ty(struct_ty)
+    Ascribe(target_ty~, ..) => self.collect_ty(target_ty)
+    ConstValue(ty=cty, ..) => self.collect_ty(cty)
+    Passthrough(code~, ..) | Raw(code~, ..) => self.collect_raw_code(code)
+    // Note: `InlineMatch` scrutinee and arm patterns are type-level; only arm
+    // bodies are runtime, which `visit_core_expr_children` traverses.
+    _ => ()
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_raw_tokens(
+  self : RuntimeRefCtx,
+  code : String,
+  skip_decl_name~ : String = "",
+) -> Unit {
+  let toks = @cst.lex_cst(code)
+  let mut prev_sig : @cst.GKind? = None
+  let mut saw_at = false
+  let mut in_pkg_path = false
+  let mut skipped_own = false
+  for pair in toks {
+    let (tk, txt) = pair
+    if tk == Whitespace || tk == Newline || tk == LineComment || tk == DocComment {
+      continue
+    }
+    if tk == At {
+      saw_at = true
+      in_pkg_path = true
+      prev_sig = Some(tk)
+      continue
+    }
+    if in_pkg_path {
+      if tk == Dot {
+        in_pkg_path = false
+        prev_sig = Some(tk)
+        continue
+      }
+      if tk == Ident || tk == UpperIdent || tk == Slash || tk == Minus {
+        prev_sig = Some(tk)
+        continue
+      }
+      in_pkg_path = false
+      saw_at = false
+    }
+    if tk == UpperIdent {
+      if saw_at && prev_sig == Some(Dot) {
+        // Foreign `@pkg.Type` reference; skip local name marking.
+        saw_at = false
+      } else if !skipped_own &&
+        !skip_decl_name.is_empty() &&
+        txt == skip_decl_name &&
+        (prev_sig == Some(KwStruct) ||
+          prev_sig == Some(KwEnum) ||
+          prev_sig == Some(KwSuberror) ||
+          prev_sig == Some(KwType) ||
+          prev_sig == Some(KwTrait)) {
+        skipped_own = true
+      } else {
+        self.used_in_runtime[txt] = true
+      }
+    } else if tk != Dot {
+      saw_at = false
+    }
+    prev_sig = Some(tk)
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_raw_code(self : RuntimeRefCtx, code : String) -> Unit {
+  if code.trim().is_empty() {
+    return
+  }
+  let parsed = @cst.parse_cst(code)
+  let items = cst_child_nodes(parsed.root)
+  if items.is_empty() {
+    self.collect_raw_tokens(code)
+    return
+  }
+  for item in items {
+    let ik = @cst.GKind::from_raw(item.kind())
+    if ik == MatchTypeItem {
+      continue
+    }
+    let mut own_name = ""
+    if ik == StructItem ||
+      ik == EnumItem ||
+      ik == SuberrorItem ||
+      ik == TypeAliasItem ||
+      ik == TraitItem {
+      let mut saw_kw = false
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwStruct ||
+            tk == KwEnum ||
+            tk == KwSuberror ||
+            tk == KwType ||
+            tk == KwTrait {
+            saw_kw = true
+          } else if saw_kw && (tk == UpperIdent || tk == Ident) {
+            own_name = tok.text()
+            break
+          }
+        }
+      }
+    }
+    self.collect_raw_tokens(item.text(), skip_decl_name=own_name)
+  }
+}
+
+///|
+fn RuntimeRefCtx::collect_expr(self : RuntimeRefCtx, expr : CoreExpr) -> Unit {
+  self.collect_ty(expr.ty())
+  self.collect_expr_metadata(expr)
+  visit_core_expr_children(expr, fn(child) { self.collect_expr(child) })
+}
+
+///|
+fn RuntimeRefCtx::collect_decl(self : RuntimeRefCtx, decl : CoreDecl) -> Unit {
+  match decl {
+    Struct(fields~, ..) =>
+      for f in fields {
+        self.collect_ty(f.ty)
+      }
+    TupleStruct(elems~, ..) =>
+      for e in elems {
+        self.collect_ty(e)
+      }
+    Enum(variants~, ..) =>
+      for v in variants {
+        for p in v.params {
+          self.collect_ty(p.ty)
+        }
+      }
+    TypeAlias(target~, ..) => self.collect_ty(target)
+    Const(ty~, value~, ..) => {
+      self.collect_ty(ty)
+      self.collect_expr(value)
+    }
+    Let(ty~, value~, ..) => {
+      if ty is Some(t) {
+        self.collect_ty(t)
+      }
+      self.collect_expr(value)
+    }
+    Func(owner~, params~, ret~, err~, body~, ..) => {
+      if owner is Some(ow) && !ow.is_empty() {
+        self.used_in_runtime[ow] = true
+      }
+      self.collect_params(params)
+      self.collect_ty(ret)
+      self.collect_err_ty(err)
+      self.collect_expr(body)
+    }
+    AssocTrait(assoc_types~, methods~, ..) => {
+      for at in assoc_types {
+        if at.default_ty is Some(dt) {
+          self.collect_ty(dt)
+        }
+      }
+      for m in methods {
+        self.collect_params(m.params)
+        self.collect_ty(m.ret)
+      }
+    }
+    HktTrait(methods~, ..) =>
+      for m in methods {
+        self.collect_params(m.params)
+        self.collect_ty(m.ret)
+      }
+    AssocImpl(self_ty~, assoc_bindings~, methods~, ..) => {
+      self.collect_ty(self_ty)
+      for ab in assoc_bindings {
+        self.collect_ty(ab.1)
+      }
+      for m in methods {
+        self.collect_decl(m)
+      }
+    }
+    HktImpl(template~, methods~, ..) => {
+      self.collect_ty(template)
+      for m in methods {
+        self.collect_decl(m)
+      }
+    }
+    Impl(self_ty~, params~, err~, body~, ..) => {
+      self.collect_ty(self_ty)
+      self.collect_params(params)
+      if err is Some(et) {
+        self.collect_err_ty(et)
+      }
+      self.collect_expr(body)
+    }
+    ExternFunc(params~, ret~, ..) => {
+      self.collect_params(params)
+      self.collect_ty(ret)
+    }
+    Test(body~, ..) => self.collect_expr(body)
+    RawBlock(code~, ..) => self.collect_raw_code(code)
+    Using(..) => ()
+  }
+}
+
+///|
+fn collect_runtime_refs_from_decl(
+  pkg_name : String,
+  sema_env : @sema.Env,
+  match_env : @sema.MatchTypeEnv,
+  decl : CoreDecl,
+  used_in_runtime : Map[String, Bool],
+) -> Unit {
+  let ctx : RuntimeRefCtx = { pkg_name, sema_env, match_env, used_in_runtime, }
+  ctx.collect_decl(decl)
+}

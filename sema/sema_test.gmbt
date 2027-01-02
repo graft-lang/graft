@@ -1,0 +1,2184 @@
+///|
+fn capture_sema_err_code(f : () -> Unit raise @sema.SemaError) -> String {
+  try {
+    f()
+    ""
+  } catch {
+    err => err.code()
+  }
+}
+
+///|
+fn resolve_src(ty_src : String) using (env : @sema.Env) -> @sema.Ty raise {
+  env.resolve_type(@syn.parse_type(ty_src))
+}
+
+///|
+fn assert_from_struct_opaque(ty : @sema.Ty) using (
+  env : @sema.Env,
+) -> Unit raise {
+  let code = capture_sema_err_code(
+    fn() raise @sema.SemaError {
+      let _ = env.resolve_from_struct(ty)
+    },
+  )
+  assert_eq(code, "E-FROM-STRUCT-OPAQUE")
+}
+
+///|
+test "alias expansion, generic alias, and alias cycle error" {
+  let src =
+    #|pub type UserId = UInt64
+    #|pub type PairOf[T] = (T, UserId)
+    #|pub(all) struct Entry {
+    #|  id : UserId
+    #|  pair : PairOf[String]
+    #|}
+  let file = @syn.parse_file(src, path="alias.mbt")
+  let env = @sema.Env::build(pkg_name="app/core", sources=[file])
+  let s = env.lookup_struct({ pkg: "app/core", name: "Entry", }).unwrap()
+  guard s.kind is Record(fields) else { fail("expected record") }
+  assert_eq(env.resolve_type(fields[0].ty), @sema.Ty::Prim(UInt64))
+  assert_eq(
+    env.resolve_type(fields[1].ty),
+    @sema.Ty::Tuple([@sema.Ty::Prim(String), @sema.Ty::Prim(UInt64)]),
+  )
+
+  let cyclic_src =
+    #|pub type A = B
+    #|pub type B = A
+    #|pub struct Holder { x : A }
+  let cfile = @syn.parse_file(cyclic_src, path="cycle.mbt")
+  let cenv = @sema.Env::build(pkg_name="app/cycle", sources=[cfile])
+  let ch = cenv.lookup_struct({ pkg: "app/cycle", name: "Holder", }).unwrap()
+  guard ch.kind is Record(cfields) else { fail("expected record") }
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = cenv.resolve_type(cfields[0].ty)
+      },
+    ),
+    "E-ALIAS-CYCLE",
+  )
+}
+
+///|
+test "cross-package mbti loading, alias resolution, and inspect_adt visibility gate" {
+  let dep_mbti =
+    #|package "org/dep"
+    #|
+    #|pub type Tag = UInt32
+    #|
+    #|pub(all) struct Boxed[T] {
+    #|  tag : Tag
+    #|  value : T
+    #|}
+    #|
+    #|pub struct ReadOnly {
+    #|  secret : Int32
+    #|}
+    #|
+    #|pub type Handle
+  let dep = @syn.parse_mbti(dep_mbti, path="dep.generated.mbti")
+  given env : @sema.Env = @sema.Env::build(
+    pkg_name="org/app",
+    imports=[{ alias_: "d", package_name: "org/dep", }],
+    deps_mbti=[dep],
+  )
+  let boxed_ty = resolve_src("@d.Boxed[Int64]")
+  guard env.inspect_adt(boxed_ty) is Record(fields~, public_ctor=true) else {
+    fail("expected public Record view for Boxed[Int64]")
+  }
+  assert_eq(fields.length(), 2)
+  assert_eq(fields[0].ty, @sema.Ty::Prim(UInt32))
+  assert_eq(fields[1].ty, @sema.Ty::Prim(Int64))
+
+  let ro_ty = resolve_src("@d.ReadOnly")
+  guard env.inspect_adt(ro_ty) is Record(public_ctor=false, ..) else {
+    fail("expected Record view with public_ctor=false")
+  }
+
+  let handle_ty = resolve_src("@d.Handle")
+  assert_eq(env.inspect_adt(handle_ty), @sema.AdtView::OpaqueSealed)
+
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = env.inspect_adt(@sema.Ty::Param("T"))
+      },
+    ),
+    "E-ABSTRACT-INTROSPECT",
+  )
+}
+
+///|
+test "topo_sort handles out-of-order structs and detects cyclic SCC" {
+  let src =
+    #|pub type HeaderAlias = Header
+    #|pub struct Packet {
+    #|  hdr : HeaderAlias
+    #|  code : UInt32
+    #|}
+    #|pub struct Header {
+    #|  ver : UInt16
+    #|}
+    #|pub struct NodeA { b : NodeB? }
+    #|pub struct NodeB { a : NodeA? }
+  let file = @syn.parse_file(src, path="order.mbt")
+  let env = @sema.Env::build(pkg_name="p", sources=[file])
+  let pkt : @sema.TypeId = { pkg: "p", name: "Packet", }
+  let hdr : @sema.TypeId = { pkg: "p", name: "Header", }
+  let sccs = env.topo_sort([pkt, hdr])
+  assert_eq(sccs.length(), 2)
+  assert_eq(sccs[0], { nodes: [hdr], is_cyclic: false, })
+  assert_eq(sccs[1], { nodes: [pkt], is_cyclic: false, })
+
+  let na : @sema.TypeId = { pkg: "p", name: "NodeA", }
+  let nb : @sema.TypeId = { pkg: "p", name: "NodeB", }
+  let cyc = env.topo_sort([na, nb])
+  assert_eq(cyc.length(), 1)
+  assert_true(cyc[0].is_cyclic)
+  assert_eq(cyc[0].nodes.length(), 2)
+}
+
+///|
+test "used_type_params ignores phantom parameters and penetrates aliases" {
+  let src =
+    #|pub type Wrap[X] = X
+    #|pub struct Tagged[Tag] {
+    #|  id : UInt32
+    #|}
+    #|pub struct Boxed[T, Tag] {
+    #|  item : Wrap[T]
+    #|}
+    #|pub enum Event[T, Ghost] {
+    #|  Empty
+    #|  Data(Wrap[T])
+    #|}
+  let file = @syn.parse_file(src, path="phantom.mbt")
+  let env = @sema.Env::build(pkg_name="p", sources=[file])
+  let tagged = env.lookup_struct({ pkg: "p", name: "Tagged", }).unwrap()
+  let boxed = env.lookup_struct({ pkg: "p", name: "Boxed", }).unwrap()
+  let event = env.lookup_enum({ pkg: "p", name: "Event", }).unwrap()
+  assert_eq(env.used_type_params_struct(tagged), [])
+  assert_eq(env.used_type_params_struct(boxed), ["T"])
+  assert_eq(env.used_type_params_enum(event), ["T"])
+}
+
+///|
+test "synth_instance resolves recursive generic impls across local and mbti rules" {
+  let dep_mbti =
+    #|package "org/braid"
+    #|
+    #|pub(open) trait Send {
+    #|  fn send(Self) -> Unit
+    #|}
+    #|pub impl Send for UInt32
+    #|pub impl[T : Send] Send for Array[T]
+  let local_src =
+    #|pub struct Boxed[T] { val : T }
+    #|pub struct NoSend { raw : Int64 }
+    #|pub impl[T : @braid.Send] @braid.Send for Boxed[T]
+  let dep = @syn.parse_mbti(dep_mbti, path="braid.mbti")
+  let file = @syn.parse_file(local_src, path="local.mbt")
+  given env : @sema.Env = @sema.Env::build(
+    pkg_name="org/app",
+    sources=[file],
+    deps_mbti=[dep],
+  )
+  let send_trait = env.resolve_trait("@braid.Send")
+  let goal_ok = resolve_src("Array[Boxed[UInt32]]")
+  guard env.synth_instance(send_trait, goal_ok) is Some(inst) else {
+    fail("expected recursive Send instance")
+  }
+  assert_eq(inst.sub_instances.length(), 1)
+  assert_eq(inst.sub_instances[0].sub_instances.length(), 1)
+
+  let goal_fail = resolve_src("Array[Boxed[NoSend]]")
+  assert_true(env.synth_instance(send_trait, goal_fail) is None)
+}
+
+///|
+test "TypeOracle, lookup_method (inherent + trait), strict unresolved types, and MacroScopeTable" {
+  let src =
+    #|pub(open) trait Printable {
+    #|  fn render(Self) -> String
+    #|}
+    #|pub(all) struct Widget {
+    #|  label : String
+    #|}
+    #|pub fn Widget::width(self : Widget) -> Int32 { 10 }
+    #|pub impl Printable for Widget with fn render(self) { self.label }
+  let file = @syn.parse_file(src, path="ui.mbt")
+  given env : @sema.Env = @sema.Env::build(pkg_name="app/ui", sources=[file])
+  let oracle : &@sema.TypeOracle = env
+  let widget_ty = oracle.resolve_type_in(
+    @syn.parse_type("Widget"),
+    "app/ui",
+    [],
+    @syn.Span::empty(),
+  )
+  let inherent = oracle.lookup_method(widget_ty, "width")
+  assert_eq(inherent.length(), 1)
+  assert_true(inherent[0] is Inherent(..))
+  let trait_m = oracle.lookup_method(widget_ty, "render")
+  assert_eq(trait_m.length(), 1)
+  assert_true(trait_m[0] is TraitMethod(..))
+
+  // Unresolved local type raises UnresolvedType instead of silently succeeding.
+  let no_such = @syn.parse_type("NoSuchType")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = env.resolve_type(no_such)
+      },
+    ),
+    "E-UNRESOLVED-TYPE",
+  )
+
+  // Unknown package alias raises UnknownPackageAlias.
+  let nope_thing = @syn.parse_type("@nope.Thing")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = env.resolve_type(nope_thing)
+      },
+    ),
+    "E-UNKNOWN-PKG-ALIAS",
+  )
+
+  // Builtin Option check rejects user-defined @my/pkg.Option.
+  let user_opt : @sema.Ty = Named(
+    def={ pkg: "my/pkg", name: "Option", },
+    args=[Prim(Int32)],
+  )
+  assert_true(user_opt.as_builtin_option() is None)
+  let std_opt : @sema.Ty = Option(Prim(Int32))
+  assert_eq(std_opt.as_builtin_option(), Some(@sema.Ty::Prim(Int32)))
+
+  // MacroScopeTable subset and relative unmarking.
+  let tbl = @sema.MacroScopeTable::new()
+  let s0 = @sema.MacroScopeSetId::empty()
+  let s1 = tbl.add_mark(s0, 3)
+  let s12 = tbl.add_mark(s1, 7)
+  assert_true(tbl.is_subset(s0, s12))
+  assert_true(tbl.is_subset(s1, s12))
+  assert_true(!tbl.is_subset(s12, s1))
+  assert_eq(tbl.remove_mark(s12, 7), s1)
+
+  // Plain Arrow with empty `using_tys` renders without a `using (...)` clause.
+  let arr : @sema.Ty = Arrow(
+    params=[Prim(Int32), widget_ty],
+    using_tys=[],
+    ret=Prim(String),
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  assert_eq(
+    arr.to_gmbt_source(current_pkg="app/ui"),
+    "(Int32, Widget) -> String",
+  )
+  assert_eq(arr.to_source(current_pkg="app/ui"), "(Int32, Widget) -> String")
+}
+
+///|
+test "same_type_id normalization, AssocProj, is_nocancel, and match_err_ty Error-only gate" {
+  // Canonical builtin TypeId normalization across "" and "moonbitlang/core/builtin".
+  let id_cases : Array[#(
+    a : @sema.TypeId,
+    b : @sema.TypeId,
+    expect_same : Bool,
+  )] = [
+    #(
+      a = { pkg: "", name: "Array", },
+      b = { pkg: "moonbitlang/core/builtin", name: "Array", },
+      expect_same = true,
+    ),
+    #(
+      a = { pkg: "", name: "Int", },
+      b = { pkg: "moonbitlang/core/builtin", name: "Int32", },
+      expect_same = true,
+    ),
+    #(
+      a = { pkg: "moonbitlang/core/builtin", name: "UInt", },
+      b = { pkg: "", name: "UInt32", },
+      expect_same = true,
+    ),
+    #(
+      a = { pkg: "my/pkg", name: "Array", },
+      b = { pkg: "", name: "Array", },
+      expect_same = false,
+    ),
+    #(
+      a = { pkg: "", name: "Custom", },
+      b = { pkg: "moonbitlang/core/builtin", name: "Custom", },
+      expect_same = false,
+    ),
+  ]
+  for tc in id_cases {
+    assert_eq(@sema.same_type_id(tc.a, tc.b), tc.expect_same)
+  }
+
+  // Ty::AssocProj formatting, subst, instantiate_quant, contains_meta, sealed family, and apart.
+  let m0 = @sema.MetaId::from_raw(4)
+  let proj : @sema.Ty = AssocProj(
+    base=Param("T"),
+    trait_id=Some({ pkg: "org/par", name: "ParTask", }),
+    assoc="Output",
+    args=[Quant(0), Meta(m0)],
+  )
+  assert_true(proj.contains_meta())
+  assert_eq(@sema.ty_sealed_family(proj), @sema.SealedFamily::Abstract)
+  assert_eq(@sema.apart(proj, Prim(Int32)), @sema.Disjointness::MayOverlap)
+  let params : Array[String] = []
+  proj.collect_params(params)
+  assert_eq(params, ["T"])
+  let refs : Array[@sema.TypeId] = []
+  proj.referenced_types(refs)
+  assert_eq(refs, [{ pkg: "org/par", name: "ParTask", }])
+  let subbed = proj.subst(Map([("T", Prim(String))])).instantiate_quant(
+    [Prim(Int32)],
+  )
+  assert_eq(
+    subbed.to_gmbt_source(current_pkg="org/app"),
+    "<String as @org/par.ParTask>::Output[Int32, ?m4]",
+  )
+
+  // `is_nocancel` formatting on Arrow and FnFromTuple.
+  let nc_arr = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    ret=Prim(Unit),
+    err=DefaultError,
+    is_async=true,
+    is_nocancel=true,
+  )
+  assert_eq(nc_arr.to_source(), "async (Int32) -> Unit raise nocancel")
+  assert_eq(nc_arr.to_gmbt_source(), "async (Int32) -> Unit raise nocancel")
+  let nc_fn = @sema.Ty::fn_from_tuple(
+    args=Tuple([Prim(Int32)]),
+    ret=Prim(Bool),
+    err=Noraise,
+    is_async=true,
+    is_nocancel=true,
+  )
+  assert_eq(nc_fn.to_source(), "async (Int32) -> Bool noraise nocancel")
+  assert_eq(nc_fn.to_gmbt_source(), "async Fn[(Int32,), Bool] noraise nocancel")
+
+  // `match_err_ty`: `MaybeError(MyErr)` MUST NOT match `DefaultError`; only builtin `Error` may.
+  let tr : @sema.TraitId = { pkg: "p", name: "FnTrait", }
+  let sp = @syn.Span::empty()
+  let my_err_ty : @syn.TypeExpr = Name(pkg=None, name="MyErr", args=[])
+  let builtin_err_ty : @syn.TypeExpr = Name(pkg=None, name="Error", args=[])
+  let impl_my_err : @syn.ImplDecl = {
+    type_params: [],
+    self_ty: Arrow(
+      params=[Name(pkg=None, name="Int32", args=[])],
+      ret=Name(pkg=None, name="Int32", args=[]),
+      err=MaybeError(my_err_ty),
+      is_async=false,
+      is_nocancel=false,
+    ),
+    trait_name: "FnTrait",
+    method_name: None,
+    vis: PubAll,
+    attrs: [],
+    docs: [],
+    span: sp,
+  }
+  let impl_builtin_err : @syn.ImplDecl = {
+    type_params: [],
+    self_ty: Arrow(
+      params=[Name(pkg=None, name="String", args=[])],
+      ret=Name(pkg=None, name="String", args=[]),
+      err=MaybeError(builtin_err_ty),
+      is_async=false,
+      is_nocancel=false,
+    ),
+    trait_name: "FnTrait",
+    method_name: None,
+    vis: PubAll,
+    attrs: [],
+    docs: [],
+    span: sp,
+  }
+  let base_file = @syn.parse_file(
+    "pub suberror MyErr { Boom }\npub(open) trait FnTrait { fn run(Self) -> Unit }",
+    path="err_match.mbt",
+  )
+  let decls = base_file.decls.copy()
+  decls.push(Impl(impl_my_err))
+  decls.push(Impl(impl_builtin_err))
+  let env = @sema.Env::build(
+    pkg_name="p",
+    sources=[{ path: "err_match.mbt", decls, }],
+  )
+  let target_default_err_int = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    ret=Prim(Int32),
+    err=DefaultError,
+  )
+  let target_typed_myerr = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    ret=Prim(Int32),
+    err=Typed(Named(def={ pkg: "p", name: "MyErr", }, args=[])),
+  )
+  let target_default_err_str = @sema.Ty::arrow(
+    params=[Prim(String)],
+    ret=Prim(String),
+    err=DefaultError,
+  )
+  // MaybeError(MyErr) MUST NOT match untyped DefaultError, MUST match Typed(MyErr).
+  assert_eq(env.search_instance(tr, target_default_err_int), Missing)
+  assert_true(env.search_instance(tr, target_typed_myerr) is Unique(_))
+  // MaybeError(Error) MUST match untyped DefaultError.
+  assert_true(env.search_instance(tr, target_default_err_str) is Unique(_))
+}
+
+///|
+test "gmbt_structs visibility gate, strict resolution, topo_sort, and cross-pkg priv field sealing" {
+  let dep_src =
+    #|pub(all) struct MixedPub {
+    #|  id : Int32
+    #|  priv secret : String
+    #|}
+    #|
+    #|pub(all) struct CleanPub {
+    #|  id : Int32
+    #|}
+  let dep_sf = @syn.parse_file(dep_src, path="dep.mbt")
+  let dep : @syn.MbtiFile = {
+    package_name: "org/dep",
+    imports: [],
+    decls: dep_sf.decls,
+    impls: [],
+  }
+  given env : @sema.Env = @sema.Env::build(
+    pkg_name="org/app",
+    imports=[{ alias_: "d", package_name: "org/dep", }],
+    deps_mbti=[dep],
+  )
+  // Cross-pkg pub(all) struct with a priv field is sealed as OpaqueSealed & rejected by FromStruct.
+  let mixed_ty = resolve_src("@d.MixedPub")
+  assert_eq(env.inspect_adt(mixed_ty), @sema.AdtView::OpaqueSealed)
+  assert_from_struct_opaque(mixed_ty)
+
+  // Same-package view of MixedPub still sees both fields.
+  assert_true(
+    env.inspect_adt(mixed_ty, from_pkg="org/dep") is Record(
+      public_ctor=true,
+      ..
+    ),
+  )
+
+  // CleanPub without priv fields stays publicly constructible cross-pkg.
+  let clean_ty = resolve_src("@d.CleanPub")
+  assert_true(env.inspect_adt(clean_ty) is Record(public_ctor=true, ..))
+
+  // gmbt_structs with per-field visibility, strict resolve_type, and topo_sort.
+  let g_inner : @sema.TypeId = { pkg: "org/app", name: "GInner", }
+  let g_outer : @sema.TypeId = { pkg: "org/app", name: "GOuter", }
+  let g_foreign : @sema.TypeId = { pkg: "org/dep", name: "GForeignMixed", }
+  env.register_gmbt_struct(
+    g_inner,
+    fields=[("val", Prim(Int32), false)],
+    vis=PubAll,
+  )
+  env.register_gmbt_struct(
+    g_outer,
+    fields=[("inner", Named(def=g_inner, args=[]), false)],
+    vis=PubAll,
+  )
+  env.register_gmbt_struct(
+    g_foreign,
+    fields=[("ok", Prim(Int32), false), ("hidden", Prim(String), false)],
+    vis=PubAll,
+    field_vis=[PubAll, Private],
+  )
+  // Strict resolve_type resolves gmbt_structs.
+  assert_eq(resolve_src("GOuter"), @sema.Ty::Named(def=g_outer, args=[]))
+  // topo_sort orders GInner before GOuter.
+  let sccs = env.topo_sort([g_outer, g_inner])
+  assert_eq(sccs.length(), 2)
+  assert_eq(sccs[0], { nodes: [g_inner], is_cyclic: false, })
+  assert_eq(sccs[1], { nodes: [g_outer], is_cyclic: false, })
+  // Cross-pkg gmbt_struct with Private field seals as OpaqueSealed & fails FromStruct.
+  assert_eq(
+    env.inspect_adt(Named(def=g_foreign, args=[])),
+    @sema.AdtView::OpaqueSealed,
+  )
+  assert_from_struct_opaque(Named(def=g_foreign, args=[]))
+}
+
+///|
+test "Env::build rejects cross-pkg readonly trait impl, orphan impl, overlap, and mbti sealed impl; synth_instance Overflow vs Missing" {
+  // Cross-pkg impl of readonly `pub trait` (not `pub(open)`) rejected with E-SEALED-TRAIT-IMPL.
+  let ro_dep_src =
+    #|package "org/ro"
+    #|
+    #|pub trait SealedReadonly {
+    #|  fn tag(Self) -> Int32
+    #|}
+  let ro_dep = @syn.parse_mbti(ro_dep_src, path="ro.mbti")
+  let ro_app_src =
+    #|pub struct Local {}
+    #|pub impl @ro.SealedReadonly for Local with fn tag(_self) { 1 }
+  let ro_app = @syn.parse_file(ro_app_src, path="ro_app.mbt")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = @sema.Env::build(
+          pkg_name="org/app",
+          sources=[ro_app],
+          deps_mbti=[ro_dep],
+        )
+      },
+    ),
+    "E-SEALED-TRAIT-IMPL",
+  )
+
+  // Orphan impl in local source rejected with E-ORPHAN-IMPL.
+  let open_dep_src =
+    #|package "org/open"
+    #|
+    #|pub(open) trait OpenTr {
+    #|  fn f(Self) -> Unit
+    #|}
+  let open_dep = @syn.parse_mbti(open_dep_src, path="open.mbti")
+  let orphan_app_src =
+    #|pub impl @open.OpenTr for Int32 with fn f(_self) { () }
+  let orphan_app = @syn.parse_file(orphan_app_src, path="orphan_app.mbt")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = @sema.Env::build(
+          pkg_name="org/app",
+          sources=[orphan_app],
+          deps_mbti=[open_dep],
+        )
+      },
+    ),
+    "E-ORPHAN-IMPL",
+  )
+
+  // Multi-method impl of the SAME trait on the SAME type succeeds, while overlapping impls fail.
+  let multi_ok_src =
+    #|pub(open) trait Multi {
+    #|  fn a(Self) -> Int32
+    #|  fn b(Self) -> Int32
+    #|}
+    #|pub struct Item {}
+    #|pub impl Multi for Item with fn a(_self) { 1 }
+    #|pub impl Multi for Item with fn b(_self) { 2 }
+  let multi_ok = @syn.parse_file(multi_ok_src, path="multi.mbt")
+  let multi_env = @sema.Env::build(pkg_name="org/app", sources=[multi_ok])
+  assert_eq(
+    multi_env.impls_for_trait({ pkg: "org/app", name: "Multi", }).length(),
+    1,
+  )
+
+  let overlap_raw =
+    #|pub(open) trait Tr { fn f(Self) -> Unit }
+    #|pub struct Wrap[T] { v : T }
+    #|pub impl[T] Tr for Wrap[T] with fn f(_self) { () }
+    #|pub impl Tr for Wrap[Int32] with fn f(_self) { () }
+  let overlap_src = @syn.parse_file(overlap_raw, path="overlap.mbt")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = @sema.Env::build(pkg_name="org/app", sources=[overlap_src])
+      },
+    ),
+    "E-IMPL-OVERLAP",
+  )
+
+  // `search_instance` distinguishes Overflow (depth & step budget) from Missing without poisoning.
+  let deep_src =
+    #|pub(open) trait Deep { fn d(Self) -> Unit }
+    #|pub struct Nest[T] { v : T }
+    #|pub impl Deep for Int32 with fn d(_self) { () }
+    #|pub impl[T : Deep] Deep for Nest[T] with fn d(_self) { () }
+  let deep_env = @sema.Env::build(
+    pkg_name="org/deep",
+    sources=[@syn.parse_file(deep_src, path="deep.mbt")],
+  )
+  let deep_tr : @sema.TraitId = { pkg: "org/deep", name: "Deep", }
+  let nest_id : @sema.TypeId = { pkg: "org/deep", name: "Nest", }
+  let mut nested : @sema.Ty = Prim(Int32)
+  for _ in 0..<6 {
+    nested = Named(def=nest_id, args=[nested])
+  }
+  // Depth budget exceeded -> Overflow (not Missing).
+  assert_eq(deep_env.search_instance(deep_tr, nested, max_depth=3), Overflow)
+  // Step budget exceeded -> Overflow.
+  assert_eq(deep_env.search_instance(deep_tr, nested, max_steps=3), Overflow)
+  // Sufficient budget succeeds (no poisoned cache).
+  assert_true(deep_env.search_instance(deep_tr, nested) is Unique(_))
+  // Truly missing target returns Missing (not Overflow).
+  assert_eq(deep_env.search_instance(deep_tr, Prim(Bool)), Missing)
+  // Open-meta target returns Missing and does not poison anything.
+  assert_eq(
+    deep_env.search_instance(
+      deep_tr,
+      Named(def=nest_id, args=[Meta(@sema.MetaId::from_raw(0))]),
+    ),
+    Missing,
+  )
+}
+
+///|
+test "sema: Ty::to_display_source formats idiomatic MoonBit names without rewriting labels or codegen" {
+  let i32 : @sema.Ty =.Prim(.Int32)
+  let u32 : @sema.Ty =.Prim(.UInt32)
+  let f32 : @sema.Ty =.Prim(.Float)
+  let f64 : @sema.Ty =.Prim(.Double)
+
+  // Codegen surfaces (`to_source`, `to_gmbt_source`) remain unchanged.
+  assert_eq(@sema.PrimTy::Int32.to_source(), "Int32")
+  assert_eq(@sema.PrimTy::UInt32.to_source(), "UInt32")
+  assert_eq(i32.to_source(), "Int32")
+  assert_eq(u32.to_gmbt_source(), "UInt32")
+
+  // Display surface prints idiomatic MoonBit names.
+  assert_eq(@sema.PrimTy::Int32.to_display_name(), "Int")
+  assert_eq(@sema.PrimTy::UInt32.to_display_name(), "UInt")
+  assert_eq(i32.to_display_source(), "Int")
+  assert_eq(u32.to_display_source(), "UInt")
+  assert_eq(f32.to_display_source(), "Float")
+  assert_eq(f64.to_display_source(), "Double")
+
+  // Labels, field labels, type names, and surrogate-pair emoji stay intact.
+  assert_eq(@sema.Ty::Label("Int32").to_display_source(), "\"Int32\"")
+  assert_eq(@sema.Ty::Label("UInt32").to_display_source(), "\"UInt32\"")
+  assert_eq(@sema.Ty::Label("🚀").to_display_source(), "\"🚀\"")
+  let named_i32 : @sema.Ty =.Named(def={ pkg: "", name: "Int32", }, args=[])
+  assert_eq(named_i32.to_display_source(), "Int32")
+  let row : @sema.Ty =.NamedTuple([("Int32", i32), ("UInt32", u32)])
+  assert_eq(row.to_display_source(), "#(Int32 : Int, UInt32 : UInt)")
+
+  // Builtin prelude package prefix is omitted.
+  let arr : @sema.Ty =.Named(
+    def={ pkg: "moonbitlang/core/builtin", name: "Array", },
+    args=[i32],
+  )
+  assert_eq(arr.to_display_source(), "Array[Int]")
+
+  // `FnFromTuple` normalizes to `(A, B) -> R` / `() -> R`.
+  let f_pair : @sema.Ty =.fn_from_tuple(args=.Tuple([i32, u32]), ret=f32)
+  assert_eq(f_pair.to_display_source(), "(Int, UInt) -> Float")
+  let f_unit : @sema.Ty =.fn_from_tuple(args=.Prim(.Unit), ret=f64)
+  assert_eq(f_unit.to_display_source(), "() -> Double")
+}
+
+///|
+test "sema: #graft.erased registration, lookup, is_known_type, nominal_arity, inspect_adt, and FromStruct rejection" {
+  let src =
+    #|pub struct Visible { x : Int32 }
+  let file = @syn.parse_file(src, path="erased.mbt")
+  let env = @sema.Env::build(pkg_name="app/ct", sources=[file])
+
+  let sp = @syn.Span::empty()
+  let nil_id : @sema.TypeId = { pkg: "app/ct", name: "Nil", }
+  let cons_id : @sema.TypeId = { pkg: "app/ct", name: "Cons", }
+  let proc_id : @sema.TypeId = { pkg: "app/ct", name: "Proc", }
+  let intr_id : @sema.TypeId = { pkg: "app/ct", name: "Intrinsic", }
+  let pow_id : @sema.TypeId = { pkg: "app/ct", name: "Pow", }
+  let flag_id : @sema.TypeId = { pkg: "app/ct", name: "Flag", }
+  let row_tag_id : @sema.TypeId = { pkg: "app/ct", name: "RowTag", }
+
+  let nil_entry : @sema.ErasedTypeEntry = {
+    id: nil_id,
+    vis: Private,
+    params: [],
+    span: sp,
+  }
+  let cons_entry : @sema.ErasedTypeEntry = {
+    id: cons_id,
+    vis: Private,
+    params: [{ name: "Car", kind: Any, }, { name: "Cdr", kind: Any, }],
+    span: sp,
+  }
+  let proc_entry : @sema.ErasedTypeEntry = {
+    id: proc_id,
+    vis: PubReadonly,
+    params: [
+      { name: "Params", kind: Tuple, },
+      { name: "Closure", kind: Tuple, },
+      { name: "Body", kind: Any, },
+    ],
+    span: sp,
+  }
+  let intr_entry : @sema.ErasedTypeEntry = {
+    id: intr_id,
+    vis: PubReadonly,
+    params: [{ name: "Name", kind: Label, }],
+    span: sp,
+  }
+  let pow_entry : @sema.ErasedTypeEntry = {
+    id: pow_id,
+    vis: Default,
+    params: [{ name: "Base", kind: Any, }, { name: "Exp", kind: ConstInt, }],
+    span: sp,
+  }
+  let flag_entry : @sema.ErasedTypeEntry = {
+    id: flag_id,
+    vis: PubAll,
+    params: [{ name: "B", kind: ConstBool, }],
+    span: sp,
+  }
+  let row_tag_entry : @sema.ErasedTypeEntry = {
+    id: row_tag_id,
+    vis: PubReadonly,
+    params: [{ name: "Row", kind: NamedTuple, }],
+    span: sp,
+  }
+
+  assert_false(env.is_erased_type(nil_id))
+  assert_false(env.is_known_type(nil_id))
+  assert_eq(env.lookup_erased_type(nil_id), None)
+  assert_eq(env.nominal_arity(nil_id), None)
+
+  env.register_erased_type(nil_entry)
+  env.register_erased_type(cons_entry)
+  env.register_erased_type(proc_entry)
+  env.register_erased_type(intr_entry)
+  env.register_erased_type(pow_entry)
+  env.register_erased_type(flag_entry)
+  env.register_erased_type(row_tag_entry)
+
+  // Registration, lookup, and visibility helper.
+  assert_true(env.is_erased_type(nil_id))
+  assert_true(env.is_erased_type(cons_id))
+  assert_false(env.is_erased_type({ pkg: "app/ct", name: "Visible", }))
+  assert_eq(env.lookup_erased_type(nil_id), Some(nil_entry))
+  assert_eq(env.lookup_erased_type(proc_id), Some(proc_entry))
+  assert_eq(env.lookup_erased_type(intr_id), Some(intr_entry))
+  assert_eq(env.lookup_erased_type(pow_id), Some(pow_entry))
+  assert_eq(env.lookup_erased_type(flag_id), Some(flag_entry))
+  assert_eq(env.lookup_erased_type(row_tag_id), Some(row_tag_entry))
+  assert_false(nil_entry.is_pub())
+  assert_false(pow_entry.is_pub())
+  assert_true(proc_entry.is_pub())
+  assert_true(flag_entry.is_pub())
+
+  // is_known_type and nominal_arity.
+  assert_true(env.is_known_type(nil_id))
+  assert_true(env.is_known_type(cons_id))
+  assert_eq(env.nominal_arity(nil_id), Some(0))
+  assert_eq(env.nominal_arity(cons_id), Some(2))
+  assert_eq(env.nominal_arity(proc_id), Some(3))
+  assert_eq(env.nominal_arity(intr_id), Some(1))
+  assert_eq(env.nominal_arity(pow_id), Some(2))
+  assert_eq(env.nominal_arity(flag_id), Some(1))
+  assert_eq(env.nominal_arity(row_tag_id), Some(1))
+
+  // Strict resolve_type succeeds on matching arity and fails on arity mismatch.
+  let resolved_cons = env.resolve_type(@syn.parse_type("Cons[Int32, Nil]"))
+  assert_eq(
+    resolved_cons,
+    @sema.Ty::Named(
+      def=cons_id,
+      args=[@sema.Ty::Prim(Int32), @sema.Ty::Named(def=nil_id, args=[])],
+    ),
+  )
+  let bad_cons = @syn.parse_type("Cons[Int32]")
+  assert_eq(
+    capture_sema_err_code(
+      fn() raise @sema.SemaError {
+        let _ = env.resolve_type(bad_cons)
+      },
+    ),
+    "E-ARITY-MISMATCH",
+  )
+
+  // inspect_adt returns OpaqueSealed (both same-package and cross-package).
+  let nil_ty : @sema.Ty =.Named(def=nil_id, args=[])
+  assert_eq(env.inspect_adt(nil_ty), @sema.AdtView::OpaqueSealed)
+  assert_eq(
+    env.inspect_adt(resolved_cons, from_pkg="other/pkg"),
+    @sema.AdtView::OpaqueSealed,
+  )
+  assert_true(env.is_abstract_opaque_type(nil_id))
+  assert_true(env.is_abstract_opaque_type(cons_id, from_pkg="other/pkg"))
+
+  // resolve_from_struct rejects erased types with E-FROM-STRUCT-OPAQUE and dedicated message.
+  let erased_err = try {
+    let _ = env.resolve_from_struct(resolved_cons)
+    None
+  } catch {
+    err => Some(err)
+  }
+  guard erased_err is Some(@sema.SemaError::FromStructOpaque(is_erased=true, ..) as err) else {
+    fail("expected FromStructOpaque(is_erased=true)")
+  }
+  assert_eq(err.code(), "E-FROM-STRUCT-OPAQUE")
+  assert_true(err.summary().contains("#graft.erased"))
+  assert_true(err.primary_label().contains("#graft.erased"))
+  assert_true(err.help_hint().unwrap_or("").contains("#graft.erased"))
+
+  // Ordinary non-struct concrete type reports non-struct message (not "make the struct pub(all)").
+  let prim_err = try {
+    let _ = env.resolve_from_struct(@sema.Ty::Prim(Int32))
+    None
+  } catch {
+    err => Some(err)
+  }
+  guard prim_err is Some(
+    @sema.SemaError::FromStructOpaque(is_erased=false, is_non_struct=true, ..) as perr
+  ) else {
+    fail("expected FromStructOpaque(is_erased=false, is_non_struct=true)")
+  }
+  assert_eq(perr.code(), "E-FROM-STRUCT-OPAQUE")
+  assert_false(perr.summary().contains("#graft.erased"))
+  assert_true(perr.summary().contains("requires a `struct` type"))
+  assert_false(perr.help_hint().unwrap_or("").contains("make the struct"))
+}
+
+///|
+test "sema: apart nominal disjointness, injectivity, and Match Type reduction on #graft.erased types" {
+  let env = @sema.Env::build(pkg_name="app/lisp")
+  let sp = @syn.Span::empty()
+  let nil_id : @sema.TypeId = { pkg: "app/lisp", name: "Nil", }
+  let cons_id : @sema.TypeId = { pkg: "app/lisp", name: "Cons", }
+  let proc_id : @sema.TypeId = { pkg: "app/lisp", name: "Proc", }
+  let intr_id : @sema.TypeId = { pkg: "app/lisp", name: "Intrinsic", }
+  let pow_id : @sema.TypeId = { pkg: "app/lisp", name: "Pow", }
+
+  env.register_erased_type({ id: nil_id, vis: Private, params: [], span: sp, })
+  env.register_erased_type(
+    {
+      id: cons_id,
+      vis: Private,
+      params: [{ name: "Car", kind: Any, }, { name: "Cdr", kind: Any, }],
+      span: sp,
+    },
+  )
+  env.register_erased_type(
+    {
+      id: proc_id,
+      vis: PubReadonly,
+      params: [
+        { name: "Params", kind: Tuple, },
+        { name: "Closure", kind: Tuple, },
+        { name: "Body", kind: Any, },
+      ],
+      span: sp,
+    },
+  )
+  env.register_erased_type(
+    {
+      id: intr_id,
+      vis: PubReadonly,
+      params: [{ name: "Name", kind: Label, }],
+      span: sp,
+    },
+  )
+  env.register_erased_type(
+    {
+      id: pow_id,
+      vis: PubReadonly,
+      params: [{ name: "Base", kind: Any, }, { name: "Exp", kind: ConstInt, }],
+      span: sp,
+    },
+  )
+
+  let nil_ty : @sema.Ty =.Named(def=nil_id, args=[])
+  let cons_int_nil : @sema.Ty =.Named(
+    def=cons_id,
+    args=[@sema.Ty::Prim(Int32), nil_ty],
+  )
+  let cons_x_nil : @sema.Ty =.Named(
+    def=cons_id,
+    args=[@sema.Ty::Param("X"), nil_ty],
+  )
+  let intr_add : @sema.Ty =.Named(def=intr_id, args=[@sema.Ty::Label("add")])
+  let pow_3 : @sema.Ty =.Named(
+    def=pow_id,
+    args=[@sema.Ty::Prim(Int32), @sema.Ty::ConstInt(3L)],
+  )
+  let proc_ty : @sema.Ty =.Named(
+    def=proc_id,
+    args=[
+      @sema.Ty::Tuple([@sema.Ty::Prim(Int32)]),
+      @sema.Ty::Tuple([]),
+      @sema.Ty::Prim(Bool),
+    ],
+  )
+
+  // Distinct nominal erased heads are provably disjoint.
+  assert_eq(
+    @sema.apart(
+      nil_ty,
+      .Nominal(def=cons_id, args=[.Wildcard, .Wildcard]),
+      env~,
+    ),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(cons_int_nil, .Nominal(def=nil_id, args=[]), env~),
+    @sema.Disjointness::Disjoint,
+  )
+
+  // Nominal injectivity across arguments (regular types, labels, const ints).
+  assert_eq(
+    @sema.apart(
+      cons_int_nil,
+      .Nominal(def=cons_id, args=[.Prim(String), .Wildcard]),
+      env~,
+    ),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(
+      cons_int_nil,
+      .Nominal(
+        def=cons_id,
+        args=[.Wildcard, .Nominal(def=cons_id, args=[.Wildcard, .Wildcard])],
+      ),
+      env~,
+    ),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(
+      cons_x_nil,
+      .Nominal(
+        def=cons_id,
+        args=[.Prim(Int32), .Nominal(def=nil_id, args=[])],
+      ),
+      env~,
+    ),
+    @sema.Disjointness::MayOverlap,
+  )
+  assert_eq(
+    @sema.apart(intr_add, .Nominal(def=intr_id, args=[.Label("sub")]), env~),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(intr_add, .Nominal(def=intr_id, args=[.Label("add")]), env~),
+    @sema.Disjointness::MayOverlap,
+  )
+  assert_eq(
+    @sema.apart(
+      pow_3,
+      .Nominal(def=pow_id, args=[.Wildcard, .ConstInt(4L)]),
+      env~,
+    ),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(
+      pow_3,
+      .Nominal(def=pow_id, args=[.Wildcard, .ConstInt(3L)]),
+      env~,
+    ),
+    @sema.Disjointness::MayOverlap,
+  )
+
+  // Erased nominal types are disjoint from sealed structural traits (Tuple/NamedTuple/Label).
+  assert_eq(
+    @sema.apart(nil_ty, .Var(name="T", bound=Some("Tuple")), env~),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(proc_ty, .Var(name="T", bound=Some("Tuple")), env~),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(intr_add, .Var(name="K", bound=Some("Label")), env~),
+    @sema.Disjointness::Disjoint,
+  )
+  assert_eq(
+    @sema.apart(nil_ty, .Var(name="R", bound=Some("NamedTuple")), env~),
+    @sema.Disjointness::Disjoint,
+  )
+
+  // End-to-end Match Type reduction over erased Cons/Nil list.
+  let menv = @sema.MatchTypeEnv::new()
+  let car_id : @sema.TypeId = { pkg: "app/lisp", name: "Car", }
+  menv.register(
+    {
+      id: car_id,
+      type_params: ["L"],
+      scrutinee: @sema.Ty::Param("L"),
+      arms: [
+        {
+          pat: .Nominal(def=nil_id, args=[]),
+          rhs: @sema.Ty::Prim(Unit),
+          span: sp,
+        },
+        {
+          pat: .Nominal(
+            def=cons_id,
+            args=[.Var(name="H", bound=None), .Wildcard],
+          ),
+          rhs: @sema.Ty::Param("H"),
+          span: sp,
+        },
+      ],
+      origin: UserDeclared,
+      span: sp,
+    },
+  )
+  assert_eq(
+    menv.eval(.MatchTypeApp(def=car_id, args=[nil_ty]), sema_env=env),
+    @sema.Ty::Prim(Unit),
+  )
+  assert_eq(
+    menv.eval(.MatchTypeApp(def=car_id, args=[cons_int_nil]), sema_env=env),
+    @sema.Ty::Prim(Int32),
+  )
+}
+
+///|
+test "sema: used_type_params_struct and used_type_params_enum cover tuple structs, aliases, and erased args" {
+  let src =
+    #|pub type AliasOf[X] = (X, Int32)
+    #|pub struct TuplePhantom[T, Ghost](AliasOf[T])
+    #|pub struct ErasedArgUser[T, Unused] { marker : Cons[T, Nil] }
+    #|pub enum MixedEnum[A, B, Ghost] {
+    #|  Empty
+    #|  Pair(A, AliasOf[B])
+    #|}
+  let file = @syn.parse_file(src, path="used_params.mbt")
+  let env = @sema.Env::build(pkg_name="app/ph", sources=[file])
+  let sp = @syn.Span::empty()
+  env.register_erased_type(
+    { id: { pkg: "app/ph", name: "Nil", }, vis: Private, params: [], span: sp, },
+  )
+  env.register_erased_type(
+    {
+      id: { pkg: "app/ph", name: "Cons", },
+      vis: Private,
+      params: [{ name: "Car", kind: Any, }, { name: "Cdr", kind: Any, }],
+      span: sp,
+    },
+  )
+  let tup_s = env.lookup_struct({ pkg: "app/ph", name: "TuplePhantom", }).unwrap()
+  let er_s = env.lookup_struct({ pkg: "app/ph", name: "ErasedArgUser", }).unwrap()
+  let en = env.lookup_enum({ pkg: "app/ph", name: "MixedEnum", }).unwrap()
+  assert_eq(env.used_type_params_struct(tup_s), ["T"])
+  assert_eq(env.used_type_params_struct(er_s), ["T"])
+  assert_eq(env.used_type_params_enum(en), ["A", "B"])
+}
+
+///|
+test "sema: Arrow with using_tys pretty-printing, Eq/Hash, subst, quant, meta, params, refs, and used_type_params" {
+  let comp_id : @sema.TypeId = { pkg: "app/ui", name: "Composer", }
+  let theme_id : @sema.TypeId = { pkg: "app/ui", name: "Theme", }
+  let err_id : @sema.TypeId = { pkg: "app/ui", name: "UiErr", }
+  let comp_ty : @sema.Ty = Named(def=comp_id, args=[])
+  let theme_ty : @sema.Ty = Named(def=theme_id, args=[])
+  let err_ty : @sema.Ty = Named(def=err_id, args=[])
+
+  // Ty::arrow defaults using_tys to [].
+  let plain = @sema.Ty::arrow(params=[Prim(Int32)], ret=Prim(Unit))
+  let plain_direct : @sema.Ty = Arrow(
+    params=[Prim(Int32)],
+    using_tys=[],
+    ret=Prim(Unit),
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  assert_eq(plain, plain_direct)
+  assert_eq(plain.to_source(), "(Int32) -> Unit")
+  assert_eq(plain.to_gmbt_source(), "(Int32) -> Unit")
+  assert_eq(plain.to_display_source(), "(Int) -> Unit")
+
+  // Pretty-printing with single/multiple using_tys, async/raise/nocancel, Option, and currying.
+  let ctx1 = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[comp_ty],
+    ret=Prim(Unit),
+  )
+  assert_eq(
+    ctx1.to_source(current_pkg="app/ui"),
+    "(Int32) using (Composer) -> Unit",
+  )
+  assert_eq(
+    ctx1.to_gmbt_source(current_pkg="app/ui"),
+    "(Int32) using (Composer) -> Unit",
+  )
+  assert_eq(
+    ctx1.to_display_source(current_pkg="app/ui"),
+    "(Int) using (Composer) -> Unit",
+  )
+  assert_eq(
+    ctx1.to_display_source(current_pkg="other/pkg"),
+    "(Int) using (@app/ui.Composer) -> Unit",
+  )
+
+  let ctx2 = @sema.Ty::arrow(
+    params=[Prim(Int32), Prim(String)],
+    using_tys=[comp_ty, theme_ty],
+    ret=Prim(Bool),
+    err=Typed(err_ty),
+    is_async=true,
+    is_nocancel=true,
+  )
+  assert_eq(
+    ctx2.to_source(current_pkg="app/ui"),
+    "async (Int32, String) using (Composer, Theme) -> Bool raise UiErr nocancel",
+  )
+  assert_eq(
+    ctx2.to_display_source(current_pkg="app/ui"),
+    "async (Int, String) using (Composer, Theme) -> Bool raise UiErr nocancel",
+  )
+
+  let opt_ctx : @sema.Ty = Option(
+    @sema.Ty::arrow(params=[], using_tys=[comp_ty], ret=Prim(Unit)),
+  )
+  assert_eq(
+    opt_ctx.to_display_source(current_pkg="app/ui"),
+    "(() using (Composer) -> Unit)?",
+  )
+
+  let curried = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[comp_ty],
+    ret=@sema.Ty::arrow(
+      params=[Prim(String)],
+      using_tys=[theme_ty],
+      ret=Prim(Unit),
+    ),
+  )
+  assert_eq(
+    curried.to_display_source(current_pkg="app/ui"),
+    "(Int) using (Composer) -> (String) using (Theme) -> Unit",
+  )
+
+  // Eq and Hash distinguish using_tys presence, position, and order.
+  let flat_two = @sema.Ty::arrow(
+    params=[Prim(Int32), comp_ty],
+    ret=Prim(Unit),
+  )
+  let ctx_ab = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[comp_ty, theme_ty],
+    ret=Prim(Unit),
+  )
+  let ctx_ba = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[theme_ty, comp_ty],
+    ret=Prim(Unit),
+  )
+  assert_true(plain != ctx1)
+  assert_true(ctx1 != flat_two)
+  assert_true(ctx_ab != ctx_ba)
+  let m : Map[@sema.Ty, Int32] = Map([])
+  m[plain] = 1
+  m[ctx1] = 2
+  m[flat_two] = 3
+  m[ctx_ab] = 4
+  m[ctx_ba] = 5
+  assert_eq(m.length(), 5)
+  assert_eq(m.get(plain), Some(1))
+  assert_eq(m.get(ctx1), Some(2))
+  assert_eq(m.get(flat_two), Some(3))
+  assert_eq(m.get(ctx_ab), Some(4))
+  assert_eq(m.get(ctx_ba), Some(5))
+
+  // subst, instantiate_quant, contains_meta, collect_params, referenced_types traverse using_tys.
+  let m0 = @sema.MetaId::from_raw(9)
+  let poly_ctx = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[Param("C"), Quant(0), comp_ty],
+    ret=Prim(Unit),
+  )
+  assert_true(!poly_ctx.contains_meta())
+  let meta_ctx = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[Meta(m0)],
+    ret=Prim(Unit),
+  )
+  assert_true(meta_ctx.contains_meta())
+  let pnames : Array[String] = []
+  poly_ctx.collect_params(pnames)
+  assert_eq(pnames, ["C"])
+  let refs : Array[@sema.TypeId] = []
+  poly_ctx.referenced_types(refs)
+  assert_eq(refs, [comp_id])
+  let subbed = poly_ctx.subst(Map([("C", theme_ty)])).instantiate_quant(
+    [Prim(String)],
+  )
+  assert_eq(
+    subbed,
+    @sema.Ty::arrow(
+      params=[Prim(Int32)],
+      using_tys=[theme_ty, Prim(String), comp_ty],
+      ret=Prim(Unit),
+    ),
+  )
+
+  // HKT hole counting and left-to-right instantiation traverse using_tys.
+  let hkt_tpl = @sema.Ty::arrow(
+    params=[Param("_")],
+    using_tys=[Named(def=comp_id, args=[Param("_")])],
+    ret=Param("_"),
+  )
+  assert_eq(@sema.count_hkt_holes(hkt_tpl), 3)
+  assert_eq(
+    @sema.instantiate_hkt_template(
+      hkt_tpl,
+      [Prim(Int32), Prim(String), Prim(Bool)],
+    ),
+    @sema.Ty::arrow(
+      params=[Prim(Int32)],
+      using_tys=[Named(def=comp_id, args=[Prim(String)])],
+      ret=Prim(Bool),
+    ),
+  )
+
+  // used_type_params_struct / used_type_params_enum detect params inside alias-expanded using_tys.
+  let src =
+    #|pub struct Holder[C, Ghost] { f : WithCtx[C] }
+    #|pub enum Ev[C, Ghost] { Run(WithCtx[C]) }
+  let file = @syn.parse_file(src, path="ctx_used.mbt")
+  let env = @sema.Env::build(pkg_name="app/ui", sources=[file])
+  env.register_gmbt_alias(
+    { pkg: "app/ui", name: "WithCtx", },
+    type_params=["X"],
+    target=@sema.Ty::arrow(params=[], using_tys=[Param("X")], ret=Prim(Unit)),
+  )
+  let holder = env.lookup_struct({ pkg: "app/ui", name: "Holder", }).unwrap()
+  let ev = env.lookup_enum({ pkg: "app/ui", name: "Ev", }).unwrap()
+  assert_eq(env.used_type_params_struct(holder), ["C"])
+  assert_eq(env.used_type_params_enum(ev), ["C"])
+}
+
+///|
+test "sema: Arrow using_tys overlap, FnFromTuple disjointness, and Match Type eval/SCT/apartness" {
+  let sp = @syn.Span::empty()
+  let tr_id : @sema.TraitId = { pkg: "app/ui", name: "Renderable", }
+  let comp_ty : @sema.Ty = Named(
+    def={ pkg: "app/ui", name: "Composer", },
+    args=[],
+  )
+  let theme_ty : @sema.Ty = Named(def={ pkg: "app/ui", name: "Theme", }, args=[])
+
+  let plain_arrow = @sema.Ty::arrow(params=[Prim(Int32)], ret=Prim(Unit))
+  let ctx_arrow_c = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[comp_ty],
+    ret=Prim(Unit),
+  )
+  let ctx_arrow_t = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[theme_ty],
+    ret=Prim(Unit),
+  )
+  let fn_from_tup = @sema.Ty::fn_from_tuple(
+    args=Tuple([Prim(Int32)]),
+    ret=Prim(Unit),
+  )
+
+  // (A) -> R, (A) using (C) -> R, and (A) using (T) -> R are pairwise non-overlapping in PkgImplIndex.
+  let idx = @sema.PkgImplIndex::new(pkg="app/ui")
+  let rule_plain : @sema.ImplRule = {
+    pkg: "app/ui",
+    type_params: [],
+    trait_id: tr_id,
+    self_ty: plain_arrow,
+    span: sp,
+  }
+  let rule_ctx_c : @sema.ImplRule = {
+    pkg: "app/ui",
+    type_params: [],
+    trait_id: tr_id,
+    self_ty: ctx_arrow_c,
+    span: sp,
+  }
+  let rule_ctx_t : @sema.ImplRule = {
+    pkg: "app/ui",
+    type_params: [],
+    trait_id: tr_id,
+    self_ty: ctx_arrow_t,
+    span: sp,
+  }
+  assert_true(!@sema.impls_overlap(rule_plain, rule_ctx_c))
+  assert_true(!@sema.impls_overlap(rule_ctx_c, rule_ctx_t))
+  idx.register(rule_plain)
+  idx.register(rule_ctx_c)
+  idx.register(rule_ctx_t)
+
+  // FnFromTuple overlaps with plain Arrow, NOT with context Arrow.
+  let rule_fn : @sema.ImplRule = {
+    pkg: "app/ui",
+    type_params: [],
+    trait_id: tr_id,
+    self_ty: fn_from_tup,
+    span: sp,
+  }
+  assert_true(@sema.impls_overlap(rule_plain, rule_fn))
+  assert_true(!@sema.impls_overlap(rule_ctx_c, rule_fn))
+
+  // Generic impl `(Int32) using (X) -> Unit` overlaps with `(Int32) using (Composer) -> Unit`
+  // but NOT with plain `(Int32) -> Unit`.
+  let rule_ctx_poly : @sema.ImplRule = {
+    pkg: "app/ui",
+    type_params: [{ name: "X", constraints: [], }],
+    trait_id: tr_id,
+    self_ty: @sema.Ty::arrow(
+      params=[Prim(Int32)],
+      using_tys=[Param("X")],
+      ret=Prim(Unit),
+    ),
+    span: sp,
+  }
+  assert_true(@sema.impls_overlap(rule_ctx_poly, rule_ctx_c))
+  assert_true(!@sema.impls_overlap(rule_ctx_poly, rule_plain))
+
+  // Match Type evaluation evaluates inside using_tys, preserves distinctness between
+  // (A) -> R and (A) using (C) -> R, and propagates CompileError out of using_tys.
+  let menv = @sema.MatchTypeEnv::new()
+  let unwrap_id : @sema.TypeId = { pkg: "app/ui", name: "Unwrap", }
+  let id_mt : @sema.TypeId = { pkg: "app/ui", name: "IdTy", }
+  menv.register(
+    {
+      id: unwrap_id,
+      type_params: ["T"],
+      scrutinee: Param("T"),
+      arms: [
+        { pat: Option(Var(name="Inner", bound=None)), rhs: Param("Inner"), span: sp, },
+        { pat: Wildcard, rhs: Param("T"), span: sp, },
+      ],
+      origin: UserDeclared,
+      span: sp,
+    },
+  )
+  menv.register(
+    {
+      id: id_mt,
+      type_params: ["T"],
+      scrutinee: Param("T"),
+      arms: [
+        { pat: Prim(Int32), rhs: Prim(Bool), span: sp, },
+        { pat: Var(name="Other", bound=None), rhs: Param("Other"), span: sp, },
+      ],
+      origin: UserDeclared,
+      span: sp,
+    },
+  )
+
+  let with_redex_in_using = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[MatchTypeApp(def=unwrap_id, args=[Option(comp_ty)])],
+    ret=Prim(Unit),
+  )
+  assert_eq(menv.eval(with_redex_in_using), ctx_arrow_c)
+
+  let ce : @sema.Ty = CompileError([Text("bad ctx")])
+  assert_eq(
+    menv.eval(
+      @sema.Ty::arrow(params=[Prim(Int32)], using_tys=[ce], ret=Prim(Unit)),
+    ),
+    ce,
+  )
+
+  // Match Type memoization & evaluation keep (A) -> R and (A) using (C) -> R distinct.
+  let eval_plain = menv.eval(MatchTypeApp(def=id_mt, args=[plain_arrow]))
+  let eval_ctx = menv.eval(MatchTypeApp(def=id_mt, args=[ctx_arrow_c]))
+  assert_eq(eval_plain, plain_arrow)
+  assert_eq(eval_ctx, ctx_arrow_c)
+  assert_true(eval_plain != eval_ctx)
+
+  // Apartness: context Arrow is Nominal family, disjoint from Tuple / NamedTuple / Prim / Nominal.
+  assert_eq(@sema.ty_sealed_family(ctx_arrow_c), Nominal)
+  assert_eq(@sema.apart(ctx_arrow_c, Prim(Int32)), Disjoint)
+  assert_eq(@sema.apart(ctx_arrow_c, TupleEmpty), Disjoint)
+  assert_eq(@sema.apart(ctx_arrow_c, NamedEmpty), Disjoint)
+  assert_eq(
+    @sema.apart(ctx_arrow_c, Var(name="T", bound=Some("Tuple"))),
+    Disjoint,
+  )
+  assert_eq(@sema.apart(ctx_arrow_c, Var(name="T", bound=None)), MayOverlap)
+
+  // SCT catches recursive growth cycle inside Arrow.using_tys.
+  let bad_using_id : @sema.TypeId = { pkg: "app/ui", name: "BadUsingCycle", }
+  menv.register(
+    {
+      id: bad_using_id,
+      type_params: ["T"],
+      scrutinee: Param("T"),
+      arms: [
+        {
+          pat: Wildcard,
+          rhs: @sema.Ty::arrow(
+            params=[],
+            using_tys=[
+              MatchTypeApp(def=bad_using_id, args=[Option(Param("T"))]),
+            ],
+            ret=Prim(Unit),
+          ),
+          span: sp,
+        },
+      ],
+      origin: UserDeclared,
+      span: sp,
+    },
+  )
+  let mut caught = ""
+  try menv.check_degenerate_cycles() catch {
+    e => caught = e.code()
+  } noraise {
+    _ => ()
+  }
+  assert_eq(caught, "E-MATCH-TY-GROWTH-CYCLE")
+}
+
+///|
+test "gmbt_enums preserves Arrow.using_tys across lookup_variant_params, lookup_variant_params_by_name, inspect_adt, and topo_sort" {
+  // Build an Env with an `.mbt`-erased version of `UiEvent` (where `using_tys` is gone)
+  // plus a distinct `.mbt` enum `Other` to exercise precedence and ambiguity rules.
+  let mbt_src =
+    #|pub struct Theme {
+    #|  dark : Bool
+    #|}
+    #|
+    #|pub(all) enum UiEvent {
+    #|  Render(() -> Unit)
+    #|  Shared(Int32)
+    #|}
+    #|
+    #|pub(all) enum Other {
+    #|  Shared(String)
+    #|  Plain(Int32)
+    #|}
+  let sf = @syn.parse_file(mbt_src, path="ui_event.mbt")
+  given env : @sema.Env = @sema.Env::build(pkg_name="app/ui", sources=[sf])
+
+  let theme_id : @sema.TypeId = { pkg: "app/ui", name: "Theme", }
+  let theme_ty : @sema.Ty = Named(def=theme_id, args=[])
+  let ui_event_id : @sema.TypeId = { pkg: "app/ui", name: "UiEvent", }
+  let action_id : @sema.TypeId = { pkg: "app/ui", name: "Action", }
+  let secret_id : @sema.TypeId = { pkg: "org/dep", name: "SecretEv", }
+
+  let render_cb = @sema.Ty::arrow(
+    params=[],
+    using_tys=[theme_ty],
+    ret=Prim(Unit),
+  )
+  // Register `.gmbt` override for `UiEvent` carrying full `Arrow.using_tys`.
+  env.register_gmbt_enum(
+    ui_event_id,
+    variants=[
+      ("Render", [{ label: Some("body"), ty: render_cb, mutable: false, }]),
+      ("Shared", [{ label: None, ty: Prim(Int32), mutable: false, }]),
+    ],
+    vis=PubAll,
+  )
+
+  // Register a generic `.gmbt`-only enum `Action[C, R]` with context-function payload.
+  let generic_cb = @sema.Ty::arrow(
+    params=[Prim(Int32)],
+    using_tys=[Param("C")],
+    ret=Param("R"),
+  )
+  env.register_gmbt_enum(
+    action_id,
+    type_params=["C", "R"],
+    variants=[("Run", [{ label: None, ty: generic_cb, mutable: false, }])],
+    vis=PubAll,
+  )
+
+  // Register a cross-package private `.gmbt` enum to verify visibility sealing.
+  env.register_gmbt_enum(
+    secret_id,
+    variants=[("Hidden", [{ label: None, ty: Prim(Bool), mutable: false, }])],
+    vis=Private,
+  )
+
+  // 1. lookup_variant_params prefers gmbt_enums over erased `.mbt` enums.
+  let render_vps = env.lookup_variant_params(ui_event_id, "Render").unwrap()
+  assert_eq(render_vps.length(), 1)
+  assert_eq(render_vps[0].label, Some("body"))
+  assert_eq(render_vps[0].ty, render_cb)
+
+  // 2. lookup_variant_params substitutes generic type params inside Arrow.using_tys.
+  let inst_vps = env.lookup_variant_params(
+    action_id,
+    "Run",
+    args=[theme_ty, Prim(String)],
+  ).unwrap()
+  assert_eq(
+    inst_vps,
+    [
+      {
+        label: None,
+        ty: @sema.Ty::arrow(
+          params=[Prim(Int32)],
+          using_tys=[theme_ty],
+          ret=Prim(String),
+        ),
+        mutable: false,
+      },
+    ],
+  )
+  // Empty args on generic enum preserves unsubstituted Param("C")/Param("R").
+  let uninst_vps = env.lookup_variant_params(action_id, "Run").unwrap()
+  assert_eq(uninst_vps, [{ label: None, ty: generic_cb, mutable: false, }])
+  // Wrong non-empty arity returns None.
+  assert_eq(
+    env.lookup_variant_params(action_id, "Run", args=[theme_ty]),
+    None,
+  )
+  // Cross-package Private gmbt_enum is hidden from root_pkg, visible from its own pkg.
+  assert_eq(env.lookup_variant_params(secret_id, "Hidden"), None)
+  assert_eq(
+    env.lookup_variant_params(secret_id, "Hidden", from_pkg="org/dep"),
+    Some([{ label: None, ty: Prim(Bool), mutable: false, }]),
+  )
+
+  // 3. lookup_variant_params_by_name checks gmbt_enums first, avoids false ambiguity
+  //    when the same TypeId exists in `enums`, and preserves real ambiguity across enums.
+  assert_eq(
+    env.lookup_variant_params_by_name("app/ui", "Render"),
+    Some([{ label: Some("body"), ty: render_cb, mutable: false, }]),
+  )
+  assert_eq(
+    env.lookup_variant_params_by_name("app/ui", "Run"),
+    Some([{ label: None, ty: generic_cb, mutable: false, }]),
+  )
+  // `Shared` exists in both `UiEvent` (gmbt_enums) and `Other` (enums) -> ambiguous => None.
+  assert_eq(env.lookup_variant_params_by_name("app/ui", "Shared"), None)
+  // `Plain` exists only in `.mbt` `Other` -> still works with no regression.
+  assert_eq(
+    env.lookup_variant_params_by_name("app/ui", "Plain"),
+    Some([{ label: None, ty: Prim(Int32), mutable: false, }]),
+  )
+
+  // 4. inspect_adt checks gmbt_enums first, substitutes generic args, and enforces visibility.
+  let adt_action = env.inspect_adt(
+    Named(def=action_id, args=[theme_ty, Prim(String)]),
+  )
+  assert_true(
+    adt_action is Enum(
+      variants=[
+        {
+          name: "Run",
+          params: [
+            {
+              label: None,
+              ty: Arrow(
+                params=[Prim(Int32)],
+                using_tys=[Named(def=d, args=[])],
+                ret=Prim(String),
+                ..
+              ),
+              mutable: false,
+            },
+          ],
+          ..
+        },
+      ],
+      is_error=false,
+      public_ctor=true,
+    ) && d == theme_id,
+  )
+  assert_eq(
+    env.inspect_adt(Named(def=secret_id, args=[])),
+    @sema.AdtView::OpaqueSealed,
+  )
+  assert_true(env.is_abstract_opaque_type(secret_id))
+  assert_true(!env.is_abstract_opaque_type(secret_id, from_pkg="org/dep"))
+
+  // 5. is_known_type, nominal_arity, strict resolve_type, and topo_sort see gmbt_enums.
+  assert_true(env.is_known_type(action_id))
+  assert_eq(env.nominal_arity(action_id), Some(2))
+  assert_eq(
+    resolve_src("Action[Theme, String]"),
+    @sema.Ty::Named(def=action_id, args=[theme_ty, Prim(String)]),
+  )
+  // topo_sort discovers UiEvent -> Theme dependency through Arrow.using_tys.
+  let sccs = env.topo_sort([ui_event_id, theme_id])
+  assert_eq(sccs.length(), 2)
+  assert_eq(sccs[0], { nodes: [theme_id], is_cyclic: false, })
+  assert_eq(sccs[1], { nodes: [ui_event_id], is_cyclic: false, })
+}
+
+///|
+test "sema: canonicalize_type_id, canonicalize_trait_id, MacroScopeTable intern, and all_solver canonical TraitId" {
+  // canonicalize_type_id normalizes builtin pkg + Int/Int32, UInt/UInt32 consistently with same_type_id.
+  assert_eq(
+    @sema.canonicalize_type_id({ pkg: "moonbitlang/core/builtin", name: "Int", }),
+    { pkg: "", name: "Int32", },
+  )
+  assert_eq(
+    @sema.canonicalize_type_id({ pkg: "", name: "UInt", }),
+    { pkg: "", name: "UInt32", },
+  )
+  assert_eq(
+    @sema.canonicalize_type_id({ pkg: "moonbitlang/core/builtin", name: "Array", }),
+    { pkg: "", name: "Array", },
+  )
+  // Non-prelude name in builtin pkg must NOT be collapsed to `""`.
+  assert_eq(
+    @sema.canonicalize_type_id({ pkg: "moonbitlang/core/builtin", name: "Custom", }),
+    { pkg: "moonbitlang/core/builtin", name: "Custom", },
+  )
+  assert_eq(
+    @sema.canonicalize_type_id({ pkg: "acme/mod", name: "Int", }),
+    { pkg: "acme/mod", name: "Int", },
+  )
+
+  // canonicalize_trait_id normalizes moonbitlang/core/builtin -> "".
+  assert_eq(
+    @sema.canonicalize_trait_id({ pkg: "moonbitlang/core/builtin", name: "Show", }),
+    { pkg: "", name: "Show", },
+  )
+  assert_eq(
+    @sema.canonicalize_trait_id({ pkg: "acme/tr", name: "Show", }),
+    { pkg: "acme/tr", name: "Show", },
+  )
+
+  // MacroScopeTable::intern O(1) reverse-lookup preserves canonical deduplication.
+  let tbl = @sema.MacroScopeTable::new()
+  let e0 = tbl.intern([])
+  assert_eq(e0, @sema.MacroScopeSetId::empty())
+  let s1 = tbl.intern([3, 1, 3, 2])
+  let s2 = tbl.intern([1, 2, 3])
+  assert_eq(s1, s2)
+  assert_eq(tbl.marks(s1), [1, 2, 3])
+  let s3 = tbl.add_mark(s1, 5)
+  assert_eq(tbl.remove_mark(s3, 5), s1)
+
+  // all_solver matches local_all and local_bounds across "" vs "moonbitlang/core/builtin" TraitIds.
+  let env = @sema.Env::build(pkg_name="acme/all_canon")
+  let show_empty : @sema.TraitId = { pkg: "", name: "Show", }
+  let show_builtin : @sema.TraitId = {
+    pkg: "moonbitlang/core/builtin",
+    name: "Show",
+  }
+  let res_local_bound = env.solve_all_constraint(
+    Tuple([Param("T")]),
+    show_builtin,
+    local_bounds=[(Param("T"), show_empty)],
+  )
+  assert_true(res_local_bound is Proved(_))
+
+  let res_local_all = env.solve_all_constraint(
+    Param("R"),
+    show_empty,
+    local_all=[{ target: Param("R"), trait_id: show_builtin, }],
+  )
+  assert_true(res_local_all is Proved(Assumed(..)))
+
+  let res_contain_tup = env.solve_all_constraint(
+    Tuple([Param("A"), Param("B")]),
+    show_empty,
+    local_all=[
+      {
+        target: Tuple([Param("A"), Param("B"), Param("C")]),
+        trait_id: show_builtin,
+      },
+    ],
+  )
+  assert_true(res_contain_tup is Proved(Contain(..)))
+
+  let res_contain_row = env.solve_all_constraint(
+    NamedTuple([("a", Param("A")), ("b", Param("B"))]),
+    show_empty,
+    local_all=[
+      {
+        target: NamedTuple([
+          ("a", Param("A")),
+          ("b", Param("B")),
+          ("c", Param("C")),
+        ]),
+        trait_id: show_builtin,
+      },
+    ],
+  )
+  assert_true(res_contain_row is Proved(Contain(..)))
+}
+
+///|
+test "sema: reduce_assoc_proj_with_rules prevents cross-package empty-pkg wildcard matching" {
+  let sp = @syn.Span::empty()
+  let box_id : @sema.TypeId = { pkg: "acme/box", name: "Box", }
+  let box_ty : @sema.Ty = Named(def=box_id, args=[])
+
+  let menv = @sema.MatchTypeEnv::new()
+  // Register an unqualified rule and two distinct package rules for `Elem`.
+  menv.register_assoc_impl(
+    trait_id={ pkg: "acme/a", name: "Elem", },
+    self_ty=box_ty,
+    assoc_defs=[("Out", Prim(Int32))],
+  )
+  menv.register_assoc_impl(
+    trait_id={ pkg: "acme/b", name: "Elem", },
+    self_ty=box_ty,
+    assoc_defs=[("Out", Prim(String))],
+  )
+
+  // Qualified query for `acme/a::Elem` reduces strictly to Int32.
+  let qa : @sema.Ty = AssocProj(
+    base=box_ty,
+    trait_id=Some({ pkg: "acme/a", name: "Elem", }),
+    assoc="Out",
+    args=[],
+  )
+  assert_eq(menv.eval(qa, span=sp), Prim(Int32))
+
+  // Qualified query for unrelated package `acme/c::Elem` must NOT wildcard-match.
+  let qc : @sema.Ty = AssocProj(
+    base=box_ty,
+    trait_id=Some({ pkg: "acme/c", name: "Elem", }),
+    assoc="Out",
+    args=[],
+  )
+  assert_eq(menv.eval(qc, span=sp), qc)
+
+  // Unqualified query without sema_env when BOTH acme/a and acme/b define Elem must NOT pick arbitrarily.
+  let qu : @sema.Ty = AssocProj(
+    base=box_ty,
+    trait_id=Some({ pkg: "", name: "Elem", }),
+    assoc="Out",
+    args=[],
+  )
+  assert_eq(menv.eval(qu, span=sp), qu)
+
+  // Unqualified local projection WITH sema_env in `acme/a` resolves to same-package `acme/a::Elem`.
+  let env_a = @sema.Env::build(pkg_name="acme/a")
+  assert_eq(menv.eval(qu, sema_env=env_a, span=sp), Prim(Int32))
+
+  // Unqualified query in an unrelated package `acme/c` must NOT match `acme/a` or `acme/b`.
+  let env_c = @sema.Env::build(pkg_name="acme/c")
+  assert_eq(menv.eval(qu, sema_env=env_c, span=sp), qu)
+
+  // Qualified query must NOT wildcard-match a rule registered with empty pkg `""`.
+  let menv2 = @sema.MatchTypeEnv::new()
+  menv2.register_assoc_impl(
+    trait_id={ pkg: "", name: "Solo", },
+    self_ty=box_ty,
+    assoc_defs=[("Out", Prim(Bool))],
+  )
+  let q_other : @sema.Ty = AssocProj(
+    base=box_ty,
+    trait_id=Some({ pkg: "acme/other", name: "Solo", }),
+    assoc="Out",
+    args=[],
+  )
+  assert_eq(menv2.eval(q_other, span=sp), q_other)
+
+  // Unambiguous unqualified query against a single package rule still reduces cleanly.
+  let menv3 = @sema.MatchTypeEnv::new()
+  menv3.register_assoc_impl(
+    trait_id={ pkg: "acme/only", name: "Only", },
+    self_ty=box_ty,
+    assoc_defs=[("Out", Prim(Double))],
+  )
+  let q_only : @sema.Ty = AssocProj(
+    base=box_ty,
+    trait_id=Some({ pkg: "", name: "Only", }),
+    assoc="Out",
+    args=[],
+  )
+  assert_eq(menv3.eval(q_only, span=sp), Prim(Double))
+}
+
+///|
+test "sema: core prelude traits (Map, Ref, BigInt, Json, Iter) and sound #derive field inspection" {
+  let src =
+    #|pub struct NoTraits { x : Int32 }
+    #|#derive(Eq)
+    #|pub struct OnlyEq { x : Int32 }
+    #|#derive(Eq, Show)
+    #|pub struct Phantom[T] { tag : Int32 }
+    #|#derive(Eq)
+    #|pub struct BadDerived { inner : NoTraits }
+    #|#derive(Eq)
+    #|pub enum MyList[T] {
+    #|  Nil
+    #|  Cons(T, MyList[T])
+    #|}
+    #|#derive(Default)
+    #|pub enum OptLike[T] {
+    #|  Empty
+    #|  Val(T)
+    #|}
+  let env = @sema.Env::build(
+    pkg_name="acme/prelude_check",
+    sources=[@syn.parse_file(src, path="p.mbt")],
+  )
+  let tr = fn(name : String) -> @sema.TraitId { { pkg: "", name, } }
+  let has = fn(trait_name : String, ty : @sema.Ty) -> Bool {
+    env.search_instance(tr(trait_name), ty) is Unique(_)
+  }
+  let no_traits : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "NoTraits", },
+    args=[],
+  )
+  let only_eq : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "OnlyEq", },
+    args=[],
+  )
+
+  // Map[K, V]
+  let map_str_int : @sema.Ty = Named(
+    def={ pkg: "", name: "Map", },
+    args=[Prim(String), Prim(Int32)],
+  )
+  assert_true(has("Default", map_str_int))
+  assert_true(has("Eq", map_str_int))
+  assert_true(has("Show", map_str_int))
+  assert_true(has("Debug", map_str_int))
+  assert_true(has("ToJson", map_str_int))
+  assert_true(has("FromJson", map_str_int))
+  assert_false(has("Compare", map_str_int))
+  assert_false(has("Hash", map_str_int))
+  // Map[Int32, Int32] does NOT implement FromJson (key must be String).
+  let map_int_int : @sema.Ty = Named(
+    def={ pkg: "", name: "Map", },
+    args=[Prim(Int32), Prim(Int32)],
+  )
+  assert_true(has("Eq", map_int_int))
+  assert_false(has("FromJson", map_int_int))
+  // Map[OnlyEq, Int32] does NOT implement Eq because K lacks Hash.
+  let map_only_eq : @sema.Ty = Named(
+    def={ pkg: "", name: "Map", },
+    args=[only_eq, Prim(Int32)],
+  )
+  assert_false(has("Eq", map_only_eq))
+  assert_true(has("Default", map_only_eq))
+
+  // Ref[T]
+  let ref_int : @sema.Ty = Named(def={ pkg: "", name: "Ref", }, args=[Prim(Int32)])
+  assert_true(has("Show", ref_int))
+  assert_true(has("Debug", ref_int))
+  assert_false(has("Eq", ref_int))
+  assert_false(has("Show", Named(def={ pkg: "", name: "Ref", }, args=[no_traits])))
+
+  // BigInt
+  let bigint_ty : @sema.Ty = Named(def={ pkg: "", name: "BigInt", }, args=[])
+  assert_true(has("Eq", bigint_ty))
+  assert_true(has("Compare", bigint_ty))
+  assert_true(has("Default", bigint_ty))
+  assert_true(has("Show", bigint_ty))
+  assert_true(has("Hash", bigint_ty))
+  assert_true(has("Debug", bigint_ty))
+  assert_true(has("ToJson", bigint_ty))
+  assert_true(has("FromJson", bigint_ty))
+
+  // Json
+  let json_ty : @sema.Ty = Named(def={ pkg: "", name: "Json", }, args=[])
+  assert_true(has("Eq", json_ty))
+  assert_true(has("Default", json_ty))
+  assert_true(has("Show", json_ty))
+  assert_true(has("Debug", json_ty))
+  assert_true(has("ToJson", json_ty))
+  assert_true(has("FromJson", json_ty))
+  assert_false(has("Compare", json_ty))
+  assert_false(has("Hash", json_ty))
+
+  // Iter[T]
+  let iter_int : @sema.Ty = Named(
+    def={ pkg: "", name: "Iter", },
+    args=[Prim(Int32)],
+  )
+  let iter_no : @sema.Ty = Named(
+    def={ pkg: "", name: "Iter", },
+    args=[no_traits],
+  )
+  assert_true(has("Debug", iter_int))
+  assert_true(has("Debug", iter_no))
+  assert_true(has("Show", iter_int))
+  assert_false(has("Show", iter_no))
+  assert_true(has("ToJson", iter_int))
+  assert_false(has("Eq", iter_int))
+
+  // #derive soundness: phantom params, actual field checks, recursive enum, and enum Default.
+  let phantom_no : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "Phantom", },
+    args=[no_traits],
+  )
+  assert_true(has("Eq", phantom_no))
+  assert_true(has("Show", phantom_no))
+  let bad_derived : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "BadDerived", },
+    args=[],
+  )
+  assert_false(has("Eq", bad_derived))
+  let list_int : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "MyList", },
+    args=[Prim(Int32)],
+  )
+  let list_no : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "MyList", },
+    args=[no_traits],
+  )
+  assert_true(has("Eq", list_int))
+  assert_false(has("Eq", list_no))
+  let opt_like_no : @sema.Ty = Named(
+    def={ pkg: "acme/prelude_check", name: "OptLike", },
+    args=[no_traits],
+  )
+  assert_true(has("Default", opt_like_no))
+}
+
+///|
+test "sema: MatchTypeEnv global_memo cap and Env::expand_alias_app cache invalidation" {
+  let sp = @syn.Span::empty()
+  let menv = @sema.MatchTypeEnv::new()
+  let id_mt : @sema.TypeId = { pkg: "acme/memo", name: "Id", }
+  menv.register(
+    {
+      id: id_mt,
+      type_params: ["X"],
+      scrutinee: @sema.Ty::Param("X"),
+      arms: [{ pat: .Var(name="T", bound=None), rhs: @sema.Ty::Param("T"), span: sp, }],
+      origin: UserDeclared,
+      span: sp,
+    },
+  )
+  menv.set_max_memo_entries(3)
+  let inputs : Array[@sema.Ty] = [
+    Prim(Int32),
+    Prim(String),
+    Prim(Bool),
+    Prim(Double),
+    Prim(Char),
+  ]
+  for ty in inputs {
+    assert_eq(menv.eval(.MatchTypeApp(def=id_mt, args=[ty]), span=sp), ty)
+    assert_true(menv.memo_len() <= 3)
+  }
+
+  // Env::expand_alias_app caches .mbti alias targets and invalidates on register_gmbt_alias / suppress_mbti_alias.
+  let env = @sema.Env::build(
+    pkg_name="acme/al",
+    sources=[@syn.parse_file("pub type Boxed[T] = Option[T]\n", path="al.mbt")],
+  )
+  let alias_id : @sema.TypeId = { pkg: "acme/al", name: "Boxed", }
+  assert_true(env.is_alias(alias_id))
+  assert_eq(
+    env.expand_alias_app(alias_id, [Prim(Int32)]),
+    Some(@sema.Ty::Option(Prim(Int32))),
+  )
+  // Second call hits resolved_mbti_aliases cache.
+  assert_eq(
+    env.expand_alias_app(alias_id, [Prim(String)]),
+    Some(@sema.Ty::Option(Prim(String))),
+  )
+  // Override with gmbt_alias invalidates cache.
+  env.register_gmbt_alias(
+    alias_id,
+    type_params=["T"],
+    target=Tuple([Param("T")]),
+  )
+  assert_eq(
+    env.expand_alias_app(alias_id, [Prim(Bool)]),
+    Some(@sema.Ty::Tuple([Prim(Bool)])),
+  )
+  // Suppressing invalidates cache and returns None.
+  env.suppress_mbti_alias(alias_id)
+  assert_false(env.is_alias(alias_id))
+  assert_eq(env.expand_alias_app(alias_id, [Prim(Bool)]), None)
+}
+
+///|
+test "cfg_excluded_for_target: structured boolean evaluation with true/false/target/platform/all/any/not and whitespace" {
+  let parse_one = fn(raw : String) -> Array[@attr.Attr] raise {
+    [@attr.parse_raw(raw)]
+  }
+  // true / false
+  assert_false(@sema.cfg_excluded_for_target(parse_one("#cfg(true)"), "native"))
+  assert_true(@sema.cfg_excluded_for_target(parse_one("#cfg(false)"), "native"))
+  assert_true(
+    @sema.cfg_excluded_for_target(parse_one("#cfg(  not ( true )  )"), "native"),
+  )
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(  not ( false )  )"),
+      "native",
+    ),
+  )
+
+  // target = "..." with arbitrary whitespace
+  assert_false(
+    @sema.cfg_excluded_for_target(parse_one("#cfg( target = \"js\" )"), "js"),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg( target = \"js\" )"),
+      "native",
+    ),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg( not ( target = \"native\" ) )"),
+      "native",
+    ),
+  )
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg( not ( target = \"js\" ) )"),
+      "native",
+    ),
+  )
+
+  // platform = "..."
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(platform = \"linux\")"),
+      "native",
+      active_platform=Some("linux"),
+    ),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(platform = \"windows\")"),
+      "native",
+      active_platform=Some("linux"),
+    ),
+  )
+  // Unknown active_platform is conservative (not excluded on its own),
+  // but all(false, unknown) is still definitively excluded!
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(platform = \"windows\")"),
+      "native",
+    ),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(all(target = \"js\", platform = \"linux\"))"),
+      "native",
+    ),
+  )
+
+  // all(...) / any(...) / nested not(...)
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(any(target = \"wasm\", target = \"wasm-gc\"))"),
+      "wasm-gc",
+    ),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one("#cfg(any(target = \"wasm\", target = \"wasm-gc\"))"),
+      "native",
+    ),
+  )
+  assert_false(
+    @sema.cfg_excluded_for_target(
+      parse_one(
+        "#cfg( all ( target = \"native\" , not ( platform = \"windows\" ) ) )",
+      ),
+      "native",
+      active_platform=Some("linux"),
+    ),
+  )
+  assert_true(
+    @sema.cfg_excluded_for_target(
+      parse_one(
+        "#cfg( all ( target = \"native\" , not ( platform = \"windows\" ) ) )",
+      ),
+      "native",
+      active_platform=Some("windows"),
+    ),
+  )
+
+  // End-to-end Env::build with #cfg(any(...)) & #cfg(all(...))
+  let cfg_src =
+    #|#cfg(any(target = "js", target = "wasm"))
+    #|pub struct WebOnly { x : Int }
+    #|#cfg(all(target = "native", not(platform = "windows")))
+    #|pub struct UnixNative { y : Int }
+    #|#cfg(false)
+    #|pub struct NeverIncluded { z : Int }
+  let env_native = @sema.Env::build(
+    pkg_name="acme/cfgtest",
+    sources=[@syn.parse_file(cfg_src, path="c.mbt")],
+    active_target="native",
+    active_platform=Some("linux"),
+  )
+  assert_true(
+    env_native.lookup_struct({ pkg: "acme/cfgtest", name: "WebOnly", }) is None,
+  )
+  assert_true(
+    env_native.lookup_struct({ pkg: "acme/cfgtest", name: "UnixNative", }) is Some(
+      _,
+    ),
+  )
+  assert_true(
+    env_native.lookup_struct({ pkg: "acme/cfgtest", name: "NeverIncluded", }) is None,
+  )
+}
+
+///|
+test "prelude whitelist includes MoonBit 1.0 prelude types and all 11 operator traits" {
+  let prelude_types = [
+    "Failure", "InspectError", "SnapshotError", "SourceLoc", "ArgsLoc",
+    "FuncRef", "UninitializedArray", "V128", "Set", "Hasher", "Repr",
+  ]
+  for ty_name in prelude_types {
+    assert_true(@sema.is_builtin_prelude_type_name(ty_name))
+  }
+  let op_traits = [
+    "Add", "Sub", "Mul", "Div", "Mod", "Neg", "BitAnd", "BitOr", "BitXOr",
+    "Shl", "Shr",
+  ]
+  for tr_name in op_traits {
+    assert_true(@sema.is_builtin_prelude_trait_name(tr_name))
+  }
+  let env = @sema.Env::build(pkg_name="acme/preludetest")
+  assert_true(
+    env.synth_instance({ pkg: "", name: "Add", }, Prim(Int32)) is Some(_),
+  )
+  assert_true(
+    env.synth_instance({ pkg: "", name: "BitXOr", }, Prim(UInt64)) is Some(_),
+  )
+  assert_true(
+    env.synth_instance({ pkg: "", name: "Neg", }, Prim(Double)) is Some(_),
+  )
+}
+
+///|
+test "cfg_excluded_for_target ignores #cfg_custom(false) and #other.cfg(false)" {
+  let custom_attr = @attr.parse_raw("#cfg_custom(false)")
+  let ns_attr = @attr.parse_raw("#other.cfg(false)")
+  assert_false(@sema.cfg_excluded_for_target([custom_attr], "native"))
+  assert_false(@sema.cfg_excluded_for_target([ns_attr], "native"))
+  let real_cfg = @attr.parse_raw("#cfg(false)")
+  assert_true(@sema.cfg_excluded_for_target([real_cfg], "native"))
+}
+
+///|
+test "TypeEq guards cyclic transparent aliases and never poisons global_memo across env/no-env" {
+  let src =
+    #|pub type Rec = Option[Rec]
+    #|pub type AliasInt = Int
+    #|
+  let sf = @syn.parse_file(src, path="cyc.gmbt")
+  let env = @sema.Env::build(pkg_name="acme/cyc", sources=[sf])
+  let me = @sema.MatchTypeEnv::new()
+  let rec_ty = @sema.Ty::Named(def={ pkg: "acme/cyc", name: "Rec", }, args=[])
+  let alias_int = @sema.Ty::Named(
+    def={ pkg: "acme/cyc", name: "AliasInt", },
+    args=[],
+  )
+  let eq_id : @sema.TypeId = { pkg: "graft-lang/std/tuple", name: "TypeEq", }
+  // 1. Cyclic transparent alias terminates cleanly (remains stuck, zero stack overflow).
+  let cyc_res = me.eval(
+    .MatchTypeApp(def=eq_id, args=[rec_ty, Prim(Int32)]),
+    sema_env=env,
+  )
+  assert_true(cyc_res is MatchTypeApp(..))
+  // 2. Evaluating TypeEq[AliasInt, Int] WITHOUT sema_env must stay stuck
+  //    (never falsely unequal) and must NOT poison global_memo when later
+  //    evaluated WITH sema_env.
+  let no_env_res = me.eval(
+    .MatchTypeApp(def=eq_id, args=[alias_int, Prim(Int32)]),
+  )
+  assert_true(no_env_res is MatchTypeApp(..))
+  let with_env_res = me.eval(
+    .MatchTypeApp(def=eq_id, args=[alias_int, Prim(Int32)]),
+    sema_env=env,
+  )
+  assert_eq(with_env_res, .ConstBool(true))
+}
+
+
+
