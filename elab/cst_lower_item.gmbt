@@ -1,0 +1,1861 @@
+///|
+/// CST top-level item lowering (`StructItem`, `EnumItem` / `SuberrorItem`,
+/// `FnItem`, `TraitItem` (`AssocTrait` / `HktTrait`), `ImplItem` (`AssocImpl` / `HktImpl` / `Impl`),
+/// `ConstItem`, `LetItem`, `TestItem`, `UsingDeclItem`) into `CoreDecl`.
+
+///|
+#@graft_macros.enum_meta
+priv enum UsingEntryKind {
+  ValueKind
+  TypeKind
+  TraitKind
+}
+
+///|
+fn UsingEntryKind::prefix(self : UsingEntryKind) -> String {
+  match self {
+    ValueKind => ""
+    TypeKind => "type "
+    TraitKind => "trait "
+  }
+}
+
+///|
+fn cst_is_field_ident_kind(tk : @cst.GKind) -> Bool {
+  match tk {
+    Ident | UpperIdent | KwSelf | KwUsing | KwGiven | KwDerived => true
+    _ => false
+  }
+}
+
+///|
+fn lower_struct_field(
+  fn_node : @coppice.SyntaxNode,
+  owner_hint~ : String,
+) using (ctx : BodyElabCtx) -> CoreField raise ElabError {
+  let fvis = cst_parse_visibility(fn_node)
+  let fattrs = cst_extract_attrs(fn_node)
+  let mut fname = ""
+  let mut is_mut = false
+  let mut saw_colon = false
+  let mut fty : @sema.Ty =.Error
+  for el in cst_sig_elements(fn_node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwMut {
+          is_mut = true
+        } else if tk == Colon {
+          saw_colon = true
+        } else if !saw_colon &&
+          fname.is_empty() &&
+          cst_is_field_ident_kind(tk) {
+          fname = tok.text()
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          fty = ctx.eval_ty_quiet(ctx.lower_ty(sub, owner_hint~), ctx.span_of(sub))
+        }
+    }
+  }
+  { name: fname, ty: fty, mutable: is_mut, vis: fvis, attrs: fattrs, }
+}
+
+///|
+/// Extracts `CoreDecl::Struct` / `CoreDecl::TupleStruct` from a CST `StructItem`.
+fn BodyElabCtx::lower_struct_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  validate_phantom~ : Bool = true,
+) -> CoreDecl raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let mut name = ""
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut const_params : Array[String] = []
+  let mut tp_list_node : @coppice.SyntaxNode? = None
+  let mut saw_kw = false
+  let mut is_tuple_struct = false
+  let mut in_tuple_parens = false
+  let field_nodes : Array[@coppice.SyntaxNode] = []
+  let tuple_elem_nodes : Array[@coppice.SyntaxNode] = []
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwStruct {
+          saw_kw = true
+        } else if saw_kw &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        } else if tk == LParen && saw_kw {
+          is_tuple_struct = true
+          in_tuple_parens = true
+        } else if tk == RParen && in_tuple_parens {
+          in_tuple_parens = false
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList {
+          tp_list_node = Some(sub)
+        } else if sk == FieldDecl {
+          field_nodes.push(sub)
+        } else if in_tuple_parens {
+          tuple_elem_nodes.push(sub)
+        }
+      }
+    }
+  }
+  if tp_list_node is Some(tpl) {
+    let (non_const, cps) = ctx.parse_const_params_from_list(tpl)
+    tps = non_const
+    const_params = cps
+  }
+  if !const_params.is_empty() {
+    let err_sp = match tp_list_node {
+      Some(tpl) => ctx.span_of(tpl)
+      None => sp
+    }
+    raise Custom(
+      message=@graft_macros.fmt_str!(
+        "const generic parameters on struct `{name:s}` are not supported; use phantom type parameters or `#@std.bitpack` instead",
+      ),
+      span=err_sp,
+    )
+  }
+  let all_tp_names : Array[String] = tps.map(fn(tp) { tp.name })
+  ctx.push_type_params(all_tp_names, [])
+  defer ctx.pop_type_params()
+  if is_tuple_struct {
+    let elems : Array[@sema.Ty] = []
+    for enode in tuple_elem_nodes {
+      let ety = ctx.eval_ty_quiet(
+        ctx.lower_ty(enode, owner_hint=name),
+        ctx.span_of(enode),
+      )
+      if ty_contains_maybe_error(ety) {
+        raise EffectMismatch(
+          reason="E4168: error polymorphism `raise?` is not allowed in struct fields",
+          span=ctx.span_of(enode),
+        )
+      }
+      elems.push(ety)
+    }
+    if validate_phantom {
+      if validate_struct_phantom_params(
+        ctx,
+        name,
+        all_tp_names,
+        elems,
+        attrs,
+        sp,
+      ) is Some(pnames) && !name.is_empty() {
+        ctx.phantom_type_params[name] = pnames
+      }
+    }
+    return TupleStruct(
+      vis~,
+      name~,
+      type_params=all_tp_names,
+      elems~,
+      attrs=strip_phantom_attrs(attrs),
+      docs~,
+      span=sp,
+    )
+  }
+  let fields : Array[CoreField] = []
+  for fn_node in field_nodes {
+    let fld = lower_struct_field(fn_node, owner_hint=name)
+    if ty_contains_maybe_error(fld.ty) {
+      raise EffectMismatch(
+        reason="E4168: error polymorphism `raise?` is not allowed in struct fields",
+        span=ctx.span_of(fn_node),
+      )
+    }
+    fields.push(fld)
+  }
+  if validate_phantom {
+    if validate_struct_phantom_params(
+      ctx,
+      name,
+      all_tp_names,
+      fields.map(fn(f) { f.ty }),
+      attrs,
+      sp,
+    ) is Some(pnames) && !name.is_empty() {
+      ctx.phantom_type_params[name] = pnames
+    }
+  }
+  let res : CoreDecl =.Struct(
+    vis~,
+    name~,
+    type_params=all_tp_names,
+    fields~,
+    attrs=strip_phantom_attrs(attrs),
+    docs~,
+    span=sp,
+  )
+  res
+}
+
+///|
+/// Registers a `.gmbt` record struct in `sema_env.gmbt_structs` during Pass 3 so
+/// field accesses and `FromStruct` on structs carrying rich Graft field types
+/// (e.g. `#(...)` NamedTuples or Match Types) preserve exact field types.
+fn BodyElabCtx::register_gmbt_struct_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  if self.lower_struct_item(node, validate_phantom=false) is Struct(
+    vis~,
+    name~,
+    type_params~,
+    fields~,
+    attrs~,
+    docs~,
+    span~,
+  ) &&
+    !name.is_empty() {
+    let parse_attrs = fn(raws : Array[String]) -> Array[@attr.Attr] {
+      let out : Array[@attr.Attr] = []
+      for raw in raws {
+        let parsed = Some(@attr.parse_raw(raw)) catch { _ => None }
+        if parsed is Some(a) {
+          out.push(a)
+        }
+      }
+      out
+    }
+    self.sema_env.register_gmbt_struct(
+      { pkg: self.pkg_name, name, },
+      type_params~,
+      fields=fields.map(fn(f) { (f.name, f.ty, f.mutable) }),
+      vis~,
+      field_vis=fields.map(fn(f) { f.vis }),
+      field_attrs=fields.map(fn(f) { parse_attrs(f.attrs) }),
+      attrs=parse_attrs(attrs),
+      docs~,
+      span~,
+    )
+  }
+}
+
+///|
+/// Lowers a CST `EnumItem` or `SuberrorItem` into `CoreDecl::Enum`.
+fn BodyElabCtx::lower_enum_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  validate_phantom~ : Bool = true,
+) -> CoreDecl raise ElabError {
+  let sp = self.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let is_error = @cst.GKind::from_raw(node.kind()) == SuberrorItem
+  if validate_phantom && is_error && attrs.any(attr_is_phantom) {
+    raise PhantomBadTarget(
+      reason="`#graft.phantom(...)` is not allowed on `suberror` declarations",
+      span=sp,
+    )
+  }
+  let mut name = ""
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut const_params : Array[String] = []
+  let mut tp_list_node : @coppice.SyntaxNode? = None
+  let mut saw_kw = false
+  let variant_nodes : Array[@coppice.SyntaxNode] = []
+  let mut single_payload_node : @coppice.SyntaxNode? = None
+  let mut single_param_list : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwEnum || tk == KwSuberror {
+          saw_kw = true
+        } else if saw_kw &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList {
+          tp_list_node = Some(sub)
+        } else if sk == VariantDecl {
+          variant_nodes.push(sub)
+        } else if is_error && sk == ParamList && variant_nodes.is_empty() {
+          single_param_list = Some(sub)
+        } else if is_error &&
+          variant_nodes.is_empty() &&
+          sk != Attr &&
+          sk != Visibility &&
+          sk != DeriveClause &&
+          single_payload_node is None {
+          single_payload_node = Some(sub)
+        }
+      }
+    }
+  }
+  if tp_list_node is Some(tpl) {
+    let (non_const, cps) = self.parse_const_params_from_list(tpl)
+    tps = non_const
+    const_params = cps
+  }
+  if !const_params.is_empty() {
+    let err_sp = match tp_list_node {
+      Some(tpl) => self.span_of(tpl)
+      None => sp
+    }
+    raise Custom(
+      message=@graft_macros.fmt_str!(
+        "const generic parameters on enum `{name:s}` are not supported; use phantom type parameters instead",
+      ),
+      span=err_sp,
+    )
+  }
+  let tp_names = tps.map(fn(tp) { tp.name })
+  self.push_type_params(tp_names, [])
+  defer self.pop_type_params()
+  let check_payload_ty = fn(
+    ty : @sema.Ty,
+    psp : @syn.Span,
+  ) -> Unit raise ElabError {
+    if ty_contains_maybe_error(ty) {
+      raise EffectMismatch(
+        reason="E4168: error polymorphism `raise?` is not allowed in enum payloads",
+        span=psp,
+      )
+    }
+  }
+  let lower_variant_param = fn(
+    pnode : @coppice.SyntaxNode,
+  ) -> CoreVariantParam raise ElabError {
+    let pk = @cst.GKind::from_raw(pnode.kind())
+    if pk == Param {
+      let mut plbl : String? = None
+      let mut pty : @sema.Ty =.Error
+      let mut pmut = false
+      let mut saw_colon = false
+      let mut saw_ty_node = false
+      for pel in cst_sig_elements(pnode) {
+        match pel {
+          Token(ptok) => {
+            let ptk = @cst.GKind::from_raw(ptok.kind())
+            if ptk == KwMut {
+              pmut = true
+            } else if ptk == Colon {
+              saw_colon = true
+            } else if !saw_colon &&
+              plbl is None &&
+              cst_is_field_ident_kind(ptk) {
+              plbl = Some(ptok.text())
+            }
+          }
+          Node(psub) => {
+            pty = self.lower_ty(psub, owner_hint=name)
+            saw_ty_node = true
+          }
+        }
+      }
+      if !saw_colon && !saw_ty_node {
+        if plbl is Some(tn) {
+          pty = match cst_prim_by_name(tn) {
+            Some(p) => Prim(p)
+            None =>
+              if self.is_type_param_in_scope(tn) {
+                Param(tn)
+              } else {
+                Named(def={ pkg: self.pkg_name, name: tn, }, args=[])
+              }
+          }
+          plbl = None
+        }
+      }
+      check_payload_ty(pty, self.span_of(pnode))
+      { label: plbl, ty: pty, mutable: pmut, }
+    } else {
+      let pty = self.lower_ty(pnode, owner_hint=name)
+      check_payload_ty(pty, self.span_of(pnode))
+      { label: None, ty: pty, mutable: false, }
+    }
+  }
+  let variants : Array[CoreVariant] = []
+  if is_error && variant_nodes.is_empty() {
+    // Single-payload suberror: `suberror MyErr String` or `suberror MyErr(mut x : Int)`
+    let params : Array[CoreVariantParam] = []
+    if single_param_list is Some(pl) {
+      for pnode in cst_child_nodes(pl) {
+        params.push(lower_variant_param(pnode))
+      }
+    } else if single_payload_node is Some(pn) {
+      let pty = self.lower_ty(pn, owner_hint=name)
+      check_payload_ty(pty, self.span_of(pn))
+      params.push({ label: None, ty: pty, mutable: false, })
+    }
+    variants.push({ name, params, tag: None, attrs: [], })
+  } else {
+    for vnode in variant_nodes {
+      let vattrs = cst_extract_attrs(vnode)
+      let mut vname = ""
+      let mut tag_opt : String? = None
+      let mut saw_eq = false
+      let params : Array[CoreVariantParam] = []
+      for el in cst_sig_elements(vnode) {
+        match el {
+          Token(tok) => {
+            let tk = @cst.GKind::from_raw(tok.kind())
+            if tk == Eq {
+              saw_eq = true
+            } else if saw_eq && tag_opt is None {
+              tag_opt = Some(tok.text())
+            } else if vname.is_empty() && (tk == UpperIdent || tk == Ident) {
+              vname = tok.text()
+            }
+          }
+          Node(sub) => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if saw_eq && tag_opt is None {
+              tag_opt = Some(sub.text().trim().to_owned())
+            } else if sk == ParamList {
+              for pnode in cst_child_nodes(sub) {
+                params.push(lower_variant_param(pnode))
+              }
+            }
+          }
+        }
+      }
+      if !vname.is_empty() {
+        variants.push({ name: vname, params, tag: tag_opt, attrs: vattrs, })
+      }
+    }
+  }
+  if validate_phantom && !is_error {
+    let variant_tys : Array[@sema.Ty] = []
+    for v in variants {
+      for vp in v.params {
+        variant_tys.push(vp.ty)
+      }
+    }
+    if validate_enum_phantom_params(
+      self,
+      name,
+      tp_names,
+      variant_tys,
+      attrs,
+      sp,
+    ) is Some(pnames) && !name.is_empty() {
+      self.phantom_type_params[name] = pnames
+    }
+  }
+  let res : CoreDecl =.Enum(
+    vis~,
+    name~,
+    type_params=tp_names,
+    variants~,
+    is_error~,
+    attrs=strip_phantom_attrs(attrs),
+    docs~,
+    span=sp,
+  )
+  res
+}
+
+///|
+/// Registers a `.gmbt` enum or suberror in `sema_env.gmbt_enums` during Pass 3 so
+/// constructor lowering and pattern matching on variants carrying rich Graft payload
+/// types (e.g. `() using (Theme) -> Unit` or `#(...)` NamedTuples) preserve exact types.
+fn BodyElabCtx::register_gmbt_enum_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  if self.lower_enum_item(node, validate_phantom=false) is Enum(
+    vis~,
+    name~,
+    type_params~,
+    variants~,
+    is_error~,
+    attrs~,
+    docs~,
+    span~,
+  ) &&
+    !name.is_empty() {
+    let parse_attrs = fn(raws : Array[String]) -> Array[@attr.Attr] {
+      let out : Array[@attr.Attr] = []
+      for raw in raws {
+        let parsed = Some(@attr.parse_raw(raw)) catch { _ => None }
+        if parsed is Some(a) {
+          out.push(a)
+        }
+      }
+      out
+    }
+    let reg_variants : Array[(String, Array[@sema.VariantParamView])] = variants.map(
+      fn(v) {
+        (
+          v.name,
+          v.params.map(
+            fn(p) -> @sema.VariantParamView {
+              { label: p.label, ty: p.ty, mutable: p.mutable, }
+            },
+          ),
+        )
+      },
+    )
+    self.sema_env.register_gmbt_enum(
+      { pkg: self.pkg_name, name, },
+      type_params~,
+      variants=reg_variants,
+      is_error~,
+      vis~,
+      variant_tags=variants.map(fn(v) { v.tag }),
+      variant_attrs=variants.map(fn(v) { parse_attrs(v.attrs) }),
+      attrs=parse_attrs(attrs),
+      docs~,
+      span~,
+    )
+  }
+}
+
+///|
+fn lower_binding_item_parts(
+  node : @coppice.SyntaxNode,
+  kw : @cst.GKind,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> #(
+  name : String,
+  ann_ty : @sema.Ty?,
+  value : CoreExpr,
+  final_ty : @sema.Ty,
+  has_val : Bool,
+  is_mut : Bool,
+) raise ElabError {
+  let mut name = ""
+  let mut ty_node : @coppice.SyntaxNode? = None
+  let mut val_node : @coppice.SyntaxNode? = None
+  let mut saw_kw = false
+  let mut saw_colon = false
+  let mut saw_eq = false
+  let mut is_mut = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == kw {
+          saw_kw = true
+        } else if tk == KwMut && saw_kw && !saw_eq {
+          is_mut = true
+        } else if tk == Colon && !saw_eq {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if saw_kw &&
+          !saw_colon &&
+          !saw_eq &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          val_node = Some(sub)
+        } else if saw_colon && ty_node is None {
+          ty_node = Some(sub)
+        }
+    }
+  }
+  let ann_ty : @sema.Ty? = match ty_node {
+    Some(tn) =>
+      Some(ctx.eval_ty(ctx.lower_ty(tn, owner_hint=name), ctx.span_of(tn)))
+    None => None
+  }
+  let unit_ty : @sema.Ty =.Prim(Unit)
+  let has_val = val_node is Some(_)
+  let raw_value : CoreExpr = match val_node {
+    Some(vn) => ctx.lower_expr(vn, ann_ty)
+    None => .Lit(Unit, ty=unit_ty, span=sp)
+  }
+  ctx.close_decl() catch {
+    e => ctx.record_error_diagnostic(e)
+  }
+  let value = ctx.drain_pending_fields(
+    zonk_expr(raw_value, ctx.meta_ctx, ctx.holes, strict_holes=false),
+  )
+  let zonked_ann_ty = ann_ty.map(fn(t) { ctx.meta_ctx.zonk(t) })
+  let final_ty = zonked_ann_ty.unwrap_or(ctx.meta_ctx.zonk(value.ty()))
+  #(name~, ann_ty=zonked_ann_ty, value~, final_ty~, has_val~, is_mut~)
+}
+
+///|
+/// Lowers a CST `ConstItem` (`pub const FOO : Int = expr`) into `CoreDecl::Const`.
+fn BodyElabCtx::lower_const_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> CoreDecl raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let #(name~, value~, final_ty~, ..) = lower_binding_item_parts(
+    node,
+    KwConst,
+    sp,
+  )
+  let res : CoreDecl =.Const(
+    vis~,
+    name~,
+    ty=final_ty,
+    value~,
+    attrs~,
+    docs~,
+    span=sp,
+  )
+  res
+}
+
+///|
+/// Lowers a CST `LetItem` (`pub let x : T = expr`) into `CoreDecl::Let`,
+/// falling back to `CoreDecl::RawBlock` only when malformed or missing a binding name.
+fn BodyElabCtx::lower_let_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> CoreDecl raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let #(name~, ann_ty~, value~, has_val~, is_mut~, ..) = lower_binding_item_parts(
+    node,
+    KwLet,
+    sp,
+  )
+  if !name.is_empty() && has_val && !is_mut {
+    .Let(vis~, name~, ty=ann_ty, value~, attrs~, docs~, span=sp)
+  } else {
+    .RawBlock(code=node.text().trim().to_owned(), span=sp)
+  }
+}
+
+///|
+fn cst_param_pre_elab_local_slot(pnode : @coppice.SyntaxNode) -> Int32 {
+  for el in cst_sig_elements(pnode) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == Colon || tk == Eq {
+        break
+      }
+      if tk == PreElabLocal {
+        return parse_slot_index(tok.text().trim().to_owned())
+      }
+    }
+  }
+  -1
+}
+
+///|
+fn BodyElabCtx::lower_param_spec(
+  self : BodyElabCtx,
+  pnode : @coppice.SyntaxNode,
+) -> (String, @sema.Ty?, CoreParamKind) raise ElabError {
+  let mut pname = "_"
+  let mut pty : @sema.Ty? = None
+  let mut kind : CoreParamKind =.Positional
+  let mut saw_colon = false
+  let mut saw_eq = false
+  let mut saw_name_tok = false
+  for el in cst_sig_elements(pnode) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if tk == Tilde && !saw_colon {
+          kind = Labelled
+        } else if tk == Question && !saw_colon {
+          kind = Optional
+        } else if !saw_colon &&
+          !saw_eq &&
+          !saw_name_tok &&
+          (tk == Ident ||
+            tk == UpperIdent ||
+            tk == KwSelf ||
+            tk == KwUnderscore) {
+          pname = tok.text()
+          saw_name_tok = true
+        } else if !saw_colon && !saw_eq && !saw_name_tok && tk == PreElabLocal {
+          let slot = parse_slot_index(tok.text().trim().to_owned())
+          if slot >= 0 && slot < self.quote_local_slots.length() {
+            pname = self.quote_local_slots[slot].hint()
+          }
+          saw_name_tok = true
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          kind = Defaulted(self.lower_expr(sub, pty))
+        } else if saw_colon {
+          pty = Some(self.lower_ty(sub))
+        } else if !saw_name_tok && pty is None {
+          pty = Some(self.lower_ty(sub))
+        }
+    }
+  }
+  (pname, pty, kind)
+}
+
+///|
+fn BodyElabCtx::lower_param_spec_deferred(
+  self : BodyElabCtx,
+  pnode : @coppice.SyntaxNode,
+) -> (String, @sema.Ty?, CoreParamKind, @coppice.SyntaxNode?) raise ElabError {
+  let mut pname = "_"
+  let mut pty : @sema.Ty? = None
+  let mut kind : CoreParamKind =.Positional
+  let mut default_node : @coppice.SyntaxNode? = None
+  let mut saw_colon = false
+  let mut saw_eq = false
+  let mut saw_name_tok = false
+  for el in cst_sig_elements(pnode) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if tk == Tilde && !saw_colon {
+          kind = Labelled
+        } else if tk == Question && !saw_colon {
+          kind = Optional
+        } else if !saw_colon &&
+          !saw_eq &&
+          !saw_name_tok &&
+          (tk == Ident ||
+            tk == UpperIdent ||
+            tk == KwSelf ||
+            tk == KwUnderscore) {
+          pname = tok.text()
+          saw_name_tok = true
+        } else if !saw_colon && !saw_eq && !saw_name_tok && tk == PreElabLocal {
+          let slot = parse_slot_index(tok.text().trim().to_owned())
+          if slot >= 0 && slot < self.quote_local_slots.length() {
+            pname = self.quote_local_slots[slot].hint()
+          }
+          saw_name_tok = true
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          default_node = Some(sub)
+        } else if saw_colon {
+          pty = Some(self.lower_ty(sub))
+        } else if !saw_name_tok && pty is None {
+          pty = Some(self.lower_ty(sub))
+        }
+    }
+  }
+  (pname, pty, kind, default_node)
+}
+
+///|
+fn parse_fn_header(node : @coppice.SyntaxNode) -> #(
+  is_async : Bool,
+  name : String,
+  owner_opt : String?,
+  tps : Array[@syn.TypeParam],
+  hkts : Array[String],
+  consts : Array[String],
+  const_kinds : Map[String, @sema.ErasedTypeParamKind],
+  param_list : @coppice.SyntaxNode?,
+  using_clause : @coppice.SyntaxNode?,
+  ret_node : @coppice.SyntaxNode?,
+  direct_err_node : @coppice.SyntaxNode?,
+  where_node : @coppice.SyntaxNode?,
+  body_node : @coppice.SyntaxNode?,
+  is_eq_intrinsic : Bool,
+) {
+  let mut is_async = false
+  let mut name = ""
+  let mut owner_opt : String? = None
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut hkts : Array[String] = []
+  let mut consts : Array[String] = []
+  let mut const_kinds : Map[String, @sema.ErasedTypeParamKind] = Map([])
+  let mut param_list : @coppice.SyntaxNode? = None
+  let mut using_clause : @coppice.SyntaxNode? = None
+  let mut ret_node : @coppice.SyntaxNode? = None
+  let mut direct_err_node : @coppice.SyntaxNode? = None
+  let mut where_node : @coppice.SyntaxNode? = None
+  let mut body_node : @coppice.SyntaxNode? = None
+  let mut is_eq_intrinsic = false
+  let mut saw_fn = false
+  let mut saw_cc = false
+  let mut in_head = true
+  let mut in_pkg_prefix = false
+  let head_buf = StringBuilder()
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwAsync {
+          is_async = true
+        } else if tk == KwFn {
+          saw_fn = true
+        } else if saw_fn && tk == Eq {
+          is_eq_intrinsic = true
+          in_head = false
+        } else if saw_fn && in_head && tk == ColonColon {
+          owner_opt = Some(head_buf.to_string())
+          saw_cc = true
+          in_pkg_prefix = false
+        } else if saw_fn && in_head && owner_opt is None && tk == At {
+          in_pkg_prefix = true
+          head_buf.write_string("@")
+        } else if saw_fn && in_head && in_pkg_prefix && tk == Slash {
+          head_buf.write_string("/")
+        } else if saw_fn && in_head && in_pkg_prefix && tk == Minus {
+          head_buf.write_string("-")
+        } else if saw_fn && in_head && in_pkg_prefix && tk == Dot {
+          head_buf.write_string(".")
+          in_pkg_prefix = false
+        } else if saw_fn &&
+          in_head &&
+          (tk == Ident ||
+            tk == UpperIdent ||
+            (tk.is_keyword() &&
+              tk != KwUsing &&
+              tk != KwWhere &&
+              tk != KwRaise &&
+              tk != KwNoraise &&
+              tk != KwNocancel)) {
+          if saw_cc {
+            name = tok.text()
+            saw_cc = false
+          } else if owner_opt is None {
+            head_buf.write_string(tok.text())
+          }
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList && tps.is_empty() {
+          let (t, h, c) = cst_parse_type_param_list(sub)
+          tps = t
+          hkts = h
+          consts = c
+          const_kinds = cst_parse_const_param_kinds(sub)
+        } else if saw_fn &&
+          in_head &&
+          owner_opt is None &&
+          (sk == TypeParamList || sk == BracketGroup || sk == PreElabTy) {
+          head_buf.write_string(sub.text().trim().to_owned())
+        } else if sk == ParamList {
+          param_list = Some(sub)
+          in_head = false
+        } else if sk == UsingClause {
+          using_clause = Some(sub)
+          in_head = false
+        } else if sk == ReturnType {
+          ret_node = Some(sub)
+          in_head = false
+        } else if sk == ErrorType {
+          direct_err_node = Some(sub)
+          in_head = false
+        } else if sk == WhereClause {
+          where_node = Some(sub)
+          in_head = false
+        } else if sk == BlockExpr {
+          body_node = Some(sub)
+          in_head = false
+        }
+      }
+    }
+  }
+  if owner_opt is None && name.is_empty() {
+    name = head_buf.to_string()
+  }
+  #(
+    is_async~,
+    name~,
+    owner_opt~,
+    tps~,
+    hkts~,
+    consts~,
+    const_kinds~,
+    param_list~,
+    using_clause~,
+    ret_node~,
+    direct_err_node~,
+    where_node~,
+    body_node~,
+    is_eq_intrinsic~,
+  )
+}
+
+///|
+/// Extracts function header signature metadata for Pass 3 (before lowering bodies).
+fn cst_contains_inline_match(node : @coppice.SyntaxNode) -> Bool {
+  if @cst.GKind::from_raw(node.kind()) == InlineMatchExpr {
+    return true
+  }
+  for ch in node.children() {
+    if cst_contains_inline_match(ch) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn BodyElabCtx::collect_fn_sig(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  let attrs = cst_extract_attrs(node)
+  let #(
+    is_async~,
+    name~,
+    owner_opt~,
+    tps~,
+    hkts~,
+    consts~,
+    const_kinds~,
+    param_list = param_list_node,
+    using_clause = using_clause_node,
+    ret_node~,
+    direct_err_node~,
+    where_node~,
+    ..
+  ) = parse_fn_header(node)
+  if name.is_empty() {
+    return
+  }
+  let tp_names = tps.map(fn(tp) { tp.name })
+  self.push_type_params(tp_names, hkts, const_kinds~)
+  defer self.pop_type_params()
+  let param_names : Array[String] = []
+  let param_tys : Array[@sema.Ty] = []
+  let param_kinds : Array[CoreParamKind] = []
+  if param_list_node is Some(pl) {
+    for pnode in cst_child_nodes(pl) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let (pname, pty_opt, pkind, default_node) = self.lower_param_spec_deferred(
+          pnode,
+        )
+        let eff_kind : CoreParamKind = match default_node {
+          Some(_) =>
+            .Defaulted(.Lit(Unit, ty=Prim(Unit), span=self.span_of(pnode)))
+          None => pkind
+        }
+        param_names.push(if pname == "_" { "" } else { pname })
+        param_tys.push(pty_opt.unwrap_or(Error))
+        param_kinds.push(eff_kind)
+      }
+    }
+  }
+  let using_params : Array[(String, @sema.Ty)] = []
+  if using_clause_node is Some(uc) {
+    for pnode in cst_child_nodes(uc) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let (uname, uty_opt, _) = self.lower_param_spec(pnode)
+        let eff_name = if uname == "_" { "" } else { uname }
+        using_params.push((eff_name, uty_opt.unwrap_or(Error)))
+      }
+    }
+  }
+  let mut err : @sema.ErrTy =.None
+  let mut is_nocancel = false
+  let ret_ty : @sema.Ty = match ret_node {
+    Some(rn) => {
+      let mut rty : @sema.Ty =.Prim(Unit)
+      for rc in cst_child_nodes(rn) {
+        if @cst.GKind::from_raw(rc.kind()) == ErrorType {
+          if cst_error_type_has_nocancel(rc) {
+            is_nocancel = true
+          }
+          err = self.lower_error_type(rc, owner_hint=owner_opt.unwrap_or(name))
+        } else {
+          rty = self.lower_ty(rc, owner_hint=owner_opt.unwrap_or(name))
+        }
+      }
+      rty
+    }
+    None => {
+      if direct_err_node is Some(en) {
+        if cst_error_type_has_nocancel(en) {
+          is_nocancel = true
+        }
+        err = self.lower_error_type(en, owner_hint=owner_opt.unwrap_or(name))
+      }
+      @sema.Ty::Prim(Unit)
+    }
+  }
+  let where_bounds : Array[CoreWhereBound] = match where_node {
+    Some(wn) => self.lower_where_clause(wn, owner_hint=name)
+    None => []
+  }
+  let intrinsic = cst_extract_graft_string_arg(attrs, "intrinsic")
+  let has_mono_attr = attrs.any(
+    fn(a) { @attr.is_graft_directive(a, "monomorph") },
+  )
+  let sealed_params : Array[String] = []
+  let hkt_bounds : Array[(String, @sema.TraitId)] = []
+  let mut has_assoc_or_hkt_bound = false
+  for tp in tps {
+    let is_hkt_tp = hkts.contains(tp.name)
+    for c in tp.constraints {
+      if c == "Tuple" || c == "NamedTuple" || c == "Label" {
+        sealed_params.push(tp.name)
+      } else {
+        let tid = self.resolve_trait_ref(c)
+        if is_hkt_tp || self.hkt_traits.contains(tid) {
+          hkt_bounds.push((tp.name, tid))
+          has_assoc_or_hkt_bound = true
+        } else if self.assoc_traits.contains(tid) {
+          has_assoc_or_hkt_bound = true
+        }
+      }
+    }
+  }
+  let has_where = !where_bounds.is_empty()
+  let already_mono = if owner_opt is Some(_) {
+    has_mono_attr || intrinsic is Some(_) || has_assoc_or_hkt_bound
+  } else {
+    has_mono_attr ||
+    intrinsic is Some(_) ||
+    has_where ||
+    has_assoc_or_hkt_bound ||
+    !hkts.is_empty() ||
+    !consts.is_empty() ||
+    !sealed_params.is_empty() ||
+    param_tys.any(fn(p) { ty_requires_monomorph(p, sealed_params) }) ||
+    ty_requires_monomorph(ret_ty, sealed_params)
+  }
+  let needs_mono = already_mono || cst_contains_inline_match(node)
+  let sig : CstFnSig = {
+    name,
+    type_params: tps,
+    hkt_bounds,
+    param_names,
+    param_tys,
+    param_kinds,
+    using_params,
+    where_bounds,
+    ret_ty,
+    err,
+    is_async,
+    is_nocancel,
+    is_mono: needs_mono,
+    has_mono_attr,
+    from_gmbti: false,
+    intrinsic,
+    monomorph_body: None,
+  }
+  match owner_opt {
+    Some(ow) =>
+      self.fn_sigs[@graft_macros.fmt_str!("{:s}::{:s}", ow, name)] = sig
+    None => self.fn_sigs[name] = sig
+  }
+}
+
+///|
+fn truncate_local_where_bounds(prev_len : Int32) using (
+  ctx : BodyElabCtx,
+) -> Unit {
+  while ctx.local_where_bounds.length() > prev_len {
+    ignore(ctx.local_where_bounds.pop())
+  }
+}
+
+///|
+fn BodyElabCtx::restore_type_param_bounds(
+  self : BodyElabCtx,
+  saved_bounds : Array[(String, Array[@sema.TraitId]?)],
+) -> Unit {
+  let mut bi = saved_bounds.length() - 1
+  while bi >= 0 {
+    let (k, prev) = saved_bounds[bi]
+    match prev {
+      Some(v) => self.type_param_bounds[k] = v
+      None => self.type_param_bounds.remove(k)
+    }
+    bi -= 1
+  }
+}
+
+///|
+/// Lowers a CST `FnItem` into `(CoreDecl, is_mono_template)`.
+/// Fixes `ErrorType` preservation when `-> Ret` is omitted, lowers `WhereClause`
+/// into `where_bounds`, preserves `#graft.specialize` / `#graft.export_mbt` attrs,
+/// and drains postponed `FieldExpr` holes before returning.
+fn BodyElabCtx::lower_fn_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> (CoreDecl, Bool) raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let #(
+    is_async~,
+    name~,
+    owner_opt~,
+    tps~,
+    hkts~,
+    const_kinds~,
+    param_list = param_list_node,
+    using_clause = using_clause_node,
+    ret_node~,
+    direct_err_node~,
+    where_node~,
+    body_node~,
+    is_eq_intrinsic~,
+    ..
+  ) = parse_fn_header(node)
+  let tp_names = tps.map(fn(tp) { tp.name })
+  self.push_type_params(tp_names, hkts, const_kinds~)
+  defer self.pop_type_params()
+  let mut pushed_self_shadow = false
+  if owner_opt is Some(ow) {
+    let tid : @sema.TypeId = { pkg: self.pkg_name, name: ow, }
+    let owner_tp_names : Array[String] = match self.sema_env.lookup_struct(tid) {
+      Some(sd) => sd.type_params
+      None =>
+        match self.sema_env.lookup_enum(tid) {
+          Some(ed) => ed.type_params
+          None => []
+        }
+    }
+    let owner_args : Array[@sema.Ty] = []
+    for i in 0..<owner_tp_names.length() {
+      let nm = if i < tp_names.length() {
+        tp_names[i]
+      } else {
+        owner_tp_names[i]
+      }
+      owner_args.push(@sema.Ty::Param(nm))
+    }
+    let owner_ty : @sema.Ty = @sema.Ty::Named(def=tid, args=owner_args)
+    self.shadowed_pat_skolems.push(Map([("Self", owner_ty)]))
+    pushed_self_shadow = true
+  }
+  defer {
+    if pushed_self_shadow {
+      ignore(self.shadowed_pat_skolems.pop())
+    }
+  }
+  // Record active type-parameter trait bounds for assoc-type projection & where solving.
+  let saved_bounds : Array[(String, Array[@sema.TraitId]?)] = []
+  for tp in tps {
+    if !tp.constraints.is_empty() {
+      saved_bounds.push((tp.name, self.type_param_bounds.get(tp.name)))
+      self.type_param_bounds[tp.name] = tp.constraints.map(
+        fn(c) { self.resolve_trait_ref(c) },
+      )
+    }
+  }
+  defer self.restore_type_param_bounds(saved_bounds)
+  let where_bounds : Array[CoreWhereBound] = match where_node {
+    Some(wn) => self.lower_where_clause(wn, owner_hint=name)
+    None => []
+  }
+  let prev_where_len = self.local_where_bounds.length()
+  for wb in where_bounds {
+    self.local_where_bounds.push(wb)
+  }
+  defer truncate_local_where_bounds(prev_where_len)
+  self.push_scope()
+  defer self.pop_scope()
+  let params : Array[CoreParam] = []
+  let pending_params : Array[#(
+    pnode : @coppice.SyntaxNode,
+    pname : String,
+    resolved_pty : @sema.Ty,
+    pkind : CoreParamKind,
+    default_node : @coppice.SyntaxNode?,
+  )] = []
+  let fn_sig_key = match owner_opt {
+    Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+    None => name
+  }
+  let fn_is_mono = match self.fn_sigs.get(fn_sig_key) {
+    Some(sig) => sig.is_mono
+    None => attrs.any(fn(a) { @attr.is_graft_directive(a, "monomorph") })
+  }
+  let prev_in_mono_template = self.in_mono_template
+  self.in_mono_template = fn_is_mono
+  defer {
+    self.in_mono_template = prev_in_mono_template
+  }
+  if param_list_node is Some(pl) {
+    for pnode in cst_child_nodes(pl) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let (pname, pty_opt, pkind, default_node) = self.lower_param_spec_deferred(
+          pnode,
+        )
+        let pty = pty_opt.unwrap_or(Error)
+        let eval_pty = self.eval_ty_quiet(pty, self.span_of(pnode))
+        let resolved_pty = if !(eval_pty is Error) &&
+          (tp_names.is_empty() ||
+            !ty_has_param_or_skolem(pty) ||
+            ty_has_assoc_proj(pty)) {
+          eval_pty
+        } else {
+          pty
+        }
+        if is_recordable_term_ty(eval_pty) {
+          self.record_node_info(pnode, TermTy(eval_pty))
+        }
+        pending_params.push(
+          #(pnode~, pname~, resolved_pty~, pkind~, default_node~),
+        )
+      }
+    }
+  }
+  let bound_using : Array[CoreParam] = []
+  if using_clause_node is Some(uc) {
+    let mut ui = 0
+    for pnode in cst_child_nodes(uc) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let p_sp = self.span_of(pnode)
+        let (uname, uty_opt, _) = self.lower_param_spec(pnode)
+        let eff_name = if uname == "_" { "_u" + ui.to_string() } else { uname }
+        let uty = uty_opt.unwrap_or(Error)
+        let eval_uty = self.eval_ty_quiet(uty, p_sp)
+        let resolved_uty = if (tp_names.is_empty() ||
+          !ty_has_param_or_skolem(uty)) &&
+          !(eval_uty is Error) {
+          eval_uty
+        } else {
+          uty
+        }
+        if is_recordable_term_ty(eval_uty) {
+          self.record_node_info(pnode, TermTy(eval_uty))
+        }
+        let uscope = self.scope_for_param(pnode)
+        let pre_slot = cst_param_pre_elab_local_slot(pnode)
+        let id = if pre_slot >= 0 {
+          match self.bind_pre_elab_local_slot(
+            pre_slot,
+            resolved_uty,
+            is_given=true,
+            span=p_sp,
+          ) {
+            Some(existing_id) => {
+              if !(eval_uty is Error) {
+                validate_using_rigid_head(name=eff_name, eval_uty, span=p_sp)
+              }
+              existing_id
+            }
+            None =>
+              self.bind_local_checked(
+                eff_name,
+                resolved_uty,
+                is_given=true,
+                scope_set=uscope,
+                span=p_sp,
+              )
+          }
+        } else {
+          self.bind_local_checked(
+            eff_name,
+            resolved_uty,
+            is_given=true,
+            scope_set=uscope,
+            span=p_sp,
+          )
+        }
+        bound_using.push({ id, ty: resolved_uty, kind: Positional, })
+        ui += 1
+      }
+    }
+  }
+  for pp in pending_params {
+    let #(pnode~, pname~, resolved_pty~, pkind~, default_node~) = pp
+    let eff_kind : CoreParamKind = match default_node {
+      Some(dn) => {
+        let exp_d : @sema.Ty? = if resolved_pty is Error {
+          None
+        } else {
+          Some(resolved_pty)
+        }
+        Defaulted(self.lower_expr(dn, exp_d))
+      }
+      None => pkind
+    }
+    let pscope = self.scope_for_param(pnode)
+    let pre_slot = cst_param_pre_elab_local_slot(pnode)
+    let id = if pre_slot >= 0 {
+      self.bind_pre_elab_local_slot(
+        pre_slot,
+        resolved_pty,
+        span=self.span_of(pnode),
+      ).unwrap_or_else(
+        fn() {
+          self.bind_local(
+            pname,
+            resolved_pty,
+            scope_set=pscope,
+            span=self.span_of(pnode),
+          )
+        },
+      )
+    } else {
+      self.bind_local(
+        pname,
+        resolved_pty,
+        scope_set=pscope,
+        span=self.span_of(pnode),
+      )
+    }
+    params.push({ id, ty: resolved_pty, kind: eff_kind, })
+  }
+  for up in bound_using {
+    params.push(up)
+  }
+  let mut err : @sema.ErrTy =.None
+  let mut err_span = sp
+  let mut is_nocancel = false
+  let ret : @sema.Ty = match ret_node {
+    Some(rn) => {
+      let rchs = cst_child_nodes(rn)
+      let mut rty : @sema.Ty =.Prim(Unit)
+      for rc in rchs {
+        if @cst.GKind::from_raw(rc.kind()) == ErrorType {
+          if cst_error_type_has_nocancel(rc) {
+            is_nocancel = true
+          }
+          err_span = self.span_of(rc)
+          err = self.lower_error_type(rc, owner_hint=name)
+        } else {
+          let raw_rty = self.lower_ty(rc, owner_hint=name)
+          rty = if tp_names.is_empty() {
+            self.eval_ty(raw_rty, self.span_of(rc))
+          } else {
+            raw_rty
+          }
+        }
+      }
+      rty
+    }
+    None => {
+      // Preserve direct `ErrorType` child (`raise`/`raise E`/`raise?`/`noraise`/`nocancel`)
+      // when `-> Ret` is omitted.
+      if direct_err_node is Some(en) {
+        if cst_error_type_has_nocancel(en) {
+          is_nocancel = true
+        }
+        err_span = self.span_of(en)
+        err = self.lower_error_type(en, owner_hint=name)
+      }
+      let unit_ret : @sema.Ty =.Prim(Unit)
+      unit_ret
+    }
+  }
+  if is_async && err is MaybeError(_) {
+    raise EffectMismatch(
+      reason="E4188: async function cannot use error polymorphism `raise?`",
+      span=err_span,
+    )
+  }
+  let intrinsic = cst_extract_graft_string_arg(attrs, "intrinsic")
+  if is_eq_intrinsic && body_node is None && intrinsic is None {
+    // Preserve MoonBit FFI / builtin `fn f(...) -> T = "sym"` declarations
+    // verbatim instead of replacing the external symbol body with `{ () }`.
+    return (CoreDecl::RawBlock(code=node.text().trim().to_owned(), span=sp), false)
+  }
+  let raw_body : CoreExpr = if is_eq_intrinsic &&
+    intrinsic == Some("from_struct") &&
+    !params.is_empty() {
+    let t_param : @sema.Ty = if !tp_names.is_empty() {
+      .Param(tp_names[0])
+    } else {
+      params[0].ty
+    }
+    let expr : CoreExpr =.TuplePrim(
+      op=FromStruct(
+        struct_ty=t_param,
+        expr=Local(params[0].id, ty=params[0].ty, span=sp),
+      ),
+      ty=ret,
+      span=sp,
+    )
+    expr
+  } else if is_eq_intrinsic &&
+    intrinsic == Some("to_struct") &&
+    !params.is_empty() {
+    let t_param : @sema.Ty = if !tp_names.is_empty() {
+      .Param(tp_names[0])
+    } else {
+      ret
+    }
+    let expr : CoreExpr =.TuplePrim(
+      op=ToStruct(
+        struct_ty=t_param,
+        expr=Local(params[0].id, ty=params[0].ty, span=sp),
+      ),
+      ty=ret,
+      span=sp,
+    )
+    expr
+  } else {
+    let prev_err_ty = self.cur_err_ty
+    let prev_ret_ty = self.cur_ret_ty
+    self.cur_err_ty = match err {
+      Typed(et) | MaybeError(et) => Some(et)
+      _ => None
+    }
+    self.cur_ret_ty = Some(ret)
+    defer {
+      self.cur_err_ty = prev_err_ty
+      self.cur_ret_ty = prev_ret_ty
+    }
+    self.with_function_ctx(
+      ret_ty=ret,
+      err_ty=err,
+      is_async~,
+      is_nocancel~,
+      fn() {
+        let body_replacement = self.run_fn_body_elabs(node, body_node, ret, sp)
+        match body_replacement {
+          Some((assembled, _)) =>
+            self.lower_assembled_quote_expr(assembled, Some(ret), sp)
+          None =>
+            match body_node {
+              Some(bn) => self.lower_block(bn, Some(ret))
+              None => .Lit(Unit, ty=ret, span=sp)
+            }
+        }
+      },
+    )
+  }
+  let mut closed_ok = true
+  self.close_decl() catch {
+    e => {
+      closed_ok = false
+      self.record_error_diagnostic(e)
+    }
+  }
+  let zparams = params.map(
+    fn(p) {
+      let zkind = match p.kind {
+        Defaulted(de) =>
+          CoreParamKind::Defaulted(
+            self.drain_pending_fields(
+              zonk_expr(de, self.meta_ctx, self.holes, strict_holes=false),
+            ),
+          )
+        other => other
+      }
+      { ..p, ty: self.meta_ctx.zonk(p.ty), kind: zkind }
+    },
+  )
+  let zonked_body = zonk_expr(
+    raw_body,
+    self.meta_ctx,
+    self.holes,
+    strict_holes=false,
+  )
+  let body = self.drain_pending_fields(zonked_body)
+  let sig_key = match owner_opt {
+    Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+    None => name
+  }
+  let is_mono = match self.fn_sigs.get(sig_key) {
+    Some(sig) => sig.is_mono
+    None => attrs.any(fn(a) { @attr.is_graft_directive(a, "monomorph") })
+  }
+  let decl : CoreDecl =.Func(
+    vis~,
+    owner=owner_opt,
+    name~,
+    type_params=tps,
+    where_bounds=zonk_where_bounds_ctx(where_bounds, self.meta_ctx),
+    params=zparams,
+    ret=self.meta_ctx.zonk(ret),
+    err=zonk_err_ty_ctx(err, self.meta_ctx),
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs~,
+    docs~,
+    span=sp,
+  )
+  if closed_ok && !self.has_errors() {
+    verify_decl_no_unsolved_metas(decl, self.meta_ctx) catch {
+      e => self.record_error_diagnostic(e)
+    }
+  }
+  (decl, is_mono)
+}
+
+///|
+/// Lowers a CST `TestItem` (`[async] test "name" [raise E | noraise] { ... }`) into `CoreDecl::Test`.
+fn BodyElabCtx::lower_test_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> CoreDecl raise ElabError {
+  let sp = self.span_of(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let mut name : String? = None
+  let mut is_async = false
+  let mut test_err : @sema.ErrTy? = None
+  let mut test_err_span = sp
+  let mut param_list_node : @coppice.SyntaxNode? = None
+  let mut body_node : @coppice.SyntaxNode? = None
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwAsync {
+          is_async = true
+        } else if name is None && (tk == StringLit || tk == InterpStringLit) {
+          name = Some(cst_strip_quotes(tok.text()))
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == ParamList && param_list_node is None {
+          param_list_node = Some(sub)
+        } else if sk == BlockExpr {
+          body_node = Some(sub)
+        } else if sk == ErrorType {
+          test_err_span = self.span_of(sub)
+          test_err = Some(self.lower_error_type(sub, owner_hint="test"))
+        } else if sk == ReturnType {
+          for rc in cst_child_nodes(sub) {
+            if @cst.GKind::from_raw(rc.kind()) == ErrorType {
+              test_err_span = self.span_of(rc)
+              test_err = Some(self.lower_error_type(rc, owner_hint="test"))
+            }
+          }
+        }
+      }
+    }
+  }
+  self.push_scope()
+  defer self.pop_scope()
+  let params : Array[CoreParam] = []
+  if param_list_node is Some(pl) {
+    for pnode in cst_child_nodes(pl) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let (pname, pty_opt, pkind) = self.lower_param_spec(pnode)
+        let pty = pty_opt.unwrap_or(Error)
+        let eval_pty = self.eval_ty_quiet(pty, self.span_of(pnode))
+        let resolved_pty = if !(eval_pty is Error) { eval_pty } else { pty }
+        if is_recordable_term_ty(eval_pty) {
+          self.record_node_info(pnode, TermTy(eval_pty))
+        }
+        let id = self.bind_local(
+          pname,
+          resolved_pty,
+          scope_set=self.scope_for_param(pnode),
+          span=self.span_of(pnode),
+        )
+        params.push({ id, ty: resolved_pty, kind: pkind, })
+      }
+    }
+  }
+  if is_async && test_err is Some(MaybeError(_)) {
+    raise EffectMismatch(
+      reason="E4188: async test cannot use error polymorphism `raise?`",
+      span=test_err_span,
+    )
+  }
+  let unit_ty : @sema.Ty =.Prim(Unit)
+  let prev_err_ty = self.cur_err_ty
+  let prev_ret_ty = self.cur_ret_ty
+  self.cur_err_ty = match test_err {
+    Some(Typed(et)) | Some(MaybeError(et)) => Some(et)
+    _ => None
+  }
+  self.cur_ret_ty = Some(unit_ty)
+  defer {
+    self.cur_err_ty = prev_err_ty
+    self.cur_ret_ty = prev_ret_ty
+  }
+  let raw_body : CoreExpr = self.with_function_ctx(
+    ret_ty=unit_ty,
+    err_ty=test_err.unwrap_or(DefaultError),
+    is_async~,
+    is_nocancel=false,
+    fn() {
+      match body_node {
+        Some(bn) => self.lower_block(bn, Some(unit_ty))
+        None => .Lit(Unit, ty=unit_ty, span=sp)
+      }
+    },
+  )
+  let mut closed_ok = true
+  self.close_decl() catch {
+    e => {
+      closed_ok = false
+      self.record_error_diagnostic(e)
+    }
+  }
+  let zparams = params.map(
+    fn(p) {
+      let zkind = match p.kind {
+        Defaulted(de) =>
+          CoreParamKind::Defaulted(
+            self.drain_pending_fields(
+              zonk_expr(de, self.meta_ctx, self.holes, strict_holes=false),
+            ),
+          )
+        other => other
+      }
+      { ..p, ty: self.meta_ctx.zonk(p.ty), kind: zkind }
+    },
+  )
+  let zonked_body = zonk_expr(
+    raw_body,
+    self.meta_ctx,
+    self.holes,
+    strict_holes=false,
+  )
+  let body = self.drain_pending_fields(zonked_body)
+  let zerr = match test_err {
+    Some(e) => Some(zonk_err_ty_ctx(e, self.meta_ctx))
+    None => None
+  }
+  let res : CoreDecl =.Test(
+    name~,
+    params=zparams,
+    err=zerr,
+    is_async~,
+    body~,
+    attrs~,
+    docs~,
+    span=sp,
+  )
+  if closed_ok && !self.has_errors() {
+    verify_decl_no_unsolved_metas(res, self.meta_ctx) catch {
+      e => self.record_error_diagnostic(e)
+    }
+  }
+  res
+}
+
+///|
+fn is_erased_match_type(alias_pkg : String, sym_name : String) using (
+  ctx : BodyElabCtx,
+) -> Bool {
+  let resolved_pkg = ctx.resolve_pkg_alias(alias_pkg)
+  let tid : @sema.TypeId = { pkg: resolved_pkg, name: sym_name, }
+  if ctx.match_env.lookup(tid) is Some(_) {
+    return true
+  }
+  let qualified = @graft_macros.fmt_str!("@{:s}.{:s}", alias_pkg, sym_name)
+  if ctx.match_type_names.get(qualified) is Some(_) {
+    return true
+  }
+  false
+}
+
+///|
+fn is_doc_hidden_attr(raw : String) -> Bool {
+  let trimmed = raw.trim().to_owned()
+  let body = if trimmed.has_prefix("#") {
+    trimmed.clamped_view(start=1, end=trimmed.length()).trim().to_owned()
+  } else {
+    trimmed
+  }
+  if !body.has_prefix("doc(") || !body.has_suffix(")") {
+    return false
+  }
+  let inner = body.clamped_view(start=4, end=body.length() - 1)
+  for part in inner.split(",") {
+    if part.trim() == "hidden" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Lowers a CST `UsingDeclItem` (`pub using @pkg { foo as bar, type T }`) into `CoreDecl::Using`,
+/// filtering out compile-time-only erased Match Types from emitted `.mbt` re-exports.
+fn BodyElabCtx::lower_using_decl_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> CoreDecl {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let default_hidden = attrs.any(fn(a) { is_doc_hidden_attr(a) })
+  let mut pkg = ""
+  let items : Array[(String, Bool)] = []
+  let mut saw_at = false
+  let pkg_buf = StringBuilder()
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == At {
+          saw_at = true
+        } else if saw_at && tk == LBrace {
+          pkg = pkg_buf.to_string()
+          saw_at = false
+        } else if saw_at {
+          @graft_macros.sb_fmt!(pkg_buf, "{:s}", tok.text())
+        }
+      }
+      Node(sub) =>
+        if @cst.GKind::from_raw(sub.kind()) == BraceGroup {
+          if pkg.is_empty() {
+            pkg = pkg_buf.to_string()
+          }
+          let mut pending_kind : UsingEntryKind =.ValueKind
+          let mut pending_hidden = default_hidden
+          let inner_els = cst_sig_elements(sub)
+          let mut ii = 0
+          while ii < inner_els.length() {
+            match inner_els[ii] {
+              Node(asub) => {
+                let ak = @cst.GKind::from_raw(asub.kind())
+                if ak == Attr && is_doc_hidden_attr(asub.text()) {
+                  pending_hidden = true
+                } else if ak == UsingEntry {
+                  let entry_attrs = cst_extract_attrs(asub)
+                  let mut entry_hidden = pending_hidden ||
+                    entry_attrs.any(fn(a) { is_doc_hidden_attr(a) })
+                  let mut entry_kind = pending_kind
+                  let mut sym = ""
+                  let mut alias_name = ""
+                  let mut saw_as = false
+                  for eel in cst_sig_elements(asub) {
+                    if eel is Token(etok) {
+                      let etk = @cst.GKind::from_raw(etok.kind())
+                      if etk == KwType {
+                        entry_kind = TypeKind
+                      } else if etk == KwTrait {
+                        entry_kind = TraitKind
+                      } else if etk == KwAs {
+                        saw_as = true
+                      } else if etk == Ident || etk == UpperIdent {
+                        if saw_as {
+                          alias_name = etok.text()
+                        } else if sym.is_empty() {
+                          sym = etok.text()
+                        }
+                      }
+                    } else if eel is Node(eattr) &&
+                      @cst.GKind::from_raw(eattr.kind()) == Attr &&
+                      is_doc_hidden_attr(eattr.text()) {
+                      entry_hidden = true
+                    }
+                  }
+                  if !sym.is_empty() {
+                    // Filter out compile-time-only erased Match Types from `.mbt` `using`
+                    // (except under `mbt_compat = "strict"` so the strict auditor flags them).
+                    if !ctx.mbt_compat_strict &&
+                      is_erased_match_type(pkg, sym) {
+                      pending_kind = ValueKind
+                      pending_hidden = default_hidden
+                      ii += 1
+                      continue
+                    }
+                    let ek = entry_kind.prefix()
+                    let full_sym = if alias_name.is_empty() {
+                      @graft_macros.fmt_str!("{:s}{:s}", ek, sym)
+                    } else {
+                      @graft_macros.fmt_str!(
+                        "{:s}{:s} as {:s}",
+                        ek,
+                        sym,
+                        alias_name,
+                      )
+                    }
+                    let is_plumbing = entry_hidden ||
+                      sym.contains("_dict_") ||
+                      sym.has_prefix("_gmbt_")
+                    items.push((full_sym, is_plumbing))
+                  }
+                  pending_kind = ValueKind
+                  pending_hidden = default_hidden
+                }
+              }
+              Token(itok) => {
+                let ik = @cst.GKind::from_raw(itok.kind())
+                if ik == Hash {
+                  let mut look = ii + 1
+                  let attr_buf = StringBuilder()
+                  while look < inner_els.length() {
+                    match inner_els[look] {
+                      Token(ltok) => {
+                        let lk = @cst.GKind::from_raw(ltok.kind())
+                        if lk == Ident || lk == UpperIdent {
+                          @graft_macros.sb_fmt!(attr_buf, "{:s}", ltok.text())
+                          look += 1
+                          if look < inner_els.length() {
+                            if inner_els[look] is Node(pnode) &&
+                              @cst.GKind::from_raw(pnode.kind()) == ParenGroup {
+                              @graft_macros.sb_fmt!(
+                                attr_buf,
+                                "{:s}",
+                                pnode.text(),
+                              )
+                              look += 1
+                            }
+                          }
+                          break
+                        } else {
+                          break
+                        }
+                      }
+                      _ => break
+                    }
+                  }
+                  if is_doc_hidden_attr(attr_buf.to_string()) {
+                    pending_hidden = true
+                  }
+                  ii = look
+                  continue
+                } else if ik == KwType {
+                  pending_kind = TypeKind
+                } else if ik == KwTrait {
+                  pending_kind = TraitKind
+                } else if ik == Comma {
+                  pending_kind = ValueKind
+                  pending_hidden = default_hidden
+                } else if ik == Ident || ik == UpperIdent {
+                  let sym = itok.text()
+                  if ctx.mbt_compat_strict || !is_erased_match_type(pkg, sym) {
+                    let full_sym = @graft_macros.fmt_str!(
+                      "{:s}{:s}",
+                      pending_kind.prefix(),
+                      sym,
+                    )
+                    let is_plumbing = pending_hidden ||
+                      sym.contains("_dict_") ||
+                      sym.has_prefix("_gmbt_")
+                    items.push((full_sym, is_plumbing))
+                  }
+                  pending_kind = ValueKind
+                  pending_hidden = default_hidden
+                }
+              }
+            }
+            ii += 1
+          }
+        }
+    }
+  }
+  let res : CoreDecl =.Using(vis~, pkg~, items~, attrs~, docs~, span=sp)
+  res
+}

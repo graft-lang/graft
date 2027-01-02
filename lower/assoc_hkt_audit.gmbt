@@ -1,0 +1,440 @@
+///|
+/// Graft attribute parsing/filtering (`#graft.*` vs native MoonBit attrs)
+/// and strict `#graft.export_mbt` signature auditing.
+
+///|
+/// Parses the parenthesized argument payload of an attribute like `#graft.specialize(...)`
+/// or `#graft.export_mbt(...)`.
+fn extract_graft_attr_payload(
+  attrs : Array[String],
+  attr_name : String,
+) -> Array[String] {
+  let out : Array[String] = []
+  let p1 = @graft_macros.fmt_str!("#graft.{:s}(", attr_name)
+  for raw in attrs {
+    let trimmed = raw.trim().to_owned()
+    if trimmed.has_prefix(p1) && trimmed.has_suffix(")") {
+      out.push(
+        trimmed.clamped_view(
+          start=p1.length(),
+          end=trimmed.length() - 1,
+        ).to_owned(),
+      )
+    }
+  }
+  out
+}
+
+///|
+fn has_graft_attr(attrs : Array[String], attr_name : String) -> Bool {
+  let exact1 = @graft_macros.fmt_str!("#graft.{:s}", attr_name)
+  let prefix1 = @graft_macros.fmt_str!("#graft.{:s}(", attr_name)
+  attrs.any(
+    fn(raw) {
+      let t = raw.trim().to_owned()
+      t == exact1 || t.has_prefix(prefix1)
+    },
+  )
+}
+
+///|
+/// Splits top-level comma-separated entries respecting `(...)`, `[...]`, `{...}`, and strings.
+fn split_top_level_commas(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = s.length()
+  let mut depth = 0
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if cu == 0x22 {
+      i += 1
+      while i < n {
+        let q = s.code_unit_at(i)
+        if q == 0x5c {
+          i += 2
+        } else if q == 0x22 {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    if cu == 0x28 || cu == 0x5b || cu == 0x7b {
+      depth += 1
+    } else if cu == 0x29 || cu == 0x5d || cu == 0x7d {
+      if depth > 0 {
+        depth -= 1
+      }
+    } else if cu == 0x2c && depth == 0 {
+      let part = s.clamped_view(start~, end=i).trim().to_owned()
+      if !part.is_empty() {
+        out.push(part)
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  let tail = s.clamped_view(start~, end=n).trim().to_owned()
+  if !tail.is_empty() {
+    out.push(tail)
+  }
+  out
+}
+
+///|
+/// Parses a type argument tuple `(T1, T2)` or single type `T1` in `#graft.specialize` /
+/// `#graft.export_mbt` into `@sema.Ty` values using `@iface.parse_gmbti_ty`.
+fn parse_spec_ty_args(
+  raw : String,
+  expected_count : Int32,
+  scope_tparams : Array[String],
+) -> Array[@sema.Ty]? {
+  let trimmed = raw.trim().to_owned()
+  if trimmed.is_empty() {
+    return.None
+  }
+  let parts : Array[String] = if expected_count > 1 &&
+    trimmed.has_prefix("(") &&
+    trimmed.has_suffix(")") {
+    split_top_level_commas(
+      trimmed.clamped_view(start=1, end=trimmed.length() - 1).to_owned(),
+    )
+  } else {
+    [trimmed]
+  }
+  let tys : Array[@sema.Ty] = []
+  for p in parts {
+    let ty = @iface.parse_gmbti_ty(p, scope_tparams~) catch {
+      _ => return.None
+    }
+    tys.push(ty)
+  }
+  Some(tys)
+}
+
+///|
+fn is_valid_export_mbt_ident(name : String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  let first = name.code_unit_at(0)
+  if !((first >= 0x61 && first <= 0x7a) || first == 0x5f) {
+    return false
+  }
+  for i in 1..<name.length() {
+    let cu = name.code_unit_at(i)
+    if !((cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x30 && cu <= 0x39) ||
+      cu == 0x5f) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Returns `true` iff `def` names a synthesized `AssocTrait` `*Dict` struct
+/// (avoiding false positives on user-defined structs ending in `Dict`, such as `WordDict`).
+fn is_synthesized_assoc_dict(
+  def : @sema.TypeId,
+  ahe : AssocHktEnv,
+  current_pkg : String,
+) -> Bool {
+  if !def.name.has_suffix("Dict") || def.name.length() <= 4 {
+    return false
+  }
+  let stem = def.name.clamped_view(start=0, end=def.name.length() - 4).to_owned()
+  if ahe.assoc_traits.contains(stem) {
+    return true
+  }
+  if !def.pkg.is_empty() &&
+    ahe.assoc_traits.contains(
+      @graft_macros.fmt_str!("{:s}::{:s}", def.pkg, stem),
+    ) {
+    return true
+  }
+  if def.pkg == "__graft" {
+    return true
+  }
+  if (def.pkg.is_empty() || def.pkg == current_pkg) &&
+    ahe.user_types.contains(def.name) {
+    return false
+  }
+  if ahe.sema_env is Some(senv) {
+    let local_tid : @sema.TypeId = { pkg: current_pkg, name: def.name, }
+    if senv.lookup_struct(def) is Some(_) ||
+      senv.lookup_enum(def) is Some(_) ||
+      (def.pkg.is_empty() &&
+        (senv.lookup_struct(local_tid) is Some(_) ||
+          senv.lookup_enum(local_tid) is Some(_))) {
+      return false
+    }
+    let stem_trait : @sema.TraitId = { pkg: def.pkg, name: stem, }
+    if senv.lookup_trait(stem_trait) is Some(_) {
+      return true
+    }
+    if def.pkg.is_empty() &&
+      senv.lookup_trait({ pkg: current_pkg, name: stem, }) is Some(_) {
+      return true
+    }
+    return false
+  }
+  // No `sema_env` and not a declared local user type: conservatively reject
+  // unknown external `*Dict` types (e.g. cross-package synthetic dicts).
+  true
+}
+
+///|
+/// Audits a concrete type for strict pure-MoonBit `#graft.export_mbt` compatibility
+/// (zero synthesized `*Dict`, zero `#(...)`, zero 1-ary `(T,)`, zero `MatchTypeApp`,
+/// zero `FnFromTuple`, zero `MaybeError` `raise?`).
+fn find_export_mbt_ty_violation(
+  ty : @sema.Ty,
+  ahe : AssocHktEnv,
+  current_pkg : String,
+  depth~ : Int32 = 0,
+) -> String? {
+  if depth > 32 {
+    return None
+  }
+  match normalize_spine_for_lower(ty) {
+    NamedTuple(_) | RowSpine(_) =>
+      .Some(
+        "anonymous NamedTuple `#(...)` is forbidden in `#graft.export_mbt` signature",
+      )
+    Tuple(items) if items.length() == 1 =>
+      .Some("1-ary tuple `(T,)` is forbidden in `#graft.export_mbt` signature")
+    Tuple(items) if items.length() > 16 =>
+      .Some("tuple arity > 16 is forbidden in `#graft.export_mbt` signature")
+    Tuple(items) => {
+      for it in items {
+        if find_export_mbt_ty_violation(
+          it,
+          ahe,
+          current_pkg,
+          depth=depth + 1,
+        ) is Some(v) {
+          return.Some(v)
+        }
+      }
+      None
+    }
+    TupleSpine(_)
+    | MatchTypeApp(..)
+    | FromStructApp(_)
+    | Label(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | ConstInt(_)
+    | ConstBool(_)
+    | CompileError(_)
+    | AssocProj(..) =>
+      .Some(
+        @graft_macros.fmt_str!(
+          "unreduced Graft type `{:s}` is forbidden in `#graft.export_mbt` signature",
+          format_lower_display_ty(ty),
+        ),
+      )
+    FnFromTuple(..) =>
+      .Some("`Fn[Args, R]` is forbidden in `#graft.export_mbt` signature")
+    Option(inner) =>
+      find_export_mbt_ty_violation(inner, ahe, current_pkg, depth=depth + 1)
+    Named(def~, args~) => {
+      if is_synthesized_assoc_dict(def, ahe, current_pkg) {
+        return.Some(
+          @graft_macros.fmt_str!(
+            "synthesized dictionary type `{:s}` leaked into `#graft.export_mbt` signature",
+            def.name,
+          ),
+        )
+      }
+      if ahe.sema_env is Some(senv) {
+        let expanded_opt = match senv.expand_alias_app(def, args) {
+          Some(exp) => Some(exp)
+          None =>
+            if def.pkg.is_empty() && !current_pkg.is_empty() {
+              senv.expand_alias_app({ pkg: current_pkg, name: def.name, }, args)
+            } else if !def.pkg.is_empty() {
+              match senv.resolve_pkg_alias_opt(current_pkg, def.pkg) {
+                Some(resolved) =>
+                  senv.expand_alias_app(
+                    { pkg: resolved, name: def.name, },
+                    args,
+                  )
+                None => None
+              }
+            } else {
+              None
+            }
+        }
+        if expanded_opt is Some(expanded) &&
+          normalize_spine_for_lower(expanded) !=
+          normalize_spine_for_lower(ty) {
+          return find_export_mbt_ty_violation(
+            expanded,
+            ahe,
+            current_pkg,
+            depth=depth + 1,
+          )
+        }
+      }
+      for a in args {
+        if find_export_mbt_ty_violation(
+          a,
+          ahe,
+          current_pkg,
+          depth=depth + 1,
+        ) is Some(v) {
+          return.Some(v)
+        }
+      }
+      None
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        if find_export_mbt_ty_violation(
+          p,
+          ahe,
+          current_pkg,
+          depth=depth + 1,
+        ) is Some(v) {
+          return.Some(v)
+        }
+      }
+      for u in using_tys {
+        if find_export_mbt_ty_violation(
+          u,
+          ahe,
+          current_pkg,
+          depth=depth + 1,
+        ) is Some(v) {
+          return.Some(v)
+        }
+      }
+      if find_export_mbt_ty_violation(
+        ret,
+        ahe,
+        current_pkg,
+        depth=depth + 1,
+      ) is Some(v) {
+        return.Some(v)
+      }
+      match err {
+        MaybeError(_) =>
+          .Some(
+            "error-polymorphic `raise?` is forbidden in `#graft.export_mbt` signature",
+          )
+        Typed(et) =>
+          find_export_mbt_ty_violation(et, ahe, current_pkg, depth=depth + 1)
+        _ => .None
+      }
+    }
+    Param(_) | Skolem(..) | Quant(_) | Meta(_) =>
+      .Some(
+        @graft_macros.fmt_str!(
+          "unbound generic parameter `{:s}` in `#graft.export_mbt` signature",
+          format_lower_display_ty(ty),
+        ),
+      )
+    Error => .Some("unresolved error type in `#graft.export_mbt` signature")
+    _ => .None
+  }
+}
+
+///|
+/// Strips Graft-only attributes (`#@*` and `#graft.*`) while preserving native MoonBit attributes.
+fn filter_native_attrs(attrs : Array[String]) -> Array[String] {
+  attrs.filter(
+    fn(a) {
+      let t = a.trim().to_owned()
+      !t.has_prefix("#@") && !t.has_prefix("#graft.")
+    },
+  )
+}
+
+///|
+/// Returns `true` iff `raw` is a `#doc(hidden)` attribute, ignoring whitespace
+/// around `(`, `)`, and `hidden` (e.g. `#doc( hidden )`).
+fn is_doc_hidden_attr(raw : String) -> Bool {
+  let t = raw.trim().to_owned()
+  if !t.has_prefix("#doc") {
+    return false
+  }
+  let rest = t.clamped_view(start=4, end=t.length()).trim().to_owned()
+  if !rest.has_prefix("(") || !rest.has_suffix(")") {
+    return false
+  }
+  let inner = rest.clamped_view(start=1, end=rest.length() - 1).trim().to_owned()
+  inner == "hidden"
+}
+
+///|
+fn has_doc_hidden_attr(attrs : Array[String]) -> Bool {
+  attrs.any(is_doc_hidden_attr)
+}
+
+///|
+/// Ensures `#doc(hidden)` is present in `attrs` without duplicating it.
+fn ensure_doc_hidden(attrs : Array[String]) -> Array[String] {
+  let out = filter_native_attrs(attrs)
+  if !has_doc_hidden_attr(out) {
+    out.push("#doc(hidden)")
+  }
+  out
+}
+
+///|
+/// Ensures `#coverage.skip` is present in `attrs` (placed right before `#doc(hidden)`
+/// when present) without duplicating it. Only for pure compiler scaffolding.
+fn ensure_coverage_skip(attrs : Array[String]) -> Array[String] {
+  let out = attrs.copy()
+  if out.any(fn(a) { a.trim().to_owned() == "#coverage.skip" }) {
+    return out
+  }
+  let mut hidden_idx = -1
+  for i, a in out {
+    if is_doc_hidden_attr(a) {
+      hidden_idx = i
+      break
+    }
+  }
+  if hidden_idx >= 0 {
+    out.insert(hidden_idx, "#coverage.skip")
+  } else {
+    out.push("#coverage.skip")
+  }
+  out
+}
+
+///|
+/// Combines native MoonBit attributes from an outer `impl` block and a method,
+/// deduplicating exact entries, coalescing `#warnings(...)`, and ensuring `#doc(hidden)`.
+fn merge_impl_and_method_attrs(
+  impl_attrs : Array[String],
+  method_attrs : Array[String],
+) -> Array[String] {
+  let combined : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  for raw in filter_native_attrs(impl_attrs) {
+    let t = raw.trim().to_owned()
+    if !seen.contains(t) || extract_moonc_warnings_payload(raw) is Some(_) {
+      seen[t] = true
+      combined.push(raw)
+    }
+  }
+  for raw in filter_native_attrs(method_attrs) {
+    let t = raw.trim().to_owned()
+    if !seen.contains(t) || extract_moonc_warnings_payload(raw) is Some(_) {
+      seen[t] = true
+      combined.push(raw)
+    }
+  }
+  ensure_doc_hidden(coalesce_moonc_warnings(combined))
+}

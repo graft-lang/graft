@@ -1,0 +1,332 @@
+///|
+/// Whitebox tests for JSON-RPC 2.0 framing, `file://` URI codec, structural
+/// `encode_row`/`decode_row`, and `initialize` capability negotiation.
+
+///|
+test "protocol: JSON-RPC Content-Length framing, case-insensitivity, 64 MiB cap & Int32 overflow" {
+  let msg = encode_row(#(msg = "你好 graft 😀"))
+  let frame = encode_frame(msg)
+  let decoded = @utf8.decode(frame)
+  let sep = decoded.find("\r\n\r\n").unwrap()
+  let header = decoded.clamped_view(start=0, end=sep).to_owned()
+  let body = decoded.clamped_view(
+    start=sep + 4,
+    end=decoded.length(),
+  ).to_owned()
+  assert_eq(
+    parse_header_content_length(header),
+    Some(@utf8.encode(body).length()),
+  )
+
+  // Case-insensitive HTTP/LSP header names and extra headers
+  assert_eq(parse_header_content_length("content-length: 42\r\n"), Some(42))
+  assert_eq(
+    parse_header_content_length(
+      "Content-Type: application/vscode-jsonrpc\r\nCONTENT-LENGTH:   128\r\n",
+    ),
+    Some(128),
+  )
+  assert_eq(parse_header_content_length("Content-Length: 0"), Some(0))
+
+  // 64 MiB cap (67108864 allowed; 67108865 and Int32/Int64 overflow rejected)
+  assert_eq(
+    parse_header_content_length("Content-Length: 67108864"),
+    Some(67108864),
+  )
+  assert_eq(parse_header_content_length("Content-Length: 67108865"), None)
+  assert_eq(
+    parse_header_content_length("Content-Length: 99999999999999999999"),
+    None,
+  )
+  assert_eq(parse_header_content_length("Content-Length: -5"), None)
+  assert_eq(parse_header_content_length("Content-Length: "), None)
+  assert_eq(parse_header_content_length("Content-Length: 12abc"), None)
+}
+
+///|
+test "protocol: Int64 json_id_key and omitted params on shutdown/exit envelopes" {
+  assert_eq(json_id_key(Json::number(1.0)), Some("n:1"))
+  assert_eq(json_id_key(Json::string("req-42")), Some("s:req-42"))
+  assert_eq(json_id_key(Json::null()), None)
+  // Large 64-bit integer IDs beyond Int32::max_value must not truncate or collide
+  let big_a = Json::number(9007199254740991.0, repr="9007199254740991")
+  let big_b = Json::number(9007199254740990.0, repr="9007199254740990")
+  assert_eq(json_id_key(big_a), Some("n:9007199254740991"))
+  assert_eq(json_id_key(big_b), Some("n:9007199254740990"))
+  assert_true(json_id_key(big_a) != json_id_key(big_b))
+
+  // Parameterless `shutdown` and `exit` MUST omit `"params"` key completely
+  let shutdown_req = make_request(Json::number(7.0), "shutdown")
+  let exit_notif = make_notification("exit")
+  assert_false(shutdown_req.stringify().contains("\"params\""))
+  assert_false(exit_notif.stringify().contains("\"params\""))
+  assert_false(
+    make_request(
+      Json::number(8.0),
+      "shutdown",
+      params=Json::null(),
+    ).stringify().contains("\"params\""),
+  )
+  assert_false(
+    make_notification("exit", params=Json::null()).stringify().contains(
+      "\"params\"",
+    ),
+  )
+
+  // Explicit params are preserved verbatim
+  let hover_req = make_request(
+    Json::number(9.0),
+    "textDocument/hover",
+    params=encode_row(#(line = 1, character = 2)),
+  )
+  assert_true(
+    hover_req.stringify().contains("\"params\":{\"line\":1,\"character\":2}"),
+  )
+
+  let ok_resp = make_response_ok(Json::number(7.0), Json::null())
+  let err_resp = make_response_err(
+    Json::number(7.0),
+    -32002,
+    "ServerNotInitialized",
+  )
+  assert_true(ok_resp.stringify().contains("\"result\":null"))
+  assert_true(err_resp.stringify().contains("\"code\":-32002"))
+}
+
+///|
+test "protocol: URI codec preserves non-BMP emoji surrogates, localhost authority, query/fragment & .gmbt mapping" {
+  // Non-BMP emoji both unescaped AND percent-encoded in UTF-8
+  let raw_emoji_uri = "file:///tmp/🚀_proj/my%20file%F0%9F%98%80.gmbt"
+  assert_eq(uri_to_path(raw_emoji_uri), "/tmp/🚀_proj/my file😀.gmbt")
+  let roundtrip = path_to_uri("/tmp/🚀_proj/my file😀.gmbt")
+  assert_eq(uri_to_path(roundtrip), "/tmp/🚀_proj/my file😀.gmbt")
+
+  // `file://localhost/...` authority and `?query` / `#fragment` stripping
+  assert_eq(
+    uri_to_path("file://localhost/home/dev/app.gmbt?rev=3#L10"),
+    "/home/dev/app.gmbt",
+  )
+  assert_eq(
+    uri_to_path("file://LOCALHOST/home/dev/a%20b.gmbt#top"),
+    "/home/dev/a b.gmbt",
+  )
+
+  // Canonical URI normalization unifies lowercase hex escapes and localhost authority
+  let u1 = normalize_uri("file://localhost/tmp/my%20app/foo%3abar.gmbt")
+  let u2 = normalize_uri("file:///tmp/my%20app/foo:bar.gmbt")
+  assert_eq(u1, u2)
+
+  // Bidirectional `.gmbt` <-> `_gmbt_*.mbt` including `_test` and `_wbtest`
+  let cases : Array[#(src : String, emitted : String)] = [
+    #(
+      src = "file:///repo/pkg/lib.gmbt",
+      emitted = "file:///repo/pkg/_gmbt_lib.mbt",
+    ),
+    #(
+      src = "file:///repo/pkg/lib_test.gmbt",
+      emitted = "file:///repo/pkg/_gmbt_lib_test.mbt",
+    ),
+    #(
+      src = "file:///repo/pkg/lib_wbtest.gmbt",
+      emitted = "file:///repo/pkg/_gmbt_lib_wbtest.mbt",
+    ),
+  ]
+  for c in cases {
+    assert_true(is_gmbt_uri(c.src))
+    assert_false(is_emitted_mbt_uri(c.src))
+    assert_eq(gmbt_uri_to_mbt_uri(c.src), c.emitted)
+    assert_true(is_emitted_mbt_uri(c.emitted))
+    assert_eq(emitted_mbt_uri_to_gmbt_uri(c.emitted), Some(c.src))
+  }
+  assert_eq(emitted_mbt_uri_to_gmbt_uri("file:///repo/pkg/plain.mbt"), None)
+
+  // Non-`file://` URI schemes and non-empty remote authorities MUST NOT be treated as local `.gmbt` paths
+  assert_false(is_gmbt_uri("untitled:foo.gmbt"))
+  assert_false(is_gmbt_uri("graft-mbt:/a.gmbt"))
+  assert_false(is_gmbt_uri("file://remote-host/repo/a.gmbt"))
+  assert_false(is_emitted_mbt_uri("untitled:_gmbt_foo.mbt"))
+  assert_false(is_emitted_mbt_uri("file://remote-host/repo/_gmbt_a.mbt"))
+  assert_eq(uri_to_path("untitled:foo.gmbt"), "")
+  assert_eq(uri_to_path("graft-mbt:/a.gmbt"), "")
+  assert_eq(uri_to_path("file://remote-host/repo/a.gmbt"), "")
+  assert_eq(gmbt_uri_to_mbt_uri("untitled:foo.gmbt"), "untitled:foo.gmbt")
+  assert_eq(
+    normalize_uri("file://remote-host/repo/a.gmbt"),
+    "file://remote-host/repo/a.gmbt",
+  )
+
+  // Idempotent `normalize_uri` on invalid UTF-8 `%xx` byte runs (never `%25FF`)
+  let bad_utf8 = "file:///tmp/%ff%fe.gmbt"
+  let norm1 = normalize_uri(bad_utf8)
+  assert_eq(norm1, "file:///tmp/%FF%FE.gmbt")
+  assert_eq(normalize_uri(norm1), norm1)
+  let pct_lit = "file:///tmp/100%/a.gmbt"
+  let norm_pct = normalize_uri(pct_lit)
+  assert_eq(normalize_uri(norm_pct), norm_pct)
+}
+
+///|
+test "protocol: structural encode_row/decode_row elides None and decodes optional fields" {
+  let none_str : String? = None
+  let some_detail : String? = Some("Int -> Int")
+  let encoded = encode_row(
+    #(
+      label = "compute",
+      kind = 3,
+      detail = some_detail,
+      documentation = none_str,
+    ),
+  )
+  assert_true(encoded.stringify().contains("\"detail\":\"Int -> Int\""))
+  assert_false(encoded.stringify().contains("documentation"))
+
+  let decoded : #(
+    label : String,
+    kind : Int32,
+    detail : String?,
+    documentation : String?,
+  )? = decode_row(encoded)
+  guard decoded is Some(row) else { fail("decode_row failed") }
+  assert_eq(row.label, "compute")
+  assert_eq(row.kind, 3)
+  assert_eq(row.detail, Some("Int -> Int"))
+  assert_eq(row.documentation, None)
+
+  // Clean TextDocumentFilter never leaks `"scheme": null` or `"pattern": null`
+  let filt = lsp_text_document_filter_json(language="gmbt")
+  let filt_str = filt.stringify()
+  assert_eq(filt_str, "{\"language\":\"gmbt\"}")
+  assert_false(filt_str.contains("null"))
+}
+
+///|
+test "protocol: initialize negotiation (utf-8/16/32) & augment_initialize_result capabilities" {
+  assert_eq(negotiate_position_encoding(["utf-8", "utf-16"]), Utf8)
+  assert_eq(negotiate_position_encoding(["utf-32", "utf-16"]), Utf32)
+  assert_eq(negotiate_position_encoding([]), Utf16)
+  assert_eq(PositionEncoding::from_lsp_str("utf-8"), Some(Utf8))
+  assert_eq(PositionEncoding::from_lsp_str("utf-16"), Some(Utf16))
+  assert_eq(PositionEncoding::from_lsp_str("utf-32"), Some(Utf32))
+  assert_eq(PositionEncoding::from_lsp_str("latin-1"), None)
+
+  let db = LspDb::new()
+  let init_params = encode_row(
+    #(
+      capabilities = encode_row(
+        #(general = encode_row(#(positionEncodings = ["utf-8", "utf-16"]))),
+      ),
+    ),
+  )
+  let rewritten = negotiate_client_initialize(db, init_params)
+  assert_eq(db.client_encoding(), Utf8)
+  // Upstream `moon lsp` receives `["utf-16"]` only
+  assert_true(
+    rewritten.stringify().contains("\"positionEncodings\":[\"utf-16\"]"),
+  )
+
+  // `augment_initialize_result` advertises clean selectors, delta+range tokens,
+  // documentHighlight, and rename prepareProvider with zero `null` leaks.
+  let upstream_result = encode_row(
+    #(
+      capabilities = encode_row(
+        #(
+          textDocumentSync = 2,
+          hoverProvider = true,
+          semanticTokensProvider = encode_row(
+            #(
+              documentSelector = [
+                lsp_text_document_filter_json(language="moonbit"),
+              ],
+              legend = encode_row(
+                #(
+                  tokenTypes = ["namespace", "type", "keyword"],
+                  tokenModifiers = ["declaration"],
+                ),
+              ),
+              full = true,
+            ),
+          ),
+        ),
+      ),
+    ),
+  )
+  let augmented = augment_initialize_result(upstream_result, encoding=Utf8)
+  let aug_str = augmented.stringify()
+  assert_true(aug_str.contains("\"positionEncoding\":\"utf-8\""))
+  assert_true(aug_str.contains("\"language\":\"gmbt\""))
+  assert_false(aug_str.contains("\"scheme\":null"))
+  assert_false(aug_str.contains("\"pattern\":null"))
+  assert_true(aug_str.contains("\"range\":true"))
+  assert_true(aug_str.contains("\"delta\":true"))
+  assert_true(aug_str.contains("\"documentHighlightProvider\":true"))
+  assert_true(aug_str.contains("\"prepareProvider\":true"))
+  assert_true(aug_str.contains("\"source.graft\""))
+  assert_true(aug_str.contains("\"refactor.rewrite\""))
+  assert_true(aug_str.contains("\"selectionRangeProvider\":true"))
+  assert_true(aug_str.contains("\"documentRangeFormattingProvider\":true"))
+  // Surgical completion trigger characters include `.`, `:`, `@`, `#` and NEVER space `" "`
+  assert_true(aug_str.contains("\"completionProvider\""))
+  assert_true(aug_str.contains("\"triggerCharacters\""))
+  guard augmented is Object(aug_obj) &&
+    aug_obj.get("capabilities") is Some(Object(aug_caps)) &&
+    aug_caps.get("completionProvider") is Some(Object(cp_obj)) &&
+    cp_obj.get("triggerCharacters") is Some(Array(tcs)) else {
+    fail("missing completionProvider.triggerCharacters")
+  }
+  let tc_strs = tcs.map(
+    fn(j) {
+      match j {
+        String(s) => s
+        _ => ""
+      }
+    },
+  )
+  for req in [".", ":", "@", "#"] {
+    assert_true(tc_strs.contains(req))
+  }
+  assert_false(tc_strs.contains(" "))
+  guard aug_caps.get("signatureHelpProvider") is Some(Object(sp_obj)) &&
+    sp_obj.get("triggerCharacters") is Some(Array(stcs)) else {
+    fail("missing signatureHelpProvider.triggerCharacters")
+  }
+  let stc_strs = stcs.map(
+    fn(j) {
+      match j {
+        String(s) => s
+        _ => ""
+      }
+    },
+  )
+  assert_true(stc_strs.contains("("))
+  assert_true(stc_strs.contains(","))
+
+  // When upstream `moon lsp` returns an options object without `documentSelector`
+  // (applying to all languages including `.mbt`), `augment_initialize_result` must not restrict it
+  // solely to `gmbt` (either omit `documentSelector` or include both `moonbit` and `gmbt`).
+  let upstream_no_selector = encode_row(
+    #(
+      capabilities = encode_row(
+        #(
+          foldingRangeProvider = encode_row(#(workDoneProgress = false)),
+          inlayHintProvider = encode_row(#(resolveProvider = true)),
+        ),
+      ),
+    ),
+  )
+  let aug_no_sel = augment_initialize_result(
+    upstream_no_selector,
+    encoding=Utf16,
+  )
+  guard aug_no_sel is Object(ao) &&
+    ao.get("capabilities") is Some(Object(caps)) else {
+    fail("missing capabilities")
+  }
+  for cap_key in ["foldingRangeProvider", "inlayHintProvider"] {
+    if caps.get(cap_key) is Some(Object(co)) &&
+      co.get("documentSelector") is Some(sel_json) {
+      let ss = sel_json.stringify()
+      assert_true(ss.contains("\"language\":\"moonbit\""))
+      assert_true(ss.contains("\"language\":\"gmbt\""))
+    }
+  }
+}

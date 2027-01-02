@@ -1,0 +1,486 @@
+///|
+/// Regression and correctness tests for `doc_emit*`, `source_map*`,
+/// `iface_emit`, and `tuple_lower_diag`:
+/// - Non-BMP Unicode (emoji + CJK Ext B) preservation in `flatten_single_line_text`
+///   across interpolated strings, multiline `$|` / `#|` strings, and trailing `\` EOLs.
+/// - Cross-package extension methods, generic owners (`Box[T]::m`), and dual
+///   `TypeParamList` metadata preservation in `.gmbti`.
+/// - `emit_exact_line_subspans`, `map_out_range_to_source_for_cap`, and
+///   `SegmentMap::to_source_strict`.
+/// - Surrogate-safe diagnostic sanitization and single-pass `Lambda` raise inference.
+
+///|
+test "doc_emit: non-BMP emoji and CJK Ext B preserved through single-line flattening" {
+  let src =
+    #|pub fn greet_unicode(name : String) -> String {
+    #|  let a = "pre hello 🚀 𠀀 \{name} post"
+    #|  let b =
+    #|    $|line1 🚀 \{name}
+    #|    $|line2 𠀀 "quoted"
+    #|  let c =
+    #|    #|raw 🚀 line
+    #|    #|raw 𠀀 line
+    #|  "\{a}|\{b}|\{c}"
+    #|}
+    #|
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/unicode_flatten",
+    files=[("unicode.gmbt", src)],
+    tolerant=false,
+  )
+  let elab_errs = elab.diagnostics.filter(fn(d) { d.severity is Error })
+  assert_eq(elab_errs, [])
+  let lowered = @lower.lower_gmbt_package(elab, header="", tolerant=false)
+  assert_eq(lowered.files.length(), 1)
+  let code = lowered.files[0].code
+
+  // Every non-BMP character (U+1F680 🚀 and U+20000 𠀀) must survive lowering intact.
+  assert_true(code.contains("hello 🚀 𠀀"))
+  assert_true(code.contains("line1 🚀"))
+  assert_true(code.contains("line2 𠀀"))
+  assert_true(code.contains("raw 🚀 line"))
+  assert_true(code.contains("raw 𠀀 line"))
+
+  // Generated MoonBit code must parse cleanly with zero syntax errors.
+  let (_, reports) = @parser.parse_string(code, name="unicode.mbt")
+  assert_true(reports.is_empty())
+
+  // Directly exercise `flatten_single_line_text` across `//` comments, `"..."`, `$|`, and `#|`.
+  let sp = @syn.Span::point("unicode.gmbt", 1, 1)
+  let str_ty : @sema.Ty = .Prim(.String)
+  let flatten_cases : Array[(String, String, String)] = [
+    ("// comment 🚀 𠀀\n\"hello 🚀 𠀀 \\{name}\"", "hello 🚀 𠀀 \\{name}", "//"),
+    ("$|line1 🚀 \\{name}\n$|line2 𠀀 \"quoted\"", "line1 🚀 \\{name}\\nline2 𠀀 \\\"quoted\\\"", "$|"),
+    ("#|raw 🚀 line\n#|raw 𠀀 line", "raw 🚀 line\\nraw 𠀀 line", "#|"),
+  ]
+  for case_ in flatten_cases {
+    let (raw_inner, expected_sub, forbidden_sub) = case_
+    let decl = @elab.CoreDecl::func(
+      vis=.PubReadonly,
+      owner=None,
+      name="flatten_unicode",
+      type_params=[],
+      params=[],
+      ret=str_ty,
+      body=.Interp(
+        parts=[
+          .Text("pre "),
+          .Expr(.Global(name=raw_inner, ty=str_ty, span=sp)),
+          .Text(" post"),
+        ],
+        span=sp,
+      ),
+      span=sp,
+    )
+    let res = @lower.lower_decls([decl], header="", validate=false)
+    let start_pos = res.code.find("pre \\{").unwrap()
+    let end_pos = res.code.find("} post").unwrap()
+    let flattened = res.code.clamped_view(start=start_pos, end=end_pos).to_owned()
+    assert_false(flattened.contains("\n"))
+    assert_false(flattened.contains("\r"))
+    assert_false(flattened.contains(forbidden_sub))
+    assert_true(flattened.contains(expected_sub))
+  }
+}
+
+///|
+test "doc_emit: flatten_single_line_text handles trailing backslash before LF and CRLF" {
+  let sp = @syn.Span::point("backslash_eol.gmbt", 1, 1)
+  let str_ty : @sema.Ty = .Prim(.String)
+  let cases : Array[(String, String)] = [
+    ("\"abc\\\ndef\"", "abc\\ def"),
+    ("\"abc\\\r\ndef\"", "abc\\  def"),
+    ("$|line1\\\n$|line2", "line1\\\\nline2"),
+    ("$|line1\\\r\n$|line2", "line1\\\\nline2"),
+  ]
+  for case_ in cases {
+    let (raw_inner, expected_sub) = case_
+    let decl = @elab.CoreDecl::func(
+      vis=.PubReadonly,
+      owner=None,
+      name="flatten_bs",
+      type_params=[],
+      params=[],
+      ret=str_ty,
+      body=.Interp(
+        parts=[
+          .Text("pre "),
+          .Expr(.Global(name=raw_inner, ty=str_ty, span=sp)),
+          .Text(" post"),
+        ],
+        span=sp,
+      ),
+      span=sp,
+    )
+    let res = @lower.lower_decls([decl], header="", validate=false)
+    let start_pos = res.code.find("pre \\{").unwrap()
+    let end_pos = res.code.find("} post").unwrap()
+    let flattened = res.code.clamped_view(start=start_pos, end=end_pos).to_owned()
+    assert_false(flattened.contains("\n"))
+    assert_false(flattened.contains("\r"))
+    assert_false(flattened.contains("$|"))
+    assert_true(flattened.contains(expected_sub))
+  }
+}
+
+///|
+test "iface_emit: cross-package extension methods preserve using, HKT, and const metadata in .gmbti" {
+  let dep_mbti_src =
+    #|package "acme/dep"
+    #|
+    #|pub struct Counter {
+    #|  val : Int
+    #|}
+    #|
+  let dep_mbti = @syn.parse_mbti(dep_mbti_src)
+
+  let ext_src =
+    #|pub fn @dep.Counter::read_with(self : @dep.Counter) using (bias : Int) -> Int {
+    #|  self.val + bias
+    #|}
+    #|
+    #|pub fn[const N : Int] @dep.Counter::add_const(self : @dep.Counter) -> Int {
+    #|  self.val + N
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[F[_]] @dep.Counter::keep_hkt(self : @dep.Counter, _x : F[Int]) -> Int {
+    #|  self.val
+    #|}
+    #|
+  let ext_elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/ext",
+    files=[("ext.gmbt", ext_src)],
+    imports=[{ alias_: "dep", package_name: "acme/dep", }],
+    deps_mbti=[dep_mbti],
+    tolerant=false,
+  )
+  assert_eq(ext_elab.diagnostics.filter(fn(d) { d.severity is Error }), [])
+
+  let gmbti = @lower.emit_pkg_gmbti(ext_elab)
+
+  // Verify `read_with` keeps its `using (bias : Int)` parameter instead of collapsing it.
+  let mut found_using = false
+  let mut found_const = false
+  let mut found_hkt = false
+  for f in gmbti.funcs {
+    if f.name == "read_with" {
+      assert_eq(f.owner, Some({ pkg: "acme/dep", name: "Counter", }))
+      assert_eq(f.params.length(), 1)
+      assert_eq(f.using_params.length(), 1)
+      assert_eq(f.using_params[0].0, "bias")
+      found_using = true
+    } else if f.name == "add_const" {
+      assert_eq(f.owner, Some({ pkg: "acme/dep", name: "Counter", }))
+      assert_true(
+        f.type_params.any(
+          fn(tp) {
+            match tp {
+              Const(name="N", ..) => true
+              _ => false
+            }
+          },
+        ),
+      )
+      found_const = true
+    } else if f.name == "keep_hkt" {
+      assert_eq(f.owner, Some({ pkg: "acme/dep", name: "Counter", }))
+      assert_true(
+        f.type_params.any(
+          fn(tp) {
+            match tp {
+              Hkt(name="F", arity=1, ..) => true
+              _ => false
+            }
+          },
+        ),
+      )
+      found_hkt = true
+    }
+  }
+  assert_true(found_using)
+  assert_true(found_const)
+  assert_true(found_hkt)
+
+  // Ensure rendered `.gmbti` round-trips cleanly.
+  let rendered = @iface.render_gmbti(gmbti)
+  let reparsed = @iface.parse_gmbti(rendered)
+  assert_eq(reparsed.funcs, gmbti.funcs)
+}
+
+///|
+test "iface_emit: generic owners and dual TypeParamList preserve using, HKT, and const metadata" {
+  let src =
+    #|pub struct Box[T] {
+    #|  val : T
+    #|}
+    #|
+    #|pub fn[T] Box[T]::get_with(self : Box[T]) using (bias : Int) -> (T, Int) {
+    #|  (self.val, bias)
+    #|}
+    #|
+    #|pub fn Box[Int]::get_int_with(self : Box[Int]) using (bias : Int) -> Int {
+    #|  self.val + bias
+    #|}
+    #|
+    #|#graft.monomorph
+    #|pub fn[F[_], const N : Int] Box::map_both[const M : Int](self : Box[Int], _x : F[Int]) -> Int {
+    #|  let _ = self
+    #|  N
+    #|}
+    #|
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/generic_owner",
+    files=[("box.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(elab.diagnostics.filter(fn(d) { d.severity is Error }), [])
+
+  let gmbti = @lower.emit_pkg_gmbti(elab)
+  let mut found_generic_owner = false
+  let mut found_concrete_owner = false
+  let mut found_dual_tp = false
+  for f in gmbti.funcs {
+    if f.name == "get_with" {
+      assert_eq(f.owner, Some({ pkg: "acme/generic_owner", name: "Box[T]", }))
+      assert_eq(f.params.length(), 1)
+      assert_eq(f.using_params.length(), 1)
+      assert_eq(f.using_params[0].0, "bias")
+      found_generic_owner = true
+    } else if f.name == "get_int_with" {
+      assert_eq(f.owner, Some({ pkg: "acme/generic_owner", name: "Box[Int]", }))
+      assert_eq(f.params.length(), 1)
+      assert_eq(f.using_params.length(), 1)
+      assert_eq(f.using_params[0].0, "bias")
+      found_concrete_owner = true
+    } else if f.name == "map_both" {
+      assert_eq(f.owner, Some({ pkg: "acme/generic_owner", name: "Box", }))
+      assert_true(
+        f.type_params.any(
+          fn(tp) {
+            match tp {
+              Hkt(name="F", arity=1, ..) => true
+              _ => false
+            }
+          },
+        ),
+      )
+      assert_true(
+        f.type_params.any(
+          fn(tp) {
+            match tp {
+              Const(name="N", ..) => true
+              _ => false
+            }
+          },
+        ),
+      )
+      assert_true(
+        f.type_params.any(
+          fn(tp) {
+            match tp {
+              Const(name="M", ..) => true
+              _ => false
+            }
+          },
+        ),
+      )
+      found_dual_tp = true
+    }
+  }
+  assert_true(found_generic_owner)
+  assert_true(found_concrete_owner)
+  assert_true(found_dual_tp)
+}
+
+///|
+test "source_map: to_source_strict ignores zero-length and boundary segments and handles mismatched Exact lengths" {
+  let sm = @lower.SegmentMap::new(
+    [
+      // Enclosing Projected segment [0, 10) with verify_only
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(0, 20),
+        out_range=@lower.TextRange::new(0, 10),
+        kind=.Projected,
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+      // Zero-length Exact segment at [5, 5) inside [0, 10) — must NOT shadow [0, 10)
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(10, 10),
+        out_range=@lower.TextRange::new(5, 5),
+        kind=.Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      // Mismatched-length Exact segment: out_range [20, 30) (len 10), src_range [50, 54) (len 4)
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(50, 54),
+        out_range=@lower.TextRange::new(20, 30),
+        kind=.Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      // Equal-length tie-breaking on [40, 50): Exact > Projected > Synthesized
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(60, 70),
+        out_range=@lower.TextRange::new(40, 50),
+        kind=.Synthesized(origin=@lower.TextRange::new(60, 70)),
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(60, 70),
+        out_range=@lower.TextRange::new(40, 50),
+        kind=.Projected,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(60, 70),
+        out_range=@lower.TextRange::new(40, 50),
+        kind=.Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      // Equal-length tie-breaking on [60, 70): Projected > Synthesized
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(80, 90),
+        out_range=@lower.TextRange::new(60, 70),
+        kind=.Synthesized(origin=@lower.TextRange::new(80, 90)),
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="a.gmbt",
+        src_range=@lower.TextRange::new(80, 90),
+        out_range=@lower.TextRange::new(60, 70),
+        kind=.Projected,
+        caps=@lower.SegmentCaps::full(),
+      ),
+    ],
+  )
+
+  // Zero-length segment at offset 5 must be ignored in favor of enclosing Projected [0, 10).
+  let hit5 = sm.to_source_strict(5).unwrap()
+  assert_true(hit5.kind is Projected)
+  assert_eq(hit5.caps, @lower.SegmentCaps::verify_only())
+
+  // End boundary offset 10 is NOT strictly contained in [0, 10).
+  assert_eq(sm.to_source_strict(10), None)
+
+  // Mismatched Exact segment [20, 30) strictly contains 25 even though mapped offset clamps to src_range.end (54).
+  let hit25 = sm.to_source_strict(25).unwrap()
+  assert_true(hit25.kind is Exact)
+  assert_eq(hit25.offset, 54)
+  assert_eq(sm.to_source_strict(30), None)
+
+  // Equal-length tie-breaking: Exact > Projected > Synthesized.
+  let hit45 = sm.to_source_strict(45).unwrap()
+  assert_true(hit45.kind is Exact)
+  let hit65 = sm.to_source_strict(65).unwrap()
+  assert_true(hit65.kind is Projected)
+}
+
+///|
+test "tuple_lower_diag: sanitize_lower_diag_text preserves non-BMP Unicode characters" {
+  let diag = @lower.LowerError::CompileErrorDiag(
+    message="bad 🚀 ?m42 and 𠀀 __graft::Foo __t1",
+    span=@syn.Span::empty(),
+  ).to_diagnostic()
+  assert_eq(diag.message, "bad 🚀 _ and 𠀀 Foo _")
+}
+
+///|
+test "source_map: emit_exact_line_subspans maps matched lines accurately and isolates rewritten lines" {
+  // Use 4-space indentation so multiline bodies trigger whitespace-normalized
+  // `emit_exact_line_subspans`, mixing verbatim lines with a rewritten named tuple.
+  let src =
+    #|pub fn calc_pair(x : Int) -> Int {
+    #|    let first_line = x + 10
+    #|    let pair = #(a = first_line, b = x + 20)
+    #|    let final_sum = pair.a + pair.b
+    #|    final_sum
+    #|}
+    #|
+    #|pub fn second_fn(y : Int) -> Int {
+    #|    let first_line = y + 10
+    #|    first_line
+    #|}
+    #|
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/smap_lines",
+    files=[("lines.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(elab.diagnostics.filter(fn(d) { d.severity is Error }), [])
+  let lowered = @lower.lower_gmbt_package(elab, header="", tolerant=false)
+  assert_eq(lowered.files.length(), 1)
+  let lf = lowered.files[0]
+  let sm = lf.segment_map
+
+  // Matched line in `calc_pair` must map back to the exact line in `calc_pair`
+  // (never bleeding into `second_fn` which has a similar line).
+  let out_first = lf.code.find("let first_line = x + 10").unwrap()
+  let src_first = src.find("let first_line = x + 10").unwrap()
+  let hit = sm.to_source(out_first).unwrap()
+  assert_eq(hit.offset, src_first)
+  assert_true(hit.is_exact())
+
+  let line_len = "let first_line = x + 10".length()
+  let range_hit = sm.map_out_range_to_source_for_cap(
+    @lower.TextRange::new(out_first, out_first + line_len),
+    @lower.CAP_HOVER,
+  )
+  match range_hit {
+    Some((_, sr, Exact, caps)) => {
+      assert_eq(sr.start, src_first)
+      assert_eq(sr.end, src_first + line_len)
+      assert_true(caps.has(@lower.CAP_HOVER))
+    }
+    _ => abort("expected Exact range hit with CAP_HOVER")
+  }
+
+  // Matched line AFTER the rewritten named tuple in `calc_pair` must still map accurately.
+  let out_second_fn_line = lf.code.find("let first_line = y + 10").unwrap()
+  let src_second_fn_line = src.find("let first_line = y + 10").unwrap()
+  let hit2 = sm.to_source(out_second_fn_line).unwrap()
+  assert_eq(hit2.offset, src_second_fn_line)
+  assert_true(hit2.is_exact())
+}
+
+///|
+test "doc_emit: single-pass lambda raise inference and scoped NameEnv reuse" {
+  let src =
+    #|pub suberror Boom {
+    #|  Bang
+    #|}
+    #|
+    #|pub fn run_nested(flag : Bool) -> Int raise Boom {
+    #|  let f = fn(x~ : Int) {
+    #|    if flag {
+    #|      raise Bang
+    #|    }
+    #|    let v = {
+    #|      let tmp = x + 1
+    #|      tmp
+    #|    }
+    #|    let tmp = v + 2
+    #|    tmp
+    #|  }
+    #|  f(x=10)
+    #|}
+    #|
+  let elab = @elab.elaborate_gmbt_package(
+    pkg_name="acme/lam_scope",
+    files=[("lam.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(elab.diagnostics.filter(fn(d) { d.severity is Error }), [])
+  let lowered = @lower.lower_gmbt_package(elab, header="", tolerant=false)
+  let code = lowered.files[0].code
+  // `fn(x~ : Int) raise Boom` must infer the concrete `Boom` error type in a single pass.
+  assert_true(code.contains("raise Boom"))
+  let (_, reports) = @parser.parse_string(code, name="lam.mbt")
+  assert_true(reports.is_empty())
+}

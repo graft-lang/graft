@@ -1,0 +1,712 @@
+///|
+/// Canonical, lossless `.gmbti` renderer.
+///
+/// Guarantees `parse_gmbti(render_gmbti(file)) == file` across all `.gmbti`
+/// constructs: canonical `@"org/pkg".Name` paths, `#(...)` NamedTuples, 1-ary
+/// `(T,)`, `Label` literals, `ConstInt`/`ConstBool`, `AssocProj`, `MatchTypeApp`,
+/// `LabelSplitOnce`, `is_async`, `is_nocancel`, `raise`/`raise E`/`raise?`/`noraise`,
+/// full `where` clauses, explicit `var` vs nominal Match Type patterns, HKT impl
+/// method bodies, monomorph symbol tables, `export_mbt`, re-exports, and item meta.
+
+///|
+fn hex_digit_lower(n : Int32) -> Char {
+  let d = n & 0xf
+  if d < 10 {
+    (0x30 + d).unsafe_to_char()
+  } else {
+    (0x61 + (d - 10)).unsafe_to_char()
+  }
+}
+
+///|
+fn write_escaped_str_inner(sb : StringBuilder, s : String) -> Unit {
+  let len = s.length()
+  let mut i = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5c {
+      @graft_macros.sb_fmt!(sb, "\\\\")
+      i += 1
+    } else if cu == 0x22 {
+      @graft_macros.sb_fmt!(sb, "\\\"")
+      i += 1
+    } else if cu == 0x0a {
+      @graft_macros.sb_fmt!(sb, "\\n")
+      i += 1
+    } else if cu == 0x0d {
+      @graft_macros.sb_fmt!(sb, "\\r")
+      i += 1
+    } else if cu == 0x09 {
+      @graft_macros.sb_fmt!(sb, "\\t")
+      i += 1
+    } else if cu == 0x00 {
+      @graft_macros.sb_fmt!(sb, "\\0")
+      i += 1
+    } else if cu < 0x20 || cu == 0x7f {
+      let hi = hex_digit_lower((cu >> 4) & 0xf)
+      let lo = hex_digit_lower(cu & 0xf)
+      @graft_macros.sb_fmt!(sb, "\\x{hi}{lo}")
+      i += 1
+    } else if cu >= 0xd800 && cu <= 0xdbff && i + 1 < len {
+      let lo = s.code_unit_at(i + 1).to_int()
+      if lo >= 0xdc00 && lo <= 0xdfff {
+        let cp = 0x10000 + ((cu - 0xd800) << 10) + (lo - 0xdc00)
+        sb.write_char(cp.unsafe_to_char())
+        i += 2
+      } else {
+        let h0 = hex_digit_lower((cu >> 12) & 0xf)
+        let h1 = hex_digit_lower((cu >> 8) & 0xf)
+        let h2 = hex_digit_lower((cu >> 4) & 0xf)
+        let h3 = hex_digit_lower(cu & 0xf)
+        @graft_macros.sb_fmt!(sb, "\\u{{{h0}{h1}{h2}{h3}}}")
+        i += 1
+      }
+    } else if cu >= 0xd800 && cu <= 0xdfff {
+      let h0 = hex_digit_lower((cu >> 12) & 0xf)
+      let h1 = hex_digit_lower((cu >> 8) & 0xf)
+      let h2 = hex_digit_lower((cu >> 4) & 0xf)
+      let h3 = hex_digit_lower(cu & 0xf)
+      @graft_macros.sb_fmt!(sb, "\\u{{{h0}{h1}{h2}{h3}}}")
+      i += 1
+    } else {
+      sb.write_char(cu.unsafe_to_char())
+      i += 1
+    }
+  }
+}
+
+///|
+fn quote_str(s : String) -> String {
+  let sb = StringBuilder()
+  sb.write_char('"')
+  write_escaped_str_inner(sb, s)
+  sb.write_char('"')
+  sb.to_string()
+}
+
+///|
+fn is_gmbti_soft_keyword(s : String) -> Bool {
+  match s {
+    "var"
+    | "nominal"
+    | "param"
+    | "prim"
+    | "match_app"
+    | "tuple_spine"
+    | "row_spine"
+    | "tuple_exact"
+    | "named_exact"
+    | "label"
+    | "key"
+    | "default"
+    | "const_eq"
+    | "const_guard"
+    | "all"
+    | "open" => true
+    _ => false
+  }
+}
+
+///|
+fn is_plain_lower_ident(s : String) -> Bool {
+  let len = s.length()
+  if len == 0 {
+    return false
+  }
+  let c0 = s.code_unit_at(0)
+  let ok0 = (c0 >= 0x61 && c0 <= 0x7a) || c0 == 0x5f
+  if !ok0 {
+    return false
+  }
+  for i in 1..<len {
+    let c = s.code_unit_at(i)
+    let ok = (c >= 0x61 && c <= 0x7a) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x30 && c <= 0x39) ||
+      c == 0x5f
+    if !ok {
+      return false
+    }
+  }
+  @cst.keyword_kind(s) is None && !is_gmbti_soft_keyword(s)
+}
+
+///|
+fn render_field_key(k : String) -> String {
+  if is_plain_lower_ident(k) {
+    k
+  } else {
+    quote_str(k)
+  }
+}
+
+///|
+fn is_reserved_ty_head(name : String) -> Bool {
+  match name {
+    "LabelEq"
+    | "LabelLt"
+    | "LabelConcat"
+    | "LabelStripPrefix"
+    | "LabelSplitOnce"
+    | "FromStruct"
+    | "CompileError"
+    | "Fn"
+    | "true"
+    | "false"
+    | "async"
+    | "nominal"
+    | "param"
+    | "prim"
+    | "match_app"
+    | "tuple_spine"
+    | "row_spine" => true
+    _ => false
+  }
+}
+
+///|
+fn is_reserved_pat_head(name : String) -> Bool {
+  match name {
+    "var"
+    | "nominal"
+    | "tuple_exact"
+    | "named_exact"
+    | "true"
+    | "false"
+    | "_" => true
+    _ => false
+  }
+}
+
+///|
+fn render_type_id(id : @sema.TypeId) -> String {
+  if id.pkg.is_empty() {
+    id.name
+  } else {
+    let qpkg = quote_str(id.pkg)
+    @graft_macros.fmt_str!("@{qpkg:s}.{id.name:s}")
+  }
+}
+
+///|
+fn render_trait_id(id : @sema.TraitId) -> String {
+  if id.pkg.is_empty() {
+    id.name
+  } else {
+    let qpkg = quote_str(id.pkg)
+    @graft_macros.fmt_str!("@{qpkg:s}.{id.name:s}")
+  }
+}
+
+///|
+fn ty_needs_paren_as_postfix_base(ty : @sema.Ty) using (
+  scope : RenderScope,
+) -> Bool {
+  match ty {
+    Arrow(..) | FnFromTuple(..) | TraitObj(_) | Option(_) | MatchTypeApp(..) =>
+      true
+    Prim(p) => scope.tparams.contains(p.to_source())
+    Param(name) =>
+      name != "_" &&
+        (!scope.tparams.contains(name) ||
+          is_reserved_ty_head(name) ||
+          @cst.keyword_kind(name) is Some(_))
+    Named(def~, args~) =>
+      def.pkg.is_empty() &&
+        ((args.is_empty() &&
+          (scope.tparams.contains(def.name) ||
+            @sema.PrimTy::from_name(def.name) is Some(_) ||
+            def.name == "_")) ||
+          is_reserved_ty_head(def.name) ||
+          @cst.keyword_kind(def.name) is Some(_))
+    _ => false
+  }
+}
+
+///|
+fn ty_has_trailing_effect(ty : @sema.Ty) -> Bool {
+  match ty {
+    Arrow(err~, is_nocancel~, ..) | FnFromTuple(err~, is_nocancel~, ..) =>
+      !(err is None) || is_nocancel
+    _ => false
+  }
+}
+
+///|
+fn ty_needs_paren_as_raise_error(ty : @sema.Ty) using (
+  scope : RenderScope,
+) -> Bool {
+  if ty_needs_paren_as_postfix_base(ty) || ty_has_trailing_effect(ty) {
+    return true
+  }
+  match ty {
+    Meta(_) | ConstBool(_) | ConstInt(_) => true
+    Param(name) => {
+      let c0 = if name.is_empty() { 0 } else { name.code_unit_at(0).to_int() }
+      name != "_" && name != "Self" && !(c0 >= 0x41 && c0 <= 0x5a)
+    }
+    Named(def~, ..) =>
+      if !def.pkg.is_empty() {
+        false
+      } else {
+        let c0 = if def.name.is_empty() {
+          0
+        } else {
+          def.name.code_unit_at(0).to_int()
+        }
+        def.name != "Self" && !(c0 >= 0x41 && c0 <= 0x5a)
+      }
+    AssocProj(base~, trait_id=None, ..) => ty_needs_paren_as_raise_error(base)
+    _ => false
+  }
+}
+
+///|
+fn render_err_and_nocancel(err : @sema.ErrTy, is_nocancel : Bool) using (
+  scope : RenderScope,
+) -> String {
+  let err_s = match err {
+    None => ""
+    DefaultError => " raise"
+    Typed(t) => {
+      let ts = render_ty_scoped(t)
+      if ty_needs_paren_as_raise_error(t) {
+        @graft_macros.fmt_str!(" raise ({ts:s})")
+      } else {
+        @graft_macros.fmt_str!(" raise {ts:s}")
+      }
+    }
+    Noraise => " noraise"
+    MaybeError(t) =>
+      match t {
+        Named(def~, args=[]) if def.pkg.is_empty() && def.name == "Error" =>
+          " raise?"
+        _ => {
+          let ts = render_ty_scoped(t)
+          @graft_macros.fmt_str!(" raise?({ts:s})")
+        }
+      }
+  }
+  let nc_s = if !is_nocancel {
+    ""
+  } else if err_s.is_empty() { " nocancel" } else { " + nocancel" }
+  err_s + nc_s
+}
+
+///|
+fn render_err_opt_and_nocancel(err : @sema.ErrTy?, is_nocancel : Bool) using (
+  scope : RenderScope,
+) -> String {
+  let eff : @sema.ErrTy = match err {
+    None | Some(None) => .None
+    Some(e) => e
+  }
+  render_err_and_nocancel(eff, is_nocancel)
+}
+
+///|
+fn is_leftmost_bare_map_app(t : @sema.Ty) -> Bool {
+  match t {
+    Named(def~, args~) =>
+      def.pkg.is_empty() && def.name == "Map" && !args.is_empty()
+    Option(inner) => is_leftmost_bare_map_app(inner)
+    AssocProj(base~, trait_id=None, ..) => is_leftmost_bare_map_app(base)
+    _ => false
+  }
+}
+
+///|
+fn is_leftmost_label(t : @sema.Ty) -> Bool {
+  match t {
+    Label(_) => true
+    Option(inner) => is_leftmost_label(inner)
+    AssocProj(base~, trait_id=None, ..) => is_leftmost_label(base)
+    _ => false
+  }
+}
+
+///|
+fn render_ty_list(tys : Array[@sema.Ty]) using (scope : RenderScope) -> String {
+  tys.map(fn(a) { render_ty_scoped(a) }).join(", ")
+}
+
+///|
+fn render_ty_scoped(ty : @sema.Ty) using (scope : RenderScope) -> String {
+  match ty {
+    Prim(p) => {
+      let s = p.to_source()
+      if scope.tparams.contains(s) {
+        @graft_macros.fmt_str!("prim {s:s}")
+      } else {
+        s
+      }
+    }
+    Label(s) => quote_str(s)
+    ConstBool(b) => if b { "true" } else { "false" }
+    ConstInt(n) => n.to_string()
+    Named(def~, args~) => {
+      let need_nominal = def.pkg.is_empty() &&
+        ((args.is_empty() &&
+          (scope.tparams.contains(def.name) ||
+            @sema.PrimTy::from_name(def.name) is Some(_) ||
+            def.name == "_")) ||
+          is_reserved_ty_head(def.name) ||
+          @cst.keyword_kind(def.name) is Some(_))
+      let head = if need_nominal {
+        @graft_macros.fmt_str!("nominal {def.name:s}")
+      } else {
+        render_type_id(def)
+      }
+      if args.is_empty() {
+        head
+      } else {
+        let a_s = render_ty_list(args)
+        @graft_macros.fmt_str!("{head:s}[{a_s:s}]")
+      }
+    }
+    MatchTypeApp(def~, args~) => {
+      let id_s = render_type_id(def)
+      let head = @graft_macros.fmt_str!("match_app {id_s:s}")
+      if args.is_empty() {
+        head
+      } else {
+        let a_s = render_ty_list(args)
+        @graft_macros.fmt_str!("{head:s}[{a_s:s}]")
+      }
+    }
+    AssocProj(base~, trait_id~, assoc~, args~) => {
+      let head = match trait_id {
+        Some(tid) => {
+          let bs = render_ty_scoped(base)
+          let ts = render_type_id(tid)
+          if bs.has_prefix("<") {
+            @graft_macros.fmt_str!("< {bs:s} as {ts:s}>::{assoc:s}")
+          } else {
+            @graft_macros.fmt_str!("<{bs:s} as {ts:s}>::{assoc:s}")
+          }
+        }
+        None => {
+          let bs = render_ty_scoped(base)
+          if ty_needs_paren_as_postfix_base(base) {
+            @graft_macros.fmt_str!("({bs:s})::{assoc:s}")
+          } else {
+            @graft_macros.fmt_str!("{bs:s}::{assoc:s}")
+          }
+        }
+      }
+      if args.is_empty() {
+        head
+      } else {
+        let a_s = render_ty_list(args)
+        @graft_macros.fmt_str!("{head:s}[{a_s:s}]")
+      }
+    }
+    Tuple(items) =>
+      if items.is_empty() {
+        "()"
+      } else if items.length() == 1 {
+        let first = render_ty_scoped(items[0])
+        @graft_macros.fmt_str!("({first:s},)")
+      } else {
+        let inner = render_ty_list(items)
+        @graft_macros.fmt_str!("({inner:s})")
+      }
+    NamedTuple(fields) =>
+      if fields.is_empty() {
+        "#()"
+      } else {
+        let inner = fields.map(
+          fn(f) {
+            let ks = render_field_key(f.0)
+            let vs = render_ty_scoped(f.1)
+            @graft_macros.fmt_str!("{ks:s} : {vs:s}")
+          },
+        ).join(", ")
+        @graft_macros.fmt_str!("#({inner:s})")
+      }
+    TupleSpine(segs) => {
+      let has_splice = segs.any(fn(s) { s is Splice(_) || s is Mapped(_, _) })
+      let parts = segs.map(
+        fn(s) {
+          match s {
+            Elem(t) => render_ty_scoped(t)
+            Splice(t) => {
+              let ts = render_ty_scoped(t)
+              if is_leftmost_bare_map_app(t) ||
+                ts.has_prefix("Map[") ||
+                ts.has_prefix("<") {
+                @graft_macros.fmt_str!("..({ts:s})")
+              } else {
+                @graft_macros.fmt_str!("..{ts:s}")
+              }
+            }
+            Mapped(r, f) => {
+              let rs = render_ty_scoped(r)
+              let fs = render_ty_scoped(f)
+              @graft_macros.fmt_str!("..Map[{rs:s}, {fs:s}]")
+            }
+          }
+        },
+      ).join(", ")
+      if has_splice {
+        @graft_macros.fmt_str!("({parts:s})")
+      } else {
+        @graft_macros.fmt_str!("tuple_spine[{parts:s}]")
+      }
+    }
+    RowSpine(segs) => {
+      let has_non_plain = segs.any(
+        fn(s) {
+          match s {
+            Field(Label(_), _) => false
+            _ => true
+          }
+        },
+      )
+      let parts = segs.map(
+        fn(s) {
+          match s {
+            Field(Label(k), v) => {
+              let ks = render_field_key(k)
+              let vs = render_ty_scoped(v)
+              @graft_macros.fmt_str!("{ks:s} : {vs:s}")
+            }
+            Field(k, v) => {
+              let ks = render_ty_scoped(k)
+              let vs = render_ty_scoped(v)
+              @graft_macros.fmt_str!("key({ks:s}) : {vs:s}")
+            }
+            Splice(t) => {
+              let ts = render_ty_scoped(t)
+              if is_leftmost_bare_map_app(t) ||
+                ts.has_prefix("Map[") ||
+                ts.has_prefix("<") {
+                @graft_macros.fmt_str!("..({ts:s})")
+              } else {
+                @graft_macros.fmt_str!("..{ts:s}")
+              }
+            }
+            Mapped(r, f) => {
+              let rs = render_ty_scoped(r)
+              let fs = render_ty_scoped(f)
+              @graft_macros.fmt_str!("..Map[{rs:s}, {fs:s}]")
+            }
+          }
+        },
+      ).join(", ")
+      if has_non_plain {
+        @graft_macros.fmt_str!("#({parts:s})")
+      } else {
+        @graft_macros.fmt_str!("row_spine[{parts:s}]")
+      }
+    }
+    Option(inner) => {
+      let s = render_ty_scoped(inner)
+      if ty_needs_paren_as_postfix_base(inner) {
+        @graft_macros.fmt_str!("({s:s})?")
+      } else {
+        @graft_macros.fmt_str!("{s:s}?")
+      }
+    }
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let async_s = if is_async { "async " } else { "" }
+      let ps = render_ty_list(params)
+      let using_s = if using_tys.is_empty() {
+        ""
+      } else {
+        let us = render_ty_list(using_tys)
+        @graft_macros.fmt_str!(" using ({us:s})")
+      }
+      let ret_raw = render_ty_scoped(ret)
+      let ret_s = if ty_has_trailing_effect(ret) {
+        @graft_macros.fmt_str!("({ret_raw:s})")
+      } else {
+        ret_raw
+      }
+      let eff_s = render_err_and_nocancel(err, is_nocancel)
+      @graft_macros.fmt_str!(
+        "{async_s:s}({ps:s}){using_s:s} -> {ret_s:s}{eff_s:s}",
+      )
+    }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) => {
+      let async_s = if is_async { "async " } else { "" }
+      let eff_s = render_err_and_nocancel(err, is_nocancel)
+      let args_s = render_ty_scoped(args)
+      let ret_s = render_ty_scoped(ret)
+      @graft_macros.fmt_str!("{async_s:s}Fn[{args_s:s}, {ret_s:s}]{eff_s:s}")
+    }
+    LabelEqApp(a, b) => {
+      let sa = render_ty_scoped(a)
+      let sb = render_ty_scoped(b)
+      @graft_macros.fmt_str!("LabelEq[{sa:s}, {sb:s}]")
+    }
+    LabelLtApp(a, b) => {
+      let sa = render_ty_scoped(a)
+      let sb = render_ty_scoped(b)
+      @graft_macros.fmt_str!("LabelLt[{sa:s}, {sb:s}]")
+    }
+    LabelConcatApp(a, b) => {
+      let sa = render_ty_scoped(a)
+      let sb = render_ty_scoped(b)
+      @graft_macros.fmt_str!("LabelConcat[{sa:s}, {sb:s}]")
+    }
+    LabelStripPrefixApp(a, b) => {
+      let sa = render_ty_scoped(a)
+      let sb = render_ty_scoped(b)
+      @graft_macros.fmt_str!("LabelStripPrefix[{sa:s}, {sb:s}]")
+    }
+    LabelSplitOnceApp(a, b) => {
+      let sa = render_ty_scoped(a)
+      let sb = render_ty_scoped(b)
+      @graft_macros.fmt_str!("LabelSplitOnce[{sa:s}, {sb:s}]")
+    }
+    FromStructApp(inner) => {
+      let si = render_ty_scoped(inner)
+      @graft_macros.fmt_str!("FromStruct[{si:s}]")
+    }
+    CompileError(parts) => {
+      let ps = parts.map(
+        fn(p) {
+          match p {
+            Text(s) => quote_str(s)
+            Label(k) => {
+              let qk = quote_str(k)
+              @graft_macros.fmt_str!("label({qk:s})")
+            }
+            Type(t) => {
+              let ts = render_ty_scoped(t)
+              if is_leftmost_label(t) {
+                @graft_macros.fmt_str!("type({ts:s})")
+              } else {
+                ts
+              }
+            }
+          }
+        },
+      ).join(", ")
+      @graft_macros.fmt_str!("CompileError[{ps:s}]")
+    }
+    TraitObj(def~) => {
+      let ts = render_trait_id(def)
+      @graft_macros.fmt_str!("&{ts:s}")
+    }
+    Param(name) =>
+      if name == "_" ||
+        (scope.tparams.contains(name) &&
+          !is_reserved_ty_head(name) &&
+          @cst.keyword_kind(name) is None) {
+        name
+      } else {
+        @graft_macros.fmt_str!("param {name:s}")
+      }
+    Skolem(id~, name~, level~) => {
+      let raw = id.raw()
+      let qname = quote_str(name)
+      @graft_macros.fmt_str!("#sk({raw}, {qname:s}, {level})")
+    }
+    Quant(idx) => @graft_macros.fmt_str!("#q({idx})")
+    Meta(id) => {
+      let raw = id.raw()
+      @graft_macros.fmt_str!("?m({raw})")
+    }
+    Error => "<error>"
+  }
+}
+
+///|
+/// Renders a canonical `@sema.Ty` into lossless `.gmbti` type syntax.
+pub fn render_ty(ty : @sema.Ty, scope_tparams~ : Array[String] = []) -> String {
+  given scope : RenderScope = #(tparams = scope_tparams)
+  render_ty_scoped(ty)
+}
+
+///|
+fn render_match_pat_inner(pat : @sema.MatchTyPat) -> String {
+  match pat {
+    Wildcard => "_"
+    Var(name~, bound=None) => @graft_macros.fmt_str!("var {name:s}")
+    Var(name~, bound=Some(b)) => @graft_macros.fmt_str!("var {name:s} : {b:s}")
+    Prim(p) => p.to_source()
+    Nominal(def~, args~) => {
+      let need_nominal = def.pkg.is_empty() &&
+        ((args.is_empty() && @sema.PrimTy::from_name(def.name) is Some(_)) ||
+          is_reserved_pat_head(def.name) ||
+          @cst.keyword_kind(def.name) is Some(_))
+      let head = if need_nominal {
+        @graft_macros.fmt_str!("nominal {def.name:s}")
+      } else {
+        render_type_id(def)
+      }
+      if args.is_empty() {
+        head
+      } else {
+        let a_s = args.map(render_match_pat_inner).join(", ")
+        @graft_macros.fmt_str!("{head:s}[{a_s:s}]")
+      }
+    }
+    Option(inner) => {
+      let s = render_match_pat_inner(inner)
+      match inner {
+        Var(bound=Some(_), ..) => @graft_macros.fmt_str!("({s:s})?")
+        _ => @graft_macros.fmt_str!("{s:s}?")
+      }
+    }
+    Label(s) => quote_str(s)
+    ConstBool(b) => if b { "true" } else { "false" }
+    ConstInt(n) => n.to_string()
+    TupleEmpty => "()"
+    TupleExact(elems) =>
+      if elems.is_empty() {
+        "tuple_exact[]"
+      } else if elems.length() == 1 {
+        let e0 = render_match_pat_inner(elems[0])
+        @graft_macros.fmt_str!("({e0:s},)")
+      } else {
+        let inner = elems.map(render_match_pat_inner).join(", ")
+        @graft_macros.fmt_str!("({inner:s})")
+      }
+    TupleCons(head~, tail~) => {
+      let hs = render_match_pat_inner(head)
+      let ts = render_match_pat_inner(tail)
+      @graft_macros.fmt_str!("({hs:s}, ..{ts:s})")
+    }
+    NamedEmpty => "#()"
+    NamedExact(fields) =>
+      if fields.is_empty() {
+        "named_exact[]"
+      } else {
+        let inner = fields.map(
+          fn(f) {
+            let ks = render_field_key(f.0)
+            let vs = render_match_pat_inner(f.1)
+            @graft_macros.fmt_str!("{ks:s} : {vs:s}")
+          },
+        ).join(", ")
+        @graft_macros.fmt_str!("#({inner:s})")
+      }
+    NamedCons(key~, val~, rest~) => {
+      let ks = match key {
+        Label(k) => render_field_key(k)
+        Var(bound=Some(_), ..) => {
+          let inner = render_match_pat_inner(key)
+          @graft_macros.fmt_str!("({inner:s})")
+        }
+        Nominal(def~, args=[]) if def.pkg.is_empty() &&
+          (is_plain_lower_ident(def.name) || is_gmbti_soft_keyword(def.name)) =>
+          @graft_macros.fmt_str!("nominal {def.name:s}")
+        _ => render_match_pat_inner(key)
+      }
+      let vs = render_match_pat_inner(val)
+      let rs = render_match_pat_inner(rest)
+      @graft_macros.fmt_str!("#({ks:s} : {vs:s}, ..{rs:s})")
+    }
+  }
+}
+
+///|
+/// Renders a `@sema.MatchTyPat` into unambiguous `.gmbti` syntax where
+/// pattern variables (`var X`) and 0-arg nominal types (`@"pkg".User` / `User`)
+/// are strictly distinguished.
+pub fn render_match_ty_pat(pat : @sema.MatchTyPat) -> String {
+  render_match_pat_inner(pat)
+}

@@ -1,0 +1,1374 @@
+///|
+/// Control-flow, block/statement, lambda, and macro-argument CST parsers.
+
+///|
+type TokenSlice = #(start : Int32, end : Int32)
+
+///|
+/// Scans from `start_idx` to the end of the current top-level comma-separated
+/// argument slice inside a balanced `!(...)` or `![...]` macro call.
+fn find_macro_arg_slice(start_idx : Int32, close : GKind) using (
+  p : CstParser,
+) -> TokenSlice {
+  let len = p.tokens.length()
+  let mut i = start_idx
+  let mut depth_p : Int32 = 0
+  let mut depth_b : Int32 = 0
+  let mut depth_c : Int32 = 0
+  while i < len {
+    let k = p.tokens[i].0
+    if k == BlockSep {
+      break
+    }
+    if depth_p == 0 && depth_b == 0 && depth_c == 0 {
+      if k == Comma || k == close || k == RBrace {
+        break
+      }
+    }
+    match k {
+      LParen => depth_p += 1
+      RParen => if depth_p > 0 { depth_p -= 1 } else { break }
+      LBracket => depth_b += 1
+      RBracket => if depth_b > 0 { depth_b -= 1 } else { break }
+      LBrace => depth_c += 1
+      RBrace => if depth_c > 0 { depth_c -= 1 } else { break }
+      _ => ()
+    }
+    i += 1
+  }
+  #(start = start_idx, end = i)
+}
+
+///|
+/// Speculatively parses `tokens[slice.start..slice.end]` as a single standard
+/// MoonBit/Graft argument (`is_paren=true`) or array element (`is_paren=false`)
+/// sharing `p.cache`. On zero-error full-slice consumption, replays the parsed
+/// children directly into `p.builder` via `reuse_element` and advances `p.pos`
+/// and `p.cur_off`, eliminating double-parsing and O(2^d) blowup on nested
+/// macro calls.
+fn try_speculative_macro_arg(slice : TokenSlice, is_paren : Bool) using (
+  p : CstParser,
+) -> Bool {
+  let #(start = slice_start, end = slice_end) = slice
+  if slice_start >= slice_end || p.expr_depth >= max_expr_depth {
+    return false
+  }
+  let sub_tokens : Array[(GKind, String)] = Array(
+    capacity=slice_end - slice_start,
+  )
+  for i in slice_start..<slice_end {
+    sub_tokens.push(p.tokens[i])
+  }
+  let sub = CstParser::new(
+    sub_tokens,
+    @coppice.GreenNodeBuilder::with_cache(p.cache),
+    p.cache,
+  )
+  sub.expr_depth = p.expr_depth
+  sub.type_depth = p.type_depth
+  sub.pat_depth = p.pat_depth
+  sub.group_depth = p.group_depth
+  let ok = {
+    given p : CstParser = sub
+    start_node(.Root)
+    if is_paren {
+      parse_single_arg()
+    } else {
+      ignore(eat_sig(.DotDot))
+      parse_expr()
+    }
+    eat_trivia_and_docs()
+    finish_node()
+    sub.errors.is_empty() && at_eof()
+  }
+  if ok {
+    let sub_root = sub.builder.finish()
+    for child in sub_root.children() {
+      p.builder.reuse_element(child.to_element())
+    }
+    p.pos = slice_end
+    p.cur_off += sub_root.text_len().to_int()
+    true
+  } else {
+    false
+  }
+}
+
+///|
+/// Emits a single balanced token-tree `Arg` node covering `[p.pos, slice.end)`
+/// (trimming trailing trivia so separators remain direct children of the outer list).
+/// Never splits DSL arguments like `Ok(x) if x > 0` or `#(a : Int)` and emits
+/// zero spurious parse errors.
+fn parse_opaque_macro_arg_slice(slice : TokenSlice) using (
+  p : CstParser,
+) -> Unit {
+  eat_trivia_and_docs()
+  let mut trimmed_end = slice.end
+  while trimmed_end > p.pos {
+    let tk = p.tokens[trimmed_end - 1].0
+    if tk.is_trivia() || tk == DocComment {
+      trimmed_end -= 1
+    } else {
+      break
+    }
+  }
+  if p.pos >= trimmed_end {
+    return
+  }
+  start_node(.Arg)
+  while p.pos < trimmed_end {
+    let k = p.tokens[p.pos].0
+    match k {
+      LParen =>
+        parse_macro_balanced_group(make_delim(.LParen, .RParen, .ParenGroup))
+      LBracket =>
+        parse_macro_balanced_group(
+          make_delim(.LBracket, .RBracket, .BracketGroup),
+        )
+      LBrace =>
+        parse_macro_balanced_group(make_delim(.LBrace, .RBrace, .BraceGroup))
+      _ => bump_opaque()
+    }
+  }
+  finish_node()
+}
+
+///|
+/// Parses `!(...)` macro call arguments as an `ArgList`:
+/// - Standard expressions/arguments parse structurally (preserving full LSP & type probing).
+/// - DSL arguments (e.g. `Ok(x) if x > 0`, `#(a : Int)`) parse as a single balanced token-tree
+///   `Arg` split strictly on top-level `,` with zero spurious errors and zero arg splitting.
+fn parse_macro_paren_args() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let open_idx = p.pos
+  let open_off = cur_offset()
+  let has_close = has_balanced_close_in_block(open_idx, .LParen, .RParen)
+  start_node(.ArgList)
+  if !peek_raw_is(.LParen) {
+    emit_missing_error("expected '('")
+    finish_node()
+    return
+  }
+  bump() // `(`
+  while !at_eof() {
+    eat_trivia_and_docs()
+    if peek_raw_is(.RParen) {
+      bump()
+      finish_node()
+      return
+    }
+    if at_eof() || peek_raw_is(.BlockSep) || peek_raw_is(.RBrace) {
+      break
+    }
+    let before = p.pos
+    if has_close {
+      let slice = find_macro_arg_slice(p.pos, .RParen)
+      if !try_speculative_macro_arg(slice, true) {
+        parse_opaque_macro_arg_slice(slice)
+      }
+    } else {
+      parse_single_arg()
+      if p.pos == before {
+        error_bump("expected macro argument")
+      }
+    }
+    if !eat_sig(.Comma) {
+      if peek_sig_is(.RParen) {
+        eat_trivia()
+        bump()
+        finish_node()
+        return
+      }
+      if peek_sig_kind() is None ||
+        peek_sig_is(.BlockSep) ||
+        peek_sig_is(.RBrace) {
+        break
+      }
+      emit_missing_error("expected ',' or ')' in argument list")
+      break
+    }
+  }
+  emit_unclosed_error("unclosed '(' in argument list", open_off, cur_offset())
+  finish_node()
+}
+
+///|
+/// Parses `![...]` macro call arguments as an `ArrayExpr`:
+/// - Standard elements parse structurally; DSL elements parse as a single balanced
+///   token-tree `Arg` split strictly on top-level `,` with zero spurious errors.
+fn parse_macro_bracket_args() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let open_idx = p.pos
+  let open_off = cur_offset()
+  let has_close = has_balanced_close_in_block(open_idx, .LBracket, .RBracket)
+  start_node(.ArrayExpr)
+  if !peek_raw_is(.LBracket) {
+    emit_missing_error("expected '['")
+    finish_node()
+    return
+  }
+  bump() // `[`
+  while !at_eof() {
+    eat_trivia_and_docs()
+    if peek_raw_is(.RBracket) {
+      bump()
+      finish_node()
+      return
+    }
+    if at_eof() || peek_raw_is(.BlockSep) || peek_raw_is(.RBrace) {
+      break
+    }
+    let before = p.pos
+    if has_close {
+      let slice = find_macro_arg_slice(p.pos, .RBracket)
+      if !try_speculative_macro_arg(slice, false) {
+        parse_opaque_macro_arg_slice(slice)
+      }
+    } else {
+      ignore(eat_sig(.DotDot)) // spread `..xs`
+      parse_expr()
+      if p.pos == before {
+        error_bump("expected macro element")
+      }
+    }
+    if !eat_sig(.Comma) {
+      if peek_sig_is(.RBracket) {
+        eat_trivia()
+        bump()
+        finish_node()
+        return
+      }
+      if peek_sig_kind() is None ||
+        peek_sig_is(.BlockSep) ||
+        peek_sig_is(.RBrace) {
+        break
+      }
+      emit_missing_error("expected ',' or ']' in array literal")
+      break
+    }
+  }
+  emit_unclosed_error("unclosed '[' in array literal", open_off, cur_offset())
+  finish_node()
+}
+
+///|
+/// Parses `#inline` `match` `Type { InlineMatchArm* }`.
+fn parse_inline_match_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.InlineMatchExpr)
+  bump() // `#`
+  eat_trivia()
+  bump() // `inline`
+  ignore(expect_sig(.KwMatch, "'match' after '#inline'"))
+  parse_type_or_const_arg()
+  parse_inline_match_arms_block()
+  finish_node()
+}
+
+///|
+fn parse_inline_match_arms_block() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let open_off = cur_offset()
+  if !peek_raw_is(.LBrace) {
+    emit_missing_error("expected '{' for #inline match arms")
+    return
+  }
+  bump() // `{`
+  while !at_eof() {
+    eat_trivia_and_docs()
+    match peek_raw_kind() {
+      Some(RBrace) => {
+        bump()
+        return
+      }
+      Some(BlockSep) => break
+      Some(Semi) | Some(Comma) => {
+        bump()
+        continue
+      }
+      None => break
+      _ => ()
+    }
+    let before = p.pos
+    start_node(.InlineMatchArm)
+    parse_match_ty_pat()
+    if expect_sig(.FatArrow, "'=>' in #inline match arm") {
+      parse_expr()
+    }
+    finish_node()
+    if p.pos == before {
+      error_bump("unexpected token in #inline match arm")
+    }
+    if !has_newline_before_sig() &&
+      (peek_sig_is(.Semi) || peek_sig_is(.Comma)) {
+      eat_trivia()
+      bump()
+    }
+  }
+  emit_unclosed_error(
+    "unclosed '{' in #inline match expression",
+    open_off,
+    cur_offset(),
+  )
+}
+
+///|
+fn parse_block_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  if try_reuse_block_expr() {
+    return
+  }
+  let open_off = cur_offset()
+  start_node(.BlockExpr)
+  if !peek_raw_is(.LBrace) {
+    emit_missing_error("expected '{'")
+    finish_node()
+    return
+  }
+  bump() // `{`
+  parse_block_stmts(open_off)
+  finish_node()
+}
+
+///|
+fn parse_block_stmts(open_off : Int32) using (p : CstParser) -> Unit {
+  while !at_eof() {
+    eat_trivia_and_docs()
+    match peek_raw_kind() {
+      Some(RBrace) => {
+        bump()
+        return
+      }
+      Some(BlockSep) => break
+      Some(Semi) => {
+        bump()
+        continue
+      }
+      None => break
+      _ => ()
+    }
+    if !try_reuse_stmt() {
+      let before = p.pos
+      parse_stmt()
+      if p.pos == before {
+        error_bump("unexpected token in block")
+      }
+    }
+    // Optional trailing `;` on same line
+    if !has_newline_before_sig() && peek_sig_is(.Semi) {
+      eat_trivia()
+      bump()
+    }
+  }
+  emit_unclosed_error("unclosed '{'", open_off, cur_offset())
+}
+
+///|
+priv enum TrailingBlockHeaderKind {
+  NoHeader
+  BareHeader
+  ParenHeader
+}
+
+///|
+fn is_trailing_block_param_name(k : GKind) -> Bool {
+  match k {
+    Ident | KwUnderscore | KwSelf | PreElabLocal => true
+    _ => false
+  }
+}
+
+///|
+fn is_trailing_param_type_head(k : GKind) -> Bool {
+  match k {
+    UpperIdent
+    | At
+    | Amp
+    | LParen
+    | Hash
+    | KwSelf
+    | KwUnderscore
+    | KwAsync
+    | KwMatch
+    | PreElabTy
+    | StringLit
+    | MultilineStrLine
+    | IntLit
+    | Int64Lit
+    | UIntLit
+    | UInt64Lit
+    | KwTrue
+    | KwFalse
+    | Minus
+    | Bang
+    | Tilde => true
+    _ => false
+  }
+}
+
+///|
+fn skip_trivia_docs_from(start : Int32) using (p : CstParser) -> Int32 {
+  let len = p.tokens.length()
+  let mut i = start
+  while i < len && (p.tokens[i].0.is_trivia() || p.tokens[i].0 == DocComment) {
+    i += 1
+  }
+  i
+}
+
+///|
+fn scan_trailing_param_type(start_idx : Int32) using (p : CstParser) -> Int32? {
+  let len = p.tokens.length()
+  if start_idx >= len || !is_trailing_param_type_head(p.tokens[start_idx].0) {
+    return None
+  }
+  let mut i = start_idx
+  let mut depth_p : Int32 = 0
+  let mut depth_b : Int32 = 0
+  let mut depth_c : Int32 = 0
+  while i < len {
+    let k = p.tokens[i].0
+    if k.is_trivia() || k == DocComment {
+      i += 1
+      continue
+    }
+    if k == BlockSep {
+      return None
+    }
+    if depth_p == 0 && depth_b == 0 && depth_c == 0 {
+      if k == Comma || k == FatArrow || k == RParen {
+        return Some(i)
+      }
+      if k == RBrace || k == RBracket || k == Semi || k == Eq {
+        return None
+      }
+    }
+    match k {
+      LParen => depth_p += 1
+      RParen => if depth_p > 0 { depth_p -= 1 } else { return None }
+      LBracket => depth_b += 1
+      RBracket => if depth_b > 0 { depth_b -= 1 } else { return None }
+      LBrace => depth_c += 1
+      RBrace => if depth_c > 0 { depth_c -= 1 } else { return None }
+      _ => ()
+    }
+    i += 1
+  }
+  None
+}
+
+///|
+/// Single-pass O(k) lookahead inside a `TrailingBlock` `{ ... }` distinguishing
+/// `{ params => stmts }` / `{ (params) => stmts }` from 0-arg blocks `{ stmts }`.
+fn looks_like_trailing_block_params(lbrace_idx : Int32) using (
+  p : CstParser,
+) -> TrailingBlockHeaderKind {
+  let len = p.tokens.length()
+  let i = skip_trivia_docs_from(lbrace_idx + 1)
+  if i >= len {
+    return NoHeader
+  }
+  let k0 = p.tokens[i].0
+  if k0 == RBrace || k0 == BlockSep {
+    return NoHeader
+  }
+  if k0 == LParen {
+    let #(after~, ..) = inspect_paren_head(i)
+    if after != Some(FatArrow) {
+      return NoHeader
+    }
+    let mut j = skip_trivia_docs_from(i + 1)
+    if j < len && p.tokens[j].0 == RParen {
+      return ParenHeader
+    }
+    while j < len {
+      if !is_trailing_block_param_name(p.tokens[j].0) {
+        return NoHeader
+      }
+      j = skip_trivia_docs_from(j + 1)
+      if j < len && p.tokens[j].0 == Colon {
+        j = skip_trivia_docs_from(j + 1)
+        match scan_trailing_param_type(j) {
+          Some(next_j) => j = next_j
+          None => return NoHeader
+        }
+      }
+      if j >= len {
+        return NoHeader
+      }
+      if p.tokens[j].0 == RParen {
+        return ParenHeader
+      }
+      if p.tokens[j].0 == Comma {
+        j = skip_trivia_docs_from(j + 1)
+        if j < len && p.tokens[j].0 == RParen {
+          return ParenHeader
+        }
+        continue
+      }
+      return NoHeader
+    }
+    return NoHeader
+  }
+  if is_trailing_block_param_name(k0) {
+    let mut j = i
+    while j < len {
+      if !is_trailing_block_param_name(p.tokens[j].0) {
+        return NoHeader
+      }
+      j = skip_trivia_docs_from(j + 1)
+      if j < len && p.tokens[j].0 == Colon {
+        j = skip_trivia_docs_from(j + 1)
+        match scan_trailing_param_type(j) {
+          Some(next_j) => j = next_j
+          None => return NoHeader
+        }
+      }
+      if j >= len {
+        return NoHeader
+      }
+      match p.tokens[j].0 {
+        FatArrow => return BareHeader
+        Comma => {
+          j = skip_trivia_docs_from(j + 1)
+          if j < len && p.tokens[j].0 == FatArrow {
+            return BareHeader
+          }
+        }
+        _ => return NoHeader
+      }
+    }
+  }
+  NoHeader
+}
+
+///|
+fn parse_trailing_block() using (p : CstParser) -> Unit {
+  eat_trivia()
+  if try_reuse_trailing_block() {
+    return
+  }
+  let prev_guard = p.in_match_guard
+  p.in_match_guard = false
+  defer {
+    p.in_match_guard = prev_guard
+  }
+  let open_off = cur_offset()
+  let lbrace_idx = p.pos
+  start_node(.TrailingBlock)
+  if !peek_raw_is(.LBrace) {
+    emit_missing_error("expected '{' for trailing block")
+    finish_node()
+    return
+  }
+  let header_kind = looks_like_trailing_block_params(lbrace_idx)
+  bump() // `{`
+  match header_kind {
+    NoHeader => ()
+    ParenHeader => {
+      parse_param_list(allow_untyped=true)
+      ignore(expect_sig(.FatArrow, "'=>' after trailing block parameters"))
+    }
+    BareHeader => {
+      while !at_eof() {
+        eat_trivia_and_docs()
+        if peek_raw_is(.FatArrow) {
+          break
+        }
+        let before = p.pos
+        start_node(.Param)
+        match peek_raw_kind() {
+          Some(k) if is_trailing_block_param_name(k) => bump()
+          _ => emit_missing_error("expected trailing block parameter")
+        }
+        if eat_sig(.Colon) {
+          parse_type()
+        }
+        finish_node()
+        if p.pos == before {
+          break
+        }
+        if !eat_sig(.Comma) {
+          break
+        }
+      }
+      ignore(expect_sig(.FatArrow, "'=>' after trailing block parameters"))
+    }
+  }
+  parse_block_stmts(open_off)
+  finish_node()
+}
+
+///|
+fn starts_async_local_fn() using (p : CstParser) -> Bool {
+  peek_sig_is(.KwFn, n=1) &&
+  (peek_sig_is(.Ident, n=2) ||
+    peek_sig_is(.UpperIdent, n=2) ||
+    peek_sig_is(.LBracket, n=2))
+}
+
+///|
+fn parse_stmt() using (p : CstParser) -> Unit {
+  eat_trivia()
+  match peek_raw_kind() {
+    Some(KwLet) => parse_let_stmt()
+    Some(KwGiven) => parse_given_stmt()
+    Some(KwGuard) => parse_guard_stmt()
+    Some(KwDefer) | Some(KwErrdefer) => parse_defer_stmt()
+    Some(KwFn) if peek_sig_is(.Ident, n=1) ||
+      peek_sig_is(.UpperIdent, n=1) ||
+      peek_sig_is(.LBracket, n=1) =>
+    // Local named function `fn helper(...) { ... }`
+    parse_local_fn_stmt()
+    Some(KwAsync) if starts_async_local_fn() => parse_local_fn_stmt()
+    _ => {
+      start_node(.ExprStmt)
+      parse_expr()
+      finish_node()
+    }
+  }
+}
+
+///|
+fn parse_let_stmt() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.LetStmt)
+  bump() // `let`
+  ignore(eat_sig(.KwMut))
+  parse_pat()
+  if eat_sig(.Colon) {
+    parse_type()
+  }
+  if expect_sig(.Eq, "'=' in let statement") {
+    parse_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_given_stmt() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.GivenStmt)
+  bump() // `given`
+  // `given $lid [: Type] = expr`, `given name : Type = expr`, or anonymous `given Type = expr`
+  if peek_sig_is(.PreElabLocal) {
+    eat_trivia()
+    bump() // pre-elaborated local binder `$lid`
+    if eat_sig(.Colon) {
+      parse_type()
+    }
+  } else if peek_sig_is(.Colon, n=1) {
+    eat_trivia()
+    bump() // binder name
+    ignore(eat_sig(.Colon))
+    parse_type()
+  } else {
+    parse_type()
+  }
+  if expect_sig(.Eq, "'=' in given statement") {
+    parse_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_guard_stmt() using (p : CstParser) -> Unit {
+  if p.expr_depth >= max_expr_depth {
+    error_bump("expression nesting limit exceeded")
+    return
+  }
+  p.expr_depth += 1
+  defer pop_expr_depth()
+  eat_trivia()
+  start_node(.GuardStmt)
+  bump() // `guard`
+  if at_adjacent(.Bang) {
+    bump() // `!` (`guard!`)
+  }
+  parse_cond_expr()
+  if eat_sig(.KwElse) {
+    parse_block_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_defer_stmt() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.DeferStmt)
+  bump() // `defer` or `errdefer`
+  parse_expr()
+  finish_node()
+}
+
+///|
+fn parse_local_fn_stmt() using (p : CstParser) -> Unit {
+  if p.expr_depth >= max_expr_depth {
+    error_bump("expression nesting limit exceeded")
+    return
+  }
+  p.expr_depth += 1
+  defer pop_expr_depth()
+  eat_trivia()
+  start_node(.FnItem)
+  ignore(eat_sig(.KwAsync))
+  ignore(eat_sig(.KwFn))
+  if peek_sig_is(.LBracket) {
+    parse_type_param_list()
+  }
+  eat_trivia()
+  if peek_raw_kind() is Some(k) && is_ident_like(k) {
+    bump()
+  }
+  if peek_sig_is(.LBracket) {
+    parse_type_param_list()
+  }
+  if peek_sig_is(.LParen) {
+    parse_param_list(allow_untyped=true)
+  }
+  if peek_sig_is(.KwUsing) {
+    parse_using_clause()
+  }
+  parse_opt_return_type()
+  if peek_sig_is(.KwWhere) {
+    parse_where_clause()
+  }
+  if peek_sig_is(.LBrace) {
+    parse_block_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_if_expr() using (p : CstParser) -> Unit {
+  let mut open_ifs : Int32 = 0
+  while true {
+    eat_trivia()
+    start_node(.IfExpr)
+    open_ifs += 1
+    bump() // `if`
+    parse_cond_expr()
+    parse_block_expr()
+    if eat_sig(.KwElse) {
+      if peek_sig_is(.KwIf) {
+        continue
+      } else {
+        parse_block_expr()
+      }
+    }
+    break
+  }
+  while open_ifs > 0 {
+    finish_node()
+    open_ifs -= 1
+  }
+}
+
+///|
+fn parse_match_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.MatchExpr)
+  bump() // `match`
+  parse_cond_expr()
+  parse_match_arms_block(allow_multi_pat=true)
+  finish_node()
+}
+
+///|
+fn parse_match_arms_block(allow_multi_pat~ : Bool = false) using (
+  p : CstParser,
+) -> Unit {
+  eat_trivia()
+  let open_off = cur_offset()
+  if !peek_raw_is(.LBrace) {
+    emit_missing_error("expected '{' for match arms")
+    return
+  }
+  bump() // `{`
+  while !at_eof() {
+    eat_trivia_and_docs()
+    match peek_raw_kind() {
+      Some(RBrace) => {
+        bump()
+        return
+      }
+      Some(BlockSep) => break
+      Some(Semi) | Some(Comma) => {
+        bump()
+        continue
+      }
+      None => break
+      _ => ()
+    }
+    let before = p.pos
+    parse_match_arm(allow_multi_pat~)
+    if p.pos == before {
+      error_bump("unexpected token in match arm")
+    }
+    if !has_newline_before_sig() &&
+      (peek_sig_is(.Semi) || peek_sig_is(.Comma)) {
+      eat_trivia()
+      bump()
+    }
+  }
+  emit_unclosed_error(
+    "unclosed '{' in match expression",
+    open_off,
+    cur_offset(),
+  )
+}
+
+///|
+fn parse_match_arm(allow_multi_pat~ : Bool = false) using (
+  p : CstParser,
+) -> Unit {
+  eat_trivia()
+  start_node(.MatchArm)
+  parse_pat()
+  if allow_multi_pat {
+    while eat_sig(.Comma) {
+      parse_pat()
+    }
+  }
+  if eat_sig(.KwIf) {
+    let prev_guard = p.in_match_guard
+    p.in_match_guard = true
+    parse_expr()
+    p.in_match_guard = prev_guard
+  }
+  if expect_sig(.FatArrow, "'=>' in match arm") {
+    parse_expr()
+  }
+  finish_node()
+}
+
+///|
+fn looks_like_labeled_loop_or_block() using (p : CstParser) -> Bool {
+  let len = p.tokens.length()
+  let mut idx = p.pos + 1
+  if idx >= len || p.tokens[idx].0 != Tilde {
+    return false
+  }
+  idx += 1
+  if idx < len && p.tokens[idx].0 == Tilde {
+    idx += 1
+  }
+  while idx < len && p.tokens[idx].0.is_trivia() {
+    if p.tokens[idx].0 == Newline {
+      return false
+    }
+    idx += 1
+  }
+  if idx >= len || p.tokens[idx].0 != Colon {
+    return false
+  }
+  idx += 1
+  while idx < len && p.tokens[idx].0.is_trivia() {
+    idx += 1
+  }
+  idx < len &&
+  (p.tokens[idx].0 == KwFor ||
+    p.tokens[idx].0 == KwWhile ||
+    p.tokens[idx].0 == KwLoop ||
+    p.tokens[idx].0 == LBrace)
+}
+
+///|
+fn parse_labeled_loop_or_block() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let cp = checkpoint()
+  bump() // label name
+  bump() // `~`
+  if at_adjacent(.Tilde) {
+    bump() // optional second `~` for transparent label
+  }
+  ignore(eat_sig(.Colon))
+  match peek_sig_kind() {
+    Some(KwFor) => parse_for_expr_at(cp)
+    Some(KwWhile) => parse_while_expr_at(cp)
+    Some(KwLoop) => parse_loop_expr_at(cp)
+    Some(LBrace) => {
+      eat_trivia()
+      let open_off = cur_offset()
+      start_node_at(cp, .BlockExpr)
+      bump() // `{`
+      parse_block_stmts(open_off)
+      finish_node()
+    }
+    _ => {
+      start_node_at(cp, .ErrorNode)
+      emit_missing_error("expected 'for', 'while', 'loop', or '{' after label")
+      finish_node()
+    }
+  }
+}
+
+///|
+fn parse_for_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let cp = checkpoint()
+  parse_for_expr_at(cp)
+}
+
+///|
+fn parse_for_expr_at(cp : @coppice.Checkpoint) using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node_at(cp, .ForExpr)
+  bump() // `for`
+  // Infinite loop `for ;; { ... }`
+  if peek_sig_is(.Semi) {
+    ignore(eat_sig(.Semi))
+    ignore(eat_sig(.Semi))
+    parse_block_expr()
+    if eat_sig(.KwElse) {
+      parse_block_expr()
+    } else if at_sig_word("nobreak") {
+      eat_trivia()
+      bump()
+      parse_block_expr()
+    }
+    if peek_sig_is(.KwWhere) && peek_sig_is(.LBrace, n=1) {
+      parse_where_clause()
+    }
+    finish_node()
+    return
+  }
+  // Check `for x in iter { ... }` / `for { a, b } in xs { ... }` vs three-clause `for i = 0; i < n; i = i + 1 { ... }`
+  if looks_like_for_in() {
+    parse_pat()
+    while eat_sig(.Comma) {
+      parse_pat()
+    }
+    ignore(expect_sig(.KwIn, "'in' in for-in loop"))
+    parse_cond_expr()
+  } else {
+    // Three-clause `for init; cond; step { ... }`
+    if !peek_sig_is(.Semi) && !peek_sig_is(.LBrace) {
+      parse_cond_expr()
+      while eat_sig(.Comma) {
+        parse_cond_expr()
+      }
+    }
+    if eat_sig(.Semi) {
+      if !peek_sig_is(.Semi) && !peek_sig_is(.LBrace) {
+        parse_cond_expr()
+      }
+      if eat_sig(.Semi) {
+        if !peek_sig_is(.LBrace) {
+          parse_cond_expr()
+          while eat_sig(.Comma) {
+            parse_cond_expr()
+          }
+        }
+      }
+    }
+  }
+  parse_block_expr()
+  if eat_sig(.KwElse) {
+    parse_block_expr()
+  } else if at_sig_word("nobreak") {
+    eat_trivia()
+    bump()
+    parse_block_expr()
+  }
+  if peek_sig_is(.KwWhere) && peek_sig_is(.LBrace, n=1) {
+    parse_where_clause()
+  }
+  finish_node()
+}
+
+///|
+fn is_for_in_brace_follow(after_idx : Int32) using (p : CstParser) -> Bool {
+  after_idx < p.tokens.length() &&
+  (p.tokens[after_idx].0 == KwIn ||
+    p.tokens[after_idx].0 == Comma ||
+    p.tokens[after_idx].0 == KwAs ||
+    p.tokens[after_idx].0 == Pipe)
+}
+
+///|
+fn looks_like_for_in() using (p : CstParser) -> Bool {
+  let mut i = p.pos
+  let len = p.tokens.length()
+  let mut depth : Int32 = 0
+  while i < len {
+    let k = p.tokens[i].0
+    match k {
+      LParen | LBracket => depth += 1
+      RParen | RBracket => if depth > 0 { depth -= 1 }
+      BlockSep => return false
+      LBrace if depth == 0 =>
+        match find_matching_close_after(i, .LBrace, .RBrace) {
+          Some(after_idx) if is_for_in_brace_follow(after_idx) => {
+            i = after_idx
+            continue
+          }
+          _ => return false
+        }
+      Semi if depth == 0 => return false
+      KwIn if depth == 0 => return true
+      Eq if depth == 0 => return false
+      _ => ()
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+fn parse_while_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let cp = checkpoint()
+  parse_while_expr_at(cp)
+}
+
+///|
+fn parse_while_expr_at(cp : @coppice.Checkpoint) using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node_at(cp, .WhileExpr)
+  bump() // `while`
+  parse_cond_expr()
+  parse_block_expr()
+  if eat_sig(.KwElse) {
+    parse_block_expr()
+  } else if at_sig_word("nobreak") {
+    eat_trivia()
+    bump()
+    parse_block_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_loop_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let cp = checkpoint()
+  parse_loop_expr_at(cp)
+}
+
+///|
+fn parse_loop_expr_at(cp : @coppice.Checkpoint) using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node_at(cp, .LoopExpr)
+  bump() // `loop`
+  if !peek_sig_is(.LBrace) {
+    parse_cond_expr()
+    while eat_sig(.Comma) {
+      parse_cond_expr()
+    }
+  }
+  parse_match_arms_block(allow_multi_pat=true)
+  finish_node()
+}
+
+///|
+fn parse_try_expr(allow_brace~ : Bool) using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.TryExpr)
+  bump() // `try`
+  if at_adjacent(.Bang) {
+    // `try! pipe_expr`
+    bump()
+    parse_expr_bp(20, allow_brace~)
+    finish_node()
+    return
+  }
+  if peek_sig_is(.LBrace) {
+    parse_block_expr()
+  } else {
+    parse_expr_bp(20, allow_brace~)
+  }
+  parse_catch_and_noraise()
+  finish_node()
+}
+
+///|
+fn parse_catch_and_noraise() using (p : CstParser) -> Unit {
+  if eat_sig(.KwCatch) {
+    start_node(.CatchClause)
+    if at_adjacent(.Bang) {
+      bump() // `catch!`
+    }
+    if peek_sig_is(.LBrace) {
+      parse_match_arms_block()
+    }
+    finish_node()
+  }
+  if eat_sig(.KwNoraise) {
+    start_node(.CatchClause)
+    if peek_sig_is(.LBrace) {
+      parse_match_arms_block()
+    }
+    finish_node()
+  }
+}
+
+///|
+/// Parses the RHS of `=~`: either `(regex_pat [, bindings...])` or a single regex atom.
+fn parse_regex_match_rhs() using (p : CstParser) -> Unit {
+  eat_trivia()
+  if peek_raw_is(.LParen) {
+    parse_balanced_group(make_delim(.LParen, .RParen, .ParenGroup))
+    return
+  }
+  match peek_raw_kind() {
+    Some(TaggedStr) => {
+      start_node(.TaggedStrNode)
+      bump()
+      finish_node()
+    }
+    Some(StringLit | BytesLit) => {
+      start_node(.LiteralExpr)
+      bump()
+      finish_node()
+    }
+    Some(At) => ignore(parse_pkg_qualified_expr())
+    Some(UpperIdent | Ident) => {
+      start_node(.PathExpr)
+      bump()
+      finish_node()
+    }
+    _ => emit_missing_error("expected regex pattern after '=~'")
+  }
+}
+
+///|
+fn parse_lexmatch_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.LexmatchExpr)
+  bump() // `lexmatch` / `lexscan`
+  parse_cond_expr()
+  if eat_sig(.KwWith) {
+    // optional `with longest`
+    if peek_sig_is(.Ident) {
+      eat_trivia()
+      bump()
+    }
+  }
+  // Structured `lexmatch` arms (`MatchArm`) so Graft elaboration and formatting
+  // work inside every arm body.
+  parse_lexmatch_arms_block()
+  finish_node()
+}
+
+///|
+fn parse_lexmatch_arms_block() using (p : CstParser) -> Unit {
+  eat_trivia()
+  let open_off = cur_offset()
+  if !peek_raw_is(.LBrace) {
+    emit_missing_error("expected '{' in lexmatch expression")
+    return
+  }
+  bump() // `{`
+  while !at_eof() {
+    eat_trivia_and_docs()
+    match peek_raw_kind() {
+      Some(RBrace) => {
+        bump()
+        return
+      }
+      Some(BlockSep) => break
+      Some(Semi) | Some(Comma) => {
+        bump()
+        continue
+      }
+      None => break
+      _ => ()
+    }
+    let before = p.pos
+    parse_lexmatch_arm()
+    if p.pos == before {
+      error_bump("unexpected token in lexmatch arm")
+    }
+    if !has_newline_before_sig() &&
+      (peek_sig_is(.Semi) || peek_sig_is(.Comma)) {
+      eat_trivia()
+      bump()
+    }
+  }
+  emit_unclosed_error(
+    "unclosed '{' in lexmatch expression",
+    open_off,
+    cur_offset(),
+  )
+}
+
+///|
+/// Parses a single structured `lexmatch` / `lexscan` arm as a `MatchArm`:
+/// - `...` (ellipsis placeholder)
+/// - `<regex_or_tuple_pat> [if <guard>] => <expr>`
+fn parse_lexmatch_arm() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.MatchArm)
+  if peek_raw_is(.DotDotDot) {
+    bump()
+    finish_node()
+    return
+  }
+  // Parse the lexmatch pattern up to top-level `=>` or `if` guard.
+  let mut saw_pat = false
+  while !at_eof() {
+    match peek_sig_kind() {
+      Some(FatArrow)
+      | Some(KwIf)
+      | Some(RBrace)
+      | Some(BlockSep)
+      | Some(Semi)
+      | None => break
+      Some(LParen) => {
+        parse_balanced_group(make_delim(.LParen, .RParen, .ParenGroup))
+        saw_pat = true
+      }
+      Some(LBracket) => {
+        parse_balanced_group(make_delim(.LBracket, .RBracket, .BracketGroup))
+        saw_pat = true
+      }
+      _ => {
+        eat_trivia()
+        bump()
+        saw_pat = true
+      }
+    }
+  }
+  if !saw_pat {
+    emit_missing_error("expected pattern in lexmatch arm")
+  }
+  if eat_sig(.KwIf) {
+    let prev_guard = p.in_match_guard
+    p.in_match_guard = true
+    parse_cond_expr()
+    p.in_match_guard = prev_guard
+  }
+  if expect_sig(.FatArrow, "'=>' in lexmatch arm") {
+    parse_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_send_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.SendExpr)
+  bump() // `send`
+  parse_type_arg_list()
+  if peek_sig_is(.LParen) {
+    parse_arg_list()
+  }
+  if peek_sig_is(.LBrace) {
+    parse_block_expr()
+  }
+  finish_node()
+}
+
+///|
+fn parse_fn_lambda_expr() using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.LambdaExpr)
+  ignore(eat_sig(.KwAsync))
+  ignore(eat_sig(.KwFn))
+  if peek_sig_is(.LParen) {
+    parse_param_list(allow_untyped=true)
+  }
+  if peek_sig_is(.KwUsing) {
+    parse_using_clause()
+  }
+  parse_opt_return_type()
+  if peek_sig_is(.LBrace) {
+    parse_block_expr()
+  } else {
+    emit_missing_error("expected '{' in fn closure")
+  }
+  finish_node()
+}
+
+///|
+/// Returns `true` if the next significant token on the same line is a loop
+/// label (`outer~` or `outer~~`) NOT followed by `:` (which would start a
+/// labeled loop expression like `continue l~: for ...`).
+fn looks_like_jump_label() using (p : CstParser) -> Bool {
+  if has_newline_before_sig() {
+    return false
+  }
+  guard nth_sig_index(0) is Some(id_idx) else { return false }
+  if !is_lower_name(p.tokens[id_idx].0) {
+    return false
+  }
+  let len = p.tokens.length()
+  let mut idx = id_idx + 1
+  if idx >= len || p.tokens[idx].0 != Tilde {
+    return false
+  }
+  idx += 1
+  if idx < len && p.tokens[idx].0 == Tilde {
+    idx += 1
+  }
+  while idx < len && p.tokens[idx].0.is_trivia() {
+    idx += 1
+  }
+  !(idx < len && p.tokens[idx].0 == Colon)
+}
+
+///|
+fn parse_jump_expr(kind : GKind, allow_brace~ : Bool) using (
+  p : CstParser,
+) -> Unit {
+  eat_trivia()
+  start_node(kind)
+  bump() // `return` or `break`
+  if kind == BreakExpr && looks_like_jump_label() {
+    eat_trivia()
+    bump() // label name
+    bump() // `~`
+    if at_adjacent(.Tilde) {
+      bump() // optional second `~`
+    }
+  }
+  if !has_newline_before_sig() {
+    match peek_sig_kind() {
+      None
+      | Some(Semi)
+      | Some(RBrace)
+      | Some(RParen)
+      | Some(RBracket)
+      | Some(Comma)
+      | Some(BlockSep) => ()
+      Some(LBrace) if !allow_brace => ()
+      _ => parse_expr_bp(0, allow_brace~)
+    }
+  }
+  finish_node()
+}
+
+///|
+fn parse_continue_expr(allow_brace~ : Bool) using (p : CstParser) -> Unit {
+  eat_trivia()
+  start_node(.ContinueExpr)
+  bump() // `continue`
+  if looks_like_jump_label() {
+    eat_trivia()
+    bump() // label name
+    bump() // `~`
+    if at_adjacent(.Tilde) {
+      bump() // optional second `~`
+    }
+  }
+  if !has_newline_before_sig() {
+    match peek_sig_kind() {
+      None
+      | Some(Semi)
+      | Some(RBrace)
+      | Some(RParen)
+      | Some(RBracket)
+      | Some(Comma)
+      | Some(BlockSep) => ()
+      Some(LBrace) if !allow_brace => ()
+      _ => {
+        parse_expr_bp(0, allow_brace~)
+        while eat_sig(.Comma) {
+          parse_expr_bp(0, allow_brace~)
+        }
+      }
+    }
+  }
+  finish_node()
+}

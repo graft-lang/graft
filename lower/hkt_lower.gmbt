@@ -1,0 +1,1282 @@
+///|
+priv struct HktLowerEnv {
+  ctx : TupleLowerCtx
+  val_env : Map[Int32, ReducedVal]
+  param_subst : Map[String, @sema.Ty]
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty]
+  bindings : Array[AnfBinding]
+  rty : @sema.Ty
+  sp : @syn.Span
+}
+
+///|
+#@graft_macros.enum_meta
+priv enum BuiltinHktOwner {
+  ArrayLike
+  Option
+  Result
+}
+
+///|
+fn classify_builtin_hkt_owner(name : String) -> BuiltinHktOwner? {
+  match name {
+    "Array" | "FixedArray" | "ReadOnlyArray" => .Some(.ArrayLike)
+    "Option" => .Some(.Option)
+    "Result" => .Some(.Result)
+    _ => .None
+  }
+}
+
+///|
+fn resolve_hkt_owner(
+  owner : @sema.TypeId,
+  param_subst : Map[String, @sema.Ty],
+) -> @sema.TypeId {
+  if !owner.pkg.is_empty() {
+    return owner
+  }
+  match param_subst.get(owner.name) {
+    Some(Named(def~, ..)) => def
+    Some(Option(_)) => { pkg: "", name: "Option", }
+    _ => owner
+  }
+}
+
+///|
+fn unwrap_option_inner_ty(ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Option(t) => t
+    Named(def~, args=[t]) if def.is_builtin("Option") => t
+    _ => .Error
+  }
+}
+
+///|
+fn split_result_ty(ty : @sema.Ty) -> #(ok_ty : @sema.Ty, err_ty : @sema.Ty) {
+  match ty {
+    Named(def~, args=[ok_ty, err_ty]) if def.is_builtin("Result") =>
+      #(ok_ty~, err_ty~)
+    _ => #(ok_ty =.Error, err_ty =.Error)
+  }
+}
+
+///|
+fn result_ty(ok_ty : @sema.Ty, err_ty : @sema.Ty) -> @sema.Ty {
+  .Named(def={ pkg: "", name: "Result", }, args=[ok_ty, err_ty])
+}
+
+///|
+fn extract_inline_lambda(expr : @elab.CoreExpr, arity : Int32) -> #(
+  params : Array[@elab.CoreParam],
+  body : @elab.CoreExpr,
+)? {
+  match expr {
+    Lambda(params~, body~, is_nocancel=false, ty~, ..) if !extract_lambda_effect_sig(
+        ty,
+      ).is_nocancel &&
+      params.length() == arity &&
+      !expr_contains_return(body) => .Some(#(params~, body~))
+    _ => .None
+  }
+}
+
+///|
+fn resolve_bimap_inline_lambda(arg : @elab.CoreExpr) using (
+  env : HktLowerEnv,
+) -> #(params : Array[@elab.CoreParam], body : @elab.CoreExpr)? {
+  let resolved = match arg {
+    Local(lid, ..) =>
+      match env.val_env.get(lid.id()) {
+        Some(Expr(e)) => e
+        _ => arg
+      }
+    _ => arg
+  }
+  extract_inline_lambda(resolved, 1)
+}
+
+///|
+fn some_expr(expr : @elab.CoreExpr) -> ReducedVal? {
+  .Some(.Expr(expr))
+}
+
+///|
+fn hkt_local(id : @elab.LocalId, ty : @sema.Ty) using (
+  env : HktLowerEnv,
+) -> @elab.CoreExpr {
+  .Local(id, ty~, span=env.sp)
+}
+
+///|
+fn hkt_ctor_expr(
+  name : String,
+  args : Array[(String?, @elab.CoreExpr)],
+  ty : @sema.Ty,
+) using (env : HktLowerEnv) -> @elab.CoreExpr {
+  .Ctor(def={ pkg: "", name: "", }, name~, args~, ty~, span=env.sp)
+}
+
+///|
+fn hkt_ctor_pat(
+  name : String,
+  args : Array[(String?, @elab.CorePat)],
+) -> @elab.CorePat {
+  .Ctor(def={ pkg: "", name: "", }, name~, args~)
+}
+
+///|
+fn hkt_bind_pat(
+  used_in : @elab.CoreExpr,
+  id : @elab.LocalId,
+  ty : @sema.Ty,
+) -> @elab.CorePat {
+  if expr_uses_local(used_in, id.id()) {
+    .Bind(id, ty~)
+  } else {
+    .Wildcard
+  }
+}
+
+///|
+fn hkt_const_unary_ctor(expr : @elab.CoreExpr, ctor_name : String) using (
+  env : HktLowerEnv,
+) -> @elab.CoreExpr? {
+  match expr {
+    Ctor(name~, args=[(None, inner)], ..) if name == ctor_name &&
+      env.ctx.is_pure_atom(inner) => .Some(inner)
+    _ => .None
+  }
+}
+
+///|
+fn eval_ordered_pair(arg0 : @elab.CoreExpr, arg1 : @elab.CoreExpr) using (
+  env : HktLowerEnv,
+) -> #(first : @elab.CoreExpr, second : @elab.CoreExpr) raise TupleLowerError {
+  let ab0 : Array[AnfBinding] = []
+  let av0 = env.ctx.reduce_expr(
+    arg0,
+    env.val_env,
+    env.param_subst,
+    env.skolem_subst,
+    ab0,
+  )
+  let ab1 : Array[AnfBinding] = []
+  let av1 = env.ctx.reduce_expr(
+    arg1,
+    env.val_env,
+    env.param_subst,
+    env.skolem_subst,
+    ab1,
+  )
+  let merged = env.ctx.merge_ordered_vals(
+    [(av0, ab0), (av1, ab1)],
+    env.bindings,
+  )
+  #(first = materialize(merged[0]), second = materialize(merged[1]))
+}
+
+///|
+fn merge_ordered_vals_atomize(
+  items : Array[(ReducedVal, Array[AnfBinding])],
+  must_atomize : Array[Bool],
+) using (env : HktLowerEnv) -> Array[ReducedVal] raise TupleLowerError {
+  let n = items.length()
+  let mut last_hoisted = -1
+  for i in 0..<n {
+    if !items[i].1.is_empty() ||
+      (must_atomize[i] && !env.ctx.val_is_pure_atom(items[i].0)) {
+      last_hoisted = i
+    }
+  }
+  let out : Array[ReducedVal] = []
+  for i in 0..<n {
+    let (v, sub) = items[i]
+    for b in sub {
+      env.bindings.push(b)
+    }
+    if (i < last_hoisted || must_atomize[i]) && !env.ctx.val_is_pure_atom(v) {
+      out.push(env.ctx.atomize(v, env.bindings))
+    } else {
+      out.push(v)
+    }
+  }
+  out
+}
+
+///|
+fn eval_fmap_args(
+  arg0 : @elab.CoreExpr,
+  arg1 : @elab.CoreExpr,
+  inline_lam : #(params : Array[@elab.CoreParam], body : @elab.CoreExpr)?,
+) using (env : HktLowerEnv) -> #(
+  fa : @elab.CoreExpr,
+  f_val : @elab.CoreExpr?,
+) raise TupleLowerError {
+  let ab0 : Array[AnfBinding] = []
+  let av0 = env.ctx.reduce_expr(
+    arg0,
+    env.val_env,
+    env.param_subst,
+    env.skolem_subst,
+    ab0,
+  )
+  match inline_lam {
+    Some(_) => {
+      for b in ab0 {
+        env.bindings.push(b)
+      }
+      #(fa = materialize(av0), f_val =.None)
+    }
+    None => {
+      let ab1 : Array[AnfBinding] = []
+      let fv = env.ctx.reduce_expr(
+        arg1,
+        env.val_env,
+        env.param_subst,
+        env.skolem_subst,
+        ab1,
+      )
+      let merged = merge_ordered_vals_atomize(
+        [(av0, ab0), (fv, ab1)],
+        [false, true],
+      )
+      #(fa = materialize(merged[0]), f_val =.Some(materialize(merged[1])))
+    }
+  }
+}
+
+///|
+fn eval_lift2_args(
+  arg0 : @elab.CoreExpr,
+  arg1 : @elab.CoreExpr,
+  arg2 : @elab.CoreExpr,
+  inline_lam : #(params : Array[@elab.CoreParam], body : @elab.CoreExpr)?,
+) using (env : HktLowerEnv) -> #(
+  fa : @elab.CoreExpr,
+  fb : @elab.CoreExpr,
+  f_val : @elab.CoreExpr?,
+) raise TupleLowerError {
+  let ab0 : Array[AnfBinding] = []
+  let av0 = env.ctx.reduce_expr(
+    arg0,
+    env.val_env,
+    env.param_subst,
+    env.skolem_subst,
+    ab0,
+  )
+  let ab1 : Array[AnfBinding] = []
+  let av1 = env.ctx.reduce_expr(
+    arg1,
+    env.val_env,
+    env.param_subst,
+    env.skolem_subst,
+    ab1,
+  )
+  match inline_lam {
+    Some(_) => {
+      let merged = env.ctx.merge_ordered_vals(
+        [(av0, ab0), (av1, ab1)],
+        env.bindings,
+      )
+      #(fa = materialize(merged[0]), fb = materialize(merged[1]), f_val =.None)
+    }
+    None => {
+      // Evaluate `f` in strict left-to-right order AFTER `fa` and `fb`.
+      let ab2 : Array[AnfBinding] = []
+      let fv = env.ctx.reduce_expr(
+        arg2,
+        env.val_env,
+        env.param_subst,
+        env.skolem_subst,
+        ab2,
+      )
+      let merged = merge_ordered_vals_atomize(
+        [(av0, ab0), (av1, ab1), (fv, ab2)],
+        [false, false, true],
+      )
+      #(
+        fa = materialize(merged[0]),
+        fb = materialize(merged[1]),
+        f_val =.Some(materialize(merged[2])),
+      )
+    }
+  }
+}
+
+///|
+fn bind_val_expr(
+  val_env : Map[Int32, ReducedVal],
+  id : Int32,
+  expr : @elab.CoreExpr,
+) -> Unit {
+  let wrapped : ReducedVal =.Expr(expr)
+  val_env[id] = wrapped
+}
+
+///|
+fn hkt_apply_unary(
+  inline_lam : #(params : Array[@elab.CoreParam], body : @elab.CoreExpr)?,
+  f_val : @elab.CoreExpr?,
+  arg_id : @elab.LocalId,
+  arg_ty : @sema.Ty,
+  res_inner_ty : @sema.Ty,
+) using (env : HktLowerEnv) -> @elab.CoreExpr? raise TupleLowerError {
+  match (inline_lam, f_val) {
+    (Some(lam), _) => {
+      let next_env = env.val_env.copy()
+      bind_val_expr(next_env, lam.params[0].id.id(), hkt_local(arg_id, arg_ty))
+      return.Some(
+        env.ctx.reduce_in_branch(
+          lam.body,
+          next_env,
+          env.param_subst,
+          env.skolem_subst,
+        ),
+      )
+    }
+    (_, Some(f_expr)) =>
+      .Some(
+        .Call(
+          callee=f_expr,
+          args=[(None, hkt_local(arg_id, arg_ty))],
+          ty=res_inner_ty,
+          span=env.sp,
+        ),
+      )
+    _ => .None
+  }
+}
+
+///|
+fn hkt_apply_binary(
+  inline_lam : #(params : Array[@elab.CoreParam], body : @elab.CoreExpr)?,
+  f_val : @elab.CoreExpr?,
+  a_const : @elab.CoreExpr?,
+  b_const : @elab.CoreExpr?,
+  a_id : @elab.LocalId,
+  b_id : @elab.LocalId,
+  a_ty : @sema.Ty,
+  b_ty : @sema.Ty,
+  res_inner_ty : @sema.Ty,
+) using (env : HktLowerEnv) -> @elab.CoreExpr? raise TupleLowerError {
+  let a_expr : @elab.CoreExpr = match a_const {
+    Some(inner) => inner
+    None => hkt_local(a_id, a_ty)
+  }
+  let b_expr : @elab.CoreExpr = match b_const {
+    Some(inner) => inner
+    None => hkt_local(b_id, b_ty)
+  }
+  match (inline_lam, f_val) {
+    (Some(lam), _) => {
+      let next_env = env.val_env.copy()
+      bind_val_expr(next_env, lam.params[0].id.id(), a_expr)
+      bind_val_expr(next_env, lam.params[1].id.id(), b_expr)
+      return.Some(
+        env.ctx.reduce_in_branch(
+          lam.body,
+          next_env,
+          env.param_subst,
+          env.skolem_subst,
+        ),
+      )
+    }
+    (_, Some(f_expr)) =>
+      .Some(
+        .Call(
+          callee=f_expr,
+          args=[(None, a_expr), (None, b_expr)],
+          ty=res_inner_ty,
+          span=env.sp,
+        ),
+      )
+    _ => .None
+  }
+}
+
+///|
+fn hkt_arm(pat : @elab.CorePat, body : @elab.CoreExpr) using (
+  env : HktLowerEnv,
+) -> @elab.CoreArm {
+  { pat, guard_:.None, body, span: env.sp, }
+}
+
+///|
+fn build_option_match(
+  scrut : @elab.CoreExpr,
+  inner_pat : @elab.CorePat,
+  some_body : @elab.CoreExpr,
+  eff_rty : @sema.Ty,
+) using (env : HktLowerEnv) -> ReducedVal {
+  let m : @elab.CoreExpr =.Match(
+    scrut~,
+    arms=[
+      hkt_arm(
+        hkt_ctor_pat("Some", [(.None, inner_pat)]),
+        hkt_ctor_expr("Some", [(.None, some_body)], eff_rty),
+      ),
+      hkt_arm(hkt_ctor_pat("None", []), hkt_ctor_expr("None", [], eff_rty)),
+    ],
+    ty=eff_rty,
+    span=env.sp,
+  )
+  let out : ReducedVal =.Expr(m)
+  out
+}
+
+///|
+fn build_result_match(
+  scrut : @elab.CoreExpr,
+  ok_pat : @elab.CorePat,
+  ok_body : @elab.CoreExpr,
+  e_id : @elab.LocalId,
+  err_ty : @sema.Ty,
+  eff_rty : @sema.Ty,
+) using (env : HktLowerEnv) -> ReducedVal {
+  let m : @elab.CoreExpr =.Match(
+    scrut~,
+    arms=[
+      hkt_arm(
+        hkt_ctor_pat("Ok", [(.None, ok_pat)]),
+        hkt_ctor_expr("Ok", [(.None, ok_body)], eff_rty),
+      ),
+      hkt_arm(
+        hkt_ctor_pat("Err", [(None, Bind(e_id, ty=err_ty))]),
+        hkt_ctor_expr("Err", [(None, hkt_local(e_id, err_ty))], eff_rty),
+      ),
+    ],
+    ty=eff_rty,
+    span=env.sp,
+  )
+  let out : ReducedVal =.Expr(m)
+  out
+}
+
+///|
+fn hkt_pair_scrut(first : @elab.CoreExpr, second : @elab.CoreExpr) using (
+  env : HktLowerEnv,
+) -> @elab.CoreExpr {
+  let ty : @sema.Ty =.Tuple([first.ty(), second.ty()])
+  let out : @elab.CoreExpr =.Tuple(elems=[first, second], ty~, span=env.sp)
+  out
+}
+
+///|
+fn build_result_pair_match(
+  fa : @elab.CoreExpr,
+  fb : @elab.CoreExpr,
+  a_pat : @elab.CorePat,
+  b_pat : @elab.CorePat,
+  ok_body : @elab.CoreExpr,
+  e_id : @elab.LocalId,
+  err_ty : @sema.Ty,
+  eff_rty : @sema.Ty,
+) using (env : HktLowerEnv) -> ReducedVal {
+  let err_pat = hkt_ctor_pat("Err", [(None, Bind(e_id, ty=err_ty))])
+  let err_body = hkt_ctor_expr(
+    "Err",
+    [(None, hkt_local(e_id, err_ty))],
+    eff_rty,
+  )
+  let scrut = hkt_pair_scrut(fa, fb)
+  let m : @elab.CoreExpr =.Match(
+    scrut~,
+    arms=[
+      hkt_arm(
+        .Tuple(
+          [
+            hkt_ctor_pat("Ok", [(.None, a_pat)]),
+            hkt_ctor_pat("Ok", [(.None, b_pat)]),
+          ],
+        ),
+        hkt_ctor_expr("Ok", [(.None, ok_body)], eff_rty),
+      ),
+      hkt_arm(.Tuple([err_pat, .Wildcard]), err_body),
+      hkt_arm(.Tuple([.Wildcard, err_pat]), err_body),
+    ],
+    ty=eff_rty,
+    span=env.sp,
+  )
+  let out : ReducedVal =.Expr(m)
+  out
+}
+
+///|
+fn lower_array_hkt_call(
+  method_name : String,
+  raw_args : Array[(String?, @elab.CoreExpr)],
+) using (env : HktLowerEnv) -> ReducedVal? raise TupleLowerError {
+  if method_name == "fmap" && raw_args.length() == 2 {
+    let pair = eval_ordered_pair(raw_args[0].1, raw_args[1].1)
+    return some_expr(
+      .MethodCall(
+        receiver=pair.first,
+        name="map",
+        args=[(None, pair.second)],
+        cascade=false,
+        ty=env.rty,
+        span=env.sp,
+      ),
+    )
+  }
+  return.None
+}
+
+///|
+fn lower_option_hkt_call(
+  method_name : String,
+  raw_args : Array[(String?, @elab.CoreExpr)],
+) using (env : HktLowerEnv) -> ReducedVal? raise TupleLowerError {
+  match method_name {
+    "ap" if raw_args.length() == 2 => {
+      let pair = eval_ordered_pair(raw_args[0].1, raw_args[1].1)
+      let ff = pair.first
+      let fa = pair.second
+      let f_id = env.ctx.fresh_tmp()
+      let a_id = env.ctx.fresh_tmp()
+      let f_ty = unwrap_option_inner_ty(ff.ty())
+      let a_ty = unwrap_option_inner_ty(fa.ty())
+      let inner_rty = unwrap_option_inner_ty(env.rty)
+      let call_e : @elab.CoreExpr =.Call(
+        callee=hkt_local(f_id, f_ty),
+        args=[(None, hkt_local(a_id, a_ty))],
+        ty=inner_rty,
+        span=env.sp,
+      )
+      let scrut = hkt_pair_scrut(ff, fa)
+      return some_expr(
+        .Match(
+          scrut~,
+          arms=[
+            hkt_arm(
+              .Tuple(
+                [
+                  hkt_ctor_pat("Some", [(.None, .Bind(f_id, ty=f_ty))]),
+                  hkt_ctor_pat("Some", [(.None, .Bind(a_id, ty=a_ty))]),
+                ],
+              ),
+              hkt_ctor_expr("Some", [(.None, call_e)], env.rty),
+            ),
+            hkt_arm(.Wildcard, hkt_ctor_expr("None", [], env.rty)),
+          ],
+          ty=env.rty,
+          span=env.sp,
+        ),
+      )
+    }
+    "pure" if raw_args.length() == 1 => {
+      let v0 = env.ctx.reduce_expr(
+        raw_args[0].1,
+        env.val_env,
+        env.param_subst,
+        env.skolem_subst,
+        env.bindings,
+      )
+      let eff_rty : @sema.Ty = match env.rty {
+        Option(inner) if !ty_contains_error(inner) => env.rty
+        _ => .Option(v0.ty())
+      }
+      return some_expr(
+        hkt_ctor_expr("Some", [(.None, materialize(v0))], eff_rty),
+      )
+    }
+    "lift2" if raw_args.length() == 3 => {
+      let inline_lam = extract_inline_lambda(raw_args[2].1, 2)
+      let ev = eval_lift2_args(
+        raw_args[0].1,
+        raw_args[1].1,
+        raw_args[2].1,
+        inline_lam,
+      )
+      let a_id = env.ctx.fresh_tmp()
+      let b_id = env.ctx.fresh_tmp()
+      let a_ty = unwrap_option_inner_ty(ev.fa.ty())
+      let b_ty = unwrap_option_inner_ty(ev.fb.ty())
+      let fa_const_some = hkt_const_unary_ctor(ev.fa, "Some")
+      let fb_const_some = hkt_const_unary_ctor(ev.fb, "Some")
+      guard hkt_apply_binary(
+        inline_lam,
+        ev.f_val,
+        fa_const_some,
+        fb_const_some,
+        a_id,
+        b_id,
+        a_ty,
+        b_ty,
+        unwrap_option_inner_ty(env.rty),
+      ) is Some(applied) else {
+        return.None
+      }
+      let eff_rty : @sema.Ty = if !ty_contains_error(applied.ty()) {
+        .Option(applied.ty())
+      } else {
+        env.rty
+      }
+      if fa_const_some is Some(_) && fb_const_some is Some(_) {
+        return some_expr(hkt_ctor_expr("Some", [(.None, applied)], eff_rty))
+      }
+      if fa_const_some is Some(_) {
+        if applied is Local(ret_id, ..) && ret_id.id() == b_id.id() {
+          return some_expr(ev.fb)
+        }
+        return.Some(
+          build_option_match(
+            ev.fb,
+            hkt_bind_pat(applied, b_id, b_ty),
+            applied,
+            eff_rty,
+          ),
+        )
+      }
+      if fb_const_some is Some(_) {
+        if applied is Local(ret_id, ..) && ret_id.id() == a_id.id() {
+          return some_expr(ev.fa)
+        }
+        return.Some(
+          build_option_match(
+            ev.fa,
+            hkt_bind_pat(applied, a_id, a_ty),
+            applied,
+            eff_rty,
+          ),
+        )
+      }
+      let a_pat = hkt_bind_pat(applied, a_id, a_ty)
+      let b_pat = hkt_bind_pat(applied, b_id, b_ty)
+      let scrut = hkt_pair_scrut(ev.fa, ev.fb)
+      return some_expr(
+        .Match(
+          scrut~,
+          arms=[
+            hkt_arm(
+              .Tuple(
+                [
+                  hkt_ctor_pat("Some", [(.None, a_pat)]),
+                  hkt_ctor_pat("Some", [(.None, b_pat)]),
+                ],
+              ),
+              hkt_ctor_expr("Some", [(.None, applied)], eff_rty),
+            ),
+            hkt_arm(.Wildcard, hkt_ctor_expr("None", [], eff_rty)),
+          ],
+          ty=eff_rty,
+          span=env.sp,
+        ),
+      )
+    }
+    "fmap" if raw_args.length() == 2 => {
+      let inline_lam = extract_inline_lambda(raw_args[1].1, 1)
+      let ev = eval_fmap_args(raw_args[0].1, raw_args[1].1, inline_lam)
+      let a_id = env.ctx.fresh_tmp()
+      let a_ty = unwrap_option_inner_ty(ev.fa.ty())
+      guard hkt_apply_unary(
+        inline_lam,
+        ev.f_val,
+        a_id,
+        a_ty,
+        unwrap_option_inner_ty(env.rty),
+      ) is Some(applied) else {
+        return.None
+      }
+      let eff_rty : @sema.Ty = if !ty_contains_error(applied.ty()) {
+        .Option(applied.ty())
+      } else {
+        env.rty
+      }
+      return.Some(
+        build_option_match(
+          ev.fa,
+          hkt_bind_pat(applied, a_id, a_ty),
+          applied,
+          eff_rty,
+        ),
+      )
+    }
+    _ => .None
+  }
+}
+
+///|
+fn lower_result_hkt_call(
+  method_name : String,
+  raw_args : Array[(String?, @elab.CoreExpr)],
+  owner_ctor_ty : @sema.Ty?,
+) using (env : HktLowerEnv) -> ReducedVal? raise TupleLowerError {
+  if owner_ctor_ty is Some(Named(def~, args=[ok_a, err_a])) &&
+    def.is_builtin("Result") &&
+    !(ok_a is Param("_")) &&
+    err_a is Param("_") {
+    return.None
+  }
+  let err_ty_from_owner : @sema.Ty = match owner_ctor_ty {
+    Some(Named(def~, args=[_, e])) if def.is_builtin("Result") => e
+    _ => split_result_ty(env.rty).err_ty
+  }
+  let resolve_err_ty = fn(ty : @sema.Ty) -> @sema.Ty {
+    let parts = split_result_ty(ty)
+    if !ty_contains_error(parts.err_ty) {
+      parts.err_ty
+    } else {
+      err_ty_from_owner
+    }
+  }
+  match method_name {
+    "pure" if raw_args.length() == 1 => {
+      let v0 = env.ctx.reduce_expr(
+        raw_args[0].1,
+        env.val_env,
+        env.param_subst,
+        env.skolem_subst,
+        env.bindings,
+      )
+      let eff_rty = result_ty(v0.ty(), err_ty_from_owner)
+      return some_expr(hkt_ctor_expr("Ok", [(.None, materialize(v0))], eff_rty))
+    }
+    "lift2" if raw_args.length() == 3 => {
+      let inline_lam = extract_inline_lambda(raw_args[2].1, 2)
+      let ev = eval_lift2_args(
+        raw_args[0].1,
+        raw_args[1].1,
+        raw_args[2].1,
+        inline_lam,
+      )
+      let a_id = env.ctx.fresh_tmp()
+      let b_id = env.ctx.fresh_tmp()
+      let e_id = env.ctx.fresh_tmp()
+      let a_ty = split_result_ty(ev.fa.ty()).ok_ty
+      let b_ty = split_result_ty(ev.fb.ty()).ok_ty
+      let err_ty = resolve_err_ty(ev.fa.ty())
+      let fa_const_ok = hkt_const_unary_ctor(ev.fa, "Ok")
+      let fb_const_ok = hkt_const_unary_ctor(ev.fb, "Ok")
+      guard hkt_apply_binary(
+        inline_lam,
+        ev.f_val,
+        fa_const_ok,
+        fb_const_ok,
+        a_id,
+        b_id,
+        a_ty,
+        b_ty,
+        split_result_ty(env.rty).ok_ty,
+      ) is Some(applied) else {
+        return.None
+      }
+      let eff_rty = result_ty(applied.ty(), err_ty)
+      if fa_const_ok is Some(_) && fb_const_ok is Some(_) {
+        return some_expr(hkt_ctor_expr("Ok", [(.None, applied)], eff_rty))
+      }
+      if fa_const_ok is Some(_) {
+        if applied is Local(ret_id, ..) && ret_id.id() == b_id.id() {
+          return some_expr(ev.fb)
+        }
+        return.Some(
+          build_result_match(
+            ev.fb,
+            hkt_bind_pat(applied, b_id, b_ty),
+            applied,
+            e_id,
+            err_ty,
+            eff_rty,
+          ),
+        )
+      }
+      if fb_const_ok is Some(_) {
+        if applied is Local(ret_id, ..) && ret_id.id() == a_id.id() {
+          return some_expr(ev.fa)
+        }
+        return.Some(
+          build_result_match(
+            ev.fa,
+            hkt_bind_pat(applied, a_id, a_ty),
+            applied,
+            e_id,
+            err_ty,
+            eff_rty,
+          ),
+        )
+      }
+      return.Some(
+        build_result_pair_match(
+          ev.fa,
+          ev.fb,
+          hkt_bind_pat(applied, a_id, a_ty),
+          hkt_bind_pat(applied, b_id, b_ty),
+          applied,
+          e_id,
+          err_ty,
+          eff_rty,
+        ),
+      )
+    }
+    "fmap" if raw_args.length() == 2 => {
+      let inline_lam = extract_inline_lambda(raw_args[1].1, 1)
+      let ev = eval_fmap_args(raw_args[0].1, raw_args[1].1, inline_lam)
+      let a_id = env.ctx.fresh_tmp()
+      let e_id = env.ctx.fresh_tmp()
+      let a_ty = split_result_ty(ev.fa.ty()).ok_ty
+      let err_ty = resolve_err_ty(ev.fa.ty())
+      guard hkt_apply_unary(
+        inline_lam,
+        ev.f_val,
+        a_id,
+        a_ty,
+        split_result_ty(env.rty).ok_ty,
+      ) is Some(applied) else {
+        return.None
+      }
+      let eff_rty = result_ty(applied.ty(), err_ty)
+      return.Some(
+        build_result_match(
+          ev.fa,
+          hkt_bind_pat(applied, a_id, a_ty),
+          applied,
+          e_id,
+          err_ty,
+          eff_rty,
+        ),
+      )
+    }
+    "ap" if raw_args.length() == 2 => {
+      let pair = eval_ordered_pair(raw_args[0].1, raw_args[1].1)
+      let ff = pair.first
+      let fa = pair.second
+      let f_id = env.ctx.fresh_tmp()
+      let a_id = env.ctx.fresh_tmp()
+      let e_id = env.ctx.fresh_tmp()
+      let f_ty = split_result_ty(ff.ty()).ok_ty
+      let a_ty = split_result_ty(fa.ty()).ok_ty
+      let err_ty = resolve_err_ty(fa.ty())
+      let inner_rty = split_result_ty(env.rty).ok_ty
+      let call_e : @elab.CoreExpr =.Call(
+        callee=hkt_local(f_id, f_ty),
+        args=[(None, hkt_local(a_id, a_ty))],
+        ty=inner_rty,
+        span=env.sp,
+      )
+      return.Some(
+        build_result_pair_match(
+          ff,
+          fa,
+          .Bind(f_id, ty=f_ty),
+          .Bind(a_id, ty=a_ty),
+          call_e,
+          e_id,
+          err_ty,
+          env.rty,
+        ),
+      )
+    }
+    "bimap" if raw_args.length() == 3 => {
+      let inline_f = resolve_bimap_inline_lambda(raw_args[1].1)
+      let inline_g = resolve_bimap_inline_lambda(raw_args[2].1)
+      let ab0 : Array[AnfBinding] = []
+      let av0 = env.ctx.reduce_expr(
+        raw_args[0].1,
+        env.val_env,
+        env.param_subst,
+        env.skolem_subst,
+        ab0,
+      )
+      let eval_list : Array[(ReducedVal, Array[AnfBinding])] = [(av0, ab0)]
+      let must_atomize : Array[Bool] = [false]
+      let mut f_idx : Int32 = -1
+      let mut g_idx : Int32 = -1
+      if inline_f is None {
+        let ab1 : Array[AnfBinding] = []
+        let av1 = env.ctx.reduce_expr(
+          raw_args[1].1,
+          env.val_env,
+          env.param_subst,
+          env.skolem_subst,
+          ab1,
+        )
+        f_idx = eval_list.length()
+        eval_list.push((av1, ab1))
+        must_atomize.push(true)
+      }
+      if inline_g is None {
+        let ab2 : Array[AnfBinding] = []
+        let av2 = env.ctx.reduce_expr(
+          raw_args[2].1,
+          env.val_env,
+          env.param_subst,
+          env.skolem_subst,
+          ab2,
+        )
+        g_idx = eval_list.length()
+        eval_list.push((av2, ab2))
+        must_atomize.push(true)
+      }
+      let merged = merge_ordered_vals_atomize(eval_list, must_atomize)
+      let fab = materialize(merged[0])
+      let a_id = env.ctx.fresh_tmp()
+      let b_id = env.ctx.fresh_tmp()
+      let in_parts = split_result_ty(fab.ty())
+      let out_parts = split_result_ty(env.rty)
+      let f_val : @elab.CoreExpr? = if f_idx >= 0 {
+        .Some(materialize(merged[f_idx]))
+      } else {
+        .None
+      }
+      let g_val : @elab.CoreExpr? = if g_idx >= 0 {
+        .Some(materialize(merged[g_idx]))
+      } else {
+        .None
+      }
+      guard hkt_apply_unary(
+        inline_f,
+        f_val,
+        a_id,
+        in_parts.ok_ty,
+        out_parts.ok_ty,
+      ) is Some(ok_call) else {
+        return.None
+      }
+      guard hkt_apply_unary(
+        inline_g,
+        g_val,
+        b_id,
+        in_parts.err_ty,
+        out_parts.err_ty,
+      ) is Some(err_call) else {
+        return.None
+      }
+      let a_pat = hkt_bind_pat(ok_call, a_id, in_parts.ok_ty)
+      let b_pat = hkt_bind_pat(err_call, b_id, in_parts.err_ty)
+      return some_expr(
+        .Match(
+          scrut=fab,
+          arms=[
+            hkt_arm(
+              hkt_ctor_pat("Ok", [(.None, a_pat)]),
+              hkt_ctor_expr("Ok", [(.None, ok_call)], env.rty),
+            ),
+            hkt_arm(
+              hkt_ctor_pat("Err", [(.None, b_pat)]),
+              hkt_ctor_expr("Err", [(.None, err_call)], env.rty),
+            ),
+          ],
+          ty=env.rty,
+          span=env.sp,
+        ),
+      )
+    }
+    _ => .None
+  }
+}
+
+fn collect_trait_and_supers(
+  tid : @sema.TraitId,
+  ahe : AssocHktEnv,
+) -> Array[@sema.TraitId] {
+  let out : Array[@sema.TraitId] = []
+  let queue : Array[@sema.TraitId] = [tid]
+  let mut idx = 0
+  while idx < queue.length() {
+    let cur = queue[idx]
+    idx += 1
+    if out.contains(cur) {
+      continue
+    }
+    out.push(cur)
+    let qk = @graft_macros.fmt_str!("{:s}::{:s}", cur.pkg, cur.name)
+    let entry_opt = match ahe.hkt_traits.get(qk) {
+      Some(e) => Some(e)
+      None => ahe.hkt_traits.get(cur.name)
+    }
+    if entry_opt is Some(e) {
+      for sup in e.supers {
+        if !out.contains(sup) {
+          queue.push(sup)
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+fn is_builtin_hkt_trait_allowed(trait_id : @sema.TraitId?) -> Bool {
+  match trait_id {
+    None => true
+    Some(tid) =>
+      match tid.name {
+        "Functor"
+        | "Applicative"
+        | "Monad"
+        | "Bifunctor"
+        | "Traversable"
+        | "Foldable"
+        | "Alternative" => true
+        _ => false
+      }
+  }
+}
+
+///|
+fn resolve_method_trait_from_bounds(
+  ctx : TupleLowerCtx,
+  owner_name : String,
+  method_name : String,
+) -> @sema.TraitId? {
+  guard ctx.type_param_bounds.get(owner_name) is Some(bounds) &&
+    !bounds.is_empty() else {
+    return None
+  }
+  if ctx.assoc_hkt_env is Some(ahe) {
+    for b in bounds {
+      for cand in collect_trait_and_supers(b, ahe) {
+        let qk = @graft_macros.fmt_str!("{:s}::{:s}", cand.pkg, cand.name)
+        let h_entry = match ahe.hkt_traits.get(qk) {
+          Some(e) => Some(e)
+          None => ahe.hkt_traits.get(cand.name)
+        }
+        if h_entry is Some(he) &&
+          he.methods.any(fn(m) { m.name == method_name }) {
+          return Some(cand)
+        }
+        let a_entry = match ahe.assoc_traits.get(qk) {
+          Some(e) => Some(e)
+          None => ahe.assoc_traits.get(cand.name)
+        }
+        if a_entry is Some(ae) && ae.method_sigs.contains(method_name) {
+          return Some(cand)
+        }
+      }
+    }
+  }
+  if bounds.length() == 1 {
+    Some(bounds[0])
+  } else {
+    None
+  }
+}
+
+///|
+fn TupleLowerCtx::try_lower_builtin_hkt_call(
+  self : TupleLowerCtx,
+  raw_owner : @sema.TypeId,
+  owner : @sema.TypeId,
+  method_name : String,
+  raw_args : Array[(String?, @elab.CoreExpr)],
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+  rty : @sema.Ty,
+  sp : @syn.Span,
+  trait_id? : @sema.TraitId,
+) -> ReducedVal? raise TupleLowerError {
+  let local_bindings : Array[AnfBinding] = []
+  let res = self.try_lower_builtin_hkt_call_isolated(
+    raw_owner,
+    owner,
+    method_name,
+    raw_args,
+    val_env,
+    param_subst,
+    skolem_subst,
+    local_bindings,
+    rty,
+    sp,
+    trait_id?,
+  )
+  if res is Some(_) {
+    for b in local_bindings {
+      bindings.push(b)
+    }
+  }
+  res
+}
+
+///|
+fn TupleLowerCtx::try_lower_builtin_hkt_call_isolated(
+  self : TupleLowerCtx,
+  raw_owner : @sema.TypeId,
+  owner : @sema.TypeId,
+  method_name : String,
+  raw_args : Array[(String?, @elab.CoreExpr)],
+  val_env : Map[Int32, ReducedVal],
+  param_subst : Map[String, @sema.Ty],
+  skolem_subst : Map[@sema.SkolemId, @sema.Ty],
+  bindings : Array[AnfBinding],
+  rty : @sema.Ty,
+  sp : @syn.Span,
+  trait_id? : @sema.TraitId,
+) -> ReducedVal? raise TupleLowerError {
+  given env : HktLowerEnv = {
+    ctx: self,
+    val_env,
+    param_subst,
+    skolem_subst,
+    bindings,
+    rty,
+    sp,
+  }
+  let owner_ctor_ty : @sema.Ty? = param_subst.get(raw_owner.name)
+  if self.assoc_hkt_env is Some(ahe) {
+    if owner_ctor_ty is Some(ctor_ty) {
+      let hkt_hit : HktMethodHit? = match trait_id {
+        Some(tid) => {
+          let mut found : HktMethodHit? = None
+          for cand in collect_trait_and_supers(tid, ahe) {
+            if ahe.lookup_hkt_method(
+              ctor_ty,
+              method_name,
+              trait_id=cand,
+              blackbox_pkg_alias=self.blackbox_pkg_alias,
+            ) is Some(h) {
+              found = Some(h)
+              break
+            }
+          }
+          found
+        }
+        None =>
+          ahe.lookup_hkt_method(
+            ctor_ty,
+            method_name,
+            blackbox_pkg_alias=self.blackbox_pkg_alias,
+          )
+      }
+      if hkt_hit is Some(hit) {
+        let evals : Array[(ReducedVal, Array[AnfBinding])] = []
+        for a in raw_args {
+          let ab : Array[AnfBinding] = []
+          let av = self.reduce_expr(a.1, val_env, param_subst, skolem_subst, ab)
+          evals.push((av, ab))
+        }
+        let merged = self.merge_ordered_vals(evals, bindings)
+        if !self.active_impl_inlines.contains(hit.inline_key) &&
+          hit.body is Some(mb) &&
+          raw_args.all(fn(a) { a.0 is None }) {
+          if self.try_inline_impl_method(
+            hit.inline_key,
+            hit.origin_pkg,
+            hit.origin_pkg_prefix,
+            mb.symbol_refs,
+            mb.params,
+            mb.body,
+            merged,
+            hit.type_subst,
+            bindings,
+            rty,
+            sp,
+          ) is Some(inlined) {
+            return.Some(inlined)
+          }
+        }
+        let call_args : Array[(String?, @elab.CoreExpr)] = []
+        for i, a in raw_args {
+          call_args.push((a.0, materialize(merged[i])))
+        }
+        let err_ty : @sema.Ty =.Error
+        let callee : @elab.CoreExpr =.Global(
+          name=hit.fn_name,
+          ty=err_ty,
+          span=sp,
+        )
+        return some_expr(.Call(callee~, args=call_args, ty=rty, span=sp))
+      }
+      let assoc_hit : AssocMethodHit? = match trait_id {
+        Some(tid) => {
+          let mut found : AssocMethodHit? = None
+          for cand in collect_trait_and_supers(tid, ahe) {
+            if ahe.lookup_assoc_method(
+              ctor_ty,
+              method_name,
+              trait_id=cand,
+              blackbox_pkg_alias=self.blackbox_pkg_alias,
+            ) is Some(h) {
+              found = Some(h)
+              break
+            }
+          }
+          found
+        }
+        None =>
+          ahe.lookup_assoc_method(
+            ctor_ty,
+            method_name,
+            blackbox_pkg_alias=self.blackbox_pkg_alias,
+          )
+      }
+      if assoc_hit is Some(hit) {
+        let evals : Array[(ReducedVal, Array[AnfBinding])] = []
+        for a in raw_args {
+          let ab : Array[AnfBinding] = []
+          let av = self.reduce_expr(a.1, val_env, param_subst, skolem_subst, ab)
+          evals.push((av, ab))
+        }
+        let merged = self.merge_ordered_vals(evals, bindings)
+        let eff_rty = if !ty_contains_error(rty) && ty_is_concrete(rty) {
+          rty
+        } else {
+          let inferred_ret = instantiate_assoc_hit_ret_ty(
+            hit,
+            merged.map(fn(v) { v.ty() }),
+          )
+          self.eval_ty(inferred_ret, sp)
+        }
+        if !self.active_impl_inlines.contains(hit.inline_key) &&
+          hit.body is Some(mb) &&
+          raw_args.all(fn(a) { a.0 is None }) {
+          if self.try_inline_impl_method(
+            hit.inline_key,
+            hit.origin_pkg,
+            hit.origin_pkg_prefix,
+            mb.symbol_refs,
+            mb.params,
+            mb.body,
+            merged,
+            hit.type_subst,
+            bindings,
+            eff_rty,
+            sp,
+          ) is Some(inlined) {
+            return.Some(inlined)
+          }
+        }
+        let call_args : Array[(String?, @elab.CoreExpr)] = []
+        for i, a in raw_args {
+          call_args.push((a.0, materialize(merged[i])))
+        }
+        let err_ty : @sema.Ty =.Error
+        let callee : @elab.CoreExpr = match hit.standalone_fn {
+          Some(sfn) => .Global(name=sfn, ty=err_ty, span=sp)
+          None => {
+            let dict_expr : @elab.CoreExpr = if hit.is_generic {
+              .Call(
+                callee=.Global(name=hit.dict_ctor, ty=err_ty, span=sp),
+                args=[],
+                ty=err_ty,
+                span=sp,
+              )
+            } else {
+              .Global(name=hit.dict_ctor, ty=err_ty, span=sp)
+            }
+            @elab.CoreExpr::Field(
+              record=dict_expr,
+              name=method_name,
+              ty=err_ty,
+              span=sp,
+            )
+          }
+        }
+        return some_expr(.Call(callee~, args=call_args, ty=eff_rty, span=sp))
+      }
+    }
+  }
+  if !is_builtin_hkt_trait_allowed(trait_id) {
+    return.None
+  }
+  if !@sema.is_builtin_pkg(owner.pkg) {
+    return.None
+  }
+  match classify_builtin_hkt_owner(owner.name) {
+    Some(ArrayLike) => lower_array_hkt_call(method_name, raw_args)
+    Some(Option) => lower_option_hkt_call(method_name, raw_args)
+    Some(Result) => lower_result_hkt_call(method_name, raw_args, owner_ctor_ty)
+    None => .None
+  }
+}

@@ -1,0 +1,1112 @@
+///|
+/// Unified `.gmbt` hover pipeline (`handle_native_hover`, `handle_native_macro_hover`,
+/// and `merge_hover_response`): macro hover tips, `#graft.*` directives, opaque macro
+/// isolation, HKT / `AssocProjType` / `using`/`given` / NamedTuple hover, and
+/// client-encoded `Hover.range`.
+
+///|
+fn render_macro_tips_hover(cursor_off : Int32, fallback_range : Json?) using (
+  db : LspDb,
+  st : DocState,
+) -> Json? {
+  let macro_tips = find_macro_hover_tips_at(cursor_off)
+  if macro_tips.is_empty() {
+    return None
+  }
+  let tip_mds = macro_tips.map(fn(t) { sanitize_hover_gmbt_tokens(t.markdown) })
+  let mut min_start = macro_tips[0].start
+  let mut max_end = macro_tips[0].end
+  let mut all_ranged = true
+  for t in macro_tips {
+    if t.end <= t.start {
+      all_ranged = false
+      break
+    }
+    if t.start < min_start {
+      min_start = t.start
+    }
+    if t.end > max_end {
+      max_end = t.end
+    }
+  }
+  let tip_range : Json? = if all_ranged && max_end > min_start {
+    let sr = SpanRange::new(
+      coppice_offset_to_pos(st.src_coppice_index, src_off(min_start)),
+      coppice_offset_to_pos(st.src_coppice_index, src_off(max_end)),
+    )
+    Some(
+      src_range_to_client_json(
+        st.text,
+        st.src_coppice_index,
+        sr,
+        db.client_encoding,
+      ),
+    )
+  } else {
+    fallback_range
+  }
+  Some(lsp_hover_json(lsp_markup_json(tip_mds.join("\n\n")), range?=tip_range))
+}
+
+///|
+fn is_shadowed_before_using_clause(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+  name : String,
+) -> Bool {
+  if has_clause_binding_in_scope(root, offset, name) {
+    return true
+  }
+  guard find_enclosing_item(root, offset) is Some(item) else { return false }
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    match @cst.GKind::from_raw(node.kind()) {
+      Param =>
+        if !is_fn_type_using_param(node) &&
+          node.parent() is Some(p) &&
+          @cst.GKind::from_raw(p.kind()) != UsingClause &&
+          extract_param_name_and_ty(node) is Some((pname, _)) &&
+          pname == name {
+          return true
+        }
+      GivenStmt =>
+        if extract_given_stmt_name_and_ty(node).0 == name {
+          return true
+        }
+      LambdaExpr =>
+        if node.text_range().contains(offset) &&
+          extract_bare_lambda_param_token(node) is Some(pt) &&
+          pt.text() == name {
+          return true
+        }
+      LetStmt =>
+        for cel in node.children_with_tokens() {
+          match cel {
+            Token(t) => {
+              let tk = @cst.GKind::from_raw(t.kind())
+              if tk == Eq || tk == Colon {
+                break
+              }
+              if tk == Ident && t.text() == name {
+                return true
+              }
+            }
+            Node(sub) => {
+              for pel in sub.descendants_with_tokens() {
+                if pel is Token(pt) &&
+                  @cst.GKind::from_raw(pt.kind()) == Ident &&
+                  pt.text() == name {
+                  return true
+                }
+              }
+              break
+            }
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn is_empty_named_tuple_var_at(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+  var_name : String,
+) using (st : DocState) -> Bool {
+  let off = offset.to_int()
+  for item in st.info_index.query_at(off, inclusive=true) {
+    if info_entry_matches_doc(item.entry, st.path) &&
+      item.entry.kind is TermTy(NamedTuple(fields)) &&
+      fields.is_empty() &&
+      item.is_ranged &&
+      item.start <= off &&
+      off <= item.end &&
+      item.end - item.start <= var_name.length() {
+      return true
+    }
+  }
+  let mut matched = false
+  walk_visible_value_decls(
+    parsed.root,
+    offset,
+    fn(pname, node, pt) {
+      if pname != var_name {
+        return
+      }
+      if find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) {
+        matched = trim_cst_text(nt.text()) == "#()"
+      } else if resolve_param_info_ty(st, pt) is Some(NamedTuple(fields)) {
+        matched = fields.is_empty()
+      }
+    },
+    fn(pname, pt) {
+      if pname == var_name &&
+        resolve_param_info_ty(st, pt) is Some(NamedTuple(fields)) {
+        matched = fields.is_empty()
+      }
+    },
+    fn(lname, node, btok) {
+      if lname != var_name {
+        return
+      }
+      if resolve_let_info_ty(st, node, btok) is Some(NamedTuple(fields)) {
+        matched = fields.is_empty()
+      } else if find_let_type_annotation_node(node) is Some(an) &&
+        @cst.GKind::from_raw(an.kind()) == NamedTupleType {
+        matched = trim_cst_text(an.text()) == "#()"
+      } else if find_direct_rhs_named_tuple_expr(node) is Some(ne) {
+        matched = trim_cst_text(ne.text()) == "#()"
+      } else {
+        matched = false
+      }
+    },
+  )
+  matched
+}
+
+///|
+fn build_using_or_given_hover(
+  root : @coppice.SyntaxNode,
+  tok : @coppice.SyntaxToken,
+  offset : @coppice.TextSize,
+  compact_append : Bool,
+) -> String? {
+  if @cst.GKind::from_raw(tok.kind()) != Ident {
+    return None
+  }
+  match prev_non_trivia_token(tok) {
+    Some(prev) => {
+      let pk = @cst.GKind::from_raw(prev.kind())
+      if pk == Dot || pk == At || pk == ColonColon {
+        return None
+      }
+    }
+    None => ()
+  }
+  let name = tok.text()
+  for anc in tok.ancestors() {
+    let ak = @cst.GKind::from_raw(anc.kind())
+    if ak == GivenStmt {
+      let (gname, raw_ty) = extract_given_stmt_name_and_ty(anc)
+      if gname == name {
+        let ty_txt = canonical_display_ty_str(collapse_inline_ws(raw_ty))
+        return Some(
+          if compact_append {
+            "*Given:* \{inline_code_span("\{name} : \{ty_txt}")}"
+          } else if ty_txt == "_" {
+            markdown_fence("gmbt", "given \{name}")
+          } else {
+            markdown_fence("gmbt", "given \{name} : \{ty_txt}")
+          },
+        )
+      }
+    } else if ak == Param &&
+      !is_fn_type_using_param(anc) &&
+      anc.parent() is Some(p) &&
+      @cst.GKind::from_raw(p.kind()) == UsingClause &&
+      extract_param_name_and_ty(anc) is Some((pname, raw_ty)) &&
+      pname == name {
+      let ty_txt = canonical_display_ty_str(collapse_inline_ws(raw_ty))
+      return Some(
+        if compact_append {
+          "*Implicit:* \{inline_code_span("\{name} : \{ty_txt}")}"
+        } else {
+          markdown_fence("gmbt", "using \{name} : \{ty_txt}")
+        },
+      )
+    }
+  }
+  if is_non_ref_ident_position(tok) ||
+    is_shadowed_before_using_clause(root, offset, name) {
+    return None
+  }
+  guard find_enclosing_item(root, offset) is Some(item) else { return None }
+  let mut matched_ty : String? = None
+  for child in item.children() {
+    if @cst.GKind::from_raw(child.kind()) == UsingClause {
+      for pnode in child.children() {
+        if @cst.GKind::from_raw(pnode.kind()) == Param &&
+          extract_param_name_and_ty(pnode) is Some((pname, raw_ty)) &&
+          pname == name {
+          matched_ty = Some(raw_ty)
+        }
+      }
+    }
+  }
+  for el in item.descendants_with_tokens() {
+    if el is Node(pnode) &&
+      @cst.GKind::from_raw(pnode.kind()) == Param &&
+      !is_fn_type_using_param(pnode) &&
+      pnode.parent() is Some(p) &&
+      @cst.GKind::from_raw(p.kind()) == UsingClause &&
+      is_lexically_visible_at(pnode, offset, item) &&
+      extract_param_name_and_ty(pnode) is Some((pname, raw_ty)) &&
+      pname == name {
+      matched_ty = Some(raw_ty)
+    }
+  }
+  match matched_ty {
+    Some(raw_ty) => {
+      let ty_txt = canonical_display_ty_str(collapse_inline_ws(raw_ty))
+      Some(
+        if compact_append {
+          "*Implicit:* \{inline_code_span("\{name} : \{ty_txt}")}"
+        } else {
+          markdown_fence("gmbt", "using \{name} : \{ty_txt}")
+        },
+      )
+    }
+    None => None
+  }
+}
+
+///|
+fn resolve_erased_fn_binding_hover(
+  root : @coppice.SyntaxNode,
+  offset : @coppice.TextSize,
+  ident_name : String,
+) -> String? {
+  guard find_enclosing_item(root, offset) is Some(item) &&
+    is_erased_item_node(item) &&
+    @cst.GKind::from_raw(item.kind()) == FnItem else {
+    return None
+  }
+  let mut best : String? = None
+  walk_visible_value_decls(
+    root,
+    offset,
+    fn(pname, pnode, _) {
+      if pname == ident_name &&
+        extract_param_name_and_ty(pnode) is Some((_, ty_txt)) &&
+        ty_txt != "_" {
+        best = Some(markdown_fence("gmbt", "\{ident_name} : \{ty_txt}"))
+      }
+    },
+    fn(_, _) { () },
+    fn(lname, lnode, _) {
+      if lname == ident_name &&
+        find_let_type_annotation_node(lnode) is Some(an) {
+        let ty_txt = shorten_pkg_paths(trim_cst_text(an.text()))
+        if !ty_txt.is_empty() {
+          best = Some(markdown_fence("gmbt", "let \{ident_name} : \{ty_txt}"))
+        }
+      }
+    },
+  )
+  best
+}
+
+///|
+fn build_struct_field_decl_hover(tok : @coppice.SyntaxToken) -> String? {
+  let parent = tok.parent()
+  if @cst.GKind::from_raw(parent.kind()) != FieldDecl {
+    return None
+  }
+  let mut ftok : @coppice.SyntaxToken? = None
+  let mut saw_colon = false
+  let ty_buf = StringBuilder()
+  let mut has_graft_ty = false
+  for el in parent.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk == DocComment || tk == BlockSep {
+          continue
+        }
+        if !saw_colon {
+          if tk == Colon {
+            saw_colon = true
+          } else if ftok is None && tk == Ident {
+            ftok = Some(t)
+          }
+        } else {
+          ty_buf.write_string(t.text())
+        }
+      }
+      Node(sub) =>
+        if saw_colon {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == NamedTupleType ||
+            sk == MatchType ||
+            find_first_descendant_of_kind(sub, NamedTupleType) is Some(_) ||
+            find_first_descendant_of_kind(sub, MatchType) is Some(_) {
+            has_graft_ty = true
+          }
+          ty_buf.write_string(sub.text())
+        }
+    }
+  }
+  guard ftok is Some(fnt) && fnt == tok && has_graft_ty else { return None }
+  let ty_txt = shorten_pkg_paths(trim_cst_text(ty_buf.to_string()))
+  if ty_txt.is_empty() {
+    return None
+  }
+  let docs = @cst.extract_doc_comments(parent)
+  let header = markdown_fence("gmbt", "\{tok.text()} : \{ty_txt}")
+  Some(if docs.is_empty() { header } else { "\{header}\n\n\{docs.join("\n")}" })
+}
+
+///|
+fn split_assoc_proj(full : String) -> (String, String)? {
+  let len = full.length()
+  let mut bracket_depth : Int32 = 0
+  let mut angle_depth : Int32 = 0
+  let mut paren_depth : Int32 = 0
+  let mut last_sep : Int32 = -1
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = full.code_unit_at(i).to_int()
+    if cu == 0x5b {
+      bracket_depth += 1
+    } else if cu == 0x5d {
+      if bracket_depth > 0 {
+        bracket_depth -= 1
+      }
+    } else if cu == 0x3c {
+      angle_depth += 1
+    } else if cu == 0x3e {
+      if angle_depth > 0 {
+        angle_depth -= 1
+      }
+    } else if cu == 0x28 {
+      paren_depth += 1
+    } else if cu == 0x29 {
+      if paren_depth > 0 {
+        paren_depth -= 1
+      }
+    } else if bracket_depth == 0 &&
+      angle_depth == 0 &&
+      paren_depth == 0 &&
+      cu == 0x3a &&
+      i + 1 < len &&
+      full.code_unit_at(i + 1).to_int() == 0x3a {
+      last_sep = i
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  if last_sep < 0 {
+    return None
+  }
+  let owner = full.clamped_view(
+    start=0,
+    end=last_sep,
+  ).to_owned().trim().to_owned()
+  let member = full.clamped_view(
+    start=last_sep + 2,
+    end=len,
+  ).to_owned().trim().to_owned()
+  if owner.is_empty() || member.is_empty() {
+    None
+  } else {
+    Some((owner, member))
+  }
+}
+
+///|
+fn build_assoc_proj_hover(tok : @coppice.SyntaxToken) -> String? {
+  let tk = @cst.GKind::from_raw(tok.kind())
+  let assoc_node = if tk == ColonColon &&
+    @cst.GKind::from_raw(tok.parent().kind()) == AssocProjType {
+    Some(tok.parent())
+  } else if tk == UpperIdent &&
+    @cst.GKind::from_raw(tok.parent().kind()) == AssocProjType &&
+    prev_non_trivia_token(tok) is Some(prev) &&
+    @cst.GKind::from_raw(prev.kind()) == ColonColon {
+    Some(tok.parent())
+  } else {
+    None
+  }
+  guard assoc_node is Some(an) else { return None }
+  let full = shorten_pkg_paths(trim_cst_text(an.text()))
+  guard split_assoc_proj(full) is Some((owner, member)) else { return None }
+  let line = if member.contains("[") {
+    "\{full}  // associated type of \{owner}"
+  } else {
+    "type \{member}  // associated type of \{owner}"
+  }
+  Some(markdown_fence("gmbt", line))
+}
+
+///|
+fn build_native_hover_sections_at(
+  pos : Pos[Src, Zero],
+  macro_part : (@cst.VirtualTextMap, @cst.CursorPartition)?,
+  moon_has_hover : Bool,
+) using (db : LspDb, st : DocState) -> (Array[HoverSection], HoverMergeMode) {
+  let out : Array[HoverSection] = []
+  let mut mode : HoverMergeMode = Append
+  let parsed = db.cst_of(st.uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  let tag_delim = match macro_part {
+    Some((vmap, InMacroHead)) => vmap.delim
+    _ => "$|"
+  }
+  if detect_macro_ref_at(parsed, offset) is Some(#(kind~, alias_~, name~)) &&
+    alias_ != "graft" {
+    let defs = find_macro_defs(st.macro_defs, kind, alias_, name)
+    if !defs.is_empty() {
+      out.push(
+        {
+          kind: MacroHead,
+          body: format_macro_defs_hover(
+            kind,
+            alias_,
+            name,
+            defs,
+            delim=tag_delim,
+          ),
+          priority: 100,
+        },
+      )
+      mode = Replace
+    } else {
+      for lm in st.loaded_macros {
+        if !alias_.is_empty() && !alias_matches_def(lm.alias_, alias_) {
+          continue
+        }
+        let hit = match kind {
+          "attr" => lm.attrs.contains(name)
+          "expr" => lm.exprs.contains(name)
+          _ => lm.tags.contains(name)
+        }
+        if hit {
+          out.push(
+            {
+              kind: MacroHead,
+              body: format_macro_defs_hover(
+                kind,
+                lm.alias_,
+                name,
+                [],
+                delim=tag_delim,
+              ),
+              priority: 100,
+            },
+          )
+          mode = Replace
+          break
+        }
+      }
+    }
+  } else if detect_monomorph_ref_at(parsed, offset) is Some(
+    #(alias_~, name~)
+  ) &&
+    find_monomorph_def(st.macro_defs, alias_, name) is Some(md) {
+    let qual = if alias_.is_empty() { name } else { "@\{alias_}.\{name}" }
+    let header = if md.signature.is_empty() {
+      "fn \{qual}"
+    } else {
+      canonical_display_ty_str(md.signature)
+    }
+    out.push(
+      {
+        kind: MacroHead,
+        body: format_macro_def_hover(
+          header,
+          Some(md),
+          subtitle="*Monomorph template* (`#graft.monomorph`)",
+        ),
+        priority: 95,
+      },
+    )
+    mode = Replace
+  } else if detect_monomorph_method_ref_at(parsed, offset) is Some(
+    (owner, mname, md)
+  ) {
+    let header = if md.signature.is_empty() {
+      "fn \{owner}::\{mname}"
+    } else {
+      canonical_display_ty_str(md.signature)
+    }
+    out.push(
+      {
+        kind: MacroHead,
+        body: format_macro_def_hover(
+          header,
+          Some(md),
+          subtitle="*Monomorph template* (`#graft.monomorph`)",
+        ),
+        priority: 95,
+      },
+    )
+    mode = Replace
+  }
+  guard pick_ident_or_right_token(parsed, offset) is Some(tok) else {
+    return (out, mode)
+  }
+  let tk = @cst.GKind::from_raw(tok.kind())
+  if tk == ColonColon || tk == UpperIdent {
+    if build_assoc_proj_hover(tok) is Some(amd) {
+      out.push({ kind: PrimaryCode, body: amd, priority: 90, })
+      return (out, Replace)
+    }
+  }
+  if tk == UpperIdent {
+    let in_phantom_attr = is_token_in_phantom_attr(tok)
+    match resolve_local_type_binding(parsed.root, tok) {
+      Some(b) if b.is_pattern_binder ||
+        b.is_hkt ||
+        is_token_in_erased_type_context(tok) ||
+        in_phantom_attr => {
+        let binding = if in_phantom_attr {
+          { ..b, kind_label: "phantom type parameter", }
+        } else {
+          b
+        }
+        out.push(
+          {
+            kind: InfoDetail,
+            body: format_local_type_binding_hover(binding),
+            priority: 85,
+          },
+        )
+        mode = Replace
+      }
+      None =>
+        if !is_qualified_type_token(tok) {
+          let erased = is_token_in_erased_type_context(tok)
+          if find_match_type_item_in_pkg(parsed, tok.text()) is Some(
+            #(uri = _, line_index = _, node~, def_tok = _)
+          ) {
+            out.push(
+              {
+                kind: InfoDetail,
+                body: format_match_type_hover(node),
+                priority: 80,
+              },
+            )
+            mode = Replace
+          } else if find_type_alias_item_in_pkg(parsed, tok.text()) is Some(
+            #(uri = _, line_index = _, node~, def_tok = _)
+          ) &&
+            is_erased_item_node(node) {
+            out.push(
+              {
+                kind: InfoDetail,
+                body: format_local_cst_item_header(node, TypeAliasItem),
+                priority: 78,
+              },
+            )
+            mode = Replace
+          } else if erased &&
+            find_pkg_cst_item_hover(db, st, parsed, tok.text()) is Some(md) {
+            out.push({ kind: InfoDetail, body: md, priority: 75, })
+            mode = Replace
+          } else if format_builtin_graft_type_hover(
+            tok.text(),
+            include_structural_traits=erased,
+          ) is Some(bmd) {
+            out.push({ kind: InfoDetail, body: bmd, priority: 70, })
+            mode = Replace
+          }
+        } else if extract_qualified_type_pkg_alias(tok) is Some(pkg_alias) {
+          let pkg_dir = path_parent_dir(st.path)
+          if db.lookup_dep_erased_type(pkg_dir, pkg_alias, tok.text()) is Some(
+            (dep_pkg, et)
+          ) {
+            out.push(
+              {
+                kind: InfoDetail,
+                body: format_dep_erased_type_hover(dep_pkg, et),
+                priority: 78,
+              },
+            )
+            mode = Replace
+          }
+        }
+      _ => ()
+    }
+  }
+  if tk == Ident {
+    if build_struct_field_decl_hover(tok) is Some(fmd) {
+      out.push({ kind: NamedTupleDetail, body: fmd, priority: 85, })
+      mode = Replace
+    } else if out.is_empty() &&
+      build_using_or_given_hover(
+        parsed.root,
+        tok,
+        offset,
+        moon_has_hover,
+      ) is Some(umd) {
+      out.push({ kind: InfoDetail, body: umd, priority: 60, })
+    }
+  }
+  if tk == Ident && out.is_empty() {
+    let off_src = src_off(offset.to_int())
+    if prev_non_trivia_token(tok) is Some(dot_tok) &&
+      @cst.GKind::from_raw(dot_tok.kind()) == Dot {
+      let fields = match find_field_expr_receiver(tok, dot_tok) {
+        Some(rn) => resolve_named_tuple_fields_for_node(parsed, rn)
+        None => []
+      }
+      for f in fields {
+        if f.0 == tok.text() {
+          let row_compact = format_named_tuple_fields_compact(fields)
+          out.push(
+            {
+              kind: NamedTupleDetail,
+              body: "\{markdown_fence("gmbt", "\{f.0} : \{shorten_pkg_paths(f.1)}")}\n\n*Field of* \{inline_code_span(row_compact)}",
+              priority: 80,
+            },
+          )
+          mode = Replace
+          break
+        }
+      }
+    } else {
+      let fields = resolve_named_tuple_fields_using(tok.text(), off_src)
+      if !fields.is_empty() {
+        let row = format_named_tuple_fields_compact(
+          fields,
+          max_fields=6,
+          max_chars=100,
+        )
+        out.push(
+          {
+            kind: NamedTupleDetail,
+            body: markdown_fence("gmbt", "\{tok.text()} : \{row}"),
+            priority: 80,
+          },
+        )
+        mode = Replace
+      } else if is_empty_named_tuple_var_at(parsed, offset, tok.text()) {
+        let is_rec_key = @cst.GKind::from_raw(tok.parent().kind()) ==
+          RecordField &&
+          next_non_trivia_token(tok) is Some(nxt) &&
+          match @cst.GKind::from_raw(nxt.kind()) {
+            Eq | Tilde | Colon => true
+            _ => false
+          }
+        if !is_rec_key {
+          out.push(
+            {
+              kind: NamedTupleDetail,
+              body: markdown_fence("gmbt", "\{tok.text()} : #()"),
+              priority: 80,
+            },
+          )
+          mode = Replace
+        }
+      }
+    }
+  }
+  if out.is_empty() && tk == Ident {
+    let skip_qual = match prev_non_trivia_token(tok) {
+      Some(p) => {
+        let pk = @cst.GKind::from_raw(p.kind())
+        pk == Dot || pk == At
+      }
+      None => false
+    }
+    if !skip_qual &&
+      resolve_erased_fn_binding_hover(parsed.root, offset, tok.text()) is Some(
+        note
+      ) {
+      out.push({ kind: InfoDetail, body: note, priority: 65, })
+      mode = Replace
+    }
+  }
+  (out, mode)
+}
+
+///|
+fn resolve_trailing_block_param_hover(
+  root : @coppice.SyntaxNode,
+  tok : @coppice.SyntaxToken,
+  offset : @coppice.TextSize,
+) using (st : DocState) -> String? {
+  if @cst.GKind::from_raw(tok.kind()) != Ident {
+    return None
+  }
+  if prev_non_trivia_token(tok) is Some(prev) {
+    let pk = @cst.GKind::from_raw(prev.kind())
+    if pk == Dot || pk == At || pk == ColonColon {
+      return None
+    }
+  }
+  let name = tok.text()
+  let mut best : String? = None
+  walk_visible_value_decls(
+    root,
+    offset,
+    fn(pname, pnode, ptok) {
+      if pname != name {
+        return
+      }
+      if is_param_inside_trailing_block(pnode) {
+        if extract_param_name_and_ty(pnode) is Some((_, raw_ty)) &&
+          raw_ty != "_" {
+          let ty_txt = canonical_display_ty_str(collapse_inline_ws(raw_ty))
+          best = Some(markdown_fence("gmbt", "\{pname} : \{ty_txt}"))
+        } else if resolve_param_info_ty(st, ptok) is Some(ty) &&
+          !ty_has_unsolved_meta_or_error(ty) {
+          let ty_txt = canonical_ty_display(ty)
+          if !ty_txt.is_empty() && !ty_txt.contains("<error>") {
+            best = Some(markdown_fence("gmbt", "\{pname} : \{ty_txt}"))
+          } else {
+            best = None
+          }
+        } else {
+          best = None
+        }
+      } else {
+        best = None
+      }
+    },
+    fn(pname, _) { if pname == name { best = None } },
+    fn(lname, lnode, btok) {
+      if lname == name {
+        let on_own_rhs = lnode.text_range().contains(offset) &&
+          offset > btok.text_range().end()
+        if !on_own_rhs {
+          best = None
+        }
+      }
+    },
+  )
+  best
+}
+
+///|
+fn resolve_cst_fallback_hover(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> String? {
+  guard pick_ident_or_right_token(parsed, offset) is Some(tok) else {
+    return None
+  }
+  let tk = @cst.GKind::from_raw(tok.kind())
+  if tk == UpperIdent &&
+    resolve_local_type_binding(parsed.root, tok) is Some(b) {
+    return Some(format_local_type_binding_hover(b))
+  }
+  if tk == Ident &&
+    resolve_trailing_block_param_hover(parsed.root, tok, offset) is Some(md) {
+    return Some(md)
+  }
+  if (tk == Ident || tk == UpperIdent) && !is_qualified_type_token(tok) {
+    if find_pkg_cst_item_hover(db, st, parsed, tok.text()) is Some(md) {
+      return Some(md)
+    }
+    if tk == UpperIdent {
+      return format_builtin_graft_type_hover(tok.text())
+    }
+  }
+  None
+}
+
+///|
+/// Unified hover pipeline shared by BOTH `handle_native_hover` and `merge_hover_response`.
+fn compute_unified_hover(hover_pos : Pos[Src, Zero], moon_res : Json?) using (
+  db : LspDb,
+  st : DocState,
+) -> Json {
+  let parsed = db.cst_of(st.uri)
+  let cursor_off = coppice_pos_to_offset(st.src_coppice_index, hover_pos).val
+  let cst_off = @coppice.TextSize::from_int(cursor_off)
+  let macro_part = classify_macro_cursor_at(parsed, cursor_off)
+  if macro_part is Some((_, InPrefixTrivia(..))) {
+    return Json::null()
+  }
+  let tok_range : Json? = match macro_part {
+    Some((vmap, InMacroHead)) if vmap.head_range.end() >
+      vmap.head_range.start() => {
+      let sr = SpanRange::new(
+        coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(vmap.head_range.start().to_int()),
+        ),
+        coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(vmap.head_range.end().to_int()),
+        ),
+      )
+      Some(
+        src_range_to_client_json(
+          st.text,
+          st.src_coppice_index,
+          sr,
+          db.client_encoding,
+        ),
+      )
+    }
+    _ =>
+      match pick_ident_or_right_token(parsed, cst_off) {
+        Some(tok) if !@cst.GKind::from_raw(tok.kind()).is_trivia() =>
+          Some(
+            src_range_to_client_json(
+              st.text,
+              st.src_coppice_index,
+              token_span_range(parsed.line_index, tok),
+              db.client_encoding,
+            ),
+          )
+        _ => None
+      }
+  }
+  // Suppress host `moon lsp` hover inside opaque macro bodies and const-decl splices,
+  // and guard `MacroHoverTip` so stale/overlapping tips never hijack `\{expr}` splices.
+  let mut in_host_splice = false
+  if macro_part is Some((vmap, part)) {
+    match part {
+      InStaticPart(..) =>
+        if !has_exact_macro_span_mapping_at(
+          st,
+          parsed,
+          cursor_off,
+          @lower.CAP_HOVER,
+        ) {
+          match render_macro_tips_hover(cursor_off, tok_range) {
+            Some(tip_json) => return tip_json
+            None => return Json::null()
+          }
+        }
+      InHostSplice(..) =>
+        if is_const_macro_site(vmap.kind) {
+          return Json::null()
+        } else {
+          in_host_splice = true
+        }
+      _ => ()
+    }
+  }
+  if detect_macro_ref_at(parsed, cst_off) is Some(
+    #(kind~, alias_ = "graft", name~)
+  ) {
+    return lsp_hover_json(
+      lsp_markup_json(format_builtin_graft_directive_hover(kind, name)),
+      range?=tok_range,
+    )
+  }
+  if !in_host_splice &&
+    render_macro_tips_hover(cursor_off, tok_range) is Some(tip_json) {
+    return tip_json
+  }
+  let cap_allows_hover = match st.segment_map.to_output(
+    cursor_off,
+    src_file=st.path,
+  ) {
+    Some(hit) => hit.caps.allows_hover()
+    None => true
+  }
+  let raw_base_text = if cap_allows_hover {
+    match moon_res {
+      Some(Object(robj)) => extract_hover_contents_text(robj.get("contents"))
+      _ => ""
+    }
+  } else {
+    ""
+  }
+  let base_text = sanitize_hover_gmbt_tokens(raw_base_text)
+  let moon_has_hover = !base_text.trim().is_empty()
+  let clean_moon_hover = moon_has_hover &&
+    !moon_hover_has_synthesized_noise(raw_base_text)
+  let (native_sections, native_mode) = build_native_hover_sections_at(
+    hover_pos,
+    macro_part,
+    clean_moon_hover,
+  )
+  let sections : Array[HoverSection] = []
+  append_dedup_sections(sections, native_sections)
+  let in_opaque_macro = opaque_macro_enclosing_range(parsed, cst_off) is Some(_)
+  let is_macro_head = macro_part is Some((_, InMacroHead))
+  let hovered_tok_range : (Int32, Int32)? = match pick_ident_or_right_token(
+    parsed,
+    cst_off,
+  ) {
+    Some(tok) if !@cst.GKind::from_raw(tok.kind()).is_trivia() =>
+      Some((tok.text_range().start().to_int(), tok.text_range().end().to_int()))
+    _ => None
+  }
+  let (info_sections, info_rich) = find_info_sections_at(
+    hover_pos,
+    suppress_macro_expanded=in_opaque_macro ||
+      is_macro_head ||
+      in_host_splice ||
+      (native_mode is Replace && !native_sections.is_empty()),
+    suppress_mono_emit=native_mode is Replace && !native_sections.is_empty(),
+    allow_plain_term_ty=!clean_moon_hover,
+    hovered_tok_range?,
+    parsed_opt=parsed,
+  )
+  append_dedup_sections(sections, info_sections)
+  if !is_macro_head &&
+    !clean_moon_hover &&
+    !(native_mode is Replace) &&
+    !sections.any(section_is_lowered_block) &&
+    build_compact_hover_preview(
+      parsed,
+      st,
+      hover_pos,
+      moon_has_hover || !sections.is_empty(),
+    ) is Some(p) {
+    sections.push({ kind: LoweredPreview, body: p, priority: 5, })
+  }
+  let has_mapping = st.segment_map.is_empty() ||
+    !st.segment_map.segments_at_source(cursor_off, src_file=st.path).is_empty()
+  if !moon_has_hover || !has_mapping {
+    if sections.is_empty() &&
+      resolve_cst_fallback_hover(parsed, cst_off) is Some(md) {
+      sections.push({ kind: InfoDetail, body: md, priority: 1, })
+    }
+    if sections.is_empty() {
+      return Json::null()
+    }
+    let moon_docs = if moon_has_hover &&
+      !is_erased_item_node(
+        find_enclosing_item(parsed.root, cst_off).unwrap_or(parsed.root),
+      ) {
+      extract_moon_hover_docs(base_text)
+    } else {
+      ""
+    }
+    let body = elevate_hover_sections(sections, moon_docs)
+    let eff_range = match find_hole_context_range_at(cursor_off) {
+      Some(hr) => Some(hr)
+      None => tok_range
+    }
+    return lsp_hover_json(lsp_markup_json(body), range?=eff_range)
+  }
+  let mapped_range : Json? = if is_macro_head && tok_range is Some(_) {
+    tok_range
+  } else {
+    match moon_res {
+      Some(Object(obj)) =>
+        match obj.get("range") {
+          Some(r) =>
+            match map_out_range_classified_for_cap(
+              st.out_uri,
+              upstream_query_range_to_utf16_json(st, r),
+              @lower.CAP_HOVER,
+            ) {
+              Exact(_, sr) =>
+                if sr.start.line == hover_pos.line {
+                  Some(
+                    src_range_to_client_json(
+                      st.text,
+                      st.src_coppice_index,
+                      sr,
+                      db.client_encoding,
+                    ),
+                  )
+                } else {
+                  tok_range
+                }
+              Projected(_, sr) =>
+                match tok_range {
+                  Some(_) => tok_range
+                  None =>
+                    if sr.start.line == hover_pos.line {
+                      Some(
+                        src_range_to_client_json(
+                          st.text,
+                          st.src_coppice_index,
+                          sr,
+                          db.client_encoding,
+                        ),
+                      )
+                    } else {
+                      None
+                    }
+                }
+              _ => tok_range
+            }
+          None => tok_range
+        }
+      _ => tok_range
+    }
+  }
+  if sections.is_empty() {
+    return if moon_hover_has_synthesized_noise(raw_base_text) {
+      Json::null()
+    } else {
+      lsp_hover_json(lsp_markup_json(base_text), range?=mapped_range)
+    }
+  }
+  if native_mode is Replace ||
+    info_rich ||
+    moon_hover_has_synthesized_noise(raw_base_text) {
+    lsp_hover_json(
+      lsp_markup_json(
+        elevate_hover_sections(sections, extract_moon_hover_docs(base_text)),
+      ),
+      range?=mapped_range,
+    )
+  } else {
+    let rendered = sections.map(render_hover_section)
+    let sep = if rendered.all(fn(n) { !n.contains("\n") }) {
+      "\n\n"
+    } else {
+      "\n\n---\n\n"
+    }
+    lsp_hover_json(
+      lsp_markup_json(base_text + sep + rendered.join("\n\n")),
+      range?=mapped_range,
+    )
+  }
+}
+
+///|
+/// Returns cached compile-time `MacroHoverTip` hover at `(line, col)` when
+/// cursor-time `#graft.ide_elab` returns no hover (e.g. projected column aliases).
+pub fn handle_native_macro_hover(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else { return Json::null() }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let u16_col = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  let pos_0 : Pos[Src, Zero] = src_pos_zero(line, u16_col)
+  let cursor_off = coppice_pos_to_offset(st.src_coppice_index, pos_0).val
+  render_macro_tips_hover(cursor_off, None).unwrap_or(Json::null())
+}
+
+///|
+pub fn handle_native_hover(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else { return Json::null() }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  compute_unified_hover(src_pos_zero(line, col_u16), None)
+}
+
+///|
+fn merge_hover_response(
+  db : LspDb,
+  st : DocState,
+  orig_line : Int32,
+  orig_col : Int32,
+  res : Json,
+) -> Json {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  compute_unified_hover(src_pos_zero(orig_line, orig_col), Some(res))
+}

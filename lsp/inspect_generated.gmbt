@@ -1,0 +1,654 @@
+///|
+/// Fine-grained `.gmbt` -> `_gmbt_*.mbt` inspection (`graft/viewGeneratedMbt`),
+/// CLI item extraction (`extract_item_generated_code`), and source inspect
+/// `CodeAction` generation (`graft_inspect_code_actions`).
+
+///|
+priv enum ViewTarget {
+  File
+  Item(@coppice.SyntaxNode)
+  Selection(@coppice.TextSize, @coppice.TextSize)
+}
+
+///|
+const MAX_PREVIEW_INFO_NOTES : Int32 = 3
+
+///|
+fn clean_preview_info_note(note : String) -> String {
+  let trimmed = note.trim().to_owned()
+  let stripped = if trimmed.has_prefix("Graft elaborated type: ") {
+    trimmed.clamped_view(start=23).to_owned()
+  } else if trimmed.has_prefix("Graft ") {
+    trimmed.clamped_view(start=6).to_owned()
+  } else {
+    trimmed
+  }
+  stripped.replace_all(old="\r\n", new=" ").replace_all(old="\n", new=" ")
+}
+
+///|
+fn collect_info_notes_in_lines(min_line_0 : Int32, max_line_0 : Int32) using (
+  st : DocState,
+) -> Array[String] {
+  if !st.info_index.has_entries() { return [] }
+  let line_count = st.src_coppice_index.line_count()
+  let (lo_off, hi_off, min_l1, max_l1) = if line_count <= 0 {
+    (0, st.text.length(), 1, 2147483647)
+  } else {
+    let sl = clamp_i32(min_line_0, 0, line_count - 1)
+    let el = clamp_i32(max_line_0, sl, line_count - 1)
+    let lo = match st.src_coppice_index.line_range(sl) {
+      Some(r) => r.start().to_int()
+      None => 0
+    }
+    let hi = match st.src_coppice_index.line_range(el) {
+      Some(r) => r.end().to_int()
+      None => st.text.length()
+    }
+    (lo, hi, sl + 1, el + 1)
+  }
+  let all_notes : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  for info in st.info_index.query_range(lo_off, hi_off) {
+    if !info_entry_matches_doc(info.entry, st.path) { continue }
+    // Skip low-signal per-subexpression `TermTy` noise in preview headers.
+    if info.entry.kind is TermTy(_) { continue }
+    let l1 = info.entry.span.line
+    if l1 < min_l1 || l1 > max_l1 { continue }
+    guard format_info_note(info.entry) is Some(note) else { continue }
+    let clean = clean_preview_info_note(note)
+    if clean.is_empty() || seen.contains(clean) { continue }
+    seen[clean] = true
+    all_notes.push(clean)
+  }
+  if all_notes.length() <= MAX_PREVIEW_INFO_NOTES {
+    return all_notes
+  }
+  let out : Array[String] = Array(capacity=MAX_PREVIEW_INFO_NOTES + 1)
+  for i in 0..<MAX_PREVIEW_INFO_NOTES {
+    out.push(all_notes[i])
+  }
+  let omitted = all_notes.length() - MAX_PREVIEW_INFO_NOTES
+  out.push("+ \{omitted} more notes")
+  out
+}
+
+///|
+fn seg_kind_and_origin(kind : @lower.SegmentKind) -> (
+  String,
+  @lower.TextRange?,
+) {
+  match kind {
+    Exact => ("exact", None)
+    Projected => ("projected", None)
+    Synthesized(origin~) => ("synthesized", Some(origin))
+  }
+}
+
+///|
+fn encode_block_mappings(
+  src_text : String,
+  src_idx : @coppice.LineIndex,
+  snippet_text : String,
+  snippet_idx : @coppice.LineIndex,
+  segs : ArrayView[@lower.SegmentEntry],
+  enc : PositionEncoding,
+) -> Array[Json] {
+  let out : Array[Json] = Array(capacity=segs.length())
+  for seg in segs {
+    let (kind_str, origin_range) = seg_kind_and_origin(seg.kind)
+    let origin_opt : Json? = match origin_range {
+      Some(origin) =>
+        Some(lower_range_to_lsp_json(src_text, src_idx, origin, enc))
+      None => None
+    }
+    let src_range_j = lower_range_to_lsp_json(
+      src_text,
+      src_idx,
+      seg.src_range,
+      enc,
+    )
+    let out_range_j = lower_range_to_lsp_json(
+      snippet_text,
+      snippet_idx,
+      seg.out_range,
+      enc,
+    )
+    out.push(
+      encode_row(
+        #(
+          kind = kind_str,
+          origin = origin_opt,
+          srcRange = src_range_j,
+          outRange = out_range_j,
+        ),
+      ),
+    )
+  }
+  out
+}
+
+///|
+fn make_generated_view_json(
+  uri : String,
+  out_uri : String,
+  scope : String,
+  style_str : String,
+  item_name : String?,
+  item_kind : String?,
+  source_range : Json,
+  generated_ranges : Array[Json],
+  block_mappings : Array[Json],
+  code : String,
+  synthesized_count : Int32,
+  mapping_count : Int32,
+  info_notes : Array[String],
+) -> Json {
+  let item_name_opt : String? = item_name
+  let item_kind_opt : String? = item_kind
+  encode_row(
+    #(
+      uri = uri,
+      outUri = out_uri,
+      scope = scope,
+      style = style_str,
+      itemName = item_name_opt,
+      itemKind = item_kind_opt,
+      sourceRange = source_range,
+      generatedRanges = generated_ranges,
+      blockMappings = block_mappings,
+      code = code,
+      synthesizedCount = synthesized_count,
+      mappingCount = mapping_count,
+      infoNotes = info_notes,
+    ),
+  )
+}
+
+///|
+fn item_or_file_target(enclosing_item : @coppice.SyntaxNode?) -> ViewTarget {
+  match enclosing_item {
+    Some(item) => Item(item)
+    None => File
+  }
+}
+
+///|
+fn resolve_view_target(
+  scope : String,
+  range_offs : (@coppice.TextSize, @coppice.TextSize)?,
+  enclosing_item : @coppice.SyntaxNode?,
+) -> ViewTarget {
+  match scope {
+    "file" => File
+    "item" => item_or_file_target(enclosing_item)
+    "selection" =>
+      match range_offs {
+        Some((s, e)) =>
+          if s < e {
+            Selection(s, e)
+          } else {
+            item_or_file_target(enclosing_item)
+          }
+        None => item_or_file_target(enclosing_item)
+      }
+    _ =>
+      match range_offs {
+        Some((s, e)) =>
+          if s < e {
+            match enclosing_item {
+              Some(item) => {
+                let trimmed = trimmed_node_range(item)
+                if s > trimmed.start() || e < trimmed.end() {
+                  Selection(s, e)
+                } else {
+                  Item(item)
+                }
+              }
+              None => Selection(s, e)
+            }
+          } else {
+            item_or_file_target(enclosing_item)
+          }
+        None => item_or_file_target(enclosing_item)
+      }
+  }
+}
+
+///|
+fn style_name(style : @emit.EmitStyle) -> String {
+  if style == @emit.EmitStyle::compact() { "compact" } else { "pretty" }
+}
+
+///|
+fn build_generated_file_view(
+  style_str : String,
+  out_text : String,
+  out_idx : @coppice.LineIndex,
+  segment_map : @lower.SegmentMap,
+  enc : PositionEncoding,
+) using (st : DocState) -> Json {
+  let full_src = @coppice.TextRange::new(
+    @coppice.TextSize::zero(),
+    @coppice.TextSize::from_int(st.text.length()),
+  )
+  let entries_view = segment_map.entries_view()
+  let mut synth_count : Int32 = 0
+  for seg in entries_view {
+    if seg_kind_and_origin(seg.kind).0 == "synthesized" { synth_count += 1 }
+  }
+  let gen_ranges : Array[Json] = if out_text.is_empty() {
+    []
+  } else {
+    [
+      lower_range_to_lsp_json(
+        out_text,
+        out_idx,
+        @lower.TextRange::new(0, out_text.length()),
+        enc,
+      ),
+    ]
+  }
+  let block_mappings = encode_block_mappings(
+    st.text,
+    st.src_coppice_index,
+    out_text,
+    out_idx,
+    entries_view,
+    enc,
+  )
+  let notes = collect_info_notes_in_lines(0, st.src_coppice_index.line_count())
+  make_generated_view_json(
+    st.uri,
+    st.out_uri,
+    "file",
+    style_str,
+    None,
+    None,
+    coppice_range_to_lsp_json(st.text, st.src_coppice_index, full_src, enc),
+    gen_ranges,
+    block_mappings,
+    out_text,
+    synth_count,
+    segment_map.length(),
+    notes,
+  )
+}
+
+///|
+fn build_snippet_view_json(
+  scope : String,
+  style_str : String,
+  item_name : String?,
+  item_kind : String?,
+  src_tr : @coppice.TextRange,
+  out_text : String,
+  out_idx : @coppice.LineIndex,
+  ranges : Array[@lower.TextRange],
+  segs : Array[@lower.SegmentEntry],
+  synth_count : Int32,
+  mapping_count : Int32,
+  enc : PositionEncoding,
+) using (st : DocState) -> Json {
+  let code_parts : Array[String] = []
+  let snippet_slices : Array[SnippetSlice] = []
+  let gen_ranges : Array[Json] = []
+  let mut cursor : Int32 = 0
+  for r in ranges {
+    let slice = out_text.clamped_view(start=r.start, end=r.end).to_owned()
+    if !slice.is_empty() {
+      if !code_parts.is_empty() { cursor += 2 }
+      snippet_slices.push(
+        { orig_start: r.start, orig_end: r.end, snippet_start: cursor, },
+      )
+      code_parts.push(slice)
+      cursor += slice.length()
+      gen_ranges.push(lower_range_to_lsp_json(out_text, out_idx, r, enc))
+    }
+  }
+  let snippet_code = code_parts.join("\n\n")
+  let snippet_idx = @coppice.LineIndex::new(snippet_code)
+  let projected_segs = project_segments_to_snippet(segs, snippet_slices)
+  let block_mappings = encode_block_mappings(
+    st.text,
+    st.src_coppice_index,
+    snippet_code,
+    snippet_idx,
+    projected_segs[:],
+    enc,
+  )
+  let sl = st.src_coppice_index.line_col(src_tr.start()).line
+  let el = st.src_coppice_index.line_col(src_tr.end()).line
+  make_generated_view_json(
+    st.uri,
+    st.out_uri,
+    scope,
+    style_str,
+    item_name,
+    item_kind,
+    coppice_range_to_lsp_json(st.text, st.src_coppice_index, src_tr, enc),
+    gen_ranges,
+    block_mappings,
+    snippet_code,
+    synth_count,
+    mapping_count,
+    collect_info_notes_in_lines(sl, el),
+  )
+}
+
+///|
+/// Shared item extractor for `graft emit --item <name>`: isolates the generated
+/// `.mbt` block(s) for a named top-level item without any leading banner.
+pub fn extract_item_generated_code(
+  src : String,
+  out_code : String,
+  seg_map : @lower.SegmentMap,
+  item_name : String,
+  src_path~ : String = "",
+) -> String? {
+  if item_name.is_empty() || out_code.is_empty() { return None }
+  let src_blocks = split_output_blocks(src, @coppice.LineIndex::new(src))
+  let out_blocks = split_output_blocks(
+    out_code,
+    @coppice.LineIndex::new(out_code),
+  )
+  for sb in src_blocks {
+    if block_declares_item_name(sb.text, item_name) {
+      let item_tr = @coppice.TextRange::new(
+        @coppice.TextSize::from_int(sb.start),
+        @coppice.TextSize::from_int(sb.end),
+      )
+      let #(matched~, ..) = collect_item_view_blocks(
+        src_path,
+        out_code,
+        seg_map,
+        item_tr,
+        item_name,
+        out_blocks,
+      )
+      return if !matched.is_empty() {
+        Some(matched.map(fn(b) { b.text }).join("\n\n"))
+      } else {
+        None
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Inspects generated `_gmbt_*.mbt` code for `uri` at `"item"`, `"selection"`,
+/// `"file"`, or `"auto"` granularity, projecting spans through `SegmentMap`
+/// (including `Synthesized(origin~)` helpers) and querying `InfoIndex` in O(log N).
+pub fn handle_view_generated_mbt(
+  db : LspDb,
+  uri : String,
+  scope~ : String = "auto",
+  position? : (Int32, Int32),
+  range? : (Int32, Int32, Int32, Int32),
+  style? : String,
+) -> Json {
+  let req_style_str = match style {
+    Some("compact") => "compact"
+    _ => "pretty"
+  }
+  guard db.get_by_uri(uri) is Some(st) else {
+    return make_generated_view_json(
+      uri,
+      gmbt_uri_to_mbt_uri(uri),
+      "file",
+      req_style_str,
+      None,
+      None,
+      to_lsp_range_json(src_range_zero(0, 0, 0, 0)),
+      [],
+      [],
+      "",
+      0,
+      0,
+      [],
+    )
+  }
+  let target_style = match style {
+    Some("compact") => @emit.EmitStyle::compact()
+    Some("pretty") => @emit.EmitStyle::pretty()
+    _ => st.emit_style
+  }
+  let #(style_str~, out_text~, out_idx~, segment_map~) = if style_name(
+    target_style,
+  ) ==
+    style_name(st.emit_style) {
+    #(
+      style_str = style_name(st.emit_style),
+      out_text = st.out_text,
+      out_idx = st.out_coppice_index,
+      segment_map = st.segment_map,
+    )
+  } else {
+    match db.get_styled_output(uri, target_style) {
+      Some((ot, oidx, segm)) =>
+        #(
+          style_str = style_name(target_style),
+          out_text = ot,
+          out_idx = oidx,
+          segment_map = segm,
+        )
+      None =>
+        #(
+          style_str = style_name(st.emit_style),
+          out_text = st.out_text,
+          out_idx = st.out_coppice_index,
+          segment_map = st.segment_map,
+        )
+    }
+  }
+  given cur_st : DocState = st
+  let enc = db.client_encoding
+  let parsed = db.cst_of(uri)
+  let range_offs = match range {
+    Some(raw) =>
+      Some(
+        client_range_to_coppice_offsets(
+          st.text,
+          st.src_coppice_index,
+          raw,
+          enc,
+        ),
+      )
+    None => None
+  }
+  let anchor_off = match range_offs {
+    Some((s, _)) => Some(s)
+    None =>
+      match position {
+        Some(raw) =>
+          Some(
+            client_pos_to_coppice_offset(
+              st.text,
+              st.src_coppice_index,
+              raw,
+              enc,
+            ),
+          )
+        None => None
+      }
+  }
+  let mut enclosing_item = match range_offs {
+    Some((s, e)) => find_enclosing_inspectable_item(parsed.root, s, e)
+    None =>
+      match anchor_off {
+        Some(off) => find_enclosing_inspectable_item(parsed.root, off, off)
+        None => None
+      }
+  }
+  if enclosing_item is None && range_offs is None {
+    if position is Some((line_0, _)) {
+      enclosing_item = find_indented_item_on_line(parsed, st.text, line_0)
+    }
+  }
+  let item_name_opt : String? = match enclosing_item {
+    Some(item) => Some(inspect_item_name(parsed.root, item))
+    None => None
+  }
+  let item_kind_opt : String? = match enclosing_item {
+    Some(item) => Some(@cst.GKind::from_raw(item.kind()).to_string())
+    None => None
+  }
+  match resolve_view_target(scope, range_offs, enclosing_item) {
+    File =>
+      build_generated_file_view(style_str, out_text, out_idx, segment_map, enc)
+    Item(item) => {
+      let out_blocks = split_output_blocks(out_text, out_idx)
+      let item_name = item_name_opt.unwrap_or("")
+      let item_tr = item.text_range()
+      let #(
+        matched~,
+        segs~,
+        synth_count~,
+        mapping_count~,
+      ) = collect_item_view_blocks(
+        st.path,
+        out_text,
+        segment_map,
+        item_tr,
+        item_name,
+        out_blocks,
+      )
+      build_snippet_view_json(
+        "item",
+        style_str,
+        Some(item_name),
+        item_kind_opt,
+        item_tr,
+        out_text,
+        out_idx,
+        matched.map(fn(b) { @lower.TextRange::new(b.start, b.end) }),
+        segs,
+        synth_count,
+        mapping_count,
+        enc,
+      )
+    }
+    Selection(sel_s, sel_e) => {
+      let out_blocks = split_output_blocks(out_text, out_idx)
+      let #(
+        merged~,
+        segs~,
+        synth_count~,
+        mapping_count~,
+      ) = collect_selection_view_ranges(
+        st.path,
+        segment_map,
+        sel_s,
+        sel_e,
+        out_blocks,
+      )
+      build_snippet_view_json(
+        "selection",
+        style_str,
+        item_name_opt,
+        item_kind_opt,
+        @coppice.TextRange::new(sel_s, sel_e),
+        out_text,
+        out_idx,
+        merged,
+        segs,
+        synth_count,
+        mapping_count,
+        enc,
+      )
+    }
+  }
+}
+
+///|
+fn allows_source_inspect_actions(context_only : Array[String]?) -> Bool {
+  match context_only {
+    None => false
+    Some(only) =>
+      only.any(
+        fn(k) {
+          k == "source" ||
+          k == "source.inspect" ||
+          k.has_prefix("source.inspect.") ||
+          k == "source.graft" ||
+          k.has_prefix("source.graft.") ||
+          k == "refactor" ||
+          k.has_prefix("refactor.")
+        },
+      )
+  }
+}
+
+///|
+/// Emits Graft `"source.graft"` inspect `CodeAction`s for viewing generated `.mbt` at
+/// selection or enclosing-item granularity, strictly honoring `context_only`.
+fn graft_inspect_code_actions(
+  db : LspDb,
+  uri : String,
+  range : SpanRange[Src, Zero],
+  context_only : Array[String]?,
+) -> Array[Json] {
+  if !allows_source_inspect_actions(context_only) { return [] }
+  let out : Array[Json] = []
+  let parsed = db.cst_of(uri)
+  let s_off = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(range.start.line, range.start.col),
+  )
+  let e_off = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(range.end.line, range.end.col),
+  )
+  let (lo, hi) = if e_off < s_off { (e_off, s_off) } else { (s_off, e_off) }
+  let mut enclosing = find_enclosing_inspectable_item(parsed.root, lo, hi)
+  if enclosing is None && lo == hi && range.start.col == 0 {
+    let src_text = match db.get_doc_text(uri) {
+      Some(t) => t
+      None => parsed.root.text()
+    }
+    enclosing = find_indented_item_on_line(parsed, src_text, range.start.line)
+  }
+  let has_selection = lo < hi &&
+    (match enclosing {
+      Some(item) => {
+        let trimmed = trimmed_node_range(item)
+        lo > trimmed.start() || hi < trimmed.end()
+      }
+      None => true
+    })
+  let enc = db.client_encoding
+  let client_span : SpanRange[Src, Zero] = if enc is Utf16 ||
+    parsed.line_index.is_ascii_only() {
+    range
+  } else {
+    let txt = match db.get_doc_text(uri) {
+      Some(t) => t
+      None => parsed.root.text()
+    }
+    {
+      start: pos_to_client(txt, parsed.line_index, range.start, enc),
+      end: pos_to_client(txt, parsed.line_index, range.end, enc),
+    }
+  }
+  if has_selection {
+    let title = "View generated .mbt for selection"
+    let arg = encode_row(
+      #(uri = uri, scope = "selection", range = to_lsp_range_json(client_span)),
+    )
+    let cmd = lsp_command_json(title, "graft.viewGeneratedMbt", arguments=[arg])
+    out.push(lsp_code_action_json(title, kind="source.graft", command=cmd))
+  }
+  if enclosing is Some(item) {
+    let name = inspect_item_name(parsed.root, item)
+    let title = "View generated .mbt for '\{name}'"
+    let arg = encode_row(
+      #(
+        uri = uri,
+        scope = "item",
+        position = pos_to_lsp_json(client_span.start),
+      ),
+    )
+    let cmd = lsp_command_json(title, "graft.viewGeneratedMbt", arguments=[arg])
+    out.push(lsp_code_action_json(title, kind="source.graft", command=cmd))
+  }
+  out
+}

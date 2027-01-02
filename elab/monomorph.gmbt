@@ -1,0 +1,1192 @@
+///|
+/// Maximum supported positional or named tuple arity under `@graft.monomorph`.
+pub const MAX_TUPLE_ARITY : Int32 = 128
+
+///|
+/// Maximum distinct monomorphized function instances collected in one compilation unit.
+pub const MAX_MONO_INSTANCES : Int32 = 4096
+
+///|
+/// Canonical specialization key identifying one monomorphized instance:
+/// `(def_id, normalized_concrete_args, canonical_trait_providers)`.
+#derive(Eq, Hash, Debug)
+pub(all) struct MonoKey {
+  def_id : String
+  concrete_args : Array[@sema.Ty]
+  trait_providers : Array[String]
+}
+
+///|
+pub extend MonoKey with Eq::{equal, not_equal}
+
+///|
+pub extend MonoKey with Hash::{hash_combine}
+
+///|
+pub extend MonoKey with Debug::{to_repr}
+
+///|
+/// Directed type-flow call edge from a polymorphic/`@graft.monomorph` function template
+/// to a callee template, optionally guarded by an `inline match` arm pattern.
+#derive(Eq, Debug)
+pub(all) struct MonoCallEdge {
+  callee_id : String
+  arg_exprs : Array[@sema.Ty]
+  trait_providers : Array[String]
+  when_scrutinee : @sema.Ty?
+  when_pat : @sema.MatchTyPat?
+  is_structurally_decreasing : Bool
+  span : @syn.Span
+}
+
+///|
+pub extend MonoCallEdge with Eq::{equal, not_equal}
+
+///|
+pub extend MonoCallEdge with Debug::{to_repr}
+
+///|
+/// Constructs a `MonoCallEdge` with sensible defaults for optional `inline match` guards.
+pub fn MonoCallEdge::new(
+  callee_id~ : String,
+  arg_exprs~ : Array[@sema.Ty],
+  trait_providers~ : Array[String] = [],
+  when_scrutinee? : @sema.Ty,
+  when_pat? : @sema.MatchTyPat,
+  is_structurally_decreasing~ : Bool = false,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> MonoCallEdge {
+  {
+    callee_id,
+    arg_exprs,
+    trait_providers,
+    when_scrutinee,
+    when_pat,
+    is_structurally_decreasing,
+    span,
+  }
+}
+
+///|
+/// Monomorphization template summary registered in `MonoCollector`.
+#derive(Eq, Debug)
+pub(all) struct MonoFnDef {
+  def_id : String
+  is_pub : Bool
+  has_monomorph_attr : Bool
+  type_params : Array[String]
+  sealed_type_params : Array[String]
+  param_tys : Array[@sema.Ty]
+  ret_ty : @sema.Ty
+  err : @sema.ErrTy
+  uses_inline_match : Bool
+  calls : Array[MonoCallEdge]
+  deferred_distinct_checks : Array[(@sema.Ty, @sema.Ty, @syn.Span)]
+  span : @syn.Span
+}
+
+///|
+pub extend MonoFnDef with Eq::{equal, not_equal}
+
+///|
+pub extend MonoFnDef with Debug::{to_repr}
+
+///|
+/// Constructs a `MonoFnDef` with optional defaults for non-structural metadata.
+pub fn MonoFnDef::new(
+  def_id~ : String,
+  is_pub~ : Bool = false,
+  has_monomorph_attr~ : Bool = false,
+  type_params~ : Array[String] = [],
+  sealed_type_params~ : Array[String] = [],
+  param_tys~ : Array[@sema.Ty] = [],
+  ret_ty~ : @sema.Ty = Prim(Unit),
+  err~ : @sema.ErrTy = None,
+  uses_inline_match~ : Bool = false,
+  calls~ : Array[MonoCallEdge] = [],
+  deferred_distinct_checks~ : Array[(@sema.Ty, @sema.Ty, @syn.Span)] = [],
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> MonoFnDef {
+  {
+    def_id,
+    is_pub,
+    has_monomorph_attr,
+    type_params,
+    sealed_type_params,
+    param_tys,
+    ret_ty,
+    err,
+    uses_inline_match,
+    calls,
+    deferred_distinct_checks,
+    span,
+  }
+}
+
+///|
+fn ty_requires_monomorph_rec(ty : @sema.Ty) using (
+  sealed_params : Array[String],
+) -> Bool {
+  match ty {
+    TupleSpine(_)
+    | RowSpine(_)
+    | MatchTypeApp(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | FnFromTuple(..)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | CompileError(_) => true
+    Param(name) => sealed_params.contains(name)
+    Option(inner) => ty_requires_monomorph_rec(inner)
+    Named(args~, ..) => args.any(fn(a) { ty_requires_monomorph_rec(a) })
+    AssocProj(base~, args~, ..) =>
+      ty_requires_monomorph_rec(base) ||
+        args.any(fn(a) { ty_requires_monomorph_rec(a) })
+    Tuple(items) => items.any(fn(it) { ty_requires_monomorph_rec(it) })
+    NamedTuple(fields) => fields.any(fn(f) { ty_requires_monomorph_rec(f.1) })
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_needs = match err {
+        Typed(t) | MaybeError(t) => ty_requires_monomorph_rec(t)
+        _ => false
+      }
+      params.any(fn(p) { ty_requires_monomorph_rec(p) }) ||
+      using_tys.any(fn(u) { ty_requires_monomorph_rec(u) }) ||
+      ty_requires_monomorph_rec(ret) ||
+      err_needs
+    }
+    Prim(_) | TraitObj(_) | Skolem(..) | Quant(_) | Meta(_) | Error => false
+  }
+}
+
+///|
+fn ty_requires_monomorph(ty : @sema.Ty, sealed_params : Array[String]) -> Bool {
+  given cur_sealed : Array[String] = sealed_params
+  ty_requires_monomorph_rec(ty)
+}
+
+///|
+/// Enforces the public SemVer monomorphization contract (`E-PUB-MONO-REQUIRED`):
+/// any `pub fn` whose signature or body uses unreduced Match Types, `inline match`,
+/// or generic `Tuple`/`NamedTuple`/`Label` transforms MUST carry `@graft.monomorph`.
+/// Private `fn`s auto-monomorphize within their package without an attribute.
+pub fn check_pub_monomorph_required(def : MonoFnDef) -> Unit raise ElabError {
+  if !def.is_pub || def.has_monomorph_attr {
+    return ()
+  }
+  given cur_sealed : Array[String] = def.sealed_type_params
+  let err_needs = match def.err {
+    Typed(t) | MaybeError(t) => ty_requires_monomorph_rec(t)
+    _ => false
+  }
+  let needs_mono = def.uses_inline_match ||
+    !def.sealed_type_params.is_empty() ||
+    def.param_tys.any(fn(p) { ty_requires_monomorph_rec(p) }) ||
+    ty_requires_monomorph_rec(def.ret_ty) ||
+    err_needs
+  if needs_mono {
+    raise PubMonoRequired(def_id=def.def_id, span=def.span)
+  }
+}
+
+///|
+/// Rejects using a `@graft.monomorph` generic function as an unspecialized first-class value
+/// (`E-MONO-UNSPECIALIZED-VALUE`).
+pub fn check_monomorph_value_use(
+  def_id~ : String,
+  has_monomorph_attr~ : Bool,
+  type_args_provided~ : Bool,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit raise ElabError {
+  if has_monomorph_attr && !type_args_provided {
+    raise MonoUnspecializedValue(def_id~, span~)
+  }
+}
+
+///|
+/// Rejects `@graft.monomorph` trait methods when constructing a `&Trait` trait object
+/// (`E-MONO-NOT-OBJECT-SAFE`).
+pub fn check_monomorph_object_safety(
+  trait_id~ : @sema.TraitId,
+  method_name~ : String,
+  has_monomorph_attr~ : Bool,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit raise ElabError {
+  if has_monomorph_attr {
+    raise MonoNotObjectSafe(trait_id~, method_name~, span~)
+  }
+}
+
+///|
+fn mono_ty_size(ty : @sema.Ty) -> Int32 {
+  match ty {
+    Label(s) => 1 + s.length()
+    Prim(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error => 1
+    Option(inner) | FromStructApp(inner) => 1 + mono_ty_size(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => 1 + mono_ty_size(a) + mono_ty_size(b)
+    Named(args~, ..) | MatchTypeApp(args~, ..) => {
+      let mut n = 1
+      for a in args {
+        n += mono_ty_size(a)
+      }
+      n
+    }
+    AssocProj(base~, args~, ..) => {
+      let mut n = 1 + mono_ty_size(base)
+      for a in args {
+        n += mono_ty_size(a)
+      }
+      n
+    }
+    Tuple(items) => {
+      let mut n = 1
+      for it in items {
+        n += mono_ty_size(it)
+      }
+      n
+    }
+    NamedTuple(fields) => {
+      let mut n = 1
+      for f in fields {
+        n += 1 + mono_ty_size(f.1)
+      }
+      n
+    }
+    TupleSpine(segs) => {
+      let mut n = 1
+      for s in segs {
+        match s {
+          Elem(t) | Splice(t) => n += mono_ty_size(t)
+          Mapped(r, f) => n += 1 + mono_ty_size(r) + mono_ty_size(f)
+        }
+      }
+      n
+    }
+    RowSpine(segs) => {
+      let mut n = 1
+      for s in segs {
+        match s {
+          Field(k, t) => n += mono_ty_size(k) + mono_ty_size(t)
+          Splice(t) => n += 1 + mono_ty_size(t)
+          Mapped(r, f) => n += 1 + mono_ty_size(r) + mono_ty_size(f)
+        }
+      }
+      n
+    }
+    Arrow(params~, using_tys~, ret~, ..) => {
+      let mut n = 1 + mono_ty_size(ret)
+      for p in params {
+        n += mono_ty_size(p)
+      }
+      for u in using_tys {
+        n += mono_ty_size(u)
+      }
+      n
+    }
+    FnFromTuple(args~, ret~, ..) => 1 + mono_ty_size(args) + mono_ty_size(ret)
+    CompileError(parts) => {
+      let mut n = 1
+      for p in parts {
+        if p is Type(t) {
+          n += mono_ty_size(t)
+        } else {
+          n += 1
+        }
+      }
+      n
+    }
+  }
+}
+
+///|
+fn mono_ty_contains_rec(haystack : @sema.Ty) using (needle : @sema.Ty) -> Bool {
+  if haystack == needle {
+    return true
+  }
+  match haystack {
+    Option(inner) | FromStructApp(inner) => mono_ty_contains_rec(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) =>
+      mono_ty_contains_rec(a) || mono_ty_contains_rec(b)
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      args.any(fn(a) { mono_ty_contains_rec(a) })
+    AssocProj(base~, args~, ..) =>
+      mono_ty_contains_rec(base) || args.any(fn(a) { mono_ty_contains_rec(a) })
+    Tuple(items) => items.any(fn(it) { mono_ty_contains_rec(it) })
+    NamedTuple(fields) => fields.any(fn(f) { mono_ty_contains_rec(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => mono_ty_contains_rec(t)
+            Mapped(r, f) => mono_ty_contains_rec(r) || mono_ty_contains_rec(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, t) => mono_ty_contains_rec(k) || mono_ty_contains_rec(t)
+            Splice(t) => mono_ty_contains_rec(t)
+            Mapped(r, f) => mono_ty_contains_rec(r) || mono_ty_contains_rec(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.any(fn(p) { mono_ty_contains_rec(p) }) ||
+      using_tys.any(fn(u) { mono_ty_contains_rec(u) }) ||
+      mono_ty_contains_rec(ret)
+    FnFromTuple(args~, ret~, ..) =>
+      mono_ty_contains_rec(args) || mono_ty_contains_rec(ret)
+    _ => false
+  }
+}
+
+///|
+fn mono_strictly_embeds(bigger : @sema.Ty, smaller : @sema.Ty) -> Bool {
+  given cur_needle : @sema.Ty = smaller
+  bigger != smaller && mono_ty_contains_rec(bigger)
+}
+
+///|
+fn collect_strict_sub_vars_pat(
+  pat : @sema.MatchTyPat,
+  inside_ctor : Bool,
+  out : Array[String],
+) -> Unit {
+  match pat {
+    Var(name~, ..) => if inside_ctor && !out.contains(name) { out.push(name) }
+    Option(inner) => collect_strict_sub_vars_pat(inner, true, out)
+    Nominal(args~, ..) | TupleExact(args) =>
+      for a in args {
+        collect_strict_sub_vars_pat(a, true, out)
+      }
+    TupleCons(head~, tail~) => {
+      collect_strict_sub_vars_pat(head, true, out)
+      collect_strict_sub_vars_pat(tail, true, out)
+    }
+    NamedCons(key~, val~, rest~) => {
+      collect_strict_sub_vars_pat(key, true, out)
+      collect_strict_sub_vars_pat(val, true, out)
+      collect_strict_sub_vars_pat(rest, true, out)
+    }
+    NamedExact(fields) =>
+      for f in fields {
+        collect_strict_sub_vars_pat(f.1, true, out)
+      }
+    _ => ()
+  }
+}
+
+///|
+priv struct ArityCheckCfg {
+  limit : Int32
+  span : @syn.Span
+}
+
+///|
+fn check_tuple_arity_in_ty(ty : @sema.Ty) using (
+  cfg : ArityCheckCfg,
+) -> Unit raise ElabError {
+  match ty {
+    Tuple(items) => {
+      if items.length() > cfg.limit {
+        raise TupleArityLimit(
+          arity=items.length(),
+          limit=cfg.limit,
+          span=cfg.span,
+        )
+      }
+      for it in items {
+        check_tuple_arity_in_ty(it)
+      }
+    }
+    NamedTuple(fields) => {
+      if fields.length() > cfg.limit {
+        raise TupleArityLimit(
+          arity=fields.length(),
+          limit=cfg.limit,
+          span=cfg.span,
+        )
+      }
+      for f in fields {
+        check_tuple_arity_in_ty(f.1)
+      }
+    }
+    TupleSpine(segs) =>
+      for s in segs {
+        match s {
+          Elem(t) | Splice(t) => check_tuple_arity_in_ty(t)
+          Mapped(r, f) => {
+            check_tuple_arity_in_ty(r)
+            check_tuple_arity_in_ty(f)
+          }
+        }
+      }
+    RowSpine(segs) =>
+      for s in segs {
+        match s {
+          Field(k, t) => {
+            check_tuple_arity_in_ty(k)
+            check_tuple_arity_in_ty(t)
+          }
+          Splice(t) => check_tuple_arity_in_ty(t)
+          Mapped(r, f) => {
+            check_tuple_arity_in_ty(r)
+            check_tuple_arity_in_ty(f)
+          }
+        }
+      }
+    Option(inner) | FromStructApp(inner) => check_tuple_arity_in_ty(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => {
+      check_tuple_arity_in_ty(a)
+      check_tuple_arity_in_ty(b)
+    }
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      for a in args {
+        check_tuple_arity_in_ty(a)
+      }
+    AssocProj(base~, args~, ..) => {
+      check_tuple_arity_in_ty(base)
+      for a in args {
+        check_tuple_arity_in_ty(a)
+      }
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        check_tuple_arity_in_ty(p)
+      }
+      for u in using_tys {
+        check_tuple_arity_in_ty(u)
+      }
+      check_tuple_arity_in_ty(ret)
+      match err {
+        Typed(t) | MaybeError(t) => check_tuple_arity_in_ty(t)
+        _ => ()
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      check_tuple_arity_in_ty(args)
+      check_tuple_arity_in_ty(ret)
+      match err {
+        Typed(t) | MaybeError(t) => check_tuple_arity_in_ty(t)
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Call-site-driven finite monomorphization collector enforcing:
+/// - Public `@graft.monomorph` contract (`E-PUB-MONO-REQUIRED`),
+/// - Tarjan SCC static + dynamic structural growth-witness detection (`E-MONO-GROWTH-CYCLE`),
+/// - Deterministic budgets (`MAX_TUPLE_ARITY = 128`, `MAX_MONO_INSTANCES = 4096`),
+/// - Deferred `cons_named[K]` distinctness verification upon concrete instantiation.
+struct MonoCollector {
+  defs : Map[String, MonoFnDef]
+  def_order : Array[String]
+  match_env : @sema.MatchTypeEnv
+  sema_env : @sema.Env?
+  max_arity : Int32
+  max_instances : Int32
+}
+
+///|
+/// Creates an empty `MonoCollector` with default deterministic budgets (`128` arity, `4096` instances).
+pub fn MonoCollector::new(
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  max_arity~ : Int32 = MAX_TUPLE_ARITY,
+  max_instances~ : Int32 = MAX_MONO_INSTANCES,
+) -> MonoCollector {
+  {
+    defs: Map([]),
+    def_order: [],
+    match_env: match_env.unwrap_or_else(fn() { @sema.MatchTypeEnv::new() }),
+    sema_env,
+    max_arity,
+    max_instances,
+  }
+}
+
+///|
+/// Registers a `MonoFnDef` template after enforcing `E-PUB-MONO-REQUIRED`.
+pub fn MonoCollector::register(
+  self : MonoCollector,
+  def : MonoFnDef,
+) -> Unit raise ElabError {
+  check_pub_monomorph_required(def)
+  if !self.defs.contains(def.def_id) {
+    self.def_order.push(def.def_id)
+  }
+  self.defs[def.def_id] = def
+}
+
+///|
+/// Looks up a registered `MonoFnDef` by `def_id`.
+pub fn MonoCollector::lookup(
+  self : MonoCollector,
+  def_id : String,
+) -> MonoFnDef? {
+  self.defs.get(def_id)
+}
+
+///|
+#@graft_macros.enum_meta
+#derive(Eq)
+priv enum MonoSctRel {
+  NoRel
+  Le
+  Lt
+}
+
+///|
+priv struct MonoSctGraph {
+  src : String
+  dst : String
+  rows : Int32
+  cols : Int32
+  cells : Array[MonoSctRel]
+  has_growth : Bool
+  witness_args : Array[@sema.Ty]
+  witness_span : @syn.Span
+}
+
+///|
+fn mono_sct_better(a : MonoSctRel, b : MonoSctRel) -> MonoSctRel {
+  match (a, b) {
+    (Lt, _) | (_, Lt) => .Lt
+    (Le, _) | (_, Le) => .Le
+    (NoRel, NoRel) => .NoRel
+  }
+}
+
+///|
+fn mono_sct_mul(a : MonoSctRel, b : MonoSctRel) -> MonoSctRel {
+  match (a, b) {
+    (NoRel, _) | (_, NoRel) => .NoRel
+    (Lt, _) | (_, Lt) => .Lt
+    (Le, Le) => .Le
+  }
+}
+
+///|
+fn mono_sct_compose(a : MonoSctGraph, b : MonoSctGraph) -> MonoSctGraph {
+  let cells : Array[MonoSctRel] = Array::make(a.rows * b.cols, NoRel)
+  for i in 0..<a.rows {
+    for k in 0..<b.cols {
+      let mut best : MonoSctRel =.NoRel
+      for j in 0..<a.cols {
+        let r = mono_sct_mul(a.cells[i * a.cols + j], b.cells[j * b.cols + k])
+        best = mono_sct_better(best, r)
+        if best.is_lt() {
+          break
+        }
+      }
+      cells[i * b.cols + k] = best
+    }
+  }
+  let witness_args = if a.has_growth { a.witness_args } else { b.witness_args }
+  let witness_span = if a.has_growth { a.witness_span } else { b.witness_span }
+  {
+    src: a.src,
+    dst: b.dst,
+    rows: a.rows,
+    cols: b.cols,
+    cells,
+    has_growth: a.has_growth || b.has_growth,
+    witness_args,
+    witness_span,
+  }
+}
+
+///|
+fn mono_sct_same_matrix(a : MonoSctGraph, b : MonoSctGraph) -> Bool {
+  a.src == b.src &&
+  a.dst == b.dst &&
+  a.rows == b.rows &&
+  a.cols == b.cols &&
+  a.has_growth == b.has_growth &&
+  a.cells == b.cells
+}
+
+///|
+fn mono_sct_is_idempotent(g : MonoSctGraph) -> Bool {
+  if g.src != g.dst || g.rows != g.cols {
+    return false
+  }
+  let gg = mono_sct_compose(g, g)
+  gg.cells == g.cells
+}
+
+///|
+fn mono_sct_has_decreasing_diag(g : MonoSctGraph) -> Bool {
+  for i in 0..<g.rows {
+    if g.cells[i * g.cols + i].is_lt() {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn build_mono_sct_edge(
+  src_def : MonoFnDef,
+  dst_def : MonoFnDef,
+  edge : MonoCallEdge,
+) -> MonoSctGraph {
+  let rows = src_def.type_params.length()
+  let cols = dst_def.type_params.length()
+  let cells : Array[MonoSctRel] = Array::make(rows * cols, NoRel)
+  // Extract per-parameter-slot pattern relationships (`pat_var -> #(src_idx, rel)`).
+  let pat_rels : Map[String, #(src_idx : Int32, rel : MonoSctRel)] = Map([])
+  match (edge.when_scrutinee, edge.when_pat) {
+    (Some(Param(scrut_name)), Some(pat)) => {
+      let mut src_idx : Int32 = -1
+      for i, tp in src_def.type_params {
+        if tp == scrut_name {
+          src_idx = i
+          break
+        }
+      }
+      if src_idx >= 0 {
+        if pat is Var(name~, ..) {
+          pat_rels[name] = #(src_idx~, rel = MonoSctRel::Le)
+        } else {
+          let sub_vars : Array[String] = []
+          collect_strict_sub_vars_pat(pat, false, sub_vars)
+          for sv in sub_vars {
+            pat_rels[sv] = #(src_idx~, rel = MonoSctRel::Lt)
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let mut has_growth = false
+  let bound = if edge.arg_exprs.length() < cols {
+    edge.arg_exprs.length()
+  } else {
+    cols
+  }
+  for j in 0..<bound {
+    let arg = edge.arg_exprs[j]
+    match arg {
+      Param(vn) => {
+        for i, tp in src_def.type_params {
+          if tp == vn {
+            cells[i * cols + j] = mono_sct_better(cells[i * cols + j], .Le)
+          }
+        }
+        if pat_rels.get(vn) is Some(entry) {
+          let #(src_idx~, rel~) : #(src_idx : Int32, rel : MonoSctRel) = entry
+          cells[src_idx * cols + j] = mono_sct_better(
+            cells[src_idx * cols + j],
+            rel,
+          )
+        }
+      }
+      _ => {
+        for tp in src_def.type_params {
+          if mono_strictly_embeds(arg, .Param(tp)) {
+            has_growth = true
+            break
+          }
+        }
+        if !has_growth {
+          for pv, _ in pat_rels {
+            if mono_strictly_embeds(arg, .Param(pv)) {
+              has_growth = true
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  // When a caller marks an edge `is_structurally_decreasing=true` WITHOUT a `when_pat`
+  // (abstract synthetic edge), credit slot 0 as decreasing iff there are no growth args.
+  if edge.is_structurally_decreasing &&
+    edge.when_pat is None &&
+    !has_growth &&
+    rows > 0 &&
+    cols > 0 {
+    cells[0] = Lt
+  }
+  {
+    src: src_def.def_id,
+    dst: dst_def.def_id,
+    rows,
+    cols,
+    cells,
+    has_growth,
+    witness_args: edge.arg_exprs,
+    witness_span: edge.span,
+  }
+}
+
+///|
+/// Runs Tarjan SCC + Lee-Jones-Ben-Amram per-parameter-slot Size-Change Termination (SCT)
+/// over the registered function type-flow graph, rejecting growing polymorphic recursion cycles
+/// (including slot-swapping bypasses such as `f[(A, A), Tail]` when `Tail < A`) with `E-MONO-GROWTH-CYCLE`.
+pub fn MonoCollector::check_growth_cycles(
+  self : MonoCollector,
+) -> Unit raise ElabError {
+  let ids = self.def_order
+  let n = ids.length()
+  if n == 0 {
+    return ()
+  }
+  let idx_of : Map[String, Int32] = Map([])
+  for i, id in ids {
+    idx_of[id] = i
+  }
+  let adj : Array[Array[Int32]] = Array::makei(n, fn(_) { [] })
+  for i, id in ids {
+    if self.defs.get(id) is Some(def) {
+      for edge in def.calls {
+        if idx_of.get(edge.callee_id) is Some(j) && !adj[i].contains(j) {
+          adj[i].push(j)
+        }
+      }
+    }
+  }
+  let counter : Ref[Int32] = { val: 0, }
+  let indices : Array[Int32] = Array::make(n, -1)
+  let lowlink : Array[Int32] = Array::make(n, 0)
+  let on_stack : Array[Bool] = Array::make(n, false)
+  let stack : Array[Int32] = []
+  let cyclic_sccs : Array[Array[String]] = []
+
+  fn strong_connect(v : Int32) -> Unit {
+    indices[v] = counter.val
+    lowlink[v] = counter.val
+    counter.val += 1
+    stack.push(v)
+    on_stack[v] = true
+    for w in adj[v] {
+      if indices[w] == -1 {
+        strong_connect(w)
+        if lowlink[w] < lowlink[v] {
+          lowlink[v] = lowlink[w]
+        }
+      } else if on_stack[w] && indices[w] < lowlink[v] {
+        lowlink[v] = indices[w]
+      }
+    }
+    if lowlink[v] == indices[v] {
+      let group : Array[Int32] = []
+      while true {
+        let w = stack.pop().unwrap()
+        on_stack[w] = false
+        group.push(w)
+        if w == v {
+          break
+        }
+      }
+      let is_cyclic = group.length() > 1 || adj[v].contains(v)
+      if is_cyclic {
+        cyclic_sccs.push(group.map(fn(g) { ids[g] }))
+      }
+    }
+  }
+
+  for i in 0..<n {
+    if indices[i] == -1 {
+      strong_connect(i)
+    }
+  }
+
+  let max_graphs : Int32 = 256
+  for scc in cyclic_sccs {
+    let graphs : Array[MonoSctGraph] = []
+    for id in scc {
+      guard self.defs.get(id) is Some(src_def) else { continue }
+      for edge in src_def.calls {
+        if !scc.contains(edge.callee_id) {
+          continue
+        }
+        guard self.defs.get(edge.callee_id) is Some(dst_def) else { continue }
+        let g = build_mono_sct_edge(src_def, dst_def, edge)
+        if !graphs.any(fn(ex) { mono_sct_same_matrix(ex, g) }) {
+          graphs.push(g)
+        }
+      }
+    }
+    let mut changed = true
+    while changed {
+      changed = false
+      let cur_len = graphs.length()
+      for i in 0..<cur_len {
+        let ga = graphs[i]
+        for j in 0..<cur_len {
+          let gb = graphs[j]
+          if ga.dst == gb.src {
+            let comp = mono_sct_compose(ga, gb)
+            if !graphs.any(fn(ex) { mono_sct_same_matrix(ex, comp) }) {
+              if graphs.length() >= max_graphs {
+                raise MonoGrowthCycle(
+                  def_id=comp.src,
+                  args=comp.witness_args,
+                  span=comp.witness_span,
+                )
+              }
+              graphs.push(comp)
+              changed = true
+            }
+          }
+        }
+      }
+    }
+    // Check every idempotent self-loop `G : f -> f`: if it carries a growth witness and
+    // lacks a strictly decreasing diagonal `G[i, i] == Lt`, reject with `MonoGrowthCycle`.
+    for g in graphs {
+      if g.has_growth &&
+        mono_sct_is_idempotent(g) &&
+        !mono_sct_has_decreasing_diag(g) {
+        raise MonoGrowthCycle(
+          def_id=g.src,
+          args=g.witness_args,
+          span=g.witness_span,
+        )
+      }
+    }
+  }
+}
+
+///|
+priv struct MonoCollectState {
+  collected : Array[MonoKey]
+  seen : Map[MonoKey, Bool]
+  active_stack : Array[#(def_id : String, args : Array[@sema.Ty])]
+}
+
+///|
+fn eval_concrete_ty(ty : @sema.Ty, span : @syn.Span) using (
+  collector : MonoCollector,
+) -> @sema.Ty raise ElabError {
+  collector.match_env.eval_strict(
+    ty,
+    sema_env?=collector.sema_env,
+    span~,
+  ) catch {
+    e => raise SemaFailed(e)
+  }
+}
+
+///|
+fn mono_grew_structurally(cur : @sema.Ty, prev : @sema.Ty) -> Bool {
+  if mono_strictly_embeds(cur, prev) {
+    return true
+  }
+  match (cur, prev) {
+    (Tuple(ca), Tuple(pa)) => ca.length() > pa.length()
+    (NamedTuple(cf), NamedTuple(pf)) => cf.length() > pf.length()
+    (Label(cs), Label(ps)) => cs.length() > ps.length() && cs.contains(ps)
+    _ => false
+  }
+}
+
+///|
+fn check_dynamic_mono_growth(
+  def_id : String,
+  args : Array[@sema.Ty],
+  span : @syn.Span,
+) using (state : MonoCollectState) -> Unit raise ElabError {
+  for frame in state.active_stack {
+    if frame.def_id == def_id && frame.args.length() == args.length() {
+      let mut any_shrank = false
+      let mut any_grew = false
+      for i in 0..<args.length() {
+        if mono_ty_size(args[i]) < mono_ty_size(frame.args[i]) {
+          any_shrank = true
+        }
+        if mono_grew_structurally(args[i], frame.args[i]) {
+          any_grew = true
+        }
+      }
+      if !any_shrank && any_grew {
+        raise MonoGrowthCycle(def_id~, args~, span~)
+      }
+    }
+  }
+}
+
+///|
+fn collect_one(raw_key : MonoKey, span : @syn.Span) using (
+  collector : MonoCollector,
+  state : MonoCollectState,
+) -> Unit raise ElabError {
+  given arity_cfg : ArityCheckCfg = { limit: collector.max_arity, span, }
+  let eval_args : Array[@sema.Ty] = []
+  for a in raw_key.concrete_args {
+    let ea = eval_concrete_ty(a, span)
+    check_tuple_arity_in_ty(ea)
+    eval_args.push(ea)
+  }
+  let canon_key : MonoKey = {
+    def_id: raw_key.def_id,
+    concrete_args: eval_args,
+    trait_providers: raw_key.trait_providers.copy(),
+  }
+  if state.seen.contains(canon_key) {
+    return ()
+  }
+  check_dynamic_mono_growth(canon_key.def_id, eval_args, span)
+  if state.collected.length() >= collector.max_instances {
+    raise MonoInstanceLimit(
+      count=state.collected.length() + 1,
+      limit=collector.max_instances,
+      span~,
+    )
+  }
+  state.seen[canon_key] = true
+  state.collected.push(canon_key)
+
+  guard collector.defs.get(canon_key.def_id) is Some(def) else { return () }
+  let subst : Map[String, @sema.Ty] = Map([])
+  for i, tp in def.type_params {
+    if i < eval_args.length() {
+      subst[tp] = eval_args[i]
+    }
+  }
+
+  // Verify deferred `cons_named[K]` distinctness checks against concrete instantiated rows.
+  for check in def.deferred_distinct_checks {
+    let (raw_label, raw_rest, check_span) = check
+    let inst_label = eval_concrete_ty(raw_label.subst(subst), check_span)
+    if inst_label is Label(label_k) {
+      let inst_rest = eval_concrete_ty(raw_rest.subst(subst), check_span)
+      match inst_rest {
+        NamedTuple(fields) =>
+          for f in fields {
+            if f.0 == label_k {
+              raise SemaFailed(
+                RowDuplicateLabel(label=label_k, span=check_span),
+              )
+            }
+          }
+        RowSpine(segs) =>
+          for seg in segs {
+            if seg is Field(Label(k), _) && k == label_k {
+              raise SemaFailed(
+                RowDuplicateLabel(label=label_k, span=check_span),
+              )
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+
+  state.active_stack.push(#(def_id = canon_key.def_id, args = eval_args))
+  defer ignore(state.active_stack.pop())
+
+  for edge in def.calls {
+    let call_subst = subst.copy()
+    match (edge.when_scrutinee, edge.when_pat) {
+      (Some(scrut_expr), Some(pat)) => {
+        let scrut = eval_concrete_ty(scrut_expr.subst(subst), edge.span)
+        match @sema.match_ty_pat(scrut, pat) {
+          Some(pbindings) =>
+            for k, v in pbindings {
+              call_subst[k] = v
+            }
+          None => continue
+        }
+      }
+      _ => ()
+    }
+    let next_args : Array[@sema.Ty] = []
+    for ae in edge.arg_exprs {
+      next_args.push(ae.subst(call_subst))
+    }
+    let next_key : MonoKey = {
+      def_id: edge.callee_id,
+      concrete_args: next_args,
+      trait_providers: edge.trait_providers.copy(),
+    }
+    collect_one(next_key, edge.span)
+  }
+}
+
+///|
+/// Runs static Tarjan SCC growth-witness checks and collects the finite closure of
+/// canonical `MonoKey` instances reachable from `roots`, enforcing `MAX_TUPLE_ARITY`
+/// (`128`), `MAX_MONO_INSTANCES` (`4096`), and deferred `cons_named` distinctness.
+pub fn MonoCollector::collect(
+  self : MonoCollector,
+  roots : Array[MonoKey],
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Array[MonoKey] raise ElabError {
+  self.collect_with_spans(roots.map(fn(r) { (r, span) }))
+}
+
+///|
+/// Like `collect`, but preserves the exact call-site `@syn.Span` for each root instantiation.
+pub fn MonoCollector::collect_with_spans(
+  self : MonoCollector,
+  roots : Array[(MonoKey, @syn.Span)],
+) -> Array[MonoKey] raise ElabError {
+  self.check_growth_cycles()
+  given cur_collector : MonoCollector = self
+  given cur_state : MonoCollectState = {
+    collected: [],
+    seen: Map([]),
+    active_stack: [],
+  }
+  for entry in roots {
+    let (root, root_span) = entry
+    collect_one(root, root_span)
+  }
+  cur_state.collected
+}
+
+// Match Type Diagnostic Trace Collapsing
+
+///|
+/// Single Match Type reduction frame captured during evaluation for diagnostics.
+pub type MatchTypeTraceFrame = @sema.MatchTypeTraceFrame
+
+///|
+/// Complete Match Type error trace carrying the caller's span, final error message,
+/// and the reduction frame stack (innermost last or outermost first).
+#derive(Eq, Debug)
+pub(all) struct MatchTypeDiagnosticTrace {
+  caller_span : @syn.Span
+  message : String
+  frames : Array[MatchTypeTraceFrame]
+}
+
+///|
+pub extend MatchTypeDiagnosticTrace with Eq::{equal, not_equal}
+
+///|
+pub extend MatchTypeDiagnosticTrace with Debug::{to_repr}
+
+///|
+/// Returns whether `def` belongs to internal `graft-lang/std` Match Type plumbing
+/// that should be collapsed by default in user diagnostics.
+pub fn is_internal_std_frame(def : @sema.TypeId) -> Bool {
+  def.pkg == "graft-lang/std" ||
+  def.pkg.has_prefix("graft-lang/std/") ||
+  def.pkg == "std" ||
+  def.pkg.has_prefix("std/")
+}
+
+///|
+fn format_trace_frame(
+  frame : MatchTypeTraceFrame,
+  verbose~ : Bool = false,
+) -> String {
+  if !verbose {
+    match frame.origin {
+      SyntheticInner(owner~, span~) => {
+        let loc = if span.line > 0 {
+          " (\{span.file}:\{span.line})"
+        } else {
+          ""
+        }
+        let owner_txt = if owner.is_empty() {
+          "inner `match`"
+        } else {
+          "inner `match` in `\{owner}`"
+        }
+        return match frame.scrutinee {
+          Some(sc) =>
+            "  while evaluating \{owner_txt}\{loc} on `\{sc.to_display_source()}`"
+          None => "  while evaluating \{owner_txt}\{loc}"
+        }
+      }
+      UserDeclared => {
+        let rendered_args = frame.args.map(
+          fn(a) { a.to_display_source() },
+        ).join(", ")
+        let name = frame.def.name
+        let loc = if frame.span.is_valid() { " at \{frame.span}" } else { "" }
+        return "  while evaluating \{name}[\{rendered_args}]\{loc}"
+      }
+    }
+  }
+  let rendered_args = frame.args.map(fn(a) { a.to_display_source() }).join(", ")
+  @graft_macros.fmt_str!(
+    "  while evaluating {}[{:s}] at {}",
+    frame.def,
+    rendered_args,
+    frame.span,
+  )
+}
+
+///|
+/// Renders a Match Type / `CompileError` diagnostic trace:
+/// - Default (`verbose=false`): collapses internal `graft-lang/std` reduction frames,
+///   displaying caller span + final error message (+ any user frames and a hint).
+/// - Verbose (`verbose=true`, `--verbose-types`): displays every reduction frame in full.
+pub fn format_match_type_diagnostic(
+  trace : MatchTypeDiagnosticTrace,
+  verbose~ : Bool = false,
+) -> String {
+  let sb = StringBuilder()
+  @graft_macros.sb_fmt!(
+    sb,
+    "error[E-COMPILE-ERROR] at {}: {:s}",
+    trace.caller_span,
+    trace.message,
+  )
+  if verbose {
+    for frame in trace.frames {
+      @graft_macros.sb_fmt!(
+        sb,
+        "\n{:s}",
+        format_trace_frame(frame, verbose=true),
+      )
+    }
+  } else {
+    let mut collapsed = 0
+    for frame in trace.frames {
+      if is_internal_std_frame(frame.def) {
+        collapsed += 1
+      } else {
+        @graft_macros.sb_fmt!(
+          sb,
+          "\n{:s}",
+          format_trace_frame(frame, verbose=false),
+        )
+      }
+    }
+    if collapsed > 0 {
+      @graft_macros.sb_fmt!(
+        sb,
+        "\n  ({} internal graft-lang/std frame(s) collapsed; pass --verbose-types for full trace)",
+        collapsed,
+      )
+    }
+  }
+  sb.to_string()
+}

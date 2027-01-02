@@ -1,0 +1,663 @@
+///|
+/// Declaration lowering for `AssocTrait`, `AssocImpl` (including standalone
+/// method functions for zero-allocation dispatch), and `HktImpl`, plus
+/// `Self`/associated-type/HKT substitution helpers.
+
+///|
+fn replace_self_and_assoc_err(err : @sema.ErrTy) using (
+  ctx : AssocSubstCtx,
+) -> @sema.ErrTy {
+  map_err_ty_children(err, fn(et) { replace_self_and_assoc_ty(et) })
+}
+
+///|
+fn replace_self_and_assoc_ty(ty : @sema.Ty) using (
+  ctx : AssocSubstCtx,
+) -> @sema.Ty {
+  match ty {
+    Param("Self") => ctx.self_ty
+    Named(def~, args=[]) if def.name == "Self" => ctx.self_ty
+    AssocProj(base~, trait_id~, assoc~, args~) => {
+      let rbase = replace_self_and_assoc_ty(base)
+      let rargs = args.map(fn(a) { replace_self_and_assoc_ty(a) })
+      let is_self_base = match base {
+        Param("Self") => true
+        Named(def~, args=[]) if def.name == "Self" => true
+        _ => false
+      }
+      if is_self_base {
+        match ctx.assoc_map.get(assoc) {
+          Some(target) => {
+            let decl_ps = ctx.assoc_params.get(assoc).unwrap_or([])
+            if rargs.is_empty() {
+              if ctx.impl_bindings.is_empty() {
+                target
+              } else {
+                subst_ty(target, ctx.impl_bindings, Map([]))
+              }
+            } else {
+              match apply_gat_args(
+                target,
+                rargs,
+                declared_params=decl_ps,
+                impl_bindings=ctx.impl_bindings,
+              ) {
+                Some(applied) => applied
+                None => .AssocProj(base=rbase, trait_id~, assoc~, args=rargs)
+              }
+            }
+          }
+          None => .AssocProj(base=rbase, trait_id~, assoc~, args=rargs)
+        }
+      } else {
+        .AssocProj(base=rbase, trait_id~, assoc~, args=rargs)
+      }
+    }
+    _ => map_ty_children(ty, fn(child) { replace_self_and_assoc_ty(child) })
+  }
+}
+
+///|
+fn is_hkt_self_ty(ty : @sema.Ty) -> Bool {
+  match ty {
+    Param("Self") => true
+    Named(def~, args=[]) => def.name == "Self"
+    _ => false
+  }
+}
+
+///|
+fn replace_hkt_self_ty(ty : @sema.Ty) using (template : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Named(def~, args~) if def.name == "Self" => {
+      let sargs = args.map(fn(a) { replace_hkt_self_ty(a) })
+      apply_hkt_ty(template, sargs)
+    }
+    MatchTypeApp(def~, args~) if def.name == "Apply" &&
+      args.length() >= 2 &&
+      is_hkt_self_ty(args[0]) => {
+      let sargs : Array[@sema.Ty] = []
+      for i in 1..<args.length() {
+        sargs.push(replace_hkt_self_ty(args[i]))
+      }
+      apply_hkt_ty(template, sargs)
+    }
+    _ => map_ty_children(ty, fn(child) { replace_hkt_self_ty(child) })
+  }
+}
+
+///|
+fn normalize_tparams_in_err(err : @sema.ErrTy) using (
+  tp_set : Map[String, Bool],
+) -> @sema.ErrTy {
+  map_err_ty_children(err, fn(et) { normalize_tparams_in_ty_in(et) })
+}
+
+///|
+fn normalize_tparams_in_ty_in(ty : @sema.Ty) using (
+  tp_set : Map[String, Bool],
+) -> @sema.Ty {
+  match ty {
+    Named(def~, args=[]) if tp_set.contains(def.name) => .Param(def.name)
+    _ => map_ty_children(ty, fn(child) { normalize_tparams_in_ty_in(child) })
+  }
+}
+
+///|
+fn normalize_tparams_in_ty(
+  ty : @sema.Ty,
+  tp_set : Map[String, Bool],
+) -> @sema.Ty {
+  given tp_set : Map[String, Bool] = tp_set
+  normalize_tparams_in_ty_in(ty)
+}
+
+///|
+fn lookup_hkt_trait_method_in(
+  trait_id : @sema.TraitId,
+  method_name : String,
+  visited : Map[String, Bool],
+) using (env : AssocHktEnv) -> #(
+  type_params : Array[@syn.TypeParam],
+  param_tys : Array[@sema.Ty],
+  ret : @sema.Ty,
+  err : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+)? {
+  let visit_key = if trait_id.pkg.is_empty() {
+    trait_id.name
+  } else {
+    @graft_macros.fmt_str!("{:s}::{:s}", trait_id.pkg, trait_id.name)
+  }
+  if visited.contains(visit_key) {
+    return.None
+  }
+  visited[visit_key] = true
+  let tr_opt = match env.hkt_traits.get(visit_key) {
+    Some(tr) => Some(tr)
+    None => env.hkt_traits.get(trait_id.name)
+  }
+  if tr_opt is Some(tr) {
+    for tm in tr.methods {
+      if tm.name == method_name {
+        return.Some(
+          #(
+            type_params = tm.type_params,
+            param_tys = tm.params.map(fn(p) { p.ty }),
+            ret = tm.ret,
+            err = tm.err,
+            is_async = tm.is_async,
+            is_nocancel = tm.is_nocancel,
+          ),
+        )
+      }
+    }
+    for sup in tr.supers {
+      if lookup_hkt_trait_method_in(sup, method_name, visited) is Some(found) {
+        return.Some(found)
+      }
+    }
+  }
+  if env.impl_index is Some(idx) &&
+    idx.lookup_hkt_trait(trait_id) is Some(ht) &&
+    env.sema_env is Some(senv) {
+    for sm in ht.methods {
+      if sm.name == method_name {
+        let tps : Array[String] = sm.type_params.map(fn(tp) { tp.name })
+        tps.push("Self")
+        let resolve_te = fn(te : @syn.TypeExpr) -> @sema.Ty {
+          senv.resolve_type(
+            te,
+            pkg=ht.id.pkg,
+            type_params=tps,
+            strict_unresolved=false,
+          ) catch {
+            _ => .Error
+          }
+        }
+        let ptys = sm.params.map(
+          fn(p) -> @sema.Ty {
+            match p.ty {
+              Some(te) => resolve_te(te)
+              None => .Error
+            }
+          },
+        )
+        let rty : @sema.Ty = match sm.ret {
+          Some(te) => resolve_te(te)
+          None => .Prim(.Unit)
+        }
+        let err_ty : @sema.ErrTy = match sm.err {
+          None => .None
+          DefaultError => .DefaultError
+          Noraise => .Noraise
+          Typed(te) => .Typed(resolve_te(te))
+          MaybeError(te) => .MaybeError(resolve_te(te))
+        }
+        return.Some(
+          #(
+            type_params = sm.type_params,
+            param_tys = ptys,
+            ret = rty,
+            err = err_ty,
+            is_async = sm.is_async,
+            is_nocancel = false,
+          ),
+        )
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Lowers a `CoreDecl::AssocTrait` into `#doc(hidden) pub(all) struct <Trait>Dict[Self_, <Assocs...>]`.
+fn lower_assoc_trait_decl(
+  vis : @syn.Visibility,
+  name : String,
+  assoc_types : Array[@elab.CoreAssocTypeDecl],
+  methods : Array[@elab.CoreTraitMethodSig],
+  docs : Array[String],
+  span : @syn.Span,
+) -> Array[@elab.CoreDecl] {
+  if assoc_trait_uses_standalone_fns(methods) {
+    return []
+  }
+  let dict_name = assoc_dict_struct_name(name)
+  let tparams : Array[String] = ["Self_"]
+  let assoc_map : Map[String, @sema.Ty] = Map([])
+  for at in assoc_types {
+    tparams.push(at.name)
+    let param_ty : @sema.Ty =.Param(at.name)
+    assoc_map[at.name] = param_ty
+  }
+  let self_param_ty : @sema.Ty =.Param("Self_")
+  given ctx : AssocSubstCtx = {
+    self_ty: self_param_ty,
+    assoc_map,
+    assoc_params: Map([]),
+    impl_bindings: Map([]),
+  }
+  let fields : Array[@elab.CoreField] = []
+  for m in methods {
+    let p_tys : Array[@sema.Ty] = []
+    for i, p in m.params {
+      let raw_pty = if i == 0 && p.ty is Error { self_param_ty } else { p.ty }
+      p_tys.push(replace_self_and_assoc_ty(raw_pty))
+    }
+    let fn_ty : @sema.Ty =.Arrow(
+      params=p_tys,
+      using_tys=[],
+      ret=replace_self_and_assoc_ty(m.ret),
+      err=replace_self_and_assoc_err(m.err),
+      is_async=m.is_async,
+      is_nocancel=m.is_nocancel,
+    )
+    let field : @elab.CoreField = {
+      name: m.name,
+      ty: fn_ty,
+      mutable: false,
+      vis:.Default,
+      attrs: [],
+    }
+    fields.push(field)
+  }
+  let dict_vis : @syn.Visibility = match vis {
+    Private | Default => .Private
+    _ => .PubAll
+  }
+  let dict_attrs : Array[String] = []
+  if fields.length() >= 1 &&
+    fields.length() <= 4 &&
+    fields.all(fn(f) { !f.mutable && f.ty is Arrow(..) }) {
+    dict_attrs.push("#valtype")
+  }
+  dict_attrs.push("#doc(hidden)")
+  if dict_vis is Private {
+    dict_attrs.push("#warnings(\"-unused_type_declaration-unused_field\")")
+  }
+  [
+    .Struct(
+      vis=dict_vis,
+      name=dict_name,
+      type_params=tparams,
+      fields~,
+      attrs=dict_attrs,
+      docs~,
+      span~,
+    ),
+  ]
+}
+
+///|
+/// Lowers a `CoreDecl::AssocImpl` into `#doc(hidden)` standalone functions per method
+/// (eliminating per-call heap `*Dict` + closure allocation on direct calls) PLUS, for
+/// non-GAT traits, a `#doc(hidden)` dictionary constructor (`seq_dict_Array()` or
+/// static `let seq_dict_Bytes`) referencing those standalone functions.
+fn lower_assoc_impl_decl(
+  vis : @syn.Visibility,
+  type_params : Array[@syn.TypeParam],
+  where_bounds : Array[@elab.CoreWhereBound],
+  trait_id : @sema.TraitId,
+  self_ty : @sema.Ty,
+  assoc_bindings : Array[(String, @sema.Ty)],
+  methods : Array[@elab.CoreDecl],
+  impl_attrs : Array[String],
+  docs : Array[String],
+  span : @syn.Span,
+) using (env : AssocHktEnv) -> Array[@elab.CoreDecl] {
+  let dict_struct = assoc_dict_struct_name(trait_id.name)
+  let dict_ctor = assoc_dict_ctor_name(
+    trait_id.name,
+    self_ty,
+    trait_pkg=trait_id.pkg,
+  )
+  let dict_args : Array[@sema.Ty] = [self_ty]
+  let assoc_map : Map[String, @sema.Ty] = Map([])
+  for ab in assoc_bindings {
+    assoc_map[ab.0] = ab.1
+  }
+  let qk = if trait_id.pkg.is_empty() {
+    trait_id.name
+  } else {
+    @graft_macros.fmt_str!("{:s}::{:s}", trait_id.pkg, trait_id.name)
+  }
+  let tr_opt = match env.assoc_traits.get(qk) {
+    Some(tr) => Some(tr)
+    None => env.assoc_traits.get(trait_id.name)
+  }
+  let has_non_pos_method_param = methods.any(
+    fn(m) {
+      match m {
+        Func(params~, ..) => params.any(fn(p) { !(p.kind is Positional) })
+        _ => false
+      }
+    },
+  )
+  let is_standalone_only = (tr_opt is Some(tr) && tr.use_standalone_fns) ||
+    has_non_pos_method_param
+  let mangled = mangle_ty_fragment(self_ty)
+  let mut impl_assoc_params : Map[String, Array[String]] = Map([])
+  for imp in env.assoc_impls {
+    if imp.dict_ctor == dict_ctor {
+      impl_assoc_params = imp.assoc_params
+      break
+    }
+  }
+  given ctx : AssocSubstCtx = {
+    self_ty,
+    assoc_map,
+    assoc_params: impl_assoc_params,
+    impl_bindings: Map([]),
+  }
+  let out : Array[@elab.CoreDecl] = []
+  let rec_fields : Array[(String, @elab.CoreExpr)] = []
+  for m in methods {
+    if m is Func(
+      name=mname,
+      type_params=mtps,
+      where_bounds=mwb,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs=mattrs,
+      span=msp,
+      ..
+    ) {
+      let tm_opt = match tr_opt {
+        Some(tr) => tr.method_sigs.get(mname)
+        None => .None
+      }
+      let combined_tps : Array[@syn.TypeParam] = []
+      let seen : Map[String, Bool] = Map([])
+      for tp in type_params {
+        if !seen.contains(tp.name) {
+          seen[tp.name] = true
+          combined_tps.push(tp)
+        }
+      }
+      if tm_opt is Some(tm) {
+        for tp in tm.type_params {
+          if !seen.contains(tp.name) {
+            seen[tp.name] = true
+            combined_tps.push(tp)
+          }
+        }
+      }
+      for tp in mtps {
+        if !seen.contains(tp.name) {
+          seen[tp.name] = true
+          combined_tps.push(tp)
+        }
+      }
+      given tp_set : Map[String, Bool] = seen
+      let lparams : Array[@elab.CoreParam] = []
+      for i, p in params {
+        let raw_pty : @sema.Ty = match (p.ty, tm_opt) {
+          (Error | Meta(_) | Param("_"), Some(tm)) if i < tm.params.length() =>
+            tm.params[i].ty
+          _ => p.ty
+        }
+        let inst_pty = normalize_tparams_in_ty_in(
+          replace_self_and_assoc_ty(raw_pty),
+        )
+        lparams.push({ ..p, ty: inst_pty, })
+      }
+      let merged : #(
+        ret : @sema.Ty,
+        err : @sema.ErrTy,
+        is_async : Bool,
+        is_nocancel : Bool,
+      ) = match tm_opt {
+        Some(tm) =>
+          #(
+            ret = match ret {
+              Error | Meta(_) | Param("_") | Prim(Unit) => tm.ret
+              other => other
+            },
+            err = if err is None { tm.err } else { err },
+            is_async = is_async || tm.is_async,
+            is_nocancel = is_nocancel || tm.is_nocancel,
+          )
+        None => #(ret~, err~, is_async~, is_nocancel~)
+      }
+      let lret = normalize_tparams_in_ty_in(
+        replace_self_and_assoc_ty(merged.ret),
+      )
+      let lerr = normalize_tparams_in_err(
+        replace_self_and_assoc_err(merged.err),
+      )
+      let combined_wb = where_bounds.copy()
+      for wb in mwb {
+        combined_wb.push(wb)
+      }
+      let fn_name = if is_standalone_only {
+        hkt_method_fn_name(
+          trait_id.name,
+          mangled,
+          mname,
+          trait_pkg=trait_id.pkg,
+        )
+      } else {
+        assoc_method_fn_name(dict_ctor, mname)
+      }
+      out.push(
+        .Func(
+          vis~,
+          owner=.None,
+          name=fn_name,
+          type_params=filter_erased_type_params(combined_tps, ahe=Some(env)),
+          where_bounds=combined_wb,
+          params=lparams,
+          ret=lret,
+          err=lerr,
+          is_async=merged.is_async,
+          is_nocancel=merged.is_nocancel,
+          body~,
+          attrs=merge_impl_and_method_attrs(impl_attrs, mattrs),
+          docs~,
+          span=if msp.line > 0 { msp } else { span },
+        ),
+      )
+      if !is_standalone_only {
+        let lam_ty : @sema.Ty =.Arrow(
+          params=lparams.map(fn(p) { p.ty }),
+          using_tys=[],
+          ret=lret,
+          err=lerr,
+          is_async=merged.is_async,
+          is_nocancel=merged.is_nocancel,
+        )
+        let field_val : @elab.CoreExpr = .Global(
+          name=fn_name,
+          ty=lam_ty,
+          span=msp,
+        )
+        rec_fields.push((mname, field_val))
+      }
+    }
+  }
+  if is_standalone_only {
+    return out
+  }
+  match tr_opt {
+    Some(tr) => {
+      let err_ty : @sema.Ty =.Error
+      for aname in tr.assoc_names {
+        dict_args.push(assoc_map.get(aname).unwrap_or(err_ty))
+      }
+    }
+    None =>
+      for ab in assoc_bindings {
+        dict_args.push(ab.1)
+      }
+  }
+  let dict_ty : @sema.Ty =.Named(
+    def={ pkg: trait_id.pkg, name: dict_struct, },
+    args=dict_args,
+  )
+  let rec_expr : @elab.CoreExpr =.Record(
+    def={ pkg: "", name: "", },
+    fields=rec_fields,
+    ty=dict_ty,
+    span~,
+  )
+  if type_params.is_empty() {
+    out.push(
+      .Const(
+        vis~,
+        name=dict_ctor,
+        ty=dict_ty,
+        value=rec_expr,
+        attrs=ensure_doc_hidden(impl_attrs),
+        docs=if docs.is_empty() { [] } else { docs },
+        span~,
+      ),
+    )
+  } else {
+    out.push(
+      .Func(
+        vis~,
+        owner=.None,
+        name=dict_ctor,
+        type_params=filter_erased_type_params(type_params, ahe=Some(env)),
+        where_bounds~,
+        params=[],
+        ret=dict_ty,
+        err=.None,
+        is_async=false,
+        is_nocancel=false,
+        body=rec_expr,
+        attrs=ensure_coverage_skip(ensure_doc_hidden(impl_attrs)),
+        docs~,
+        span~,
+      ),
+    )
+  }
+  out
+}
+
+///|
+/// Lowers a `CoreDecl::HktImpl` into `#doc(hidden)` standalone functions per method
+/// (`<trait_lower>_<TemplateMangled>_<method>`), instantiating missing parameter/return
+/// types and method type parameters from the matching `HktTrait` declaration.
+fn lower_hkt_impl_decl(
+  vis : @syn.Visibility,
+  type_params : Array[@syn.TypeParam],
+  trait_id : @sema.TraitId,
+  template : @sema.Ty,
+  methods : Array[@elab.CoreDecl],
+  impl_attrs : Array[String],
+  docs : Array[String],
+  span : @syn.Span,
+) using (env : AssocHktEnv) -> Array[@elab.CoreDecl] {
+  let mangled = mangle_ty_fragment(template)
+  let out : Array[@elab.CoreDecl] = []
+  for m in methods {
+    if m is Func(
+      name=mname,
+      type_params=mtps,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs=mattrs,
+      span=msp,
+      ..
+    ) {
+      let tm_opt = lookup_hkt_trait_method_in(trait_id, mname, Map([]))
+      let combined_tps : Array[@syn.TypeParam] = []
+      let seen : Map[String, Bool] = Map([])
+      for tp in type_params {
+        if !seen.contains(tp.name) {
+          seen[tp.name] = true
+          combined_tps.push(tp)
+        }
+      }
+      if tm_opt is Some(tm) {
+        for tp in tm.type_params {
+          if !seen.contains(tp.name) {
+            seen[tp.name] = true
+            combined_tps.push(tp)
+          }
+        }
+      }
+      for tp in mtps {
+        if !seen.contains(tp.name) {
+          seen[tp.name] = true
+          combined_tps.push(tp)
+        }
+      }
+      given tp_set : Map[String, Bool] = seen
+      let norm_template = normalize_tparams_in_ty_in(template)
+      given tpl : @sema.Ty = norm_template
+      let lparams : Array[@elab.CoreParam] = []
+      for i, p in params {
+        let raw_pty : @sema.Ty = match (p.ty, tm_opt) {
+          (Error | Meta(_) | Param("_"), Some(tm)) if i <
+            tm.param_tys.length() => tm.param_tys[i]
+          _ => p.ty
+        }
+        let inst_pty = normalize_tparams_in_ty_in(replace_hkt_self_ty(raw_pty))
+        lparams.push({ ..p, ty: inst_pty, })
+      }
+      let merged : #(
+        ret : @sema.Ty,
+        err : @sema.ErrTy,
+        is_async : Bool,
+        is_nocancel : Bool,
+      ) = match tm_opt {
+        Some(tm) =>
+          #(
+            ret = match ret {
+              Error | Meta(_) | Param("_") | Prim(Unit) => tm.ret
+              other => other
+            },
+            err = if err is None { tm.err } else { err },
+            is_async = is_async || tm.is_async,
+            is_nocancel = is_nocancel || tm.is_nocancel,
+          )
+        None => #(ret~, err~, is_async~, is_nocancel~)
+      }
+      let lret = normalize_tparams_in_ty_in(replace_hkt_self_ty(merged.ret))
+      let lerr : @sema.ErrTy = match merged.err {
+        Typed(t) => Typed(normalize_tparams_in_ty_in(replace_hkt_self_ty(t)))
+        MaybeError(t) =>
+          MaybeError(normalize_tparams_in_ty_in(replace_hkt_self_ty(t)))
+        other => other
+      }
+      let fn_name = hkt_method_fn_name(
+        trait_id.name,
+        mangled,
+        mname,
+        trait_pkg=trait_id.pkg,
+      )
+      let fn_decl : @elab.CoreDecl =.Func(
+        vis~,
+        owner=.None,
+        name=fn_name,
+        type_params=filter_erased_type_params(combined_tps, ahe=Some(env)),
+        where_bounds~,
+        params=lparams,
+        ret=lret,
+        err=lerr,
+        is_async=merged.is_async,
+        is_nocancel=merged.is_nocancel,
+        body~,
+        attrs=merge_impl_and_method_attrs(impl_attrs, mattrs),
+        docs~,
+        span=if msp.line > 0 { msp } else { span },
+      )
+      out.push(fn_decl)
+    }
+  }
+  out
+}
+

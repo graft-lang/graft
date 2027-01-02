@@ -1,0 +1,2263 @@
+///|
+/// Lowered per-file output preserving 1:1 `.gmbt` -> `_gmbt_*.mbt` correspondence,
+/// paired with its UTF-16 `SegmentMap`, tolerant lowering diagnostics, and
+/// specialization `InfoEntry` records.
+#derive(Eq, Debug)
+pub(all) struct LoweredFile {
+  path : String
+  mbt_path : String
+  code : String
+  segment_map : SegmentMap
+  is_test_file : Bool
+  diagnostics : Array[@elab.Diagnostic]
+  info_entries : Array[@elab.InfoEntry]
+}
+
+///|
+pub extend LoweredFile with Eq::{equal, not_equal}
+
+///|
+pub extend LoweredFile with Debug::{to_repr}
+
+///|
+/// Package-wide lowered `.mbt` output + canonical `.gmbti` interface produced by
+/// `lower_gmbt_package`.
+#derive(Eq, Debug)
+pub(all) struct LowerPackageResult {
+  pkg_name : String
+  files : Array[LoweredFile]
+  gmbti : @iface.GmbtiFile
+  emitted_specs : Array[String]
+}
+
+///|
+pub extend LowerPackageResult with Eq::{equal, not_equal}
+
+///|
+pub extend LowerPackageResult with Debug::{to_repr}
+
+///|
+/// Computes the canonical 1:1 lowered `.mbt` path for a `.gmbt` source path:
+/// `foo.gmbt` -> `_gmbt_foo.mbt`, `dir/foo_test.gmbt` -> `dir/_gmbt_foo_test.mbt`.
+fn gmbt_to_mbt_path(path : String) -> String {
+  if !path.contains("\\") && !path.has_suffix(".mbt") {
+    return @manifest.gmbt_output_path(path)
+  }
+  let mut last_slash = -1
+  let n = path.length()
+  for i in 0..<n {
+    let cu = path.code_unit_at(i)
+    if cu == 0x2f || cu == 0x5c {
+      last_slash = i
+    }
+  }
+  let dir = if last_slash >= 0 {
+    path.clamped_view(start=0, end=last_slash + 1).to_owned()
+  } else {
+    ""
+  }
+  let base = if last_slash >= 0 {
+    path.clamped_view(start=last_slash + 1, end=n).to_owned()
+  } else {
+    path
+  }
+  let stem = if base.has_suffix(".gmbt") {
+    base.clamped_view(start=0, end=base.length() - 5).to_owned()
+  } else if base.has_suffix(".mbt") {
+    base.clamped_view(start=0, end=base.length() - 4).to_owned()
+  } else {
+    base
+  }
+  @graft_macros.fmt_str!("{:s}_gmbt_{:s}.mbt", dir, stem)
+}
+
+///|
+fn fn_owner_key(owner : String?, name : String) -> String {
+  match owner {
+    Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+    None => name
+  }
+}
+
+fn mono_pkg_fn_key(origin_pkg : String, bare_key : String) -> String {
+  if origin_pkg.is_empty() || bare_key.has_prefix("@") {
+    bare_key
+  } else {
+    @graft_macros.fmt_str!("@{:s}.{:s}", origin_pkg, bare_key)
+  }
+}
+
+///|
+fn extract_tparam_constraints_map(
+  type_params : Array[@syn.TypeParam],
+) -> Map[String, Array[String]] {
+  let out : Map[String, Array[String]] = Map([])
+  for tp in type_params {
+    if !tp.constraints.is_empty() {
+      out[tp.name] = tp.constraints.copy()
+    }
+  }
+  out
+}
+
+///|
+fn blackbox_test_origin_pkg(pkg_name : String) -> String {
+  if pkg_name.is_empty() {
+    "__graft_blackbox_test"
+  } else {
+    @graft_macros.fmt_str!("__graft_blackbox_test::{:s}", pkg_name)
+  }
+}
+
+///|
+fn is_blackbox_test_origin_pkg(origin_pkg : String) -> Bool {
+  origin_pkg == "__graft_blackbox_test" ||
+  origin_pkg.has_prefix("__graft_blackbox_test::")
+}
+
+///|
+/// Indexes an array of `#graft.monomorph` `CoreDecl::Func` templates into a lookup map
+/// suitable for `lower_decls_with_env` and `lower_tuple_decl`.
+pub fn mono_templates_map(
+  decls : Array[@elab.CoreDecl],
+) -> Map[String, MonoFnTemplate] {
+  let out : Map[String, MonoFnTemplate] = Map([])
+  for d in decls {
+    if d is Func(
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      ..
+    ) {
+      let (origin_pkg, _) = split_pkg_qualified_key(name)
+      let key = fn_owner_key(owner, name)
+      out[key] = {
+        owner,
+        name,
+        type_params: type_params.map(fn(tp) { tp.name }),
+        params,
+        ret,
+        err,
+        is_async,
+        is_nocancel,
+        where_bounds,
+        body,
+        attrs: filter_native_attrs(attrs),
+        origin_pkg,
+        symbol_refs: [],
+        type_param_constraints: extract_tparam_constraints_map(type_params),
+      }
+    }
+  }
+  out
+}
+
+///|
+fn span_file_matches_pkg(span_file : String, pkg : String) -> Bool {
+  if span_file.is_empty() || pkg.is_empty() {
+    return false
+  }
+  if span_file.contains(pkg + "/") || span_file.has_prefix(pkg + "/") {
+    return true
+  }
+  let last_seg = match pkg.rev_find("/") {
+    Some(slash) if slash + 1 < pkg.length() =>
+      pkg.clamped_view(start=slash + 1).to_owned()
+    _ => pkg
+  }
+  !last_seg.is_empty() &&
+  (span_file.has_prefix(last_seg + "/") ||
+    span_file.contains("/" + last_seg + "/"))
+}
+
+///|
+fn mono_templates_map_for_pkg(
+  elab_pkg : @elab.ElabPackageResult,
+  local_file_paths : Map[String, Bool],
+) -> Map[String, MonoFnTemplate] {
+  let out : Map[String, MonoFnTemplate] = Map([])
+  for d in elab_pkg.mono_templates {
+    guard d is Func(
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      span~,
+      ..
+    ) else {
+      continue
+    }
+    if !span.file.is_empty() && is_blackbox_test_path(span.file) {
+      continue
+    }
+    let (raw_pkg, bare_name) = split_pkg_qualified_key(name)
+    let bare_key = fn_owner_key(owner, bare_name)
+    let is_local = !span.file.is_empty() && local_file_paths.contains(span.file)
+    let mut origin_pkg = if is_local {
+      elab_pkg.pkg_name
+    } else if !raw_pkg.is_empty() {
+      match elab_pkg.sema_env.resolve_pkg_alias_opt(elab_pkg.pkg_name, raw_pkg) {
+        Some(p) => p
+        None => {
+          let mut found = raw_pkg
+          for p, al in elab_pkg.pkg_aliases {
+            if al == raw_pkg {
+              found = p
+              break
+            }
+          }
+          found
+        }
+      }
+    } else {
+      ""
+    }
+    let mut symbol_refs : Array[@iface.IfaceSymbolRef] = []
+    if !is_local && !elab_pkg.deps_gmbti.is_empty() {
+      let mut best_pkg = origin_pkg
+      let mut best_refs : Array[@iface.IfaceSymbolRef] = []
+      let mut best_score = 0
+      for g in elab_pkg.deps_gmbti {
+        if !origin_pkg.is_empty() && g.pkg != origin_pkg {
+          continue
+        }
+        for f in g.funcs {
+          let f_owner = f.owner.map(fn(o) { o.name })
+          if fn_owner_key(f_owner, f.name) == bare_key &&
+            f.params.length() + f.using_params.length() == params.length() {
+            let mut score = 1
+            if !origin_pkg.is_empty() && g.pkg == origin_pkg {
+              score += 10
+            }
+            if span_file_matches_pkg(span.file, g.pkg) {
+              score += 5
+            }
+            if !f.monomorph_symbols.is_empty() {
+              score += 1
+            }
+            if score > best_score {
+              best_score = score
+              best_pkg = g.pkg
+              best_refs = f.monomorph_symbols
+            }
+          }
+        }
+      }
+      if best_score > 0 {
+        origin_pkg = best_pkg
+        symbol_refs = best_refs
+      }
+    }
+    let tmpl : MonoFnTemplate = {
+      owner,
+      name: bare_name,
+      type_params: type_params.map(fn(tp) { tp.name }),
+      params,
+      ret,
+      err,
+      is_async,
+      is_nocancel,
+      where_bounds,
+      body,
+      attrs: filter_native_attrs(attrs),
+      origin_pkg,
+      symbol_refs,
+      type_param_constraints: extract_tparam_constraints_map(type_params),
+    }
+    let pkg_key = mono_pkg_fn_key(origin_pkg, bare_key)
+    out[pkg_key] = tmpl
+    if is_local || (origin_pkg.is_empty() && !out.contains(bare_key)) {
+      out[bare_key] = tmpl
+    }
+  }
+  out
+}
+
+///|
+fn overlay_blackbox_file_mono_templates(
+  base_mono_fns : Map[String, MonoFnTemplate],
+  elab_pkg : @elab.ElabPackageResult,
+  file_path : String,
+) -> Map[String, MonoFnTemplate] {
+  let bb_origin = blackbox_test_origin_pkg(elab_pkg.pkg_name)
+  let mut overlaid : Map[String, MonoFnTemplate]? = None
+  for d in elab_pkg.mono_templates {
+    guard d is Func(
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      span~,
+      ..
+    ) else {
+      continue
+    }
+    if span.file.is_empty() || !src_file_matches(span.file, file_path) {
+      continue
+    }
+    let (_, bare_name) = split_pkg_qualified_key(name)
+    let bare_key = fn_owner_key(owner, bare_name)
+    let tmpl : MonoFnTemplate = {
+      owner,
+      name: bare_name,
+      type_params: type_params.map(fn(tp) { tp.name }),
+      params,
+      ret,
+      err,
+      is_async,
+      is_nocancel,
+      where_bounds,
+      body,
+      attrs: filter_native_attrs(attrs),
+      origin_pkg: bb_origin,
+      symbol_refs: [],
+      type_param_constraints: extract_tparam_constraints_map(type_params),
+    }
+    let dst = match overlaid {
+      Some(m) => m
+      None => {
+        let m = base_mono_fns.copy()
+        overlaid = Some(m)
+        m
+      }
+    }
+    dst[mono_pkg_fn_key(bb_origin, bare_key)] = tmpl
+    dst[bare_key] = tmpl
+  }
+  overlaid.unwrap_or(base_mono_fns)
+}
+
+///|
+fn is_moonbit_builtin_type(name : String) -> Bool {
+  match name {
+    "Unit"
+    | "Bool"
+    | "Byte"
+    | "Char"
+    | "Int"
+    | "Int16"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt16"
+    | "UInt32"
+    | "UInt64"
+    | "Float"
+    | "Double"
+    | "BigInt"
+    | "String"
+    | "StringView"
+    | "Bytes"
+    | "BytesView"
+    | "Array"
+    | "ArrayView"
+    | "FixedArray"
+    | "ReadOnlyArray"
+    | "Option"
+    | "Result"
+    | "Map"
+    | "Set"
+    | "Ref"
+    | "Iter"
+    | "Iter2"
+    | "Json"
+    | "Error"
+    | "BenchError"
+    | "Failure"
+    | "InspectError"
+    | "SnapshotError"
+    | "SourceLoc"
+    | "ArgsLoc"
+    | "FuncRef"
+    | "MutArrayView"
+    | "UninitializedArray"
+    | "V128"
+    | "StringBuilder"
+    | "Hasher"
+    | "Show"
+    | "Eq"
+    | "Compare"
+    | "Hash"
+    | "Default"
+    | "Logger"
+    | "Debug"
+    | "Repr"
+    | "ToJson"
+    | "FromJson"
+    | "Add"
+    | "Sub"
+    | "Mul"
+    | "Div"
+    | "Mod"
+    | "Neg"
+    | "BitAnd"
+    | "BitOr"
+    | "BitXOr"
+    | "Shl"
+    | "Shr"
+    | "Tuple"
+    | "NamedTuple"
+    | "Self" => true
+    _ => false
+  }
+}
+
+///|
+priv struct BlackboxQualCtx {
+  pkg_alias : String
+  base_pkg : String
+  current_pkg : String
+  local_types : Map[String, Bool]
+}
+
+///|
+fn BlackboxQualCtx::with_type_params(
+  self : BlackboxQualCtx,
+  type_params : Array[String],
+) -> BlackboxQualCtx {
+  let scope_types = self.local_types.copy()
+  for tp in type_params {
+    scope_types[tp] = true
+  }
+  { ..self, local_types: scope_types, }
+}
+
+///|
+fn BlackboxQualCtx::with_syn_type_params(
+  self : BlackboxQualCtx,
+  type_params : Array[@syn.TypeParam],
+) -> BlackboxQualCtx {
+  let scope_types = self.local_types.copy()
+  for tp in type_params {
+    scope_types[tp.name] = true
+  }
+  { ..self, local_types: scope_types, }
+}
+
+///|
+fn qualify_blackbox_type_id(def : @sema.TypeId) using (
+  bb : BlackboxQualCtx,
+) -> @sema.TypeId {
+  if def.name.is_empty() {
+    return def
+  }
+  if !bb.pkg_alias.is_empty() &&
+    !bb.base_pkg.is_empty() &&
+    def.pkg == bb.base_pkg &&
+    !bb.local_types.contains(def.name) {
+    return { pkg: bb.pkg_alias, name: def.name, }
+  }
+  if is_moonbit_builtin_type(def.name) {
+    return def
+  }
+  let is_same_or_base = def.pkg.is_empty() ||
+    def.pkg == bb.base_pkg ||
+    def.pkg == bb.current_pkg
+  if bb.local_types.contains(def.name) && is_same_or_base {
+    return { pkg: "", name: def.name, }
+  }
+  if !bb.pkg_alias.is_empty() && is_same_or_base {
+    { pkg: bb.pkg_alias, name: def.name, }
+  } else {
+    def
+  }
+}
+
+///|
+fn qualify_blackbox_trait_id(def : @sema.TraitId) using (
+  bb : BlackboxQualCtx,
+) -> @sema.TraitId {
+  if def.name.is_empty() {
+    return def
+  }
+  if !bb.pkg_alias.is_empty() &&
+    !bb.base_pkg.is_empty() &&
+    def.pkg == bb.base_pkg &&
+    !bb.local_types.contains(def.name) {
+    return { pkg: bb.pkg_alias, name: def.name, }
+  }
+  if is_moonbit_builtin_type(def.name) ||
+    @sema.is_builtin_prelude_trait_name(def.name) {
+    return def
+  }
+  let is_same_or_base = def.pkg.is_empty() ||
+    def.pkg == bb.base_pkg ||
+    def.pkg == bb.current_pkg
+  if bb.local_types.contains(def.name) && is_same_or_base {
+    return { pkg: "", name: def.name, }
+  }
+  if !bb.pkg_alias.is_empty() && is_same_or_base {
+    { pkg: bb.pkg_alias, name: def.name, }
+  } else {
+    def
+  }
+}
+
+///|
+fn qualify_blackbox_err(err : @sema.ErrTy) using (
+  bb : BlackboxQualCtx,
+) -> @sema.ErrTy {
+  match err {
+    Typed(t) => .Typed(qualify_blackbox_ty(t))
+    MaybeError(t) => .MaybeError(qualify_blackbox_ty(t))
+    other => other
+  }
+}
+
+///|
+fn qualify_blackbox_ty(ty : @sema.Ty) using (bb : BlackboxQualCtx) -> @sema.Ty {
+  match ty {
+    Named(def~, args~) =>
+      .Named(
+        def=qualify_blackbox_type_id(def),
+        args=args.map(fn(a) { qualify_blackbox_ty(a) }),
+      )
+    MatchTypeApp(def~, args~) =>
+      .MatchTypeApp(
+        def=qualify_blackbox_type_id(def),
+        args=args.map(fn(a) { qualify_blackbox_ty(a) }),
+      )
+    AssocProj(base~, trait_id~, assoc~, args~) =>
+      .AssocProj(
+        base=qualify_blackbox_ty(base),
+        trait_id=trait_id.map(fn(tid) { qualify_blackbox_type_id(tid) }),
+        assoc~,
+        args=args.map(fn(a) { qualify_blackbox_ty(a) }),
+      )
+    TraitObj(def~) => .TraitObj(def=qualify_blackbox_trait_id(def))
+    _ => map_ty_children(ty, fn(child) { qualify_blackbox_ty(child) })
+  }
+}
+
+///|
+fn qualify_blackbox_pat(pat : @elab.CorePat) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CorePat {
+  match pat {
+    Wildcard | Lit(_) => pat
+    Bind(id, ty~) => .Bind(id, ty=qualify_blackbox_ty(ty))
+    Tuple(ps) => .Tuple(ps.map(fn(p) { qualify_blackbox_pat(p) }))
+    NamedTuple(fields~, has_rest~, expected_labels~) =>
+      .NamedTuple(
+        fields=fields.map(fn(f) { (f.0, qualify_blackbox_pat(f.1)) }),
+        has_rest~,
+        expected_labels~,
+      )
+    Array(prefix~, rest~, suffix~) =>
+      .Array(
+        prefix=prefix.map(fn(p) { qualify_blackbox_pat(p) }),
+        rest~,
+        suffix=suffix.map(fn(p) { qualify_blackbox_pat(p) }),
+      )
+    Range(lhs~, rhs~, inclusive~) =>
+      .Range(
+        lhs=qualify_blackbox_pat(lhs),
+        rhs=qualify_blackbox_pat(rhs),
+        inclusive~,
+      )
+    Ctor(def~, name~, args~) =>
+      .Ctor(
+        def=qualify_blackbox_type_id(def),
+        name~,
+        args=args.map(fn(a) { (a.0, qualify_blackbox_pat(a.1)) }),
+      )
+    Record(def~, fields~, is_closed~) =>
+      .Record(
+        def=qualify_blackbox_type_id(def),
+        fields=fields.map(fn(f) { (f.0, qualify_blackbox_pat(f.1)) }),
+        is_closed~,
+      )
+    Or(a, b) => .Or(qualify_blackbox_pat(a), qualify_blackbox_pat(b))
+    Alias(pat=inner, binder~, ty~) =>
+      .Alias(
+        pat=qualify_blackbox_pat(inner),
+        binder~,
+        ty=qualify_blackbox_ty(ty),
+      )
+  }
+}
+
+///|
+fn qualify_blackbox_param(p : @elab.CoreParam) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CoreParam {
+  let kind : @elab.CoreParamKind = match p.kind {
+    Defaulted(e) => .Defaulted(qualify_blackbox_expr(e))
+    other => other
+  }
+  { id: p.id, ty: qualify_blackbox_ty(p.ty), kind, }
+}
+
+///|
+fn qualify_blackbox_arm(arm : @elab.CoreArm) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CoreArm {
+  {
+    pat: qualify_blackbox_pat(arm.pat),
+    guard_: arm.guard_.map(fn(g) { qualify_blackbox_expr(g) }),
+    body: qualify_blackbox_expr(arm.body),
+    span: arm.span,
+  }
+}
+
+///|
+fn qualify_blackbox_expr(expr : @elab.CoreExpr) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CoreExpr {
+  match expr {
+    Lit(l, ty~, span~) => .Lit(l, ty=qualify_blackbox_ty(ty), span~)
+    Local(id, ty~, span~) => .Local(id, ty=qualify_blackbox_ty(ty), span~)
+    Global(name~, ty~, span~) =>
+      .Global(name~, ty=qualify_blackbox_ty(ty), span~)
+    MethodRef(owner~, name~, ty~, span~) =>
+      .MethodRef(
+        owner=qualify_blackbox_type_id(owner),
+        name~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Unary(op~, expr=e, ty~, span~) =>
+      .Unary(
+        op~,
+        expr=qualify_blackbox_expr(e),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Binary(op~, lhs~, rhs~, ty~, span~) =>
+      .Binary(
+        op~,
+        lhs=qualify_blackbox_expr(lhs),
+        rhs=qualify_blackbox_expr(rhs),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Field(record~, name~, ty~, span~) =>
+      .Field(
+        record=qualify_blackbox_expr(record),
+        name~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    TupleIndex(tuple~, index~, ty~, span~) =>
+      .TupleIndex(
+        tuple=qualify_blackbox_expr(tuple),
+        index~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Index(target~, index~, ty~, span~) =>
+      .Index(
+        target=qualify_blackbox_expr(target),
+        index=qualify_blackbox_expr(index),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Slice(target~, start~, end~, ty~, span~) =>
+      .Slice(
+        target=qualify_blackbox_expr(target),
+        start=start.map(fn(e) { qualify_blackbox_expr(e) }),
+        end=end.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Call(callee~, args~, ty~, span~) =>
+      .Call(
+        callee=qualify_blackbox_expr(callee),
+        args=args.map(fn(a) { (a.0, qualify_blackbox_expr(a.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    MethodCall(receiver~, name~, args~, cascade~, ty~, span~) =>
+      .MethodCall(
+        receiver=qualify_blackbox_expr(receiver),
+        name~,
+        args=args.map(fn(a) { (a.0, qualify_blackbox_expr(a.1)) }),
+        cascade~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Record(def~, fields~, ty~, span~) =>
+      .Record(
+        def=qualify_blackbox_type_id(def),
+        fields=fields.map(fn(f) { (f.0, qualify_blackbox_expr(f.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    RecordUpdate(base~, def~, fields~, ty~, span~) =>
+      .RecordUpdate(
+        base=qualify_blackbox_expr(base),
+        def=qualify_blackbox_type_id(def),
+        fields=fields.map(fn(f) { (f.0, qualify_blackbox_expr(f.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Ctor(def~, name~, args~, ty~, span~) =>
+      .Ctor(
+        def=qualify_blackbox_type_id(def),
+        name~,
+        args=args.map(fn(a) { (a.0, qualify_blackbox_expr(a.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Tuple(elems~, ty~, span~) =>
+      .Tuple(
+        elems=elems.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    NamedTuple(fields~, ty~, span~) =>
+      .NamedTuple(
+        fields=fields.map(fn(f) { (f.0, qualify_blackbox_expr(f.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    NamedTupleUpdate(base~, updates~, ty~, span~) =>
+      .NamedTupleUpdate(
+        base=qualify_blackbox_expr(base),
+        updates=updates.map(fn(u) { (u.0, qualify_blackbox_expr(u.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    NamedTupleField(record~, name~, index~, arity~, ty~, span~) =>
+      .NamedTupleField(
+        record=qualify_blackbox_expr(record),
+        name~,
+        index~,
+        arity~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Array(elems~, ty~, span~) =>
+      .Array(
+        elems=elems.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    MapLit(entries~, ty~, span~) =>
+      .MapLit(
+        entries=entries.map(fn(e) { (e.0, qualify_blackbox_expr(e.1)) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Interp(parts~, span~) =>
+      .Interp(
+        parts=parts.map(
+          fn(p) -> @elab.CoreInterpPart {
+            match p {
+              Text(s) => .Text(s)
+              Expr(e) => .Expr(qualify_blackbox_expr(e))
+            }
+          },
+        ),
+        span~,
+      )
+    Lambda(params~, body~, is_nocancel~, ty~, span~) =>
+      .Lambda(
+        params=params.map(fn(p) { qualify_blackbox_param(p) }),
+        body=qualify_blackbox_expr(body),
+        is_nocancel~,
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Let(binder~, mutable~, ty~, val~, body~, result_ty~, span~) =>
+      .Let(
+        binder~,
+        mutable~,
+        ty=qualify_blackbox_ty(ty),
+        val=qualify_blackbox_expr(val),
+        body=qualify_blackbox_expr(body),
+        result_ty=qualify_blackbox_ty(result_ty),
+        span~,
+      )
+    LetPat(pat~, val~, body~, ty~, span~) =>
+      .LetPat(
+        pat=qualify_blackbox_pat(pat),
+        val=qualify_blackbox_expr(val),
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    LetFn(
+      binder~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      fn_body~,
+      body~,
+      ty~,
+      span~,
+    ) =>
+      .LetFn(
+        binder~,
+        params=params.map(fn(p) { qualify_blackbox_param(p) }),
+        ret=qualify_blackbox_ty(ret),
+        err=err.map(fn(e) { qualify_blackbox_err(e) }),
+        is_async~,
+        is_nocancel~,
+        fn_body=qualify_blackbox_expr(fn_body),
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Assign(target~, op~, value~, ty~, span~) =>
+      .Assign(
+        target=qualify_blackbox_expr(target),
+        op~,
+        value=qualify_blackbox_expr(value),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Seq(stmts~, last~, ty~, span~) =>
+      .Seq(
+        stmts=stmts.map(fn(e) { qualify_blackbox_expr(e) }),
+        last=qualify_blackbox_expr(last),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Block(stmts~, last~, ty~, span~) =>
+      .Block(
+        stmts=stmts.map(fn(e) { qualify_blackbox_expr(e) }),
+        last=qualify_blackbox_expr(last),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    If(cond~, then_~, else_~, ty~, span~) =>
+      .If(
+        cond=qualify_blackbox_expr(cond),
+        then_=qualify_blackbox_expr(then_),
+        else_=else_.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Match(scrut~, arms~, ty~, span~) =>
+      .Match(
+        scrut=qualify_blackbox_expr(scrut),
+        arms=arms.map(fn(a) { qualify_blackbox_arm(a) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Guard(cond~, otherwise~, body~, ty~, span~) =>
+      .Guard(
+        cond=qualify_blackbox_expr(cond),
+        otherwise=otherwise.map(fn(e) { qualify_blackbox_expr(e) }),
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Defer(is_err~, expr=d, body~, ty~, span~) =>
+      .Defer(
+        is_err~,
+        expr=qualify_blackbox_expr(d),
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    While(cond~, body~, ty~, span~) =>
+      .While(
+        cond=qualify_blackbox_expr(cond),
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    For(inits~, cond~, steps~, body~, else_~, ty~, span~) =>
+      .For(
+        inits=inits.map(
+          fn(it) {
+            (it.0, qualify_blackbox_ty(it.1), qualify_blackbox_expr(it.2))
+          },
+        ),
+        cond=cond.map(fn(e) { qualify_blackbox_expr(e) }),
+        steps=steps.map(fn(st) { (st.0, qualify_blackbox_expr(st.1)) }),
+        body=qualify_blackbox_expr(body),
+        else_=else_.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    ForEach(pats~, iter~, body~, else_~, ty~, span~) =>
+      .ForEach(
+        pats=pats.map(fn(p) { qualify_blackbox_pat(p) }),
+        iter=qualify_blackbox_expr(iter),
+        body=qualify_blackbox_expr(body),
+        else_=else_.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Try(body~, catch_~, noraise_~, ty~, span~) =>
+      .Try(
+        body=qualify_blackbox_expr(body),
+        catch_=catch_.map(fn(a) { qualify_blackbox_arm(a) }),
+        noraise_=noraise_.map(
+          fn(arms) { arms.map(fn(a) { qualify_blackbox_arm(a) }) },
+        ),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    TryBang(body~, ty~, span~) =>
+      .TryBang(
+        body=qualify_blackbox_expr(body),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Return(value~, ty~, span~) =>
+      .Return(
+        value=value.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Raise(value~, ty~, span~) =>
+      .Raise(
+        value=qualify_blackbox_expr(value),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Break(value~, ty~, span~) =>
+      .Break(
+        value=value.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Continue(args~, ty~, span~) =>
+      .Continue(
+        args=args.map(fn(e) { qualify_blackbox_expr(e) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    Ascribe(expr=e, target_ty~, span~) =>
+      .Ascribe(
+        expr=qualify_blackbox_expr(e),
+        target_ty=qualify_blackbox_ty(target_ty),
+        span~,
+      )
+    AsTrait(expr=e, trait_id~, span~) =>
+      .AsTrait(
+        expr=qualify_blackbox_expr(e),
+        trait_id=qualify_blackbox_trait_id(trait_id),
+        span~,
+      )
+    IsPat(expr=e, pat~, span~) =>
+      .IsPat(
+        expr=qualify_blackbox_expr(e),
+        pat=qualify_blackbox_pat(pat),
+        span~,
+      )
+    DotVariant(name~, args~, expected_enum~, ty~, span~) =>
+      .DotVariant(
+        name~,
+        args=args.map(fn(a) { (a.0, qualify_blackbox_expr(a.1)) }),
+        expected_enum=expected_enum.map(fn(d) { qualify_blackbox_type_id(d) }),
+        ty=qualify_blackbox_ty(ty),
+        span~,
+      )
+    ConstValue(ty=cty, kind~, result_ty~, span~) =>
+      .ConstValue(
+        ty=qualify_blackbox_ty(cty),
+        kind~,
+        result_ty=qualify_blackbox_ty(result_ty),
+        span~,
+      )
+    InlineMatch(..) | TuplePrim(..) | Hole(..) | Passthrough(..) | Raw(..) =>
+      expr
+  }
+}
+
+///|
+fn qualify_blackbox_owner_name(raw : String) using (
+  bb : BlackboxQualCtx,
+) -> String {
+  if raw.is_empty() ||
+    raw.has_prefix("@") ||
+    raw.contains(".") ||
+    is_moonbit_builtin_type(raw) ||
+    bb.local_types.contains(raw) ||
+    bb.pkg_alias.is_empty() {
+    raw
+  } else {
+    "@\{bb.pkg_alias}.\{raw}"
+  }
+}
+
+///|
+fn qualify_blackbox_trait_name(raw : String) using (
+  bb : BlackboxQualCtx,
+) -> String {
+  if raw.is_empty() ||
+    raw.has_prefix("@") ||
+    raw.contains(".") ||
+    is_moonbit_builtin_type(raw) ||
+    @sema.is_builtin_prelude_trait_name(raw) ||
+    bb.local_types.contains(raw) ||
+    bb.pkg_alias.is_empty() {
+    raw
+  } else {
+    "@\{bb.pkg_alias}.\{raw}"
+  }
+}
+
+///|
+fn qualify_blackbox_type_params(
+  type_params : Array[@syn.TypeParam],
+) using (bb : BlackboxQualCtx) -> Array[@syn.TypeParam] {
+  type_params.map(
+    fn(tp) {
+      {
+        ..tp,
+        constraints: tp.constraints.map(
+          fn(c) { qualify_blackbox_trait_name(c.trim().to_owned()) },
+        ),
+      }
+    },
+  )
+}
+
+///|
+fn qualify_blackbox_where_bound(
+  wb : @elab.CoreWhereBound,
+) using (bb : BlackboxQualCtx) -> @elab.CoreWhereBound {
+  match wb {
+    All(target~, trait_id~) =>
+      .All(
+        target=qualify_blackbox_ty(target),
+        trait_id=qualify_blackbox_trait_id(trait_id),
+      )
+    AllDistinct(target~) => .AllDistinct(target=qualify_blackbox_ty(target))
+    ConstEq(lhs~, rhs~) =>
+      .ConstEq(lhs=qualify_blackbox_ty(lhs), rhs=qualify_blackbox_ty(rhs))
+    AssocBound(proj~, trait_id~) =>
+      .AssocBound(
+        proj=qualify_blackbox_ty(proj),
+        trait_id=qualify_blackbox_trait_id(trait_id),
+      )
+    AssocEq(proj~, rhs~) =>
+      .AssocEq(proj=qualify_blackbox_ty(proj), rhs=qualify_blackbox_ty(rhs))
+  }
+}
+
+///|
+fn qualify_blackbox_decl_scoped(decl : @elab.CoreDecl) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CoreDecl {
+  match decl {
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) =>
+      .Func(
+        vis~,
+        owner=owner.map(fn(o) { qualify_blackbox_owner_name(o) }),
+        name~,
+        type_params=qualify_blackbox_type_params(type_params),
+        where_bounds=where_bounds.map(fn(wb) { qualify_blackbox_where_bound(wb) }),
+        params=params.map(fn(p) { qualify_blackbox_param(p) }),
+        ret=qualify_blackbox_ty(ret),
+        err=qualify_blackbox_err(err),
+        is_async~,
+        is_nocancel~,
+        body=qualify_blackbox_expr(body),
+        attrs~,
+        docs~,
+        span~,
+      )
+    Impl(
+      vis~,
+      type_params~,
+      where_bounds~,
+      trait_name~,
+      self_ty~,
+      method_name~,
+      params~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) =>
+      .Impl(
+        vis~,
+        type_params=qualify_blackbox_type_params(type_params),
+        where_bounds=where_bounds.map(fn(wb) { qualify_blackbox_where_bound(wb) }),
+        trait_name=qualify_blackbox_trait_name(trait_name),
+        self_ty=qualify_blackbox_ty(self_ty),
+        method_name~,
+        params=params.map(fn(p) { qualify_blackbox_param(p) }),
+        err=err.map(fn(e) { qualify_blackbox_err(e) }),
+        is_async~,
+        is_nocancel~,
+        body=qualify_blackbox_expr(body),
+        attrs~,
+        docs~,
+        span~,
+      )
+    ExternFunc(vis~, abi~, name~, params~, ret~, symbol~, attrs~, docs~, span~) =>
+      .ExternFunc(
+        vis~,
+        abi~,
+        name~,
+        params=params.map(fn(p) { qualify_blackbox_param(p) }),
+        ret=qualify_blackbox_ty(ret),
+        symbol~,
+        attrs~,
+        docs~,
+        span~,
+      )
+    Struct(vis~, name~, type_params~, fields~, attrs~, docs~, span~) =>
+      .Struct(
+        vis~,
+        name~,
+        type_params~,
+        fields=fields.map(fn(f) { { ..f, ty: qualify_blackbox_ty(f.ty), } }),
+        attrs~,
+        docs~,
+        span~,
+      )
+    TupleStruct(vis~, name~, type_params~, elems~, attrs~, docs~, span~) =>
+      .TupleStruct(
+        vis~,
+        name~,
+        type_params~,
+        elems=elems.map(fn(e) { qualify_blackbox_ty(e) }),
+        attrs~,
+        docs~,
+        span~,
+      )
+    Enum(
+      vis~,
+      name~,
+      type_params~,
+      variants~,
+      is_error~,
+      attrs~,
+      docs~,
+      span~
+    ) =>
+      .Enum(
+        vis~,
+        name~,
+        type_params~,
+        variants=variants.map(
+          fn(v) {
+            {
+              ..v,
+              params: v.params.map(
+                fn(p) { { ..p, ty: qualify_blackbox_ty(p.ty), } },
+              ),
+            }
+          },
+        ),
+        is_error~,
+        attrs~,
+        docs~,
+        span~,
+      )
+    TypeAlias(vis~, name~, type_params~, target~, attrs~, docs~, span~) =>
+      .TypeAlias(
+        vis~,
+        name~,
+        type_params~,
+        target=qualify_blackbox_ty(target),
+        attrs~,
+        docs~,
+        span~,
+      )
+    _ => decl
+  }
+}
+
+///|
+fn qualify_blackbox_decl(decl : @elab.CoreDecl) using (
+  bb : BlackboxQualCtx,
+) -> @elab.CoreDecl {
+  match decl {
+    Func(type_params~, ..) | Impl(type_params~, ..) =>
+      qualify_blackbox_decl_scoped(
+        decl,
+        using bb = bb.with_syn_type_params(type_params),
+      )
+    Struct(type_params~, ..)
+    | TupleStruct(type_params~, ..)
+    | Enum(type_params~, ..)
+    | TypeAlias(type_params~, ..) =>
+      qualify_blackbox_decl_scoped(
+        decl,
+        using bb = bb.with_type_params(type_params),
+      )
+    ExternFunc(..) => qualify_blackbox_decl_scoped(decl)
+    Test(name~, params~, err~, is_async~, body~, attrs~, docs~, span~) =>
+      .Test(
+        name~,
+        params=params.map(fn(p) { { ..p, ty: qualify_blackbox_ty(p.ty), } }),
+        err=err.map(fn(e) { qualify_blackbox_err(e) }),
+        is_async~,
+        body=qualify_blackbox_expr(body),
+        attrs~,
+        docs~,
+        span~,
+      )
+    Const(vis~, name~, ty~, value~, attrs~, docs~, span~) =>
+      .Const(
+        vis~,
+        name~,
+        ty=qualify_blackbox_ty(ty),
+        value=qualify_blackbox_expr(value),
+        attrs~,
+        docs~,
+        span~,
+      )
+    Let(vis~, name~, ty~, value~, attrs~, docs~, span~) =>
+      .Let(
+        vis~,
+        name~,
+        ty=ty.map(fn(t) { qualify_blackbox_ty(t) }),
+        value=qualify_blackbox_expr(value),
+        attrs~,
+        docs~,
+        span~,
+      )
+    Using(..)
+    | AssocTrait(..)
+    | AssocImpl(..)
+    | HktTrait(..)
+    | HktImpl(..)
+    | RawBlock(..) => decl
+  }
+}
+
+///|
+fn blackbox_pkg_base_and_alias(
+  pkg_name : String,
+  pkg_aliases : Map[String, String],
+) -> #(base_pkg : String, alias_name : String) {
+  let base_pkg = if pkg_name.has_suffix("_blackbox_test") {
+    pkg_name.clamped_view(start=0, end=pkg_name.length() - 14).to_owned()
+  } else {
+    pkg_name
+  }
+  if base_pkg.is_empty() {
+    return #(base_pkg = "", alias_name = "")
+  }
+  let alias_name = match pkg_aliases.get(base_pkg) {
+    Some(al) if !al.is_empty() => al
+    _ => safe_fallback_pkg_alias(base_pkg)
+  }
+  #(base_pkg~, alias_name~)
+}
+
+///|
+fn is_ident_start_cu(cu : UInt16) -> Bool {
+  (cu >= 0x41 && cu <= 0x5a) || (cu >= 0x61 && cu <= 0x7a) || cu == 0x5f
+}
+
+///|
+fn is_ident_cont_cu(cu : UInt16) -> Bool {
+  is_ident_start_cu(cu) || (cu >= 0x30 && cu <= 0x39)
+}
+
+///|
+fn skip_raw_ws_and_comments(code : String, start : Int32) -> Int32 {
+  let n = code.length()
+  let mut i = start
+  while i < n {
+    let cu = code.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d {
+      i += 1
+    } else if cu == 0x2f && i + 1 < n && code.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+fn skip_raw_balanced_parens(code : String, start : Int32) -> Int32 {
+  let n = code.length()
+  if start >= n || code.code_unit_at(start) != 0x28 {
+    return start
+  }
+  let mut i = start + 1
+  let mut depth = 1
+  while i < n && depth > 0 {
+    let cu = code.code_unit_at(i)
+    if cu == 0x22 || cu == 0x27 {
+      let quote = cu
+      i += 1
+      while i < n {
+        let qcu = code.code_unit_at(i)
+        if qcu == 0x5c {
+          i += 2
+        } else if qcu == quote {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+    } else if cu == 0x2f && i + 1 < n && code.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+    } else if cu == 0x23 && i + 1 < n && code.code_unit_at(i + 1) == 0x7c {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+    } else if cu == 0x28 {
+      depth += 1
+      i += 1
+    } else if cu == 0x29 {
+      depth -= 1
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  i
+}
+
+///|
+fn read_raw_ident(code : String, start : Int32) -> #(
+  ident : String,
+  next : Int32,
+) {
+  let n = code.length()
+  if start >= n || !is_ident_start_cu(code.code_unit_at(start)) {
+    return #(ident = "", next = start)
+  }
+  let mut i = start + 1
+  while i < n && is_ident_cont_cu(code.code_unit_at(i)) {
+    i += 1
+  }
+  #(ident = code.clamped_view(start~, end=i).to_owned(), next = i)
+}
+
+///|
+/// Extracts local type names declared by a `CoreDecl::RawBlock` (such as
+/// `suberror`, `enum`, `struct`, `trait`, `type`, `typealias`, or `using`).
+fn collect_raw_block_type_names(
+  code : String,
+  out : Map[String, Bool],
+) -> Unit {
+  let n = code.length()
+  let mut i = skip_raw_ws_and_comments(code, 0)
+  while i < n && code.code_unit_at(i) == 0x23 {
+    i += 1
+    while i < n {
+      let cu = code.code_unit_at(i)
+      if is_ident_cont_cu(cu) || cu == 0x2e || cu == 0x40 {
+        i += 1
+      } else {
+        break
+      }
+    }
+    i = skip_raw_ws_and_comments(code, i)
+    if i < n && code.code_unit_at(i) == 0x28 {
+      i = skip_raw_balanced_parens(code, i)
+      i = skip_raw_ws_and_comments(code, i)
+    }
+  }
+  while i < n {
+    let tok = read_raw_ident(code, i)
+    if tok.ident.is_empty() {
+      return
+    }
+    match tok.ident {
+      "pub" => {
+        i = skip_raw_ws_and_comments(code, tok.next)
+        if i < n && code.code_unit_at(i) == 0x28 {
+          i = skip_raw_balanced_parens(code, i)
+          i = skip_raw_ws_and_comments(code, i)
+        }
+      }
+      "priv" | "abstract" | "extern" | "readonly" =>
+        i = skip_raw_ws_and_comments(code, tok.next)
+      "suberror" | "enum" | "struct" | "trait" | "type" | "typealias" => {
+        let j = skip_raw_ws_and_comments(code, tok.next)
+        let tname = read_raw_ident(code, j).ident
+        if !tname.is_empty() {
+          out[tname] = true
+        }
+        return
+      }
+      "using" => {
+        let mut j = tok.next
+        while j < n && code.code_unit_at(j) != 0x7b {
+          j += 1
+        }
+        if j >= n {
+          return
+        }
+        j += 1
+        while j < n {
+          j = skip_raw_ws_and_comments(code, j)
+          if j >= n || code.code_unit_at(j) == 0x7d {
+            return
+          }
+          let first = read_raw_ident(code, j)
+          if first.ident.is_empty() {
+            j += 1
+            continue
+          }
+          let item = if first.ident == "type" || first.ident == "trait" {
+            read_raw_ident(code, skip_raw_ws_and_comments(code, first.next))
+          } else {
+            first
+          }
+          let j3 = skip_raw_ws_and_comments(code, item.next)
+          let maybe_as = read_raw_ident(code, j3)
+          let bound = if maybe_as.ident == "as" {
+            read_raw_ident(code, skip_raw_ws_and_comments(code, maybe_as.next))
+          } else {
+            #(ident = item.ident, next = j3)
+          }
+          if !bound.ident.is_empty() {
+            out[bound.ident] = true
+          }
+          j = skip_raw_ws_and_comments(code, bound.next)
+          if j < n && code.code_unit_at(j) == 0x2c {
+            j += 1
+          }
+        }
+        return
+      }
+      _ => return
+    }
+  }
+}
+
+///|
+fn collect_local_type_names_into(
+  decls : Array[@elab.CoreDecl],
+  out : Map[String, Bool],
+) -> Unit {
+  for d in decls {
+    match d {
+      Struct(name~, ..)
+      | TupleStruct(name~, ..)
+      | Enum(name~, ..)
+      | TypeAlias(name~, ..) => out[name] = true
+      Using(items~, ..) =>
+        for it in items {
+          let entry = parse_reexport_entry(it.0)
+          if entry.kind is Type || entry.kind is Trait {
+            let local_name = entry.alias_.unwrap_or(entry.name)
+            if !local_name.is_empty() {
+              out[local_name] = true
+            }
+          }
+        }
+      RawBlock(code~, ..) => collect_raw_block_type_names(code, out)
+      _ => ()
+    }
+  }
+}
+
+///|
+fn is_blackbox_test_path(path : String) -> Bool {
+  (path.has_suffix("_test.gmbt") || path.has_suffix("_test.mbt")) &&
+  !(path.has_suffix("_wbtest.gmbt") || path.has_suffix("_wbtest.mbt"))
+}
+
+///|
+fn is_wbtest_file(file : @elab.ElabFileResult) -> Bool {
+  !is_blackbox_test_path(file.path) &&
+  (file.is_test_file ||
+    file.path.has_suffix("_wbtest.gmbt") ||
+    file.path.has_suffix("_wbtest.mbt"))
+}
+
+///|
+/// Scans all identifier tokens from whitebox test files so `body_filter` runs
+/// that skip lowering `_wbtest.gmbt` files still preserve any `priv` `*_M<method>`
+/// wrapper referenced by whitebox tests (guarded with `#warnings("-unused_value")`).
+fn collect_wbtest_idents(
+  elab_pkg : @elab.ElabPackageResult,
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  for file in elab_pkg.files {
+    if is_wbtest_file(file) {
+      let src = file.src
+      let n = src.length()
+      let mut i = 0
+      while i < n {
+        if is_ident_start_cu(src.code_unit_at(i)) {
+          let start = i
+          i += 1
+          while i < n && is_ident_cont_cu(src.code_unit_at(i)) {
+            i += 1
+          }
+          out[src.clamped_view(start~, end=i).to_owned()] = true
+        } else {
+          i += 1
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
+priv struct PreparedPkgFile {
+  file_idx : Int32
+  file : @elab.ElabFileResult
+  mbt_path : String
+  decls : Array[@elab.CoreDecl]
+  hidden_decls : Map[String, Bool]
+  promo_errors : Array[LowerError]
+  macro_decl_indices : Array[Int32]
+}
+
+///|
+fn prepare_pkg_file(
+  file_idx : Int32,
+  file : @elab.ElabFileResult,
+  elab_pkg : @elab.ElabPackageResult,
+  mono_export_reach : MonoExportReach,
+  tolerant : Bool,
+) -> PreparedPkgFile raise LowerError {
+  let mbt_path = gmbt_to_mbt_path(file.path)
+  let #(decls = file_decls, hidden_decls~, errors = promo_errors) : #(
+    decls : Array[@elab.CoreDecl],
+    hidden_decls : Map[String, Bool],
+    errors : Array[LowerError],
+  ) = if file.is_test_file {
+    #(decls = file.decls.copy(), hidden_decls = Map([]), errors = [])
+  } else {
+    promote_decls_for_mono_export(
+      file.decls,
+      mono_export_reach,
+      elab_pkg.sema_env,
+      elab_pkg.pkg_name,
+    )
+  }
+  if !promo_errors.is_empty() && !tolerant {
+    raise promo_errors[0]
+  }
+  let macro_flag : Array[Bool] = Array::make(file_decls.length(), false)
+  for mi in file.macro_decl_indices {
+    if mi >= 0 && mi < macro_flag.length() {
+      macro_flag[mi] = true
+    }
+  }
+  let seen_fn_keys : Map[String, Bool] = Map([])
+  for fd in file_decls {
+    if fd is Func(owner~, name~, ..) {
+      seen_fn_keys[fn_owner_key(owner, name)] = true
+    }
+  }
+  for mt in elab_pkg.mono_templates {
+    if mt is Func(vis~, owner~, name~, type_params~, attrs~, span~, ..) &&
+      !span.file.is_empty() &&
+      src_file_matches(span.file, file.path) &&
+      (has_graft_attr(attrs, "specialize") ||
+        has_graft_attr(attrs, "export_mbt") ||
+        ((vis is PubReadonly || vis is PubOpen || vis is PubAll) &&
+          type_params.is_empty() &&
+          !has_graft_attr(attrs, "monomorph") &&
+          !has_graft_attr(attrs, "intrinsic"))) {
+      let fk = fn_owner_key(owner, name)
+      if !seen_fn_keys.contains(fk) {
+        seen_fn_keys[fk] = true
+        let mut insert_at = file_decls.length()
+        if span.line > 0 {
+          for i in 0..<file_decls.length() {
+            let dsp = file_decls[i].span()
+            if dsp.line > span.line {
+              insert_at = i
+              break
+            }
+          }
+        }
+        file_decls.insert(insert_at, mt)
+        macro_flag.insert(insert_at, false)
+      }
+    }
+  }
+  let shifted_macro_indices : Array[Int32] = []
+  for i in 0..<macro_flag.length() {
+    if macro_flag[i] {
+      shifted_macro_indices.push(i)
+    }
+  }
+  {
+    file_idx,
+    file,
+    mbt_path,
+    decls: file_decls,
+    hidden_decls,
+    promo_errors,
+    macro_decl_indices: shifted_macro_indices,
+  }
+}
+
+///|
+fn drain_scope_specs(
+  pending : Map[String, PendingMonoSpec],
+  mono_fns : Map[String, MonoFnTemplate],
+  elab_pkg : @elab.ElabPackageResult,
+  pkg_assoc_hkt : AssocHktEnv,
+  blackbox_pkg_alias : String,
+  blackbox_base_pkg : String,
+  already_emitted : Map[String, Bool],
+  cores : Array[LoweredFileCore],
+  tolerant : Bool,
+) -> Array[DrainedMonoSpec] raise LowerError {
+  if pending.is_empty() {
+    return []
+  }
+  drain_mono_spec_worklist(
+    pending,
+    mono_fns,
+    .Some(elab_pkg.match_env),
+    .Some(elab_pkg.sema_env),
+    .Some(pkg_assoc_hkt),
+    elab_pkg.pkg_name,
+    elab_pkg.pkg_aliases,
+    blackbox_pkg_alias~,
+    blackbox_base_pkg~,
+    already_emitted~,
+  ) catch {
+    err => {
+      let sp = tuple_lower_error_span(err).unwrap_or(@syn.Span::empty())
+      if tolerant {
+        if !cores.is_empty() {
+          cores[0].diagnostics.push(
+            LowerError::TupleLowerFailed(err~, span=sp).to_diagnostic(),
+          )
+        }
+        []
+      } else {
+        match err {
+          CompileError(message~, ..)
+          | SemaFailed(CompileErrorDiag(message~, ..)) =>
+            raise CompileErrorDiag(message~, span=sp)
+          _ => raise TupleLowerFailed(err~, span=sp)
+        }
+      }
+    }
+  }
+}
+
+///|
+fn distribute_specs_by_owner(
+  files : Array[PreparedPkgFile],
+  specs : Array[DrainedMonoSpec],
+) -> Map[String, Array[DrainedMonoSpec]] {
+  let out : Map[String, Array[DrainedMonoSpec]] = Map([])
+  if files.is_empty() || specs.is_empty() {
+    return out
+  }
+  let valid_paths : Map[String, Bool] = Map([])
+  let mut default_owner = files[0].file.path
+  for f in files {
+    valid_paths[f.file.path] = true
+    if f.file.path.compare(default_owner) < 0 {
+      default_owner = f.file.path
+    }
+  }
+  for sd in specs {
+    let target = if valid_paths.contains(sd.owner_file) {
+      sd.owner_file
+    } else {
+      default_owner
+    }
+    match out.get(target) {
+      Some(arr) => arr.push(sd)
+      None => out[target] = [sd]
+    }
+  }
+  out
+}
+
+///|
+/// Lowers a whole elaborated `.gmbt` package (`@elab.ElabPackageResult`) into
+/// 1:1 validated pure `.mbt` files paired with exact UTF-16 `SegmentMap`s.
+/// Uses 2-phase scope-partitioned lowering (`Main`, `WbTest`, `BbTest`) to
+/// deduplicate out-of-line monomorphizations across files, prune dead `priv`
+/// `*Dict` structs / `*_D_dict_*` constructors / `*_M*` wrappers package-wide,
+/// and optionally collect per-stage `LowerTimings` or restrict emission via
+/// `body_filter`.
+pub fn lower_gmbt_package(
+  elab_pkg : @elab.ElabPackageResult,
+  extra_mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  validate~ : Bool = true,
+  tolerant~ : Bool = false,
+  timings? : LowerTimings,
+  now_ns? : () -> Int64,
+  body_filter? : Map[String, Bool],
+  already_emitted_specs? : Map[String, Bool],
+) -> LowerPackageResult raise LowerError {
+  let t_setup0 = now_opt(now_ns)
+  // Collect package-wide assoc/HKT metadata across all files.
+  let all_pkg_decls : Array[@elab.CoreDecl] = []
+  let local_file_paths : Map[String, Bool] = Map([])
+  let non_blackbox_file_paths : Map[String, Bool] = Map([])
+  for file in elab_pkg.files {
+    local_file_paths[file.path] = true
+    if !is_blackbox_test_path(file.path) {
+      non_blackbox_file_paths[file.path] = true
+    }
+    for d in file.decls {
+      all_pkg_decls.push(d)
+    }
+  }
+  for mt in elab_pkg.mono_templates {
+    let mt_file = mt.span().file
+    if !mt_file.is_empty() && non_blackbox_file_paths.contains(mt_file) {
+      all_pkg_decls.push(mt)
+    }
+  }
+  let mono_fns = mono_templates_map_for_pkg(elab_pkg, non_blackbox_file_paths)
+  for k, v in extra_mono_fns {
+    if !mono_fns.contains(k) {
+      mono_fns[k] = v
+    }
+  }
+  let lib_cst_meta = collect_cst_gmbti_meta(elab_pkg)
+  let assoc_impl_type_params = lib_cst_meta.impl_assoc_type_params.copy()
+  let test_only_files = elab_pkg.files.filter(fn(f) { f.is_test_file })
+  if !test_only_files.is_empty() {
+    let test_cst_meta = collect_cst_gmbti_meta(
+      { ..elab_pkg, files: test_only_files, },
+      include_tests=true,
+    )
+    for k, v in test_cst_meta.impl_assoc_type_params {
+      if !assoc_impl_type_params.contains(k) {
+        assoc_impl_type_params[k] = v
+      }
+    }
+  }
+  let pkg_assoc_hkt = AssocHktEnv::collect_from_decls(
+    all_pkg_decls,
+    impl_index=elab_pkg.impl_index,
+    sema_env=elab_pkg.sema_env,
+    deps_gmbti=elab_pkg.deps_gmbti,
+    current_pkg=elab_pkg.pkg_name,
+    pkg_aliases=elab_pkg.pkg_aliases,
+    impl_assoc_type_params=assoc_impl_type_params,
+  )
+  let bb_pkg = blackbox_pkg_base_and_alias(
+    elab_pkg.pkg_name,
+    elab_pkg.pkg_aliases,
+  )
+  let blackbox_local_types : Map[String, Bool] = Map([])
+  for file in elab_pkg.files {
+    if is_blackbox_test_path(file.path) {
+      collect_local_type_names_into(file.decls, blackbox_local_types)
+    }
+  }
+  let mono_export_reach = compute_mono_export_reach(elab_pkg)
+  let pkg_exported_names : Map[String, Bool] = Map([])
+  // Collect same-package non-test `CoreDecl::Const` declarations for cross-file
+  // topological local `const` propagation (never cross-package), caching cleanly
+  // lowered decls so Phase 1 does not lower them a second time.
+  let pkg_consts : Map[String, (@sema.Ty, @elab.CoreExpr)] = Map([])
+  let prelowered_consts_by_file : Map[
+    String,
+    Map[String, (@elab.CoreDecl, Array[@elab.InfoEntry])],
+  ] = Map([])
+  for file in elab_pkg.files {
+    if file.is_test_file {
+      continue
+    }
+    let file_cached : Map[String, (@elab.CoreDecl, Array[@elab.InfoEntry])] = Map(
+      [],
+    )
+    for d in file.decls {
+      if d is Const(..) {
+        let dummy_specs : Map[String, PendingMonoSpec] = Map([])
+        let const_info : Array[@elab.InfoEntry] = []
+        let lowered_opt : @elab.CoreDecl? =.Some(
+          lower_tuple_decl_internal(
+            d,
+            mono_fns~,
+            match_env=elab_pkg.match_env,
+            sema_env=elab_pkg.sema_env,
+            assoc_hkt_env=pkg_assoc_hkt,
+            pending_specs=dummy_specs,
+            current_pkg=elab_pkg.pkg_name,
+            pkg_aliases=elab_pkg.pkg_aliases,
+            blackbox_pkg_alias="",
+            blackbox_base_pkg=bb_pkg.base_pkg,
+            info_sink=const_info,
+          ),
+        ) catch {
+          _ => .None
+        }
+        let lowered_c = lowered_opt.unwrap_or(d)
+        if lowered_c is Const(name~, ty~, value~, ..) {
+          pkg_consts[name] = (ty, value)
+          if lowered_opt is Some(_) && dummy_specs.is_empty() {
+            file_cached[name] = (lowered_c, const_info)
+          }
+        }
+      }
+    }
+    if !file_cached.is_empty() {
+      prelowered_consts_by_file[file.path] = file_cached
+    }
+  }
+  let base_fast_idx = PlainFastPathIndex::build(mono_fns, pkg_assoc_hkt)
+
+  // Partition files into Main, WbTest, and BbTest scopes, honoring `body_filter`.
+  let main_files : Array[PreparedPkgFile] = []
+  let wb_files : Array[PreparedPkgFile] = []
+  let bb_files : Array[PreparedPkgFile] = []
+  let mut main_all_included = true
+  let mut wb_all_included = true
+  for file_idx, file in elab_pkg.files {
+    let keep_file = match body_filter {
+      Some(keep) => keep.get(file.path) == Some(true)
+      None => true
+    }
+    if is_blackbox_test_path(file.path) {
+      if keep_file {
+        bb_files.push(
+          prepare_pkg_file(
+            file_idx,
+            file,
+            elab_pkg,
+            mono_export_reach,
+            tolerant,
+          ),
+        )
+      }
+    } else if is_wbtest_file(file) {
+      if keep_file {
+        wb_files.push(
+          prepare_pkg_file(
+            file_idx,
+            file,
+            elab_pkg,
+            mono_export_reach,
+            tolerant,
+          ),
+        )
+      } else {
+        wb_all_included = false
+      }
+    } else if keep_file {
+      main_files.push(
+        prepare_pkg_file(file_idx, file, elab_pkg, mono_export_reach, tolerant),
+      )
+    } else {
+      main_all_included = false
+    }
+  }
+  let t_setup1 = now_opt(now_ns)
+  if timings is Some(tm) {
+    tm.setup_ns += t_setup1 - t_setup0
+  }
+
+  // Phase 1: Lower each scope to CoreIR with shared scope `pending_specs` and
+  // drain Main -> WbTest (skipping Main's emitted specs) -> BbTest independently.
+  let t_tl0 = now_opt(now_ns)
+  let main_pending : Map[String, PendingMonoSpec] = Map([])
+  let main_cores : Array[LoweredFileCore] = []
+  for pf in main_files {
+    main_cores.push(
+      lower_decls_to_core(
+        pf.decls,
+        main_pending,
+        mono_fns~,
+        match_env=elab_pkg.match_env,
+        sema_env=elab_pkg.sema_env,
+        assoc_hkt_env=pkg_assoc_hkt,
+        current_pkg=elab_pkg.pkg_name,
+        pkg_aliases=elab_pkg.pkg_aliases,
+        blackbox_pkg_alias="",
+        blackbox_base_pkg=bb_pkg.base_pkg,
+        exported_names=pkg_exported_names,
+        tolerant~,
+        macro_decl_indices=pf.macro_decl_indices,
+        prelowered_consts=prelowered_consts_by_file
+          .get(pf.file.path)
+          .unwrap_or(Map([])),
+        spec_owner_file=pf.file.path,
+        enable_plain_fast_path=true,
+        plain_fast_idx=base_fast_idx,
+      ),
+    )
+  }
+  let pre_emitted_specs : Map[String, Bool] = match already_emitted_specs {
+    Some(m) => m
+    None => Map([])
+  }
+  let main_specs = drain_scope_specs(
+    main_pending,
+    mono_fns,
+    elab_pkg,
+    pkg_assoc_hkt,
+    "",
+    bb_pkg.base_pkg,
+    pre_emitted_specs,
+    main_cores,
+    tolerant,
+  )
+  let main_emitted_specs : Map[String, Bool] = Map([])
+  for k, _ in pre_emitted_specs {
+    main_emitted_specs[k] = true
+  }
+  let emitted_specs : Array[String] = []
+  for sd in main_specs {
+    main_emitted_specs[sd.mangled] = true
+    emitted_specs.push(sd.mangled)
+  }
+  emitted_specs.sort()
+  let main_specs_by_file = distribute_specs_by_owner(main_files, main_specs)
+
+  let wb_pending : Map[String, PendingMonoSpec] = Map([])
+  let wb_cores : Array[LoweredFileCore] = []
+  for pf in wb_files {
+    wb_cores.push(
+      lower_decls_to_core(
+        pf.decls,
+        wb_pending,
+        mono_fns~,
+        match_env=elab_pkg.match_env,
+        sema_env=elab_pkg.sema_env,
+        assoc_hkt_env=pkg_assoc_hkt,
+        current_pkg=elab_pkg.pkg_name,
+        pkg_aliases=elab_pkg.pkg_aliases,
+        blackbox_pkg_alias="",
+        blackbox_base_pkg=bb_pkg.base_pkg,
+        exported_names=pkg_exported_names,
+        tolerant~,
+        macro_decl_indices=pf.macro_decl_indices,
+        prelowered_consts=Map([]),
+        spec_owner_file=pf.file.path,
+        enable_plain_fast_path=true,
+        plain_fast_idx=base_fast_idx,
+      ),
+    )
+  }
+  let wb_specs = drain_scope_specs(
+    wb_pending,
+    mono_fns,
+    elab_pkg,
+    pkg_assoc_hkt,
+    "",
+    bb_pkg.base_pkg,
+    main_emitted_specs,
+    wb_cores,
+    tolerant,
+  )
+  let wb_specs_by_file = distribute_specs_by_owner(wb_files, wb_specs)
+
+  let bb_pending : Map[String, PendingMonoSpec] = Map([])
+  let bb_cores : Array[LoweredFileCore] = []
+  let mut bb_merged_mono_fns = mono_fns
+  for pf in bb_files {
+    let file_mono_fns = overlay_blackbox_file_mono_templates(
+      mono_fns,
+      elab_pkg,
+      pf.file.path,
+    )
+    bb_merged_mono_fns = overlay_blackbox_file_mono_templates(
+      bb_merged_mono_fns,
+      elab_pkg,
+      pf.file.path,
+    )
+    bb_cores.push(
+      lower_decls_to_core(
+        pf.decls,
+        bb_pending,
+        mono_fns=file_mono_fns,
+        match_env=elab_pkg.match_env,
+        sema_env=elab_pkg.sema_env,
+        assoc_hkt_env=pkg_assoc_hkt,
+        current_pkg=elab_pkg.pkg_name,
+        pkg_aliases=elab_pkg.pkg_aliases,
+        blackbox_pkg_alias=bb_pkg.alias_name,
+        blackbox_base_pkg=bb_pkg.base_pkg,
+        exported_names=Map([]),
+        tolerant~,
+        macro_decl_indices=pf.macro_decl_indices,
+        prelowered_consts=Map([]),
+        spec_owner_file=pf.file.path,
+        enable_plain_fast_path=true,
+      ),
+    )
+  }
+  let bb_specs = drain_scope_specs(
+    bb_pending,
+    bb_merged_mono_fns,
+    elab_pkg,
+    pkg_assoc_hkt,
+    bb_pkg.alias_name,
+    bb_pkg.base_pkg,
+    Map([]),
+    bb_cores,
+    tolerant,
+  )
+  let bb_specs_by_file = distribute_specs_by_owner(bb_files, bb_specs)
+  let t_tl1 = now_opt(now_ns)
+  if timings is Some(tm) {
+    tm.tuple_lower_ns += t_tl1 - t_tl0
+  }
+
+  // Package-wide reachability across Main files + drained spec_decls for pruning
+  // unreferenced `priv` `*Dict` structs, `*_D_dict_*` ctors, and `*_M*` wrappers.
+  let main_used_globals : Map[String, Bool] = Map([])
+  let main_used_types : Map[String, Bool] = Map([])
+  compute_synth_priv_reachability(
+    main_cores,
+    main_specs,
+    main_used_globals,
+    main_used_types,
+  )
+  let wb_used_globals : Map[String, Bool] = Map([])
+  let wb_used_types : Map[String, Bool] = Map([])
+  compute_synth_priv_reachability(
+    wb_cores,
+    wb_specs,
+    wb_used_globals,
+    wb_used_types,
+  )
+  let main_wb_warn_globals : Map[String, Bool] = Map([])
+  let main_wb_warn_types : Map[String, Bool] = Map([])
+  if !wb_cores.is_empty() || !wb_specs.is_empty() {
+    for core in wb_cores {
+      for item in core.items {
+        collect_referenced_globals_decl(item.decl, main_wb_warn_globals)
+        collect_referenced_types_decl(item.decl, main_wb_warn_types)
+      }
+    }
+    for sd in wb_specs {
+      collect_referenced_globals_decl(sd.decl, main_wb_warn_globals)
+      collect_referenced_types_decl(sd.decl, main_wb_warn_types)
+    }
+  }
+  let wb_guard_idents : Map[String, Bool] = Map([])
+  for id, _ in elab_pkg.wbtest_idents {
+    wb_guard_idents[id] = true
+  }
+  if !wb_all_included {
+    for id, _ in collect_wbtest_idents(elab_pkg) {
+      wb_guard_idents[id] = true
+    }
+  }
+  let mut wb_calls_mono = false
+  if !wb_guard_idents.is_empty() {
+    for core in main_cores {
+      for exp_idx, mname in core.synth_private_impl_method_names {
+        if wb_guard_idents.contains(mname) {
+          if core.synth_private_impl_names.get(exp_idx) is Some(sname) {
+            main_wb_warn_globals[sname] = true
+          }
+        }
+      }
+      for _, sname in core.synth_private_impl_names {
+        if wb_guard_idents.contains(sname) {
+          main_wb_warn_globals[sname] = true
+        }
+      }
+      for _, dname in core.synth_private_dict_structs {
+        if wb_guard_idents.contains(dname) {
+          main_wb_warn_types[dname] = true
+        }
+      }
+    }
+    for _, tmpl in mono_fns {
+      let (_, bare_name) = split_pkg_qualified_key(tmpl.name)
+      if !bare_name.is_empty() && wb_guard_idents.contains(bare_name) {
+        wb_calls_mono = true
+        break
+      }
+    }
+  }
+  if !main_wb_warn_globals.is_empty() || !main_wb_warn_types.is_empty() {
+    propagate_synth_priv_reachability(
+      main_cores,
+      main_wb_warn_globals,
+      main_wb_warn_types,
+    )
+  }
+  let bb_used_globals : Map[String, Bool] = Map([])
+  let bb_used_types : Map[String, Bool] = Map([])
+  compute_synth_priv_reachability(
+    bb_cores,
+    bb_specs,
+    bb_used_globals,
+    bb_used_types,
+  )
+
+  // Phase 2: Emit kept files in each scope while preserving original file order.
+  let ordered_files : Array[LoweredFile?] = Array::make(
+    elab_pkg.files.length(),
+    None,
+  )
+  let finish_file = fn(
+    pf : PreparedPkgFile,
+    res : LowerResult,
+  ) -> Unit {
+    let all_diags = res.diagnostics.copy()
+    for pe in pf.promo_errors {
+      all_diags.push(pe.to_diagnostic())
+    }
+    let t_sm0 = now_opt(now_ns)
+    let seg_map = res.segment_map(src_texts=Map([(pf.file.path, pf.file.src)]))
+    let t_sm1 = now_opt(now_ns)
+    if timings is Some(tm) {
+      tm.smap_ns += t_sm1 - t_sm0
+    }
+    ordered_files[pf.file_idx] = Some(
+      {
+        path: pf.file.path,
+        mbt_path: pf.mbt_path,
+        code: res.code,
+        segment_map: seg_map,
+        is_test_file: pf.file.is_test_file,
+        diagnostics: all_diags,
+        info_entries: res.info_entries,
+      },
+    )
+  }
+  let preserve_main_synth_priv = !main_all_included || wb_calls_mono
+  for i, pf in main_files {
+    let res = emit_lowered_file_core(
+      main_cores[i],
+      main_specs_by_file.get(pf.file.path).unwrap_or([]),
+      main_used_globals,
+      main_used_types,
+      warn_keep_globals=main_wb_warn_globals,
+      warn_keep_types=main_wb_warn_types,
+      preserve_all_synth_priv=preserve_main_synth_priv,
+      match_env=elab_pkg.match_env,
+      sema_env=elab_pkg.sema_env,
+      src_text=pf.file.src,
+      current_pkg=elab_pkg.pkg_name,
+      pkg_aliases=elab_pkg.pkg_aliases,
+      blackbox_pkg_alias="",
+      blackbox_base_pkg=bb_pkg.base_pkg,
+      local_types=Map([]),
+      hidden_decls=pf.hidden_decls,
+      header~,
+      style~,
+      path=pf.mbt_path,
+      validate~,
+      tolerant~,
+      pkg_consts~,
+      phantom_type_params=elab_pkg.phantom_type_params,
+      timings?,
+      now_ns?,
+    )
+    finish_file(pf, res)
+  }
+  for i, pf in wb_files {
+    let res = emit_lowered_file_core(
+      wb_cores[i],
+      wb_specs_by_file.get(pf.file.path).unwrap_or([]),
+      wb_used_globals,
+      wb_used_types,
+      preserve_all_synth_priv=!wb_all_included,
+      match_env=elab_pkg.match_env,
+      sema_env=elab_pkg.sema_env,
+      src_text=pf.file.src,
+      current_pkg=elab_pkg.pkg_name,
+      pkg_aliases=elab_pkg.pkg_aliases,
+      blackbox_pkg_alias="",
+      blackbox_base_pkg=bb_pkg.base_pkg,
+      local_types=Map([]),
+      hidden_decls=pf.hidden_decls,
+      header~,
+      style~,
+      path=pf.mbt_path,
+      validate~,
+      tolerant~,
+      pkg_consts~,
+      phantom_type_params=elab_pkg.phantom_type_params,
+      timings?,
+      now_ns?,
+    )
+    finish_file(pf, res)
+  }
+  for i, pf in bb_files {
+    let res = emit_lowered_file_core(
+      bb_cores[i],
+      bb_specs_by_file.get(pf.file.path).unwrap_or([]),
+      bb_used_globals,
+      bb_used_types,
+      preserve_all_synth_priv=body_filter is Some(_),
+      match_env=elab_pkg.match_env,
+      sema_env=elab_pkg.sema_env,
+      src_text=pf.file.src,
+      current_pkg=elab_pkg.pkg_name,
+      pkg_aliases=elab_pkg.pkg_aliases,
+      blackbox_pkg_alias=bb_pkg.alias_name,
+      blackbox_base_pkg=bb_pkg.base_pkg,
+      local_types=blackbox_local_types,
+      hidden_decls=pf.hidden_decls,
+      header~,
+      style~,
+      path=pf.mbt_path,
+      validate~,
+      tolerant~,
+      pkg_consts=Map([]),
+      phantom_type_params=elab_pkg.phantom_type_params,
+      timings?,
+      now_ns?,
+    )
+    finish_file(pf, res)
+  }
+  let lowered_files : Array[LoweredFile] = []
+  for fopt in ordered_files {
+    if fopt is Some(lf) {
+      lowered_files.push(lf)
+    }
+  }
+  let t_gm0 = now_opt(now_ns)
+  let gmbti = emit_pkg_gmbti_with_cache(
+    elab_pkg,
+    cst_meta=lib_cst_meta,
+    mono_reach=mono_export_reach,
+  )
+  let t_gm1 = now_opt(now_ns)
+  if timings is Some(tm) {
+    tm.gmbti_ns += t_gm1 - t_gm0
+  }
+  { pkg_name: elab_pkg.pkg_name, files: lowered_files, gmbti, emitted_specs, }
+}

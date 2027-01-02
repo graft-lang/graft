@@ -1,0 +1,881 @@
+///|
+fn bidir_arr_of(elem : @sema.Ty) -> @sema.Ty {
+  .Named(def={ pkg: "", name: "Array", }, args=[elem])
+}
+
+///|
+fn bidir_fresh_meta(hint : String, level : Int32) using (
+  mc : @elab.MetaCtx,
+) -> #(id : @elab.MetaId, ty : @sema.Ty) {
+  let (id, ty) = mc.fresh_id(hint~, level~)
+  #(id~, ty~)
+}
+
+///|
+fn bidir_unify_raises(
+  lhs : @sema.Ty,
+  rhs : @sema.Ty,
+  pred : (@elab.ElabError) -> Bool,
+) using (mc : @elab.MetaCtx) -> Bool {
+  try {
+    mc.unify(lhs, rhs)
+    false
+  } catch {
+    e => pred(e)
+  }
+}
+
+///|
+fn bidir_try_unify_raises(
+  lhs : @sema.Ty,
+  rhs : @sema.Ty,
+  pred : (@elab.ElabError) -> Bool,
+) using (mc : @elab.MetaCtx) -> Bool {
+  try {
+    let _ = mc.try_unify(lhs, rhs)
+    false
+  } catch {
+    e => pred(e)
+  }
+}
+
+///|
+fn bidir_verify_fails(
+  decl : @elab.CoreDecl,
+  pred : (@elab.ElabError) -> Bool,
+) using (ctx : @elab.BodyElabCtx) -> Bool {
+  try {
+    let _ = ctx.verify_decl(decl)
+    false
+  } catch {
+    e => pred(e)
+  }
+}
+
+///|
+test "level-based unifier enforces skolem escape, level promotion rollback, deep tombstone, and non-swallowing try_unify" {
+  given mc : @elab.MetaCtx = @elab.MetaCtx::new()
+  let #(id = outer_id, ty = outer_m) = bidir_fresh_meta("outer", 0)
+  let #(id = inner_id, ty = inner_m) = bidir_fresh_meta("inner", 2)
+  let sk = mc.fresh_skolem("T", level=1)
+
+  // Skolem at level 1 cannot escape into outer meta at level 0.
+  assert_true(
+    bidir_unify_raises(
+      outer_m,
+      sk,
+      fn(e) {
+        e is @elab.ElabError::ScopeEscape(meta_id~, skolem="T", ..) &&
+        meta_id == outer_id
+      },
+    ),
+  )
+
+  // try_unify MUST NOT swallow ScopeEscape or OccursCheck.
+  assert_true(
+    bidir_try_unify_raises(
+      outer_m,
+      sk,
+      fn(e) { e is @elab.ElabError::ScopeEscape(..) },
+    ),
+  )
+  assert_true(
+    bidir_try_unify_raises(
+      outer_m,
+      bidir_arr_of(outer_m),
+      fn(e) { e is @elab.ElabError::OccursCheck(..) },
+    ),
+  )
+
+  // Level extrusion promotes inner_m from level 2 -> level 0, and rollback restores level 2.
+  let cp = mc.checkpoint()
+  mc.unify(outer_m, bidir_arr_of(inner_m))
+  assert_eq(mc.level_of(inner_id), Some(0))
+  mc.rollback(cp)
+  assert_eq(mc.level_of(inner_id), Some(2))
+
+  // Deep tombstone check: unifying against Array[?tomb] must raise InvalidMeta.
+  let cp2 = mc.checkpoint()
+  let tomb = mc.fresh(hint="tomb")
+  mc.rollback(cp2)
+  assert_true(
+    bidir_unify_raises(
+      outer_m,
+      bidir_arr_of(tomb),
+      fn(e) { e is @elab.ElabError::InvalidMeta(..) },
+    ),
+  )
+
+  // User-defined @my/pkg.Option[Int32] MUST NOT unify with builtin Int32?.
+  let user_opt : @sema.Ty =.Named(
+    def={ pkg: "my/pkg", name: "Option", },
+    args=[.Prim(Int32)],
+  )
+  assert_true(!mc.try_unify(.Option(.Prim(Int32)), user_opt))
+}
+
+///|
+test "persistent LocalEnv catches same-block given ambiguity across lets and enforces macro hygiene filter" {
+  let src =
+    #|pub(all) struct Theme { accent : Int }
+    #|pub fn use_theme() using (t : Theme) -> Int { t.accent }
+    #|pub fn nested_shadow(a : Theme, b : Theme) -> Int {
+    #|  given t1 : Theme = a
+    #|  {
+    #|    given t2 : Theme = b
+    #|    use_theme()
+    #|  }
+    #|}
+  let ok_res = @elab.elaborate_gmbt_package(
+    pkg_name="p",
+    files=[("g.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(ok_res.diagnostics, [])
+
+  let dup_src =
+    #|pub(all) struct Theme { accent : Int }
+    #|pub fn use_theme() using (t : Theme) -> Int { t.accent }
+    #|pub fn dup_given(a : Theme, b : Theme) -> Int {
+    #|  given t1 : Theme = a
+    #|  given t2 : Theme = b
+    #|  use_theme()
+    #|}
+  let hit_ambig = try {
+    let _ = @elab.elaborate_gmbt_package(
+      pkg_name="p",
+      files=[("dup.gmbt", dup_src)],
+      tolerant=false,
+    )
+    false
+  } catch {
+    @elab.ElabError::AmbiguousImplicit(candidates~, ..) =>
+      candidates.contains("t1") && candidates.contains("t2")
+    _ => false
+  }
+  assert_true(hit_ambig)
+
+  // [T-Using-Hygiene-Filter]: macro-marked `given` (mark 5) is invisible at user call site (empty).
+  let env = @sema.Env::build(pkg_name="p")
+  let ctx = @elab.BodyElabCtx::new(env)
+  let theme_ty : @sema.Ty =.Named(def={ pkg: "p", name: "Theme", }, args=[])
+  let m_macro = ctx.macro_scopes().add_mark(@sema.MacroScopeSetId::empty(), 5)
+  let #(invisible~, visible_in_macro~) = ctx.with_scope(
+    kind=Function,
+    fn() raise @elab.ElabError {
+      let _ = ctx.bind_local(
+        "secret",
+        theme_ty,
+        is_given=true,
+        scope_set=m_macro,
+      )
+      let invisible = try {
+        let _ = ctx.lookup_given(theme_ty)
+        false
+      } catch {
+        @elab.ElabError::MissingImplicit(..) => true
+        _ => false
+      }
+      let visible_in_macro = ctx.with_macro_scope(
+        m_macro,
+        fn() raise @elab.ElabError {
+          ctx.lookup_given(theme_ty) is Local(_, ..)
+        },
+      )
+      #(invisible~, visible_in_macro~)
+    },
+  )
+  assert_true(invisible && visible_in_macro)
+}
+
+///|
+test "CST elaborator handles Some/None Ctor and Or-pattern shared LocalId" {
+  let src =
+    #|pub enum Choice {
+    #|  Left(Int)
+    #|  Right(Int)
+    #|}
+    #|pub fn pick(c : Choice) -> Int {
+    #|  match c {
+    #|    Left(x) | Right(x) => x
+    #|  }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="app",
+    files=[("or.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let mut matched_or = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="pick",
+      body=Match(
+        arms=[
+          {
+            pat: Or(
+              Ctor(args=[(None, Bind(id_l, ..))], ..),
+              Ctor(args=[(None, Bind(id_r, ..))], ..),
+            ),
+            ..,
+          },
+        ],
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(id_l, id_r)
+      matched_or = true
+    }
+  }
+  assert_true(matched_or)
+}
+
+///|
+test "Hard Meta-Free Exit Gate rejects unsolved Ty::Meta, tombstoned Meta, and Defaulted leak" {
+  let env = @sema.Env::build(pkg_name="p")
+  given ctx : @elab.BodyElabCtx = @elab.BodyElabCtx::new(env)
+  let sp : @syn.Span = @syn.Span::point("gate.gmbt", 5, 2)
+  let (mid, mty) = ctx.fresh_meta_id(span=sp, hint="unresolved_ret")
+  let leaky : @elab.CoreDecl = Func(
+    vis=Default,
+    owner=None,
+    name="leaky",
+    type_params=[],
+    where_bounds=[],
+    params=[],
+    ret=mty,
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+    body=Lit(Unit, ty=Prim(Unit), span=sp),
+    attrs=[],
+    docs=[],
+    span=sp,
+  )
+  assert_true(
+    bidir_verify_fails(
+      leaky,
+      fn(e) {
+        e is @elab.ElabError::UnsolvedMetaError(
+          meta_id~,
+          hint="unresolved_ret",
+          span~,
+        ) &&
+        meta_id == mid &&
+        span == sp
+      },
+    ),
+  )
+
+  // Verify exit gate rejects tombstoned Meta with InvalidMeta.
+  let cp_t = ctx.checkpoint()
+  let tomb_m = ctx.fresh_meta(span=sp, hint="tomb")
+  ctx.rollback(cp_t)
+  let tomb_decl = @elab.CoreDecl::func(
+    vis=Default,
+    owner=None,
+    name="tomb_fn",
+    type_params=[],
+    params=[],
+    ret=tomb_m,
+    body=Lit(Unit, ty=Prim(Unit), span=sp),
+    span=sp,
+  )
+  assert_true(
+    bidir_verify_fails(
+      tomb_decl,
+      fn(e) { e is @elab.ElabError::InvalidMeta(..) },
+    ),
+  )
+
+  // Verify exit gate checks Defaulted(de) on Impl.
+  let leak_def = ctx.fresh_meta(span=sp, hint="leak_default")
+  let impl_decl = @elab.CoreDecl::impl_(
+    vis=Default,
+    type_params=[],
+    trait_name="Ring",
+    self_ty=Prim(Int32),
+    method_name="zero",
+    params=[
+      {
+        id: ctx.fresh_local("x"),
+        ty: Prim(Int32),
+        kind: Defaulted(Lit(Int("0"), ty=leak_def, span=sp)),
+      },
+    ],
+    body=Lit(Int("0"), ty=Prim(Int32), span=sp),
+    span=sp,
+  )
+  assert_true(
+    bidir_verify_fails(
+      impl_decl,
+      fn(e) {
+        e is @elab.ElabError::UnsolvedMetaError(hint="leak_default", ..)
+      },
+    ),
+  )
+}
+
+///|
+test "close_decl drains postponed constraints before numeric defaulting and ElabCheckpoint rolls back atomically" {
+  let env = @sema.Env::build(pkg_name="p")
+  let ctx = @elab.BodyElabCtx::new(env)
+  let sp : @syn.Span = @syn.Span::point("close.gmbt", 1, 1)
+
+  // Atomic ElabCheckpoint rollback covers meta, holes, constraints, info, and diag.
+  let (hid_outer, _) = ctx.fresh_hole(.Prim(Int32), span=sp)
+  let m_keep = ctx.fresh_meta(hint="keep")
+  let cp = ctx.checkpoint()
+  ctx.unify(m_keep, .Prim(String))
+  ctx.fill_hole(hid_outer, Lit(Int("1"), ty=Prim(Int32), span=sp))
+  ctx.record_info(sp, TermTy(Prim(Int32)))
+  ctx.record_error(span=sp, code="T001", message="speculative")
+  let (m_sub, _) = ctx.fresh_meta_id(hint="sub")
+  ctx.postpone(
+    cond=WaitAll([m_sub]),
+    span=sp,
+    reason="speculative",
+    fn(_c) { Done },
+  )
+  ctx.rollback(cp)
+  assert_true(ctx.is_outermost_meta(m_keep) is Some(_))
+  assert_true(!ctx.has_errors())
+  // No leftover speculative postponed tasks should remain.
+  ctx.solve_postponed()
+
+  // close_decl drains ready postponed constraints BEFORE defaulting NumLit metas.
+  let ctx2 = @elab.BodyElabCtx::new(env)
+  let (trigger_id, trigger_ty) = ctx2.fresh_meta_id(hint="trigger")
+  let num_constrained = ctx2.fresh_meta(hint="n_u64", kind=NumLit)
+  let num_free = ctx2.fresh_meta(hint="n_default", kind=NumLit)
+  ctx2.postpone(
+    cond=WaitAll([trigger_id]),
+    span=sp,
+    reason="constrain num",
+    fn(c) raise @elab.ElabError {
+      c.unify(num_constrained, .Prim(UInt64), span=sp)
+      Done
+    },
+  )
+  ctx2.unify(trigger_ty, .Prim(Bool), span=sp)
+  ctx2.close_decl()
+  assert_eq(ctx2.zonk(num_constrained), @sema.Ty::Prim(UInt64))
+  assert_eq(ctx2.zonk(num_free), @sema.Ty::Prim(Int32))
+
+  // `is_rigid_using_head` rejects abstract `FnFromTuple` (non-Tuple args).
+  let ctx_rh = @elab.BodyElabCtx::new(env)
+  let abs_fn_ty : @sema.Ty =.FnFromTuple(
+    args=ctx_rh.fresh_skolem("Args"),
+    ret=Prim(Int32),
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let rigid_rej = try {
+    let _ = ctx_rh.validate_using_param(name="f", abs_fn_ty, span=sp)
+    false
+  } catch {
+    @elab.ElabError::UsingNonRigidHead(..) => true
+    _ => false
+  }
+  assert_true(rigid_rej)
+}
+
+///|
+fn bidir_std_elab_mbti() -> @syn.MbtiFile raise {
+  let mbti_src =
+    #|package "graft-lang/std/elab"
+    #|pub struct Quote {}
+    #|pub struct QuoteBuilder {}
+    #|pub struct Ident {}
+    #|pub struct Lit {}
+    #|pub struct Syntax {}
+    #|pub fn QuoteBuilder::new() -> QuoteBuilder
+    #|pub fn QuoteBuilder::push_tokens(Self, String) -> Unit
+    #|pub fn QuoteBuilder::push_quote(Self, Quote) -> Unit
+    #|pub fn QuoteBuilder::push_ident(Self, Ident) -> Unit
+    #|pub fn QuoteBuilder::push_lit(Self, Lit) -> Unit
+    #|pub fn QuoteBuilder::push_syntax(Self, Syntax) -> Unit
+    #|pub fn QuoteBuilder::finish(Self) -> Quote
+    #|pub fn Lit::int(Int) -> Lit
+    #|pub fn Ident::raw(String) -> Self
+    #|pub fn Ident::pkg(String, String) -> Self
+  @syn.parse_mbti(mbti_src, path="elab.mbti")
+}
+
+///|
+test "local bidir: 2-binder for-in binds index Int32 on Array and (K, V) on Map, supporting @graft.quote! splice" {
+  let src =
+    #|pub struct Field { name : String }
+    #|pub fn emit_indexed(arr : Array[Field], m : Map[String, Field]) -> @elab.Quote {
+    #|  let qs = []
+    #|  for idx, elem in arr {
+    #|    let _f : Field = elem
+    #|    qs.push(@graft.quote!{ $idx })
+    #|  }
+    #|  for k, v in m {
+    #|    let _k : String = k
+    #|    let _v : Field = v
+    #|    ignore((k, v))
+    #|  }
+    #|  @graft.quote!{ $*(qs, ", ") }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/for_bidir",
+    files=[("for_bidir.gmbt", src)],
+    imports=[{ alias_: "elab", package_name: "graft-lang/std/elab", }],
+    deps_mbti=[bidir_std_elab_mbti()],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let field_ty : @sema.Ty =.Named(
+    def={ pkg: "acme/for_bidir", name: "Field", },
+    args=[],
+  )
+  let quote_ty : @sema.Ty =.Named(
+    def={ pkg: "graft-lang/std/elab", name: "Quote", },
+    args=[],
+  )
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="emit_indexed",
+      body=Let(
+        ty=qs_ty,
+        body=Seq(
+          stmts=[
+            ForEach(pats=[Bind(_, ty=idx_ty), Bind(_, ty=elem_ty)], ..,),
+            ForEach(pats=[Bind(_, ty=k_ty), Bind(_, ty=v_ty)], ..,),
+          ],
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(
+        qs_ty,
+        @sema.Ty::Named(def={ pkg: "", name: "Array", }, args=[quote_ty]),
+      )
+      assert_eq(idx_ty, @sema.Ty::Prim(Int32))
+      assert_eq(elem_ty, field_ty)
+      assert_eq(k_ty, @sema.Ty::Prim(String))
+      assert_eq(v_ty, field_ty)
+      checked = true
+    }
+  }
+  assert_true(checked)
+}
+
+///|
+test "local bidir: unbraced try expr catch noraise lowers cleanly without double-Try and unifies branches" {
+  let src =
+    #|pub suberror ParseErr { Bad }
+    #|pub fn parse_num(s : String) -> Int raise ParseErr {
+    #|  if s == "" { raise Bad } else { 42 }
+    #|}
+    #|pub fn try_unbraced(s : String) -> Int? {
+    #|  let got = try parse_num(s) catch {
+    #|    _ => None
+    #|  } noraise {
+    #|    v => Some(v)
+    #|  }
+    #|  got
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/try_bidir",
+    files=[("try_bidir.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="try_unbraced",
+      body=Let(
+        ty=got_ty,
+        val=Try(
+          body=Call(callee=Global(name="parse_num", ..), ..),
+          catch_=catch_arms,
+          noraise_=Some(noraise_arms),
+          ty=try_ty,
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(got_ty, @sema.Ty::Option(Prim(Int32)))
+      assert_eq(try_ty, @sema.Ty::Option(Prim(Int32)))
+      assert_eq(catch_arms.length(), 1)
+      assert_eq(noraise_arms.length(), 1)
+      assert_true(noraise_arms[0].pat is Bind(_, ty=Prim(Int32)))
+      checked = true
+    }
+  }
+  assert_true(checked)
+}
+
+///|
+test "local bidir: arr.map unannotated lambda & fn-ref and nested Map::get Option patterns" {
+  let src =
+    #|pub fn make_lit(n : Int) -> @elab.Quote {
+    #|  @graft.quote!{ $n }
+    #|}
+    #|pub fn map_and_nested_opt(
+    #|  nums : Array[Int],
+    #|  env : Map[String, @elab.Syntax?],
+    #|  key : String,
+    #|) -> @elab.Quote {
+    #|  let qs_lam = nums.map(x => @graft.quote!{ $x })
+    #|  let qs_ref = nums.map(make_lit)
+    #|  let matched = match env.get(key) {
+    #|    Some(Some(stx)) => @graft.quote!{ $stx }
+    #|    _ => @graft.quote!{ 0 }
+    #|  }
+    #|  @graft.quote!{ ($*(qs_lam, ", "), $*(qs_ref, ", "), $matched) }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/map_opt_bidir",
+    files=[("map_opt.gmbt", src)],
+    imports=[{ alias_: "elab", package_name: "graft-lang/std/elab", }],
+    deps_mbti=[bidir_std_elab_mbti()],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let quote_ty : @sema.Ty =.Named(
+    def={ pkg: "graft-lang/std/elab", name: "Quote", },
+    args=[],
+  )
+  let syntax_ty : @sema.Ty =.Named(
+    def={ pkg: "graft-lang/std/elab", name: "Syntax", },
+    args=[],
+  )
+  let arr_quote_ty : @sema.Ty =.Named(
+    def={ pkg: "", name: "Array", },
+    args=[quote_ty],
+  )
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="map_and_nested_opt",
+      body=Let(
+        ty=lam_ty,
+        body=Let(
+          ty=ref_ty,
+          body=Let(
+            ty=match_ty,
+            val=Match(
+              scrut=MethodCall(name="get", ty=get_ty, ..),
+              arms=[
+                {
+                  pat: Ctor(
+                    name="Some",
+                    args=[
+                      (
+                        None,
+                        Ctor(
+                          name="Some",
+                          args=[(None, Bind(_, ty=stx_ty))],
+                          ..
+                        ),
+                      ),
+                    ],
+                    ..,
+                  ),
+                  ..,
+                },
+                _,
+              ],
+              ..,
+            ),
+            ..,
+          ),
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(lam_ty, arr_quote_ty)
+      assert_eq(ref_ty, arr_quote_ty)
+      assert_eq(match_ty, quote_ty)
+      assert_eq(get_ty, @sema.Ty::Option(Option(syntax_ty)))
+      assert_eq(stx_ty, syntax_ty)
+      checked = true
+    }
+  }
+  assert_true(checked)
+}
+
+///|
+test "local bidir: empty array push, cross-branch None/Some, out-of-order generic apply, and unconstrained let _ = []" {
+  let src =
+    #|pub fn[T, U] apply(f : (T) -> U, x : T) -> U {
+    #|  f(x)
+    #|}
+    #|pub fn bidir_suite(cond : Bool, k : Int) -> Int {
+    #|  let xs = []
+    #|  xs.push(1)
+    #|  let opt_if = if cond { None } else { Some(1) }
+    #|  let opt_match = match k {
+    #|    0 => None
+    #|    _ => Some(k)
+    #|  }
+    #|  let applied = apply(x => x + 1, 42)
+    #|  let inc = x => x + 1
+    #|  let from_local = inc(10)
+    #|  let _unused_arr = []
+    #|  let _unused_opt = None
+    #|  let _unused_lam = x => x
+    #|  ignore((opt_if, opt_match))
+    #|  xs[0] + applied + from_local
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/bidir_local",
+    files=[("bidir_local.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let i32 : @sema.Ty =.Prim(Int32)
+  let arr_i32 : @sema.Ty =.Named(def={ pkg: "", name: "Array", }, args=[i32])
+  let opt_i32 : @sema.Ty =.Option(i32)
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="bidir_suite",
+      body=Let(
+        ty=xs_ty,
+        body=Seq(
+          stmts=[MethodCall(name="push", ..)],
+          last=Let(
+            ty=opt_if_ty,
+            body=Let(
+              ty=opt_match_ty,
+              body=Let(
+                ty=applied_ty,
+                val=Call(
+                  args=[(None, Lambda(params=[{ ty: lam_x_ty, .. }], ..)), _],
+                  ..,
+                ),
+                body=Let(
+                  ty=inc_ty,
+                  body=Let(
+                    ty=from_local_ty,
+                    body=Let(
+                      ty=unused_arr_ty,
+                      body=Let(
+                        ty=unused_opt_ty,
+                        body=Let(ty=unused_lam_ty, ..),
+                        ..,
+                      ),
+                      ..,
+                    ),
+                    ..,
+                  ),
+                  ..,
+                ),
+                ..,
+              ),
+              ..,
+            ),
+            ..,
+          ),
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(xs_ty, arr_i32)
+      assert_eq(opt_if_ty, opt_i32)
+      assert_eq(opt_match_ty, opt_i32)
+      assert_eq(applied_ty, i32)
+      assert_eq(lam_x_ty, i32)
+      assert_eq(inc_ty, @sema.Ty::arrow(params=[i32], ret=i32))
+      assert_eq(from_local_ty, i32)
+      // Unconstrained pure-MoonBit bindings cleanly erase local metas to `Error` (no Meta leak).
+      assert_eq(
+        unused_arr_ty,
+        @sema.Ty::Named(def={ pkg: "", name: "Array", }, args=[Error]),
+      )
+      assert_eq(unused_opt_ty, @sema.Ty::Option(Error))
+      assert_eq(unused_lam_ty, @sema.Ty::arrow(params=[Error], ret=Error))
+      checked = true
+    }
+  }
+  assert_true(checked)
+  // Verify the entire lowered declaration passes the Hard Meta-Free Exit Gate (zero leaked Ty::Meta).
+  let check_meta = @elab.MetaCtx::new()
+  for d in res.files[0].decls {
+    @elab.verify_decl_no_unsolved_metas(d, check_meta)
+  }
+}
+
+///|
+test "local bidir: preserves ReadOnlyArray/FixedArray expected head and avoids Int32 fallback on unknown for-in iter" {
+  let src =
+    #|pub fn takes_view(s : StringView) -> Bool { s.length() > 0 }
+    #|pub fn join_s(a : String, b : String) -> String { a + b }
+    #|pub fn ro_default(
+    #|  allowed~ : ReadOnlyArray[String] = [],
+    #|  dir : String,
+    #|) -> Array[String] {
+    #|  let out : Array[String] = []
+    #|  let names = unknown_entries(dir) catch { _ => [] }
+    #|  for name in names {
+    #|    if takes_view(name) {
+    #|      let full = if dir == "." { name } else { join_s(dir, name) }
+    #|      out.push(full)
+    #|    }
+    #|  }
+    #|  ignore(allowed)
+    #|  out
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="app",
+    files=[("ro_for.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="ro_default",
+      params=[{ kind: Defaulted(Array(ty=def_ty, ..)), .. }, _],
+      body=Let(
+        body=Let(
+          ty=names_ty,
+          body=Seq(
+            stmts=[ForEach(body=If(then_=Let(ty=full_ty, ..), ..), ..), ..,],
+            ..,
+          ),
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(
+        def_ty,
+        @sema.Ty::Named(
+          def={ pkg: "", name: "ReadOnlyArray", },
+          args=[.Prim(String)],
+        ),
+      )
+      assert_eq(names_ty, @sema.Ty::Error)
+      assert_eq(full_ty, @sema.Ty::Prim(String))
+      checked = true
+    }
+  }
+  assert_true(checked)
+  let check_meta = @elab.MetaCtx::new()
+  for d in res.files[0].decls {
+    @elab.verify_decl_no_unsolved_metas(d, check_meta)
+  }
+}
+
+///|
+test "local bidir: imported static method calls inside if-branches resolve return type and splice into @graft.quote!" {
+  let src =
+    #|pub fn build_type_ref(pkg : String, name : String) -> @elab.Quote {
+    #|  let type_id = if pkg.is_empty() {
+    #|    @elab.Ident::raw(name)
+    #|  } else {
+    #|    @elab.Ident::pkg(pkg, name)
+    #|  }
+    #|  @graft.quote!{ $type_id }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/imported_static_if",
+    files=[("imported_static_if.gmbt", src)],
+    imports=[{ alias_: "elab", package_name: "graft-lang/std/elab", }],
+    deps_mbti=[bidir_std_elab_mbti()],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let ident_ty : @sema.Ty =.Named(
+    def={ pkg: "graft-lang/std/elab", name: "Ident", },
+    args=[],
+  )
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(name="build_type_ref", body=Let(ty=type_id_ty, ..), ..) {
+      assert_eq(type_id_ty, ident_ty)
+      checked = true
+    }
+  }
+  assert_true(checked)
+  let check_meta = @elab.MetaCtx::new()
+  for d in res.files[0].decls {
+    @elab.verify_decl_no_unsolved_metas(d, check_meta)
+  }
+}
+
+///|
+test "local bidir: FixedArray::copy preserves container, Map index uses key type, and RecordExpr shorthand unifies local metas" {
+  let src =
+    #|pub struct Reply[R] { tag : Int }
+    #|pub struct AskMsg {
+    #|  uid : Int
+    #|  reply : Reply[Bool]
+    #|}
+    #|pub struct ActorRef[M] { id : Int }
+    #|pub fn[M, R] ActorRef::ask(self : ActorRef[M], build : (Reply[R]) -> M) -> R {
+    #|  ignore((self, build))
+    #|  abort("stub")
+    #|}
+    #|pub fn bidir_edge_cases(
+    #|  fa : FixedArray[UInt16],
+    #|  m : Map[String, Int],
+    #|  actor : ActorRef[AskMsg],
+    #|) -> (FixedArray[UInt16], Bool) {
+    #|  let copied = fa.copy()
+    #|  m.each((k, _v) => { ignore(m[k]) })
+    #|  let ok = actor.ask(reply => AskMsg::{ uid: 1, reply })
+    #|  (copied, ok)
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/bidir_edges",
+    files=[("bidir_edges.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let fixed_u16 : @sema.Ty =.Named(
+    def={ pkg: "", name: "FixedArray", },
+    args=[.Prim(UInt16)],
+  )
+  let mut checked = false
+  for d in res.files[0].decls {
+    if d is Func(
+      name="bidir_edge_cases",
+      body=Let(
+        ty=copied_ty,
+        body=Seq(
+          stmts=[
+            MethodCall(
+              name="each",
+              args=[(None, Lambda(params=[{ ty: k_ty, .. }, _], ..))],
+              ..,
+            ),
+          ],
+          last=Let(ty=ok_ty, ..),
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) {
+      assert_eq(copied_ty, fixed_u16)
+      assert_eq(k_ty, @sema.Ty::Prim(String))
+      assert_eq(ok_ty, @sema.Ty::Prim(Bool))
+      checked = true
+    }
+  }
+  assert_true(checked)
+  let check_meta = @elab.MetaCtx::new()
+  for d in res.files[0].decls {
+    @elab.verify_decl_no_unsolved_metas(d, check_meta)
+  }
+}

@@ -1,0 +1,2512 @@
+///|
+/// Returns `true` when a CST `ForExpr`, `WhileExpr`, `LoopExpr`, or `BlockExpr`
+/// starts with an explicit MoonBit loop/block label (`outer~:` or `outer~~:`).
+fn cst_has_loop_label(node : @coppice.SyntaxNode) -> Bool {
+  let els = cst_sig_elements(node)
+  if els.length() < 3 {
+    return false
+  }
+  match (els[0], els[1]) {
+    (Token(t0), Token(t1)) => {
+      let k0 = @cst.GKind::from_raw(t0.kind())
+      let k1 = @cst.GKind::from_raw(t1.kind())
+      if (k0 == Ident || k0.is_keyword()) && k1 == Tilde {
+        match els[2] {
+          Token(t2) => {
+            let k2 = @cst.GKind::from_raw(t2.kind())
+            if k2 == Colon {
+              true
+            } else if k2 == Tilde && els.length() >= 4 {
+              match els[3] {
+                Token(t3) => @cst.GKind::from_raw(t3.kind()) == Colon
+                _ => false
+              }
+            } else {
+              false
+            }
+          }
+          _ => false
+        }
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+/// Structurally parses a CST `MatchArm` into `(pats, guard_node, body_node)`
+/// using the `KwIf` and `FatArrow` tokens rather than positional child counts,
+/// so multi-pattern arms (`1, 2 => body`) are never mistaken for `1 if 2 => body`.
+fn cst_parse_match_arm_parts(arm_node : @coppice.SyntaxNode) -> #(
+  pats : Array[@coppice.SyntaxNode],
+  guard_node : @coppice.SyntaxNode?,
+  body_node : @coppice.SyntaxNode?,
+) {
+  let pats : Array[@coppice.SyntaxNode] = []
+  let mut guard_node : @coppice.SyntaxNode? = None
+  let mut body_node : @coppice.SyntaxNode? = None
+  let mut saw_if = false
+  let mut saw_arrow = false
+  for el in cst_sig_elements(arm_node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwIf && !saw_arrow {
+          saw_if = true
+        } else if tk == FatArrow {
+          saw_arrow = true
+        }
+      }
+      Node(sub) =>
+        if saw_arrow {
+          if body_node is None {
+            body_node = Some(sub)
+          }
+        } else if saw_if {
+          if guard_node is None {
+            guard_node = Some(sub)
+          }
+        } else {
+          pats.push(sub)
+        }
+    }
+  }
+  #(pats~, guard_node~, body_node~)
+}
+
+///|
+/// Lowers a CST block `{ stmt*; last_expr? }` into a `CoreExpr` (`Let`/`LetPat`/`LetFn`/`Seq`/`Block`).
+fn BodyElabCtx::lower_block(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+) -> CoreExpr raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = self.span_of(node)
+  if cst_has_loop_label(node) {
+    // Preserve labeled blocks (`outer~: { ... }`) verbatim because `CoreExpr::Block`
+    // does not yet carry a label field.
+    return CoreExpr::Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Prim(Unit)),
+      span=sp,
+    )
+  }
+  self.push_scope()
+  defer self.pop_scope()
+  let items = cst_child_nodes(node)
+  if items.is_empty() {
+    return CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+  }
+  try {
+    lower_stmt_list(items, 0, expected, sp)
+  } catch {
+    e => {
+      let zerr = e.zonk(self.meta_ctx)
+      self.record_error_diagnostic(zerr)
+      raise zerr
+    }
+  }
+}
+
+///|
+fn cst_parse_let_stmt_parts(node : @coppice.SyntaxNode) -> #(
+  is_mut : Bool,
+  pat_node : @coppice.SyntaxNode?,
+  ty_node : @coppice.SyntaxNode?,
+  val_node : @coppice.SyntaxNode?,
+) {
+  let mut is_mut = false
+  let mut pat_node : @coppice.SyntaxNode? = None
+  let mut ty_node : @coppice.SyntaxNode? = None
+  let mut val_node : @coppice.SyntaxNode? = None
+  let mut saw_colon = false
+  let mut saw_eq = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwMut {
+          is_mut = true
+        } else if tk == Colon && !saw_eq {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          val_node = Some(sub)
+        } else if saw_colon {
+          ty_node = Some(sub)
+        } else if pat_node is None {
+          pat_node = Some(sub)
+        }
+    }
+  }
+  #(is_mut~, pat_node~, ty_node~, val_node~)
+}
+
+///|
+fn cst_parse_given_stmt_parts(node : @coppice.SyntaxNode) -> #(
+  bname : String,
+  bname_tok : @coppice.SyntaxToken?,
+  pre_local_slot : Int32,
+  ty_node : @coppice.SyntaxNode?,
+  val_node : @coppice.SyntaxNode?,
+) {
+  let mut bname = "_given"
+  let mut bname_tok : @coppice.SyntaxToken? = None
+  let mut pre_local_slot : Int32 = -1
+  let mut ty_node : @coppice.SyntaxNode? = None
+  let mut val_node : @coppice.SyntaxNode? = None
+  let mut saw_colon = false
+  let mut saw_eq = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon && !saw_eq {
+          saw_colon = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if !saw_colon && !saw_eq && tk == PreElabLocal && pre_local_slot < 0 {
+          pre_local_slot = parse_slot_index(tok.text().trim().to_owned())
+        } else if !saw_colon && !saw_eq && tk == Ident && bname == "_given" {
+          bname = tok.text()
+          bname_tok = Some(tok)
+        }
+      }
+      Node(sub) =>
+        if saw_eq {
+          val_node = Some(sub)
+        } else if saw_colon || (ty_node is None && pre_local_slot < 0) {
+          ty_node = Some(sub)
+        }
+    }
+  }
+  #(bname~, bname_tok~, pre_local_slot~, ty_node~, val_node~)
+}
+
+///|
+fn lower_local_fn_stmt(
+  node : @coppice.SyntaxNode,
+  items : Array[@coppice.SyntaxNode],
+  idx : Int32,
+  expected : @sema.Ty?,
+  block_sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let sp = ctx.span_of(node)
+  let is_last = idx + 1 == items.length()
+  let mut is_async = false
+  let mut is_nocancel = false
+  let mut fname = "_fn"
+  let mut fname_tok : @coppice.SyntaxToken? = None
+  let mut param_list_node : @coppice.SyntaxNode? = None
+  let mut using_clause_node : @coppice.SyntaxNode? = None
+  let mut ret_node : @coppice.SyntaxNode? = None
+  let mut direct_err_node : @coppice.SyntaxNode? = None
+  let mut body_node : @coppice.SyntaxNode? = None
+  let mut saw_fn = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwAsync {
+          is_async = true
+        } else if tk == KwFn {
+          saw_fn = true
+        } else if saw_fn &&
+          fname == "_fn" &&
+          (tk == Ident || tk == UpperIdent) {
+          fname = tok.text()
+          fname_tok = Some(tok)
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == ParamList {
+          param_list_node = Some(sub)
+        } else if sk == UsingClause {
+          using_clause_node = Some(sub)
+        } else if sk == ReturnType {
+          ret_node = Some(sub)
+        } else if sk == ErrorType {
+          direct_err_node = Some(sub)
+        } else if sk == BlockExpr {
+          body_node = Some(sub)
+        }
+      }
+    }
+  }
+  let mut err_opt : @sema.ErrTy? = None
+  let mut ret_ty : @sema.Ty = if ret_node is Some(_) {
+    .Prim(Unit)
+  } else {
+    ctx.fresh_local_meta(span=sp, hint="local_fn_ret")
+  }
+  if ret_node is Some(rn) {
+    for rc in cst_child_nodes(rn) {
+      if @cst.GKind::from_raw(rc.kind()) == ErrorType {
+        if cst_error_type_has_nocancel(rc) {
+          is_nocancel = true
+        }
+        err_opt = Some(ctx.lower_error_type(rc, owner_hint=fname))
+      } else {
+        ret_ty = ctx.lower_ty(rc, owner_hint=fname)
+      }
+    }
+  } else if direct_err_node is Some(en) {
+    if cst_error_type_has_nocancel(en) {
+      is_nocancel = true
+    }
+    err_opt = Some(ctx.lower_error_type(en, owner_hint=fname))
+  }
+  let params : Array[CoreParam] = []
+  let param_tys : Array[@sema.Ty] = []
+  let using_tys : Array[@sema.Ty] = []
+  let fn_arrow_err : @sema.ErrTy = err_opt.unwrap_or(None)
+  // Bind local fn name BEFORE lowering its body so recursive local fns resolve.
+  // First extract parameter specs without binding yet to compute arrow type.
+  let raw_params : Array[#(
+    name : String,
+    ty : @sema.Ty,
+    kind : CoreParamKind,
+    default_node : @coppice.SyntaxNode?,
+    pre_slot : Int32,
+    scope : MacroScopeSetId,
+    span : @syn.Span,
+  )] = []
+  if param_list_node is Some(pl) {
+    for pnode in cst_child_nodes(pl) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let p_sp = ctx.span_of(pnode)
+        let (pname, pty_opt, pkind, default_node) = ctx.lower_param_spec_deferred(
+          pnode,
+        )
+        let pty = pty_opt.unwrap_or_else(
+          fn() { ctx.fresh_local_meta(span=p_sp, hint=pname) },
+        )
+        let pre_slot = cst_param_pre_elab_local_slot(pnode)
+        let pscope = ctx.scope_for_param(pnode)
+        raw_params.push(
+          #(
+            name = pname,
+            ty = pty,
+            kind = pkind,
+            default_node~,
+            pre_slot~,
+            scope = pscope,
+            span = p_sp,
+          ),
+        )
+        param_tys.push(pty)
+      }
+    }
+  }
+  let raw_using_params : Array[#(
+    name : String,
+    ty : @sema.Ty,
+    pre_slot : Int32,
+    scope : MacroScopeSetId,
+    span : @syn.Span,
+  )] = []
+  if using_clause_node is Some(uc) {
+    let mut ui = 0
+    for pnode in cst_child_nodes(uc) {
+      if @cst.GKind::from_raw(pnode.kind()) == Param {
+        let p_sp = ctx.span_of(pnode)
+        let (uname, uty_opt, _) = ctx.lower_param_spec(pnode)
+        let eff_name = if uname == "_" { "_u" + ui.to_string() } else { uname }
+        let uty = uty_opt.unwrap_or_else(
+          fn() { ctx.fresh_local_meta(span=p_sp, hint=eff_name) },
+        )
+        let eval_uty = ctx.eval_ty_quiet(uty, p_sp)
+        let pre_slot = cst_param_pre_elab_local_slot(pnode)
+        let uscope = ctx.scope_for_param(pnode)
+        raw_using_params.push(
+          #(
+            name = eff_name,
+            ty = eval_uty,
+            pre_slot~,
+            scope = uscope,
+            span = p_sp,
+          ),
+        )
+        using_tys.push(eval_uty)
+        ui += 1
+      }
+    }
+  }
+  if is_async && fn_arrow_err is MaybeError(_) {
+    raise EffectMismatch(
+      reason="E4188: async function cannot use error polymorphism `raise?`",
+      span=sp,
+    )
+  }
+  let fn_ty : @sema.Ty =.Arrow(
+    params=param_tys,
+    using_tys~,
+    ret=ret_ty,
+    err=fn_arrow_err,
+    is_async~,
+    is_nocancel~,
+  )
+  let fn_scope = match fname_tok {
+    Some(ft) => ctx.scope_for_token(ft)
+    None => ctx.scope_for_node(node)
+  }
+  let fn_id = ctx.bind_local(fname, fn_ty, scope_set=fn_scope, span=sp)
+  let fn_body : CoreExpr = {
+    ctx.push_scope()
+    defer ctx.pop_scope()
+    let prev_err_ty = ctx.cur_err_ty
+    let prev_ret_ty = ctx.cur_ret_ty
+    ctx.cur_err_ty = match fn_arrow_err {
+      Typed(et) | MaybeError(et) => Some(et)
+      _ => None
+    }
+    ctx.cur_ret_ty = Some(ret_ty)
+    defer {
+      ctx.cur_err_ty = prev_err_ty
+      ctx.cur_ret_ty = prev_ret_ty
+    }
+    // Bind `using` params FIRST so default param expressions can see own `using` params.
+    let bound_using : Array[CoreParam] = []
+    for up in raw_using_params {
+      let #(name~, ty~, pre_slot~, scope = uscope, span = p_sp) = up
+      let uid = if pre_slot >= 0 {
+        match ctx.bind_pre_elab_local_slot(pre_slot, ty, is_given=true, span=p_sp) {
+          Some(existing_id) => {
+            if !(ty is Error || ty is Meta(_)) {
+              validate_using_rigid_head(name~, ty, span=p_sp)
+            }
+            existing_id
+          }
+          None =>
+            ctx.bind_local_checked(
+              name,
+              ty,
+              is_given=true,
+              scope_set=uscope,
+              span=p_sp,
+            )
+        }
+      } else {
+        ctx.bind_local_checked(
+          name,
+          ty,
+          is_given=true,
+          scope_set=uscope,
+          span=p_sp,
+        )
+      }
+      bound_using.push({ id: uid, ty, kind: Positional, })
+    }
+    for rp in raw_params {
+      let #(
+        name~,
+        ty~,
+        kind~,
+        default_node~,
+        pre_slot~,
+        scope = pscope,
+        span = p_sp,
+      ) = rp
+      let eff_kind : CoreParamKind = match default_node {
+        Some(dn) => Defaulted(ctx.lower_expr(dn, Some(ty)))
+        None => kind
+      }
+      let pid = if pre_slot >= 0 {
+        ctx.bind_pre_elab_local_slot(pre_slot, ty, span=p_sp).unwrap_or_else(
+          fn() { ctx.bind_local(name, ty, scope_set=pscope, span=p_sp) },
+        )
+      } else {
+        ctx.bind_local(name, ty, scope_set=pscope, span=p_sp)
+      }
+      params.push({ id: pid, ty, kind: eff_kind, })
+    }
+    for up in bound_using {
+      params.push(up)
+    }
+    match body_node {
+      Some(bn) =>
+        ctx.with_function_ctx(
+          ret_ty~,
+          err_ty=fn_arrow_err,
+          is_async~,
+          is_nocancel~,
+          fn() raise ElabError {
+            ctx.with_effect_barrier(
+              EFFECT_RETURN | EFFECT_BREAK_CONT | EFFECT_RAISE | EFFECT_ASYNC,
+              fn() raise ElabError { ctx.lower_block(bn, Some(ret_ty)) },
+            )
+          },
+        )
+      None => .Lit(Unit, ty=Prim(Unit), span=sp)
+    }
+  }
+  if ret_node is None &&
+    !core_expr_diverges(fn_body) &&
+    !(fn_body.ty() is Error) {
+    ignore(ctx.try_unify_local(ret_ty, fn_body.ty(), span=fn_body.span()))
+  }
+  let final_ret = if ret_node is Some(_) {
+    ret_ty
+  } else {
+    ctx.meta_ctx.zonk(ret_ty)
+  }
+  let rest : CoreExpr = if is_last {
+    .Lit(Unit, ty=Prim(Unit), span=sp)
+  } else {
+    lower_stmt_list(items, idx + 1, expected, block_sp)
+  }
+  CoreExpr::LetFn(
+    binder=fn_id,
+    params~,
+    ret=final_ret,
+    err=err_opt,
+    is_async~,
+    is_nocancel~,
+    fn_body~,
+    body=rest,
+    ty=rest.ty(),
+    span=sp,
+  )
+}
+
+///|
+fn lower_stmt_list(
+  items : Array[@coppice.SyntaxNode],
+  idx : Int32,
+  expected : @sema.Ty?,
+  block_sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  if idx >= items.length() {
+    return CoreExpr::Lit(Unit, ty=Prim(Unit), span=block_sp)
+  }
+  let node = items[idx]
+  let kind = @cst.GKind::from_raw(node.kind())
+  let is_last = idx + 1 == items.length()
+  let sp = ctx.span_of(node)
+  match kind {
+    FnItem => lower_local_fn_stmt(node, items, idx, expected, block_sp)
+    LetStmt => {
+      let #(is_mut~, pat_node~, ty_node~, val_node~) = cst_parse_let_stmt_parts(
+        node,
+      )
+      let ann_ty : @sema.Ty? = match ty_node {
+        Some(tn) => Some(ctx.eval_ty_quiet(ctx.lower_ty(tn), ctx.span_of(tn)))
+        None => None
+      }
+      let val_expr : CoreExpr = match val_node {
+        Some(vn) => ctx.lower_expr(vn, ann_ty)
+        None => .Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      let bind_ty = ann_ty.unwrap_or_else(
+        fn() { ctx.eval_ty(val_expr.ty(), val_expr.span()) },
+      )
+      let pat_kind = match pat_node {
+        Some(pn) => @cst.GKind::from_raw(pn.kind())
+        None => WildPat
+      }
+      if pat_kind == PreElabLocal {
+        let pnode = pat_node.unwrap()
+        let slot = parse_slot_index(pnode.text().trim().to_owned())
+        if is_recordable_term_ty(bind_ty) {
+          ctx.record_node_info(pnode, TermTy(bind_ty))
+        }
+        let id = ctx.bind_pre_elab_local_slot(
+          slot,
+          bind_ty,
+          mutable=is_mut,
+          span=ctx.span_of(pnode),
+        ).unwrap_or_else(
+          fn() {
+            let diag = Diagnostic::error(
+              span=ctx.span_of(pnode),
+              code="G0707",
+              message=@graft_macros.fmt_str!(
+                "invalid pre-elaborated local slot `{:s}` in `let` statement",
+                pnode.text().trim().to_owned(),
+              ),
+              primary_label="invalid pre-elaborated local slot",
+              help="splice only `LocalId` handles obtained from the active macro invocation",
+            )
+            ctx.diagnostics.push(diag)
+            ctx.bind_local("_", bind_ty, mutable=is_mut, span=ctx.span_of(pnode))
+          },
+        )
+        let rest : CoreExpr = if is_last {
+          .Lit(Unit, ty=Prim(Unit), span=sp)
+        } else {
+          lower_stmt_list(items, idx + 1, expected, block_sp)
+        }
+        CoreExpr::Let(
+          binder=id,
+          mutable=is_mut,
+          ty=bind_ty,
+          val=val_expr,
+          body=rest,
+          result_ty=rest.ty(),
+          span=sp,
+        )
+      } else if pat_kind == IdentPat {
+        let pnode = pat_node.unwrap()
+        let bname = pnode.text().trim().to_owned()
+        if is_recordable_term_ty(bind_ty) {
+          ctx.record_node_info(pnode, TermTy(bind_ty))
+        }
+        let prev_bind_scope = ctx.cur_macro_scope
+        ctx.cur_macro_scope = ctx.scope_for_node(pnode)
+        let id = ctx.bind_local(
+          bname,
+          bind_ty,
+          mutable=is_mut,
+          span=ctx.span_of(pnode),
+        )
+        ctx.cur_macro_scope = prev_bind_scope
+        let rest : CoreExpr = if is_last {
+          .Lit(Unit, ty=Prim(Unit), span=sp)
+        } else {
+          lower_stmt_list(items, idx + 1, expected, block_sp)
+        }
+        CoreExpr::Let(
+          binder=id,
+          mutable=is_mut,
+          ty=bind_ty,
+          val=val_expr,
+          body=rest,
+          result_ty=rest.ty(),
+          span=sp,
+        )
+      } else {
+        let pat : CorePat = match pat_node {
+          Some(pn) => {
+            if is_recordable_term_ty(bind_ty) {
+              ctx.record_node_info(pn, TermTy(bind_ty))
+            }
+            lower_pat(pn, bind_ty)
+          }
+          None => .Wildcard
+        }
+        let ascribed_val : CoreExpr = match ann_ty {
+          Some(at) if at != Error =>
+            .Ascribe(expr=val_expr, target_ty=at, span=sp)
+          _ => val_expr
+        }
+        let rest : CoreExpr = if is_last {
+          .Lit(Unit, ty=Prim(Unit), span=sp)
+        } else {
+          lower_stmt_list(items, idx + 1, expected, block_sp)
+        }
+        CoreExpr::LetPat(
+          pat~,
+          val=ascribed_val,
+          body=rest,
+          ty=rest.ty(),
+          span=sp,
+        )
+      }
+    }
+    DeferStmt => {
+      let mut is_err = false
+      let mut expr_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(node) {
+        match el {
+          Token(tok) =>
+            if @cst.GKind::from_raw(tok.kind()) == KwErrdefer {
+              is_err = true
+            }
+          Node(sub) => if expr_node is None { expr_node = Some(sub) }
+        }
+      }
+      let defer_expr : CoreExpr = match expr_node {
+        Some(en) => ctx.lower_expr(en, None)
+        None => .Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      let rest : CoreExpr = if is_last {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      } else {
+        lower_stmt_list(items, idx + 1, expected, block_sp)
+      }
+      CoreExpr::Defer(
+        is_err~,
+        expr=defer_expr,
+        body=rest,
+        ty=rest.ty(),
+        span=sp,
+      )
+    }
+    GuardStmt => {
+      let chs = cst_child_nodes(node)
+      // For `guard opt_row is Some(x) else { ... }`:
+      // lower `otherwise` BEFORE binding `x` into the continuation scope so
+      // `otherwise` never sees `x`, while `rest` sees `x` with its unwrapped type.
+      if !chs.is_empty() && @cst.GKind::from_raw(chs[0].kind()) == IsExpr {
+        let is_chs = cst_child_nodes(chs[0])
+        if is_chs.length() >= 2 {
+          let scrut = ctx.lower_expr(is_chs[0], None)
+          let otherwise_expr : CoreExpr? = if chs.length() >= 2 {
+            ctx.push_scope()
+            defer ctx.pop_scope()
+            Some(ctx.lower_expr(chs[1], expected))
+          } else {
+            None
+          }
+          let pat = lower_pat(is_chs[1], scrut.ty())
+          let cond_expr : CoreExpr =.IsPat(
+            expr=scrut,
+            pat~,
+            span=ctx.span_of(chs[0]),
+          )
+          let rest : CoreExpr = if is_last {
+            .Lit(Unit, ty=Prim(Unit), span=sp)
+          } else {
+            lower_stmt_list(items, idx + 1, expected, block_sp)
+          }
+          return CoreExpr::Guard(
+            cond=cond_expr,
+            otherwise=otherwise_expr,
+            body=rest,
+            ty=rest.ty(),
+            span=sp,
+          )
+        }
+      }
+      let otherwise_expr : CoreExpr? = if chs.length() >= 2 {
+        ctx.push_scope()
+        defer ctx.pop_scope()
+        Some(ctx.lower_expr(chs[1], expected))
+      } else {
+        None
+      }
+      let cond_expr : CoreExpr = if chs.is_empty() {
+        .Lit(Bool(true), ty=Prim(Bool), span=sp)
+      } else {
+        ctx.lower_expr(chs[0], Some(Prim(Bool)))
+      }
+      let rest : CoreExpr = if is_last {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      } else {
+        lower_stmt_list(items, idx + 1, expected, block_sp)
+      }
+      CoreExpr::Guard(
+        cond=cond_expr,
+        otherwise=otherwise_expr,
+        body=rest,
+        ty=rest.ty(),
+        span=sp,
+      )
+    }
+    GivenStmt => {
+      let #(
+        bname~,
+        bname_tok~,
+        pre_local_slot~,
+        ty_node~,
+        val_node~,
+      ) = cst_parse_given_stmt_parts(node)
+      let ann_ty : @sema.Ty? = match ty_node {
+        Some(tn) => Some(ctx.eval_ty_quiet(ctx.lower_ty(tn), ctx.span_of(tn)))
+        None => None
+      }
+      let val_expr : CoreExpr = match val_node {
+        Some(vn) => ctx.lower_expr(vn, ann_ty)
+        None => .Lit(Unit, ty=Prim(Unit), span=sp)
+      }
+      let bind_ty = ann_ty.unwrap_or_else(
+        fn() { ctx.eval_ty(val_expr.ty(), val_expr.span()) },
+      )
+      if is_recordable_term_ty(bind_ty) {
+        ctx.record_node_info(node, TermTy(bind_ty))
+      }
+      let given_scope = match bname_tok {
+        Some(bt) => ctx.scope_for_token(bt)
+        None => ctx.scope_for_node(node)
+      }
+      let id = if pre_local_slot >= 0 {
+        match ctx.bind_pre_elab_local_slot(
+          pre_local_slot,
+          bind_ty,
+          is_given=true,
+          span=sp,
+        ) {
+          Some(existing_id) => {
+            if !(bind_ty is Error || bind_ty is Meta(_)) {
+              validate_using_rigid_head(name=bname, bind_ty, span=sp)
+            }
+            existing_id
+          }
+          None =>
+            ctx.bind_local_checked(
+              bname,
+              bind_ty,
+              is_given=true,
+              scope_set=given_scope,
+              span=sp,
+            )
+        }
+      } else {
+        ctx.bind_local_checked(
+          bname,
+          bind_ty,
+          is_given=true,
+          scope_set=given_scope,
+          span=sp,
+        )
+      }
+      let rest : CoreExpr = if is_last {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      } else {
+        lower_stmt_list(items, idx + 1, expected, block_sp)
+      }
+      CoreExpr::Let(
+        binder=id,
+        mutable=false,
+        ty=bind_ty,
+        val=val_expr,
+        body=rest,
+        result_ty=rest.ty(),
+        span=sp,
+      )
+    }
+    ExprStmt => {
+      let chs = cst_child_nodes(node)
+      let expr : CoreExpr = if chs.is_empty() {
+        .Lit(Unit, ty=Prim(Unit), span=sp)
+      } else {
+        ctx.lower_expr(chs[0], if is_last { expected } else { None })
+      }
+      if is_last {
+        expr
+      } else {
+        let rest = lower_stmt_list(items, idx + 1, expected, block_sp)
+        match rest {
+          Seq(stmts~, last~, ty~, ..) => {
+            let all : Array[CoreExpr] = [expr]
+            for s in stmts {
+              all.push(s)
+            }
+            CoreExpr::Seq(stmts=all, last~, ty~, span=sp)
+          }
+          _ => .Seq(stmts=[expr], last=rest, ty=rest.ty(), span=sp)
+        }
+      }
+    }
+    _ => {
+      let expr = ctx.lower_expr(node, if is_last { expected } else { None })
+      if is_last {
+        expr
+      } else {
+        let rest = lower_stmt_list(items, idx + 1, expected, block_sp)
+        CoreExpr::Seq(stmts=[expr], last=rest, ty=rest.ty(), span=sp)
+      }
+    }
+  }
+}
+
+///|
+fn core_expr_diverges(expr : CoreExpr) -> Bool {
+  match expr {
+    Return(..) | Break(..) | Continue(..) | Raise(..) => true
+    Block(last~, ..)
+    | Seq(last~, ..)
+    | Let(body=last, ..)
+    | LetPat(body=last, ..) => core_expr_diverges(last)
+    If(then_~, else_=Some(el), ..) =>
+      core_expr_diverges(then_) && core_expr_diverges(el)
+    Match(arms~, ..) =>
+      !arms.is_empty() && arms.all(fn(a) { core_expr_diverges(a.body) })
+    _ => false
+  }
+}
+
+///|
+fn alloc_branch_result_ty(
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  hint : String,
+) using (ctx : BodyElabCtx) -> @sema.Ty {
+  match expected {
+    Some(e) => {
+      let ev = ctx.eval_ty_quiet(e, sp)
+      if ev is Error {
+        ctx.fresh_local_meta(span=sp, hint~)
+      } else {
+        ev
+      }
+    }
+    None => ctx.fresh_local_meta(span=sp, hint~)
+  }
+}
+
+///|
+fn lower_if_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let chs = cst_child_nodes(node)
+  if chs.length() < 2 {
+    return CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+  }
+  let has_else = chs.length() >= 3
+  let res_ty : @sema.Ty = if has_else {
+    alloc_branch_result_ty(expected, sp, "if_res")
+  } else {
+    .Prim(Unit)
+  }
+  // Scope `if opt_row is Some(x) { ... }` bindings strictly to `then_`.
+  let (cond, then_) = {
+    ctx.push_scope()
+    defer ctx.pop_scope()
+    let c = ctx.lower_expr(chs[0], Some(Prim(Bool)))
+    let t = ctx.lower_expr(chs[1], Some(res_ty))
+    (c, t)
+  }
+  if has_else && !core_expr_diverges(then_) && !(then_.ty() is Error) {
+    ignore(ctx.try_unify_local(res_ty, then_.ty(), span=then_.span()))
+  }
+  let else_ : CoreExpr? = if has_else {
+    let el = ctx.lower_expr(chs[2], Some(ctx.meta_ctx.zonk(res_ty)))
+    if !core_expr_diverges(el) && !(el.ty() is Error) {
+      ignore(ctx.try_unify_local(res_ty, el.ty(), span=el.span()))
+    }
+    Some(el)
+  } else {
+    None
+  }
+  let rty : @sema.Ty = if has_else {
+    ctx.meta_ctx.zonk(res_ty)
+  } else {
+    .Prim(Unit)
+  }
+  CoreExpr::If(cond~, then_~, else_~, ty=rty, span=sp)
+}
+
+///|
+fn lower_match_arm_pats(
+  pat_nodes : Array[@coppice.SyntaxNode],
+  scrut_ty : @sema.Ty,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CorePat raise ElabError {
+  if pat_nodes.length() == 1 {
+    return lower_pat(pat_nodes[0], scrut_ty)
+  }
+  match expand_alias_head(scrut_ty, sp) {
+    Tuple(elem_tys) if elem_tys.length() == pat_nodes.length() => {
+      let items : Array[CorePat] = []
+      for i, pn in pat_nodes {
+        items.push(lower_pat(pn, elem_tys[i]))
+      }
+      CorePat::Tuple(items)
+    }
+    _ => {
+      // Combine multiple comma-separated patterns (`1, 2 => body`) as an `Or`
+      // pattern with unified branch bindings (matching `OrPat`).
+      ctx.push_scope(kind=Block)
+      let first_blk = ctx.cur_block
+      let first_pat = lower_pat(pat_nodes[0], scrut_ty)
+      let first_bindings = collect_bindings_in_block(ctx.local_env, first_blk)
+      ctx.pop_scope()
+      let first_by_name : Map[String, Int32] = Map([])
+      for idx, fb in first_bindings {
+        first_by_name[fb.name] = idx
+      }
+      let mut acc = first_pat
+      for i in 1..<pat_nodes.length() {
+        ctx.push_scope(kind=Block)
+        let b_blk = ctx.cur_block
+        let branch_raw = lower_pat(pat_nodes[i], scrut_ty)
+        let branch_bindings = collect_bindings_in_block(ctx.local_env, b_blk)
+        ctx.pop_scope()
+        let remap : Map[Int32, LocalId] = Map([])
+        let branch_names : Map[String, Bool] = Map([])
+        for bb in branch_bindings {
+          branch_names[bb.name] = true
+          if first_by_name.get(bb.name) is Some(fidx) {
+            let fb = first_bindings[fidx]
+            remap[bb.id.id()] = fb.id
+            if fb.ty is Error && !(bb.ty is Error) {
+              first_bindings[fidx] = { ..fb, ty: bb.ty, }
+            } else if !(fb.ty is Error) && !(bb.ty is Error) {
+              ctx.unify(fb.ty, bb.ty, span=bb.span)
+              first_bindings[fidx] = {
+                ..fb,
+                ty: ctx.meta_ctx.zonk(fb.ty),
+              }
+            }
+          } else {
+            raise OrPatternBinderMismatch(name=bb.name, span=bb.span)
+          }
+        }
+        for fb in first_bindings {
+          if !branch_names.contains(fb.name) {
+            raise OrPatternBinderMismatch(
+              name=fb.name,
+              span=ctx.span_of(pat_nodes[i]),
+            )
+          }
+        }
+        let branch_pat = if remap.is_empty() {
+          branch_raw
+        } else {
+          remap_pat_locals(branch_raw, remap)
+        }
+        acc = .Or(acc, branch_pat)
+      }
+      for fb in first_bindings {
+        ctx.bind_existing_local(
+          fb.name,
+          fb.id,
+          fb.ty,
+          mutable=fb.mutable,
+          is_given=fb.is_given,
+          scope_set=fb.scope_set,
+          span=fb.span,
+        )
+      }
+      acc
+    }
+  }
+}
+
+///|
+fn lower_match_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let chs = cst_child_nodes(node)
+  if chs.is_empty() {
+    return CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+  }
+  let scrut = ctx.lower_expr(chs[0], None)
+  let arms : Array[CoreArm] = []
+  let res_ty = alloc_branch_result_ty(expected, sp, "match_res")
+  for i in 1..<chs.length() {
+    if @cst.GKind::from_raw(chs[i].kind()) != MatchArm {
+      continue
+    }
+    let #(
+      pats = pat_nodes,
+      guard_node~,
+      body_node~,
+    ) = cst_parse_match_arm_parts(chs[i])
+    guard !pat_nodes.is_empty() && body_node is Some(bn) else { continue }
+    let arm : CoreArm = {
+      ctx.push_scope()
+      defer ctx.pop_scope()
+      let pat = lower_match_arm_pats(pat_nodes, scrut.ty(), ctx.span_of(chs[i]))
+      let arm_exp : @sema.Ty? = Some(ctx.meta_ctx.zonk(res_ty))
+      let guard_ : CoreExpr? = match guard_node {
+        Some(gn) => Some(ctx.lower_expr(gn, Some(Prim(Bool))))
+        None => None
+      }
+      let body = ctx.lower_expr(bn, arm_exp)
+      if !core_expr_diverges(body) && !(body.ty() is Error) {
+        ignore(ctx.try_unify_local(res_ty, body.ty(), span=body.span()))
+      }
+      { pat, guard_, body, span: ctx.span_of(chs[i]), }
+    }
+    arms.push(arm)
+  }
+  CoreExpr::Match(scrut~, arms~, ty=ctx.meta_ctx.zonk(res_ty), span=sp)
+}
+
+///|
+fn cst_parse_for_parts(node : @coppice.SyntaxNode) -> #(
+  has_in : Bool,
+  semi_count : Int32,
+  pat_names : Array[(String, @coppice.SyntaxToken)],
+  head_nodes : Array[@coppice.SyntaxNode],
+  iter_node : @coppice.SyntaxNode?,
+  cond_node : @coppice.SyntaxNode?,
+  step_nodes : Array[@coppice.SyntaxNode],
+  body_node : @coppice.SyntaxNode?,
+  else_node : @coppice.SyntaxNode?,
+) {
+  let mut has_in = false
+  let mut semi_count = 0
+  let pat_names : Array[(String, @coppice.SyntaxToken)] = []
+  let head_nodes : Array[@coppice.SyntaxNode] = []
+  let mut iter_node : @coppice.SyntaxNode? = None
+  let mut cond_node : @coppice.SyntaxNode? = None
+  let step_nodes : Array[@coppice.SyntaxNode] = []
+  let mut body_node : @coppice.SyntaxNode? = None
+  let mut else_node : @coppice.SyntaxNode? = None
+  let mut saw_for = false
+  let mut saw_else = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwFor {
+          saw_for = true
+        } else if tk == KwIn && body_node is None {
+          has_in = true
+        } else if tk == Semi && body_node is None {
+          semi_count += 1
+        } else if (tk == KwElse || (tk == Ident && tok.text() == "nobreak")) &&
+          body_node is Some(_) {
+          saw_else = true
+        } else if saw_for &&
+          !has_in &&
+          semi_count == 0 &&
+          body_node is None &&
+          (tk == Ident || tk == KwUnderscore) {
+          pat_names.push((tok.text(), tok))
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if saw_else && else_node is None {
+          else_node = Some(sub)
+        } else if sk == BlockExpr && body_node is None {
+          body_node = Some(sub)
+        } else if has_in {
+          if iter_node is None {
+            iter_node = Some(sub)
+          }
+        } else if semi_count == 0 && body_node is None {
+          head_nodes.push(sub)
+        } else if semi_count == 1 && body_node is None {
+          if cond_node is None {
+            cond_node = Some(sub)
+          }
+        } else if semi_count >= 2 && body_node is None {
+          step_nodes.push(sub)
+        }
+      }
+    }
+  }
+  #(
+    has_in~,
+    semi_count~,
+    pat_names~,
+    head_nodes~,
+    iter_node~,
+    cond_node~,
+    step_nodes~,
+    body_node~,
+    else_node~,
+  )
+}
+
+///|
+fn lower_for_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  if cst_has_loop_label(node) {
+    // Preserve labeled loops (`outer~: for ...`) verbatim so `outer~:` is never
+    // silently stripped (which would miscompile `break outer~` / `continue outer~`).
+    return CoreExpr::Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Prim(Unit)),
+      span=sp,
+    )
+  }
+  // Handle BOTH `for x in iter { body } [else|nobreak { else_body }]` (`ForEach`)
+  // and three-clause `for i = 0; i < n; i = i + 1 { body } [else|nobreak { else_body }]` (`For`).
+  let #(
+    has_in~,
+    semi_count~,
+    pat_names~,
+    head_nodes~,
+    iter_node~,
+    cond_node~,
+    step_nodes~,
+    body_node~,
+    else_node~,
+  ) = cst_parse_for_parts(node)
+  if has_in && iter_node is Some(in_node) && body_node is Some(bn) {
+    let iter_e = ctx.lower_expr(in_node, None)
+    let iter_ty = ctx.eval_ty(iter_e.ty(), sp)
+    let is_range_iter = @cst.GKind::from_raw(in_node.kind()) == RangeExpr ||
+      (match iter_ty {
+        Named(def~, ..) if def.name == "Range" || def.name == "RangeEq" => true
+        _ => false
+      })
+    let (kv_pair, elem_ty) : ((@sema.Ty, @sema.Ty)?, @sema.Ty) = match iter_ty {
+      Prim(String) => (None, .Prim(Char))
+      Prim(Bytes) => (None, .Prim(Byte))
+      Named(def~, args=[]) if def.name == "StringView" => (None, .Prim(Char))
+      Named(def~, args=[]) if def.name == "BytesView" => (None, .Prim(Byte))
+      Named(def~, args=[k, v]) if def.name == "Map" ||
+        def.name == "HashMap" ||
+        def.name == "Iter2" => (Some((k, v)), .Tuple([k, v]))
+      Named(def~, args=[e]) if def.name == "Array" ||
+        def.name == "Iter" ||
+        def.name == "FixedArray" ||
+        def.name == "ReadOnlyArray" ||
+        def.name == "ArrayView" ||
+        def.name == "Set" => (None, e)
+      _ if is_range_iter => (None, .Prim(Int32))
+      _ => (None, ctx.fresh_local_meta(span=sp, hint="for_elem"))
+    }
+    let binder_ty_at = fn(pi : Int32, total : Int32) -> @sema.Ty {
+      if total == 2 {
+        match kv_pair {
+          Some((k, v)) => if pi == 0 { k } else { v }
+          None => if pi == 0 { .Prim(Int32) } else { elem_ty }
+        }
+      } else {
+        match elem_ty {
+          Tuple(es) if total == es.length() && es.length() > 1 => es[pi]
+          _ => elem_ty
+        }
+      }
+    }
+    let pats : Array[CorePat] = []
+    let body = {
+      ctx.push_scope()
+      defer ctx.pop_scope()
+      if !head_nodes.is_empty() {
+        let total = head_nodes.length()
+        for pi, pnode in head_nodes {
+          pats.push(lower_pat(pnode, binder_ty_at(pi, total)))
+        }
+      } else {
+        let total = pat_names.length()
+        for pi, pair in pat_names {
+          let (pname, ptok) = pair
+          if pname == "_" {
+            pats.push(Wildcard)
+          } else {
+            let bty = binder_ty_at(pi, total)
+            let id = ctx.bind_local(
+              pname,
+              bty,
+              scope_set=ctx.scope_for_token(ptok),
+            )
+            pats.push(Bind(id, ty=bty))
+          }
+        }
+      }
+      ctx.with_effect_barrier(
+        EFFECT_BREAK_CONT,
+        fn() raise ElabError { ctx.lower_block(bn, Some(Prim(Unit))) },
+      )
+    }
+    let else_opt : CoreExpr? = match else_node {
+      Some(en) => Some(ctx.lower_block(en, expected))
+      None => None
+    }
+    let rty : @sema.Ty = match else_opt {
+      Some(el) => el.ty()
+      None => .Prim(Unit)
+    }
+    return CoreExpr::ForEach(
+      pats~,
+      iter=iter_e,
+      body~,
+      else_=else_opt,
+      ty=rty,
+      span=sp,
+    )
+  }
+  if semi_count >= 1 && body_node is Some(bn) {
+    ctx.push_scope()
+    defer ctx.pop_scope()
+    let inits : Array[(LocalId, @sema.Ty, CoreExpr)] = []
+    for inode in head_nodes {
+      if @cst.GKind::from_raw(inode.kind()) == AssignExpr {
+        let achs = cst_child_nodes(inode)
+        if achs.length() >= 2 {
+          let val = ctx.lower_expr(achs[1], None)
+          let init_scope = ctx.scope_for_node(achs[0])
+          let vid = if @cst.GKind::from_raw(achs[0].kind()) == PreElabLocal {
+            let slot = parse_slot_index(achs[0].text().trim().to_owned())
+            match ctx.bind_pre_elab_local_slot(
+              slot,
+              val.ty(),
+              mutable=true,
+              span=ctx.span_of(achs[0]),
+            ) {
+              Some(id) => id
+              None => {
+                let n = achs[0].text().trim().to_owned()
+                ctx.bind_local(
+                  n,
+                  val.ty(),
+                  mutable=true,
+                  scope_set=init_scope,
+                  span=ctx.span_of(achs[0]),
+                )
+              }
+            }
+          } else {
+            let n = achs[0].text().trim().to_owned()
+            ctx.bind_local(
+              n,
+              val.ty(),
+              mutable=true,
+              scope_set=init_scope,
+              span=ctx.span_of(achs[0]),
+            )
+          }
+          inits.push((vid, val.ty(), val))
+        }
+      }
+    }
+    let cond_opt : CoreExpr? = match cond_node {
+      Some(cn) => Some(ctx.lower_expr(cn, Some(Prim(Bool))))
+      None => None
+    }
+    let steps : Array[(LocalId, CoreExpr)] = []
+    for snode in step_nodes {
+      if @cst.GKind::from_raw(snode.kind()) == AssignExpr {
+        let achs = cst_child_nodes(snode)
+        if achs.length() >= 2 {
+          let mut step_op = "="
+          for el in cst_sig_elements(snode) {
+            if el is Token(tok) {
+              step_op = tok.text()
+              break
+            }
+          }
+          let base_op : String? = match step_op {
+            "+=" => Some("+")
+            "-=" => Some("-")
+            "*=" => Some("*")
+            "/=" => Some("/")
+            "%=" => Some("%")
+            "=" => None
+            other =>
+              if other.has_suffix("=") && other.length() > 1 {
+                Some(
+                  other.clamped_view(start=0, end=other.length() - 1).to_owned(),
+                )
+              } else {
+                None
+              }
+          }
+          let (vid, var_ty) : (LocalId, @sema.Ty) = if @cst.GKind::from_raw(
+              achs[0].kind(),
+            ) ==
+            PreElabLocal {
+            let slot = parse_slot_index(achs[0].text().trim().to_owned())
+            if slot >= 0 && slot < ctx.quote_local_slots.length() {
+              let lid = ctx.quote_local_slots[slot]
+              let lty = match ctx.local_registry.get(lid.id()) {
+                Some(b) => ctx.meta_ctx.zonk(b.ty)
+                None => .Error
+              }
+              (lid, lty)
+            } else {
+              (ctx.fresh_synthetic_local("_"), .Error)
+            }
+          } else {
+            let vname = achs[0].text().trim().to_owned()
+            match ctx.lookup_local_for_node(vname, achs[0]) {
+              Some((id, lty)) => (id, ctx.meta_ctx.zonk(lty))
+              None => (ctx.fresh_synthetic_local(vname), .Error)
+            }
+          }
+          let val_exp : @sema.Ty? = if var_ty is Error {
+            None
+          } else {
+            Some(var_ty)
+          }
+          let sval = ctx.lower_expr(achs[1], val_exp)
+          let step_rhs : CoreExpr = match base_op {
+            Some(bop) => {
+              let zvt = ctx.meta_ctx.zonk(var_ty)
+              let bin_ty = if !(zvt is Error) && !(zvt is Meta(_)) {
+                zvt
+              } else {
+                ctx.meta_ctx.zonk(sval.ty())
+              }
+              let lhs_e : CoreExpr = .Local(
+                vid,
+                ty=zvt,
+                span=ctx.span_of(achs[0]),
+              )
+              CoreExpr::Binary(
+                op=bop,
+                lhs=lhs_e,
+                rhs=sval,
+                ty=bin_ty,
+                span=ctx.span_of(snode),
+              )
+            }
+            None => sval
+          }
+          steps.push((vid, step_rhs))
+        }
+      }
+    }
+    let body = ctx.with_effect_barrier(
+      EFFECT_BREAK_CONT,
+      fn() raise ElabError { ctx.lower_block(bn, Some(Prim(Unit))) },
+    )
+    let else_opt : CoreExpr? = match else_node {
+      Some(en) => Some(ctx.lower_block(en, expected))
+      None => None
+    }
+    let rty : @sema.Ty = match else_opt {
+      Some(el) => el.ty()
+      None => .Prim(Unit)
+    }
+    return CoreExpr::For(
+      inits~,
+      cond=cond_opt,
+      steps~,
+      body~,
+      else_=else_opt,
+      ty=rty,
+      span=sp,
+    )
+  }
+  CoreExpr::Passthrough(
+    code=node.text().trim().to_owned(),
+    ty=Prim(Unit),
+    span=sp,
+  )
+}
+
+///|
+/// Single shared Track 2 + Track 3 synthetic context parameter binder.
+/// Allocates `LocalId` hints `_u0, _u1, ...` (producing 0 MoonBit `W0002` warnings)
+/// and binds them anonymously (`name=""`) with `scope_set=empty()` so they can never
+/// shadow user identifiers, propagate across macro/user boundaries, and allow inner
+/// reconstructed context functions to shadow outer ones by `frame_depth`.
+fn bind_synthetic_using_params(
+  using_tys : Array[@sema.Ty],
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> Array[CoreParam] raise ElabError {
+  let out : Array[CoreParam] = []
+  for i, raw_cty in using_tys {
+    let cty = ctx.eval_ty_quiet(raw_cty, sp)
+    let hint = "_u" + i.to_string()
+    if !(cty is Error ||
+      cty is Meta(_) ||
+      cty is Param(_) ||
+      cty is Skolem(..)) {
+      validate_using_rigid_head(name=hint, cty, span=sp)
+    }
+    let uid = ctx.fresh_local(hint)
+    ctx.bind_existing_local(
+      "",
+      uid,
+      cty,
+      is_given=true,
+      scope_set=MacroScopeSetId::empty(),
+      span=sp,
+    )
+    out.push({ id: uid, ty: cty, kind: Positional, })
+  }
+  out
+}
+
+///|
+fn resolve_lambda_emitted_err(
+  saw_explicit_err : Bool,
+  explicit_err : @sema.ErrTy,
+  exp_err : @sema.ErrTy,
+) -> @sema.ErrTy {
+  if saw_explicit_err {
+    explicit_err
+  } else if exp_err is MaybeError(_) {
+    exp_err
+  } else {
+    .None
+  }
+}
+
+///|
+fn cst_extract_expected_lambda_sig(expected : @sema.Ty?, sp : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> #(
+  param_tys : Array[@sema.Ty],
+  using_tys : Array[@sema.Ty],
+  exp_ret : @sema.Ty?,
+  exp_err : @sema.ErrTy,
+  exp_is_async : Bool,
+  exp_is_nocancel : Bool,
+  exp_is_arrow : Bool,
+  exp_arrow_ty : @sema.Ty?,
+) {
+  let eval_exp : @sema.Ty? = match expected {
+    Some(e) => Some(expand_alias_head(e, sp))
+    None => None
+  }
+  let (
+    param_tys,
+    using_tys,
+    raw_exp_ret,
+    exp_err,
+    exp_is_async,
+    exp_is_nocancel,
+    exp_is_arrow,
+    exp_arrow_ty,
+  ) : (
+    Array[@sema.Ty],
+    Array[@sema.Ty],
+    @sema.Ty?,
+    @sema.ErrTy,
+    Bool,
+    Bool,
+    Bool,
+    @sema.Ty?,
+  ) = match eval_exp {
+    Some(
+      Arrow(params=ps, using_tys=us, ret=r, err~, is_async~, is_nocancel~) as arr
+    ) => (ps, us, Some(r), err, is_async, is_nocancel, true, Some(arr))
+    Some(
+      FnFromTuple(args=fargs, ret=r, err~, is_async~, is_nocancel~) as arr
+    ) => {
+      let ev_args = ctx.eval_ty_quiet(fargs, sp)
+      match ev_args {
+        Tuple(ps) =>
+          (ps, [], Some(r), err, is_async, is_nocancel, true, Some(arr))
+        Prim(Unit) =>
+          ([], [], Some(r), err, is_async, is_nocancel, true, Some(arr))
+        other =>
+          ([other], [], Some(r), err, is_async, is_nocancel, true, Some(arr))
+      }
+    }
+    _ => ([], [], None, .None, false, false, false, None)
+  }
+  let exp_ret : @sema.Ty? = match raw_exp_ret {
+    Some(r) => {
+      let ev_r = ctx.eval_ty_quiet(r, sp)
+      if ev_r is Param(_) || ev_r is Error {
+        None
+      } else {
+        Some(ev_r)
+      }
+    }
+    None => None
+  }
+  #(
+    param_tys~,
+    using_tys~,
+    exp_ret~,
+    exp_err~,
+    exp_is_async~,
+    exp_is_nocancel~,
+    exp_is_arrow~,
+    exp_arrow_ty~,
+  )
+}
+
+///|
+fn cst_ty_contains_param(ty : @sema.Ty) -> Bool {
+  match ty {
+    Param(_) => true
+    Option(inner) => cst_ty_contains_param(inner)
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      args.any(cst_ty_contains_param)
+    Tuple(es) => es.any(cst_ty_contains_param)
+    NamedTuple(fs) => fs.any(fn(f) { cst_ty_contains_param(f.1) })
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.any(cst_ty_contains_param) ||
+      using_tys.any(cst_ty_contains_param) ||
+      cst_ty_contains_param(ret)
+    FnFromTuple(args~, ret~, ..) =>
+      cst_ty_contains_param(args) || cst_ty_contains_param(ret)
+    FromStructApp(inner) => cst_ty_contains_param(inner)
+    _ => false
+  }
+}
+
+///|
+fn lower_lambda_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  ctx.push_scope()
+  defer ctx.pop_scope()
+  let params : Array[CoreParam] = []
+  let param_tys : Array[@sema.Ty] = []
+  let lambda_using_tys : Array[@sema.Ty] = []
+  let mut using_clause_node : @coppice.SyntaxNode? = None
+  let mut ret_ty_opt : @sema.Ty? = None
+  let mut lambda_err : @sema.ErrTy =.None
+  let mut saw_explicit_err = false
+  let mut is_async = false
+  let mut is_nocancel = false
+  let mut body_node : @coppice.SyntaxNode? = None
+  let #(
+    param_tys = exp_param_tys,
+    using_tys = exp_using_tys,
+    exp_ret~,
+    exp_err~,
+    exp_is_async~,
+    exp_is_nocancel~,
+    exp_is_arrow~,
+    exp_arrow_ty~,
+  ) = cst_extract_expected_lambda_sig(expected, sp)
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == KwAsync {
+        is_async = true
+      } else if tk == KwNocancel {
+        is_nocancel = true
+      } else if tk == KwRaise {
+        lambda_err =.DefaultError
+        saw_explicit_err = true
+      } else if tk == KwNoraise {
+        lambda_err =.Noraise
+        saw_explicit_err = true
+      }
+    }
+  }
+  let mut saw_param_list = false
+  for ch in cst_child_nodes(node) {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == ParamList {
+      saw_param_list = true
+      let mut pi = 0
+      for pnode in cst_child_nodes(ch) {
+        if @cst.GKind::from_raw(pnode.kind()) != Param {
+          continue
+        }
+        let p_sp = ctx.span_of(pnode)
+        let (pname, pty_opt, pkind) = ctx.lower_param_spec(pnode)
+        let raw_pty = pty_opt.unwrap_or_else(
+          fn() {
+            if pi < exp_param_tys.length() && !(exp_param_tys[pi] is Error) {
+              exp_param_tys[pi]
+            } else {
+              ctx.fresh_local_meta(span=p_sp, hint=pname)
+            }
+          },
+        )
+        let pty = ctx.eval_ty_quiet(raw_pty, p_sp)
+        if is_recordable_term_ty(pty) {
+          ctx.record_node_info(pnode, TermTy(pty))
+        }
+        let pscope = ctx.scope_for_param(pnode)
+        let pre_slot = cst_param_pre_elab_local_slot(pnode)
+        let id = if pre_slot >= 0 {
+          ctx.bind_pre_elab_local_slot(pre_slot, pty, span=p_sp).unwrap_or_else(
+            fn() { ctx.bind_local(pname, pty, scope_set=pscope, span=p_sp) },
+          )
+        } else {
+          ctx.bind_local(pname, pty, scope_set=pscope, span=p_sp)
+        }
+        params.push({ id, ty: pty, kind: pkind, })
+        param_tys.push(pty)
+        pi += 1
+      }
+    } else if ck == UsingClause {
+      using_clause_node = Some(ch)
+    } else if ck == ReturnType {
+      let rchs = cst_child_nodes(ch)
+      if !rchs.is_empty() {
+        ret_ty_opt = Some(ctx.lower_ty(rchs[0]))
+      }
+      for rch in rchs {
+        if @cst.GKind::from_raw(rch.kind()) == ErrorType {
+          if cst_error_type_has_nocancel(rch) {
+            is_nocancel = true
+          }
+          lambda_err = ctx.lower_error_type(rch, owner_hint="")
+          saw_explicit_err = true
+        }
+      }
+    } else if ck == ErrorType {
+      if cst_error_type_has_nocancel(ch) {
+        is_nocancel = true
+      }
+      lambda_err = ctx.lower_error_type(ch, owner_hint="")
+      saw_explicit_err = true
+    } else {
+      body_node = Some(ch)
+    }
+  }
+  let ctx_err : @sema.ErrTy = if saw_explicit_err {
+    lambda_err
+  } else if !(exp_err is None) {
+    exp_err
+  } else {
+    .None
+  }
+  let ctx_is_async = is_async || exp_is_async
+  let ctx_is_nocancel = is_nocancel || exp_is_nocancel
+  if !saw_param_list {
+    for el in cst_sig_elements(node) {
+      if el is Token(tok) {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == FatArrow {
+          break
+        }
+        if tk == PreElabLocal {
+          let slot = parse_slot_index(tok.text().trim().to_owned())
+          let pname = if slot >= 0 && slot < ctx.quote_local_slots.length() {
+            ctx.quote_local_slots[slot].hint()
+          } else {
+            "_"
+          }
+          let raw_pty : @sema.Ty = if !exp_param_tys.is_empty() &&
+            !(exp_param_tys[0] is Error) {
+            exp_param_tys[0]
+          } else {
+            ctx.fresh_local_meta(span=sp, hint=pname)
+          }
+          let pty = ctx.eval_ty_quiet(raw_pty, sp)
+          if is_recordable_term_ty(pty) {
+            ctx.record_token_info(tok, TermTy(pty))
+          }
+          let pscope = ctx.scope_for_token(tok)
+          let id = ctx.bind_pre_elab_local_slot(slot, pty, span=sp).unwrap_or_else(
+            fn() { ctx.bind_local(pname, pty, scope_set=pscope, span=sp) },
+          )
+          params.push({ id, ty: pty, kind: Positional, })
+          param_tys.push(pty)
+          break
+        } else if tk == Ident || tk == KwUnderscore {
+          let pname = tok.text()
+          let raw_pty : @sema.Ty = if !exp_param_tys.is_empty() &&
+            !(exp_param_tys[0] is Error) {
+            exp_param_tys[0]
+          } else {
+            ctx.fresh_local_meta(span=sp, hint=pname)
+          }
+          let pty = ctx.eval_ty_quiet(raw_pty, sp)
+          if is_recordable_term_ty(pty) {
+            ctx.record_token_info(tok, TermTy(pty))
+          }
+          let id = ctx.bind_local(
+            pname,
+            pty,
+            scope_set=ctx.scope_for_token(tok),
+          )
+          params.push({ id, ty: pty, kind: Positional, })
+          param_tys.push(pty)
+          break
+        }
+      }
+    }
+  }
+  let normal_param_count = params.length()
+  // Case 1: Explicit `UsingClause` on lambda (`fn(...) using (c : C) { ... }`).
+  // Case 2: Plain lambda checked against context arrow `(P) using (C) -> R`.
+  match using_clause_node {
+    Some(uc) => {
+      let using_pnodes : Array[@coppice.SyntaxNode] = []
+      for pnode in cst_child_nodes(uc) {
+        if @cst.GKind::from_raw(pnode.kind()) == Param {
+          using_pnodes.push(pnode)
+        }
+      }
+      if using_pnodes.is_empty() {
+        raise UsingEmptyClause(in_closure=true, span=ctx.span_of(uc))
+      }
+      let parse_using_pnode = fn(
+        pnode : @coppice.SyntaxNode,
+      ) -> (String, @sema.Ty?) raise ElabError {
+        let mut saw_colon = false
+        for pel in cst_sig_elements(pnode) {
+          if pel is Token(ptok) && @cst.GKind::from_raw(ptok.kind()) == Colon {
+            saw_colon = true
+            break
+          }
+        }
+        if !saw_colon {
+          let pels = cst_sig_elements(pnode)
+          if pels.length() == 1 &&
+            pels[0] is Node(ty_node) &&
+            @cst.GKind::from_raw(ty_node.kind()) == NamedType {
+            let tels = cst_sig_elements(ty_node)
+            if tels.length() == 1 && tels[0] is Token(tok) {
+              let tk = @cst.GKind::from_raw(tok.kind())
+              if tk == Ident || tk == KwUnderscore {
+                return (tok.text(), None)
+              }
+            }
+          }
+        }
+        let (n, t_opt, _) = ctx.lower_param_spec(pnode)
+        (n, t_opt)
+      }
+      if exp_is_arrow && using_pnodes.length() != exp_using_tys.length() {
+        let preview_using : Array[@sema.Ty] = []
+        for pnode in using_pnodes {
+          let (_, uty_opt) = parse_using_pnode(pnode)
+          preview_using.push(uty_opt.unwrap_or(Error))
+        }
+        let actual_arrow : @sema.Ty =.Arrow(
+          params=param_tys,
+          using_tys=preview_using,
+          ret=ret_ty_opt.unwrap_or(exp_ret.unwrap_or(Error)),
+          err=ctx_err,
+          is_async=ctx_is_async,
+          is_nocancel=ctx_is_nocancel,
+        )
+        raise UsingClosureMismatch(
+          expected=exp_arrow_ty.unwrap_or(Error),
+          actual=actual_arrow,
+          span=sp,
+        )
+      }
+      for ui, pnode in using_pnodes {
+        let p_sp = ctx.span_of(pnode)
+        let (uname, uty_opt) = parse_using_pnode(pnode)
+        let eff_name = if uname == "_" { "_u" + ui.to_string() } else { uname }
+        let raw_uty = match uty_opt {
+          Some(t) => t
+          None =>
+            if ui < exp_using_tys.length() && !(exp_using_tys[ui] is Error) {
+              exp_using_tys[ui]
+            } else {
+              ctx.fresh_local_meta(span=p_sp, hint=eff_name)
+            }
+        }
+        let uty = ctx.eval_ty_quiet(raw_uty, p_sp)
+        if ui < exp_using_tys.length() &&
+          !(exp_using_tys[ui] is Error) &&
+          !(uty is Error) {
+          let exp_u = ctx.eval_ty_quiet(exp_using_tys[ui], p_sp)
+          ctx.unify(uty, exp_u, span=p_sp) catch {
+            TypeMismatch(..) | UsingClosureMismatch(..) => {
+              let actual_using_tys = lambda_using_tys.copy()
+              actual_using_tys.push(ctx.meta_ctx.zonk(uty))
+              for rem_i in (ui + 1)..<using_pnodes.length() {
+                let rem_node = using_pnodes[rem_i]
+                let rem_sp = ctx.span_of(rem_node)
+                let (_, rem_ty_opt) = parse_using_pnode(rem_node)
+                let rem_ty : @sema.Ty = match rem_ty_opt {
+                  Some(t) => ctx.meta_ctx.zonk(ctx.eval_ty_quiet(t, rem_sp))
+                  None =>
+                    if rem_i < exp_using_tys.length() &&
+                      !(exp_using_tys[rem_i] is Error) {
+                      ctx.meta_ctx.zonk(
+                        ctx.eval_ty_quiet(exp_using_tys[rem_i], rem_sp),
+                      )
+                    } else {
+                      .Error
+                    }
+                }
+                actual_using_tys.push(rem_ty)
+              }
+              let actual_arrow : @sema.Ty =.Arrow(
+                params=param_tys,
+                using_tys=actual_using_tys,
+                ret=ret_ty_opt.unwrap_or(exp_ret.unwrap_or(Error)),
+                err=ctx_err,
+                is_async=ctx_is_async,
+                is_nocancel=ctx_is_nocancel,
+              )
+              raise UsingClosureMismatch(
+                expected=exp_arrow_ty.unwrap_or(Error),
+                actual=actual_arrow,
+                span=p_sp,
+              )
+            }
+            e => raise e
+          }
+        }
+        let z_uty = ctx.meta_ctx.zonk(uty)
+        if is_recordable_term_ty(z_uty) {
+          ctx.record_node_info(pnode, TermTy(z_uty))
+        }
+        let uscope = ctx.scope_for_param(pnode)
+        let pre_slot = cst_param_pre_elab_local_slot(pnode)
+        let uid = if pre_slot >= 0 {
+          match ctx.bind_pre_elab_local_slot(
+            pre_slot,
+            z_uty,
+            is_given=true,
+            span=p_sp,
+          ) {
+            Some(existing_id) => {
+              if !(z_uty is Error || z_uty is Meta(_)) {
+                validate_using_rigid_head(name=eff_name, z_uty, span=p_sp)
+              }
+              existing_id
+            }
+            None =>
+              ctx.bind_local_checked(
+                eff_name,
+                z_uty,
+                is_given=true,
+                scope_set=uscope,
+                span=p_sp,
+              )
+          }
+        } else {
+          ctx.bind_local_checked(
+            eff_name,
+            z_uty,
+            is_given=true,
+            scope_set=uscope,
+            span=p_sp,
+          )
+        }
+        params.push({ id: uid, ty: z_uty, kind: Positional, })
+        lambda_using_tys.push(z_uty)
+      }
+    }
+    None =>
+      if !exp_using_tys.is_empty() {
+        if normal_param_count == exp_param_tys.length() + exp_using_tys.length() {
+          let actual_arrow : @sema.Ty =.Arrow(
+            params=param_tys,
+            using_tys=[],
+            ret=ret_ty_opt.unwrap_or(exp_ret.unwrap_or(Error)),
+            err=ctx_err,
+            is_async=ctx_is_async,
+            is_nocancel=ctx_is_nocancel,
+          )
+          raise UsingClosureMismatch(
+            expected=exp_arrow_ty.unwrap_or(Error),
+            actual=actual_arrow,
+            span=sp,
+          )
+        }
+        let synth_params = bind_synthetic_using_params(exp_using_tys, sp)
+        for sp_param in synth_params {
+          params.push(sp_param)
+          lambda_using_tys.push(sp_param.ty)
+        }
+      }
+  }
+  let lambda_ret_target : @sema.Ty = match ret_ty_opt {
+    Some(r) => r
+    None =>
+      match exp_ret {
+        Some(er) if !cst_ty_contains_param(er) => er
+        _ => ctx.fresh_local_meta(span=sp, hint="lambda_ret")
+      }
+  }
+  let lbindings : Map[String, @sema.Ty] = Map([])
+  ctx.lambda_param_bindings.push(lbindings)
+  defer ignore(ctx.lambda_param_bindings.pop())
+  if ctx_is_async && ctx_err is MaybeError(_) {
+    raise EffectMismatch(
+      reason="E4188: async function cannot use error polymorphism `raise?`",
+      span=sp,
+    )
+  }
+  let prev_err_ty = ctx.cur_err_ty
+  let prev_ret_ty = ctx.cur_ret_ty
+  ctx.cur_err_ty = match ctx_err {
+    Typed(et) | MaybeError(et) => Some(et)
+    _ => None
+  }
+  ctx.cur_ret_ty = Some(lambda_ret_target)
+  defer {
+    ctx.cur_err_ty = prev_err_ty
+    ctx.cur_ret_ty = prev_ret_ty
+  }
+  let lambda_fn_ctx_err : @sema.ErrTy = if !saw_explicit_err &&
+    exp_arrow_ty is None &&
+    ret_ty_opt is None {
+    .DefaultError
+  } else {
+    ctx_err
+  }
+  let body : CoreExpr = match body_node {
+    Some(bn) =>
+      ctx.with_function_ctx(
+        ret_ty=lambda_ret_target,
+        err_ty=lambda_fn_ctx_err,
+        is_async=ctx_is_async,
+        is_nocancel=ctx_is_nocancel,
+        fn() raise ElabError {
+          ctx.with_effect_barrier(
+            EFFECT_RETURN | EFFECT_BREAK_CONT | EFFECT_RAISE | EFFECT_ASYNC,
+            fn() raise ElabError { ctx.lower_expr(bn, Some(lambda_ret_target)) },
+          )
+        },
+      )
+    None => .Lit(Unit, ty=Prim(Unit), span=sp)
+  }
+  if !core_expr_diverges(body) && !(body.ty() is Error) {
+    ignore(ctx.try_unify_local(lambda_ret_target, body.ty(), span=body.span()))
+  }
+  let final_normal_param_tys : Array[@sema.Ty] = if lbindings.is_empty() {
+    param_tys.map(fn(t) { ctx.meta_ctx.zonk(t) })
+  } else {
+    param_tys.map(fn(t) { ctx.eval_ty_quiet(t.subst(lbindings), sp) })
+  }
+  let final_using_tys : Array[@sema.Ty] = if lbindings.is_empty() {
+    lambda_using_tys.map(fn(t) { ctx.meta_ctx.zonk(t) })
+  } else {
+    lambda_using_tys.map(fn(t) { ctx.eval_ty_quiet(t.subst(lbindings), sp) })
+  }
+  let final_params : Array[CoreParam] = []
+  for i, p in params {
+    let raw_t = if i < normal_param_count {
+      final_normal_param_tys[i]
+    } else {
+      final_using_tys[i - normal_param_count]
+    }
+    let emitted_pty : @sema.Ty = match raw_t {
+      Meta(mid) if ctx.meta_ctx.is_local_infer(mid) => .Error
+      other => other
+    }
+    final_params.push({ ..p, ty: emitted_pty, })
+  }
+  let ret = match ret_ty_opt {
+    Some(r) => ctx.meta_ctx.zonk(r)
+    None => ctx.meta_ctx.zonk(lambda_ret_target)
+  }
+  let emitted_err = resolve_lambda_emitted_err(
+    saw_explicit_err,
+    lambda_err,
+    exp_err,
+  )
+  CoreExpr::Lambda(
+    params=final_params,
+    body~,
+    is_nocancel~,
+    ty=Arrow(
+      params=final_normal_param_tys,
+      using_tys=final_using_tys,
+      ret~,
+      err=emitted_err,
+      is_async~,
+      is_nocancel~,
+    ),
+    span=sp,
+  )
+}
+
+///|
+/// Synthesizes a 0-normal-param context wrapper `fn(_u0 : C1, ...) { node }` when an
+/// expression is checked against `() using (C1, ...) -> R`.
+fn synthesize_context_wrapper(
+  node : @coppice.SyntaxNode,
+  using_tys : Array[@sema.Ty],
+  ret_ty : @sema.Ty,
+  err_ty : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  if is_async && err_ty is MaybeError(_) {
+    raise EffectMismatch(
+      reason="E4188: async function cannot use error polymorphism `raise?`",
+      span=sp,
+    )
+  }
+  ctx.push_scope()
+  defer ctx.pop_scope()
+  let using_params = bind_synthetic_using_params(using_tys, sp)
+  let ev_ret = ctx.eval_ty_quiet(ret_ty, sp)
+  let lambda_ret_target : @sema.Ty = if ev_ret is Error ||
+    ev_ret is Param(_) ||
+    cst_ty_contains_param(ev_ret) {
+    ctx.fresh_local_meta(span=sp, hint="ctx_block_ret")
+  } else {
+    ev_ret
+  }
+  let prev_err_ty = ctx.cur_err_ty
+  let prev_ret_ty = ctx.cur_ret_ty
+  ctx.cur_err_ty = match err_ty {
+    Typed(et) | MaybeError(et) => Some(et)
+    _ => None
+  }
+  ctx.cur_ret_ty = Some(lambda_ret_target)
+  defer {
+    ctx.cur_err_ty = prev_err_ty
+    ctx.cur_ret_ty = prev_ret_ty
+  }
+  let body = ctx.with_function_ctx(
+    ret_ty=lambda_ret_target,
+    err_ty~,
+    is_async~,
+    is_nocancel~,
+    fn() raise ElabError {
+      ctx.with_effect_barrier(
+        EFFECT_RETURN | EFFECT_BREAK_CONT | EFFECT_RAISE | EFFECT_ASYNC,
+        fn() raise ElabError { ctx.lower_expr(node, Some(lambda_ret_target)) },
+      )
+    },
+  )
+  if !core_expr_diverges(body) && !(body.ty() is Error) {
+    ignore(ctx.try_unify_local(lambda_ret_target, body.ty(), span=body.span()))
+  }
+  let final_using_tys = using_params.map(fn(p) { ctx.meta_ctx.zonk(p.ty) })
+  let final_params : Array[CoreParam] = []
+  for i, p in using_params {
+    let emitted_pty : @sema.Ty = match final_using_tys[i] {
+      Meta(mid) if ctx.meta_ctx.is_local_infer(mid) => .Error
+      other => other
+    }
+    final_params.push({ ..p, ty: emitted_pty, })
+  }
+  let final_ret = ctx.meta_ctx.zonk(lambda_ret_target)
+  let emitted_err = resolve_lambda_emitted_err(false, .None, err_ty)
+  CoreExpr::Lambda(
+    params=final_params,
+    body~,
+    is_nocancel=false,
+    ty=Arrow(
+      params=[],
+      using_tys=final_using_tys,
+      ret=final_ret,
+      err=emitted_err,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    span=sp,
+  )
+}
+
+///|
+/// Lowers a `GKind::TrailingBlock` CST node (`{ [params =>] stmts }`) directly into
+/// a standard `CoreExpr::Lambda`, sharing `bind_synthetic_using_params` for Context Functions.
+fn lower_trailing_block(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let user_param_nodes : Array[@coppice.SyntaxNode] = []
+  let stmt_nodes : Array[@coppice.SyntaxNode] = []
+  let mut saw_header_arrow = false
+  let mut has_header_params = false
+  for el in cst_sig_elements(node) {
+    if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == FatArrow {
+      has_header_params = true
+      break
+    }
+  }
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == FatArrow {
+          saw_header_arrow = true
+        }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if has_header_params && !saw_header_arrow {
+          if sk == ParamList {
+            for pn in cst_child_nodes(sub) {
+              if @cst.GKind::from_raw(pn.kind()) == Param {
+                user_param_nodes.push(pn)
+              }
+            }
+          } else if sk == Param {
+            user_param_nodes.push(sub)
+          }
+        } else {
+          stmt_nodes.push(sub)
+        }
+      }
+    }
+  }
+  let #(
+    param_tys = exp_param_tys,
+    using_tys = exp_using_tys,
+    exp_ret~,
+    exp_err~,
+    exp_is_async~,
+    exp_is_nocancel~,
+    exp_is_arrow~,
+    exp_arrow_ty = _,
+  ) = cst_extract_expected_lambda_sig(expected, sp)
+  if exp_is_arrow && user_param_nodes.length() != exp_param_tys.length() {
+    raise TrailingBlockArity(
+      expected=exp_param_tys.length(),
+      actual=user_param_nodes.length(),
+      span=sp,
+    )
+  }
+  if exp_is_async && exp_err is MaybeError(_) {
+    raise EffectMismatch(
+      reason="E4188: async function cannot use error polymorphism `raise?`",
+      span=sp,
+    )
+  }
+  ctx.push_scope()
+  defer ctx.pop_scope()
+  let params : Array[CoreParam] = []
+  let param_tys : Array[@sema.Ty] = []
+  for pi, pnode in user_param_nodes {
+    let p_sp = ctx.span_of(pnode)
+    let (pname, pty_opt, _) = ctx.lower_param_spec(pnode)
+    let raw_pty = pty_opt.unwrap_or_else(
+      fn() {
+        if pi < exp_param_tys.length() && !(exp_param_tys[pi] is Error) {
+          exp_param_tys[pi]
+        } else {
+          ctx.fresh_local_meta(span=p_sp, hint=pname)
+        }
+      },
+    )
+    let pty = ctx.eval_ty_quiet(raw_pty, p_sp)
+    if is_recordable_term_ty(pty) {
+      ctx.record_node_info(pnode, TermTy(pty))
+    }
+    let pscope = ctx.scope_for_param(pnode)
+    let pre_slot = cst_param_pre_elab_local_slot(pnode)
+    let id = if pre_slot >= 0 {
+      ctx.bind_pre_elab_local_slot(pre_slot, pty, span=p_sp).unwrap_or_else(
+        fn() { ctx.bind_local(pname, pty, scope_set=pscope, span=p_sp) },
+      )
+    } else {
+      ctx.bind_local(pname, pty, scope_set=pscope, span=p_sp)
+    }
+    params.push({ id, ty: pty, kind: Positional, })
+    param_tys.push(pty)
+  }
+  let normal_param_count = params.length()
+  let lambda_using_tys : Array[@sema.Ty] = []
+  if !exp_using_tys.is_empty() {
+    let synth_params = bind_synthetic_using_params(exp_using_tys, sp)
+    for sp_param in synth_params {
+      params.push(sp_param)
+      lambda_using_tys.push(sp_param.ty)
+    }
+  }
+  let lambda_ret_target : @sema.Ty = match exp_ret {
+    Some(er) if !cst_ty_contains_param(er) => er
+    _ => ctx.fresh_local_meta(span=sp, hint="trailing_block_ret")
+  }
+  let lbindings : Map[String, @sema.Ty] = Map([])
+  ctx.lambda_param_bindings.push(lbindings)
+  defer ignore(ctx.lambda_param_bindings.pop())
+  let prev_err_ty = ctx.cur_err_ty
+  let prev_ret_ty = ctx.cur_ret_ty
+  ctx.cur_err_ty = match exp_err {
+    Typed(et) | MaybeError(et) => Some(et)
+    _ => None
+  }
+  ctx.cur_ret_ty = Some(lambda_ret_target)
+  defer {
+    ctx.cur_err_ty = prev_err_ty
+    ctx.cur_ret_ty = prev_ret_ty
+  }
+  let tb_fn_ctx_err : @sema.ErrTy = if !exp_is_arrow {
+    .DefaultError
+  } else {
+    exp_err
+  }
+  let body : CoreExpr = ctx.with_function_ctx(
+    ret_ty=lambda_ret_target,
+    err_ty=tb_fn_ctx_err,
+    is_async=exp_is_async,
+    is_nocancel=exp_is_nocancel,
+    fn() raise ElabError {
+      ctx.with_effect_barrier(
+        EFFECT_RETURN | EFFECT_BREAK_CONT | EFFECT_RAISE | EFFECT_ASYNC,
+        fn() raise ElabError {
+          if stmt_nodes.is_empty() {
+            CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+          } else {
+            ctx.push_scope()
+            defer ctx.pop_scope()
+            let inner = lower_stmt_list(
+              stmt_nodes,
+              0,
+              Some(lambda_ret_target),
+              sp,
+            )
+            CoreExpr::Block(stmts=[], last=inner, ty=inner.ty(), span=sp)
+          }
+        },
+      )
+    },
+  )
+  if !core_expr_diverges(body) && !(body.ty() is Error) {
+    ignore(ctx.try_unify_local(lambda_ret_target, body.ty(), span=body.span()))
+  }
+  let final_normal_param_tys : Array[@sema.Ty] = if lbindings.is_empty() {
+    param_tys.map(fn(t) { ctx.meta_ctx.zonk(t) })
+  } else {
+    param_tys.map(fn(t) { ctx.eval_ty_quiet(t.subst(lbindings), sp) })
+  }
+  let final_using_tys : Array[@sema.Ty] = if lbindings.is_empty() {
+    lambda_using_tys.map(fn(t) { ctx.meta_ctx.zonk(t) })
+  } else {
+    lambda_using_tys.map(fn(t) { ctx.eval_ty_quiet(t.subst(lbindings), sp) })
+  }
+  let final_params : Array[CoreParam] = []
+  for i, p in params {
+    let raw_t = if i < normal_param_count {
+      final_normal_param_tys[i]
+    } else {
+      final_using_tys[i - normal_param_count]
+    }
+    let emitted_pty : @sema.Ty = match raw_t {
+      Meta(mid) if ctx.meta_ctx.is_local_infer(mid) => .Error
+      other => other
+    }
+    final_params.push({ ..p, ty: emitted_pty, })
+  }
+  let ret = ctx.meta_ctx.zonk(lambda_ret_target)
+  let emitted_err = resolve_lambda_emitted_err(false, .None, exp_err)
+  CoreExpr::Lambda(
+    params=final_params,
+    body~,
+    is_nocancel=false,
+    ty=Arrow(
+      params=final_normal_param_tys,
+      using_tys=final_using_tys,
+      ret~,
+      err=emitted_err,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    span=sp,
+  )
+}
+
+///|
+fn lower_while_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  if cst_has_loop_label(node) {
+    // Preserve labeled while loops (`outer~: while ...`) verbatim so `outer~:`
+    // is never silently stripped.
+    return CoreExpr::Passthrough(
+      code=node.text().trim().to_owned(),
+      ty=expected.unwrap_or(Prim(Unit)),
+      span=sp,
+    )
+  }
+  let chs = cst_child_nodes(node)
+  if chs.length() >= 3 {
+    // `while cond { body } else|nobreak { else_body }`: preserve `else` via `For`.
+    let cond = ctx.lower_expr(chs[0], Some(Prim(Bool)))
+    let body = ctx.with_effect_barrier(
+      EFFECT_BREAK_CONT,
+      fn() raise ElabError { ctx.lower_block(chs[1], Some(Prim(Unit))) },
+    )
+    let else_e = ctx.lower_block(chs[2], expected)
+    CoreExpr::For(
+      inits=[],
+      cond=Some(cond),
+      steps=[],
+      body~,
+      else_=Some(else_e),
+      ty=else_e.ty(),
+      span=sp,
+    )
+  } else if chs.length() >= 2 {
+    let cond = ctx.lower_expr(chs[0], Some(Prim(Bool)))
+    let body = ctx.with_effect_barrier(
+      EFFECT_BREAK_CONT,
+      fn() raise ElabError { ctx.lower_block(chs[1], Some(Prim(Unit))) },
+    )
+    CoreExpr::While(cond~, body~, ty=Prim(Unit), span=sp)
+  } else {
+    .Passthrough(code=node.text().trim().to_owned(), ty=Prim(Unit), span=sp)
+  }
+}
+
+///|
+fn lower_try_expr(
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let mut is_try_bang = false
+  let mut is_catch_bang = false
+  let mut has_noraise = false
+  let mut next_clause_is_noraise = false
+  let mut body_node : @coppice.SyntaxNode? = None
+  let catch_clauses : Array[(Bool, @coppice.SyntaxNode)] = []
+  let catch_arms : Array[CoreArm] = []
+  let mut noraise_arms : Array[CoreArm]? = None
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Bang && body_node is None {
+          is_try_bang = true
+        } else if tk == KwNoraise {
+          next_clause_is_noraise = true
+        } else if tk == KwCatch {
+          next_clause_is_noraise = false
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == CatchClause {
+          let is_nr = next_clause_is_noraise ||
+            sub.text().trim().has_prefix("noraise")
+          next_clause_is_noraise = false
+          if is_nr {
+            has_noraise = true
+            if noraise_arms is None {
+              noraise_arms = Some([])
+            }
+          } else {
+            for cel in cst_sig_elements(sub) {
+              if cel is Token(ctok) &&
+                @cst.GKind::from_raw(ctok.kind()) == Bang {
+                is_catch_bang = true
+              }
+            }
+          }
+          catch_clauses.push((is_nr, sub))
+        } else if body_node is None {
+          body_node = Some(sub)
+        }
+      }
+    }
+  }
+  // Unwrap redundant outer `TryExpr` when unbraced `try expr catch { ... } [noraise { ... }]`
+  // attaches `catch`/`noraise` to the inner expression via postfix `catch` parsing.
+  if !is_try_bang &&
+    catch_clauses.is_empty() &&
+    body_node is Some(bn) &&
+    @cst.GKind::from_raw(bn.kind()) == TryExpr &&
+    cst_child_nodes(bn).any(
+      fn(c) { @cst.GKind::from_raw(c.kind()) == CatchClause },
+    ) {
+    return lower_try_expr(bn, expected, sp)
+  }
+  let res_ty = if is_try_bang {
+    alloc_branch_result_ty(expected, sp, "try_bang_res")
+  } else {
+    alloc_branch_result_ty(expected, sp, "try_res")
+  }
+  let body_expr : CoreExpr = match body_node {
+    Some(bn) =>
+      ctx.with_try_ctx(
+        fn() raise ElabError {
+          ctx.with_effect_barrier(
+            EFFECT_RAISE,
+            fn() raise ElabError {
+              if has_noraise {
+                ctx.lower_expr(bn, None)
+              } else {
+                ctx.lower_expr(bn, Some(res_ty))
+              }
+            },
+          )
+        },
+      )
+    None => .Lit(Unit, ty=Prim(Unit), span=sp)
+  }
+  if is_try_bang {
+    if !core_expr_diverges(body_expr) && !(body_expr.ty() is Error) {
+      ignore(ctx.try_unify_local(res_ty, body_expr.ty(), span=body_expr.span()))
+    }
+    return CoreExpr::TryBang(
+      body=body_expr,
+      ty=ctx.meta_ctx.zonk(res_ty),
+      span=sp,
+    )
+  }
+  let body_unknown = !has_noraise &&
+    !core_expr_diverges(body_expr) &&
+    expected is None &&
+    (match ctx.meta_ctx.zonk(body_expr.ty()) {
+      Error => true
+      Meta(mid) => ctx.meta_ctx.is_local_infer(mid)
+      _ => false
+    })
+  if !has_noraise &&
+    !core_expr_diverges(body_expr) &&
+    !(body_expr.ty() is Error) {
+    ignore(ctx.try_unify_local(res_ty, body_expr.ty(), span=body_expr.span()))
+  }
+  let err_pat_ty : @sema.Ty =.Error
+  for clause in catch_clauses {
+    let (is_nr, sub) = clause
+    let pat_expected = if is_nr {
+      ctx.meta_ctx.zonk(body_expr.ty())
+    } else {
+      err_pat_ty
+    }
+    for arm_node in cst_child_nodes(sub) {
+      if @cst.GKind::from_raw(arm_node.kind()) != MatchArm {
+        continue
+      }
+      let #(
+        pats = pat_nodes,
+        guard_node~,
+        body_node = arm_body_node,
+      ) = cst_parse_match_arm_parts(arm_node)
+      guard !pat_nodes.is_empty() && arm_body_node is Some(abn) else {
+        continue
+      }
+      let arm : CoreArm = {
+        ctx.push_scope()
+        defer ctx.pop_scope()
+        let pat = lower_match_arm_pats(
+          pat_nodes,
+          pat_expected,
+          ctx.span_of(arm_node),
+        )
+        let guard_ : CoreExpr? = match guard_node {
+          Some(gn) => Some(ctx.lower_expr(gn, Some(Prim(Bool))))
+          None => None
+        }
+        let catch_exp : @sema.Ty? = if body_unknown {
+          None
+        } else {
+          Some(ctx.meta_ctx.zonk(res_ty))
+        }
+        let arm_body = ctx.lower_expr(abn, catch_exp)
+        let skip_poly_empty_arr = body_unknown &&
+          arm_body is Array(elems=[], ..)
+        if !skip_poly_empty_arr &&
+          !core_expr_diverges(arm_body) &&
+          !(arm_body.ty() is Error) {
+          ignore(
+            ctx.try_unify_local(res_ty, arm_body.ty(), span=arm_body.span()),
+          )
+        }
+        { pat, guard_, body: arm_body, span: ctx.span_of(arm_node), }
+      }
+      if is_nr {
+        if noraise_arms is Some(na) {
+          na.push(arm)
+        }
+      } else {
+        catch_arms.push(arm)
+      }
+    }
+  }
+  let final_res_ty = ctx.meta_ctx.zonk(res_ty)
+  if is_catch_bang {
+    // Preserve `catch!` semantics: wrap inner `try ... catch { arms..., __e => raise __e }`
+    // inside `try!` so matched errors return while unmatched errors panic.
+    let has_wildcard = catch_arms.any(
+      fn(a) { a.guard_ is None && (a.pat is Wildcard || a.pat is Bind(_, ..)) },
+    )
+    if !has_wildcard {
+      let re_id = ctx.fresh_synthetic_local("__catch_bang_err")
+      catch_arms.push(
+        {
+          pat: Bind(re_id, ty=Named(def={ pkg: "", name: "Error", }, args=[])),
+          guard_: None,
+          body: Raise(
+            value=Local(
+              re_id,
+              ty=Named(def={ pkg: "", name: "Error", }, args=[]),
+              span=sp,
+            ),
+            ty=final_res_ty,
+            span=sp,
+          ),
+          span: sp,
+        },
+      )
+    }
+    let inner_try : CoreExpr =.Try(
+      body=body_expr,
+      catch_=catch_arms,
+      noraise_=noraise_arms,
+      ty=final_res_ty,
+      span=sp,
+    )
+    CoreExpr::TryBang(body=inner_try, ty=final_res_ty, span=sp)
+  } else {
+    .Try(
+      body=body_expr,
+      catch_=catch_arms,
+      noraise_=noraise_arms,
+      ty=final_res_ty,
+      span=sp,
+    )
+  }
+}

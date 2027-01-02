@@ -1,0 +1,515 @@
+///|
+fn compile_ident_or_ctor(
+  pkg_alias : String?,
+  name : String,
+  dst : Int32,
+) using (state : CompilerState, ctx : FnCtx) -> Unit {
+  if pkg_alias is None {
+    if ctx.find_local_slot(name) is Some(slot) {
+      if slot.is_boxed {
+        let zero = ctx.alloc_reg()
+        ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+        ignore(ctx.emit(GetIndex(dst~, target=slot.reg, index=zero)))
+      } else {
+        ignore(ctx.emit(Move(dst~, src=slot.reg)))
+      }
+      return
+    }
+    let stack_idx = state.ctx_stack.length() - 1
+    if resolve_upval_in_stack(stack_idx, name) is Some(up) {
+      let #(idx = ui, is_boxed~, ..) = up
+      if is_boxed {
+        let box_r = ctx.alloc_reg()
+        let zero = ctx.alloc_reg()
+        ignore(ctx.emit(LoadUpval(dst=box_r, idx=ui)))
+        ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+        ignore(ctx.emit(GetIndex(dst~, target=box_r, index=zero)))
+      } else {
+        ignore(ctx.emit(LoadUpval(dst~, idx=ui)))
+      }
+      return
+    }
+  }
+  if resolve_pkg_fn(pkg_alias, name) is Some(fid) {
+    ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(FnRef(fn_id=fid)))))
+    return
+  }
+  match pkg_alias {
+    Some(al) => {
+      let real_pkg = ctx.imports.get(al).unwrap_or(al)
+      if real_pkg == "moonbitlang/core/math" && name == "PI" {
+        ignore(ctx.emit(LoadConst(dst~, idx=ctx.add_const(Double(@math.PI)))))
+        return
+      }
+      let gname = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, name)
+      if state.known_globals.contains(gname) {
+        ignore(ctx.emit(LoadGlobal(dst~, name=gname)))
+      } else {
+        ignore(
+          ctx.emit(
+            LoadGlobal(
+              dst~,
+              name=@graft_macros.fmt_str!("@{:s}.{:s}", al, name),
+            ),
+          ),
+        )
+      }
+    }
+    None => {
+      let local_g = if !ctx.pkg.is_empty() {
+        @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, name)
+      } else {
+        name
+      }
+      if !state.known_globals.contains(local_g) &&
+        state.using_value_aliases.get(ctx.pkg) is Some(aliases) &&
+        aliases.get(name) is Some((target_pkg, target_name)) {
+        let aliased_g = if target_pkg.is_empty() {
+          target_name
+        } else {
+          @graft_macros.fmt_str!("{:s}::{:s}", target_pkg, target_name)
+        }
+        ignore(ctx.emit(LoadGlobal(dst~, name=aliased_g)))
+      } else {
+        ignore(ctx.emit(LoadGlobal(dst~, name=local_g)))
+      }
+    }
+  }
+}
+
+///|
+fn compile_record(
+  type_name : @syntax.TypeName?,
+  fields : @list.List[@syntax.FieldDef],
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let mark = ctx.next_reg
+  let arr = fields.to_array()
+  let names : Array[String] = arr.map(fn(fd) { fd.label.name })
+  let tname = qualify_record_type(type_name, names, expected_type~)
+  let field_types = state.struct_field_types.get(tname)
+  let start = ctx.alloc_block(arr.length())
+  for i, fd in arr {
+    let fexp = match field_types {
+      Some(ftm) => ftm.get(fd.label.name).unwrap_or("")
+      None => ""
+    }
+    compile_expr(fd.expr, start + i, expected_type=fexp)
+  }
+  ignore(ctx.emit(MakeRecord(dst~, type_name=tname, field_names=names, start~)))
+  ctx.restore_reg(mark)
+}
+
+///|
+fn compile_record_update(
+  record : @syntax.Expr,
+  fields : @list.List[@syntax.FieldDef],
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let mark = ctx.next_reg
+  let base = ctx.alloc_reg()
+  compile_expr(record, base, expected_type~)
+  let rec_ty = {
+    let rt = infer_expr_type(record)
+    if !rt.is_empty() { rt } else { expected_type }
+  }
+  let field_types = if !rec_ty.is_empty() {
+    state.struct_field_types.get(rec_ty)
+  } else {
+    None
+  }
+  let arr = fields.to_array()
+  let names : Array[String] = []
+  let start = ctx.alloc_block(arr.length())
+  for i, fd in arr {
+    names.push(fd.label.name)
+    let fexp = match field_types {
+      Some(ftm) => ftm.get(fd.label.name).unwrap_or("")
+      None => ""
+    }
+    compile_expr(fd.expr, start + i, expected_type=fexp)
+  }
+  ignore(ctx.emit(UpdateRecord(dst~, base~, field_names=names, start~)))
+  ctx.restore_reg(mark)
+}
+
+///|
+fn compile_apply(
+  func : @syntax.Expr,
+  args : @list.List[@syntax.Argument],
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let mark = ctx.next_reg
+  match func {
+    Constr(constr~, ..) if constr.name.name == "Map" ||
+      constr.name.name == "StringBuilder" => {
+      let #(start = arg_start, count = arg_count) = compile_call_args(args)
+      let tag_r = ctx.alloc_reg()
+      let cname = constr.name.name
+      ignore(ctx.emit(LoadConst(dst=tag_r, idx=ctx.add_const(Str(cname)))))
+      ignore(
+        ctx.emit(
+          CallMethod(
+            dst~,
+            recv=tag_r,
+            name="__fn:" + cname,
+            arg_start~,
+            arg_count~,
+          ),
+        ),
+      )
+    }
+    Constr(constr~, ..) => {
+      let mut pos_count : Int32 = 0
+      let named_names : Array[String] = []
+      for a in args {
+        match a.kind {
+          Positional => pos_count += 1
+          Labelled(lbl)
+          | LabelledPun(lbl)
+          | LabelledOption(label=lbl, ..)
+          | LabelledOptionPun(label=lbl, ..) => named_names.push(lbl.name)
+        }
+      }
+      let pos_start = ctx.alloc_block(pos_count)
+      let named_start = ctx.alloc_block(named_names.length())
+      let mut pos_i : Int32 = 0
+      let mut named_i : Int32 = 0
+      for a in args {
+        match a.kind {
+          Positional => {
+            compile_expr(a.value, pos_start + pos_i)
+            pos_i += 1
+          }
+          Labelled(_)
+          | LabelledPun(_)
+          | LabelledOption(..)
+          | LabelledOptionPun(..) => {
+            compile_expr(a.value, named_start + named_i)
+            named_i += 1
+          }
+        }
+      }
+      let type_key = resolve_ctor_type_key(constr, expected_type~)
+      ignore(
+        ctx.emit(
+          MakeCtor(
+            dst~,
+            type_key~,
+            name=constr.name.name,
+            pos_start~,
+            pos_count~,
+            named_names~,
+            named_start~,
+          ),
+        ),
+      )
+    }
+    Method(type_name~, method_name~, ..) => {
+      let #(pkg = pkg_alias, name = tname) = longident_to_parts(type_name.name)
+      match resolve_method_fn(pkg_alias, tname, method_name.name) {
+        Some(fid) => {
+          let #(start = arg_start, count = arg_count) = compile_ordered_args(
+            args,
+            state.funcs[fid].params,
+            param_types=state.fn_param_types.get(fid).unwrap_or([]),
+          )
+          ignore(ctx.emit(CallDirect(dst~, fn_id=fid, arg_start~, arg_count~)))
+        }
+        None => {
+          let #(start = arg_start, count = arg_count) = compile_call_args(args)
+          let recv_r = ctx.alloc_reg()
+          let mkey = match pkg_alias {
+            Some(al) =>
+              @graft_macros.fmt_str!(
+                "@{:s}.{:s}::{:s}",
+                al,
+                tname,
+                method_name.name,
+              )
+            None =>
+              @graft_macros.fmt_str!("{:s}::{:s}", tname, method_name.name)
+          }
+          ignore(ctx.emit(LoadConst(dst=recv_r, idx=ctx.add_const(Str(mkey)))))
+          ignore(
+            ctx.emit(
+              CallMethod(dst~, recv=recv_r, name=mkey, arg_start~, arg_count~),
+            ),
+          )
+        }
+      }
+    }
+    Ident(id~, ..) => {
+      let #(pkg = pkg_alias, name~) = longident_to_parts(id.name)
+      // Local variable / upvalue shadows package functions.
+      if pkg_alias is None {
+        if ctx.find_local_slot(name) is Some(slot) {
+          let callee = if slot.is_boxed {
+            let c = ctx.alloc_reg()
+            let zero = ctx.alloc_reg()
+            ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+            ignore(ctx.emit(GetIndex(dst=c, target=slot.reg, index=zero)))
+            c
+          } else {
+            slot.reg
+          }
+          let #(start = arg_start, count = arg_count) = compile_call_args(args)
+          ignore(ctx.emit(Call(dst~, callee~, arg_start~, arg_count~)))
+          ctx.restore_reg(mark)
+          return
+        }
+        let stack_idx = state.ctx_stack.length() - 1
+        if resolve_upval_in_stack(stack_idx, name) is Some(up) {
+          let #(idx = ui, is_boxed~, ..) = up
+          let callee = ctx.alloc_reg()
+          if is_boxed {
+            let box_r = ctx.alloc_reg()
+            let zero = ctx.alloc_reg()
+            ignore(ctx.emit(LoadUpval(dst=box_r, idx=ui)))
+            ignore(ctx.emit(LoadInt32(dst=zero, val=0)))
+            ignore(ctx.emit(GetIndex(dst=callee, target=box_r, index=zero)))
+          } else {
+            ignore(ctx.emit(LoadUpval(dst=callee, idx=ui)))
+          }
+          let #(start = arg_start, count = arg_count) = compile_call_args(args)
+          ignore(ctx.emit(Call(dst~, callee~, arg_start~, arg_count~)))
+          ctx.restore_reg(mark)
+          return
+        }
+      }
+      // Known compiled function -> CallDirect with exact parameter ordering.
+      if resolve_pkg_fn(pkg_alias, name) is Some(fid) {
+        let #(start = arg_start, count = arg_count) = compile_ordered_args(
+          args,
+          state.funcs[fid].params,
+          param_types=state.fn_param_types.get(fid).unwrap_or([]),
+        )
+        ignore(ctx.emit(CallDirect(dst~, fn_id=fid, arg_start~, arg_count~)))
+        ctx.restore_reg(mark)
+        return
+      }
+      // Top-level `let` global holding a function/closure value.
+      let global_key : String? = match pkg_alias {
+        Some(al) => {
+          let real_pkg = ctx.imports.get(al).unwrap_or(al)
+          let gname = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, name)
+          if state.known_globals.contains(gname) {
+            Some(gname)
+          } else {
+            None
+          }
+        }
+        None => {
+          let local_g = if !ctx.pkg.is_empty() {
+            @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, name)
+          } else {
+            name
+          }
+          if state.known_globals.contains(local_g) {
+            Some(local_g)
+          } else if state.using_value_aliases.get(ctx.pkg) is Some(aliases) &&
+            aliases.get(name) is Some((target_pkg, target_name)) {
+            let aliased_g = if target_pkg.is_empty() {
+              target_name
+            } else {
+              @graft_macros.fmt_str!("{:s}::{:s}", target_pkg, target_name)
+            }
+            if state.known_globals.contains(aliased_g) {
+              Some(aliased_g)
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        }
+      }
+      if global_key is Some(gname) {
+        let callee = ctx.alloc_reg()
+        ignore(ctx.emit(LoadGlobal(dst=callee, name=gname)))
+        let #(start = arg_start, count = arg_count) = compile_call_args(args)
+        ignore(ctx.emit(Call(dst~, callee~, arg_start~, arg_count~)))
+        ctx.restore_reg(mark)
+        return
+      }
+      // Builtin package/free function call.
+      let #(start = arg_start, count = arg_count) = compile_call_args(args)
+      let fn_key = match pkg_alias {
+        Some(al) => {
+          let real_pkg = ctx.imports.get(al).unwrap_or(al)
+          if real_pkg == "moonbitlang/core/math" {
+            @graft_macros.fmt_str!("@math.{:s}", name)
+          } else if real_pkg == "moonbitlang/core/string" {
+            @graft_macros.fmt_str!("@string.{:s}", name)
+          } else {
+            @graft_macros.fmt_str!("@{:s}.{:s}", al, name)
+          }
+        }
+        None => name
+      }
+      let tag_r = ctx.alloc_reg()
+      ignore(ctx.emit(LoadConst(dst=tag_r, idx=ctx.add_const(Str(fn_key)))))
+      ignore(
+        ctx.emit(
+          CallMethod(
+            dst~,
+            recv=tag_r,
+            name="__fn:" + fn_key,
+            arg_start~,
+            arg_count~,
+          ),
+        ),
+      )
+    }
+    _ => {
+      let callee = ctx.alloc_reg()
+      compile_expr(func, callee)
+      let #(start = arg_start, count = arg_count) = compile_call_args(args)
+      ignore(ctx.emit(Call(dst~, callee~, arg_start~, arg_count~)))
+    }
+  }
+  ctx.restore_reg(mark)
+}
+
+///|
+fn compile_dot_apply(
+  recv_expr : @syntax.Expr,
+  method_name : @syntax.Label,
+  args : @list.List[@syntax.Argument],
+  return_self : Bool,
+  dst : Int32,
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  let mark = ctx.next_reg
+  let recv = ctx.alloc_reg()
+  compile_expr(recv_expr, recv)
+  let #(start = arg_start, count = arg_count) = compile_call_args(args)
+  if return_self {
+    let tmp = ctx.alloc_reg()
+    ignore(
+      ctx.emit(
+        CallMethod(
+          dst=tmp,
+          recv~,
+          name=method_name.name,
+          arg_start~,
+          arg_count~,
+        ),
+      ),
+    )
+    ignore(ctx.emit(Move(dst~, src=recv)))
+  } else {
+    ignore(
+      ctx.emit(
+        CallMethod(dst~, recv~, name=method_name.name, arg_start~, arg_count~),
+      ),
+    )
+  }
+  ctx.restore_reg(mark)
+}
+
+///|
+fn compile_rev_pipe(
+  lhs : @syntax.Expr,
+  rhs : @syntax.Expr,
+  loc : @basic.Location,
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  match lhs {
+    Apply(func~, args~, loc=apply_loc) => {
+      let final_args = args.to_array()
+      final_args.push({ value: rhs, kind: Positional, })
+      let app : @syntax.Expr = Apply(
+        func~,
+        args=@list.List(final_args),
+        loc=apply_loc,
+      )
+      compile_expr(app, dst, expected_type~)
+    }
+    DotApply(method_name~, args~, return_self~, ..) => {
+      let recv_e = dot_apply_receiver(lhs)
+      let final_args = args.to_array()
+      final_args.push({ value: rhs, kind: Positional, })
+      compile_dot_apply(
+        recv_e,
+        method_name,
+        @list.List(final_args),
+        return_self,
+        dst,
+      )
+    }
+    Constr(..) | Ident(..) | Method(..) => {
+      let arg : @syntax.Argument = { value: rhs, kind: Positional, }
+      let app : @syntax.Expr = Apply(func=lhs, args=@list.List([arg]), loc~)
+      compile_expr(app, dst, expected_type~)
+    }
+    _ => {
+      let mark = ctx.next_reg
+      let callee_r = ctx.alloc_reg()
+      compile_expr(lhs, callee_r)
+      let arg_r = ctx.alloc_reg()
+      compile_expr(rhs, arg_r)
+      ignore(
+        ctx.emit(Call(dst~, callee=callee_r, arg_start=arg_r, arg_count=1)),
+      )
+      ctx.restore_reg(mark)
+    }
+  }
+}
+
+///|
+fn compile_pipe(
+  lhs : @syntax.Expr,
+  rhs : @syntax.Expr,
+  loc : @basic.Location,
+  dst : Int32,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> Unit raise VmError {
+  // Always evaluate `lhs` strictly before `rhs` (and before any callee/args in `rhs`).
+  let mark = ctx.next_reg
+  let lhs_r = ctx.alloc_reg()
+  compile_expr(lhs, lhs_r)
+  let tmp_name = "\u0000__pipe_lhs_\{lhs_r}"
+  let saved_locals = ctx.locals.length()
+  ctx.push_local(tmp_name, lhs_r)
+  let lhs_ident : @syntax.Expr = Ident(
+    id={ name: Ident(name=tmp_name), loc, },
+    loc~,
+  )
+  match rhs {
+    Apply(func~, args~, loc=apply_loc) => {
+      let arr = args.to_array()
+      let final_args : Array[@syntax.Argument] = [
+        { value: lhs_ident, kind: Positional, },
+      ]
+      for a in arr {
+        final_args.push(a)
+      }
+      let app : @syntax.Expr = Apply(
+        func~,
+        args=@list.List(final_args),
+        loc=apply_loc,
+      )
+      compile_expr(app, dst, expected_type~)
+    }
+    Constr(..) | Ident(..) | Method(..) => {
+      let arg : @syntax.Argument = { value: lhs_ident, kind: Positional, }
+      let app : @syntax.Expr = Apply(func=rhs, args=@list.List([arg]), loc~)
+      compile_expr(app, dst, expected_type~)
+    }
+    _ => {
+      let callee_r = ctx.alloc_reg()
+      compile_expr(rhs, callee_r)
+      ignore(
+        ctx.emit(Call(dst~, callee=callee_r, arg_start=lhs_r, arg_count=1)),
+      )
+    }
+  }
+  while ctx.locals.length() > saved_locals {
+    ignore(ctx.locals.pop())
+  }
+  ctx.restore_reg(mark)
+}

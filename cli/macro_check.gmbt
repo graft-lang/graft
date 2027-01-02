@@ -1,0 +1,823 @@
+///|
+/// Shadow `moon check` / `moon test` harness for `macro = true` plugin
+/// packages that omit `moon.pkg` and rely on Graft's built-in `std/elab`
+/// sysroot instead of listing `graft-lang/std` in `moon.mod`.
+
+///|
+fn macro_shadow_id(abs_dir : String) -> String {
+  let h = FpHasher::new("graft macro shadow ws v1")
+  h.field("dir", abs_dir)
+  let hex = h.finalize_hex()
+  if hex.length() > 16 {
+    hex.clamped_view(start=0, end=16).to_owned()
+  } else {
+    hex
+  }
+}
+
+///|
+fn sanitize_shadow_pkg_seg(seg : String) -> String {
+  if seg.is_empty() {
+    return "plugin"
+  }
+  let sb = StringBuilder()
+  for i in 0..<seg.length() {
+    let cu = seg.code_unit_at(i).to_int()
+    let is_ok = (cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x30 && cu <= 0x39) ||
+      cu == 0x5f
+    if is_ok {
+      sb.write_char(Int::unsafe_to_char(cu))
+    } else {
+      sb.write_char('_')
+    }
+  }
+  let res = sb.to_string()
+  if res.is_empty() {
+    "plugin"
+  } else {
+    res
+  }
+}
+
+///|
+fn format_shadow_import_block(
+  imps : Array[@sema.PkgImport],
+  scope : String,
+) -> String {
+  if imps.is_empty() {
+    return ""
+  }
+  let lines : Array[String] = []
+  for imp in imps {
+    let def_alias = last_segment(imp.package_name)
+    if imp.alias_.is_empty() || imp.alias_ == def_alias {
+      lines.push("  \"\{imp.package_name}\",")
+    } else {
+      lines.push("  \"\{imp.package_name}\" @\{imp.alias_},")
+    }
+  }
+  if scope.is_empty() {
+    "import {\n\{lines.join("\n")}\n}\n"
+  } else {
+    "import {\n\{lines.join("\n")}\n} for \"\{scope}\"\n"
+  }
+}
+
+///|
+fn is_ident_continue_cu(cu : UInt16) -> Bool {
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+/// Scans MoonBit source for a real `@<alias>` package reference, skipping
+/// `//` comments, `"..."` strings, `'...'` char literals, and `#|` / `$|`
+/// multiline strings so comments/strings never trigger false positives.
+fn code_references_pkg_alias(code : String, alias_ : String) -> Bool {
+  let n = code.length()
+  let alen = alias_.length()
+  if alen == 0 || n < alen + 1 {
+    return false
+  }
+  let mut i : Int32 = 0
+  let mut line_start = true
+  while i < n {
+    let cu = code.code_unit_at(i)
+    if cu == 0x0a || cu == 0x0d {
+      line_start = true
+      i += 1
+      continue
+    }
+    if line_start && (cu == 0x20 || cu == 0x09) {
+      i += 1
+      continue
+    }
+    // Line comment `//...`
+    if cu == 0x2f && i + 1 < n && code.code_unit_at(i + 1) == 0x2f {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    // Multiline string line `#|...` or `$|...`
+    if line_start &&
+      (cu == 0x23 || cu == 0x24) &&
+      i + 1 < n &&
+      code.code_unit_at(i + 1) == 0x7c {
+      i += 2
+      while i < n && code.code_unit_at(i) != 0x0a {
+        i += 1
+      }
+      continue
+    }
+    line_start = false
+    // String literal `"..."`
+    if cu == 0x22 {
+      i += 1
+      while i < n {
+        let c = code.code_unit_at(i)
+        if c == 0x5c && i + 1 < n {
+          i += 2
+        } else if c == 0x22 {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    // Char literal `'...'`
+    if cu == 0x27 {
+      i += 1
+      while i < n {
+        let c = code.code_unit_at(i)
+        if c == 0x5c && i + 1 < n {
+          i += 2
+        } else if c == 0x27 {
+          i += 1
+          break
+        } else {
+          i += 1
+        }
+      }
+      continue
+    }
+    // `@<alias>` followed by `.` (or non-ident boundary)
+    if cu == 0x40 && i + 1 + alen <= n {
+      let prev_ok = i == 0 || !is_ident_continue_cu(code.code_unit_at(i - 1))
+      if prev_ok {
+        let mut matched = true
+        for j in 0..<alen {
+          if code.code_unit_at(i + 1 + j) != alias_.code_unit_at(j) {
+            matched = false
+            break
+          }
+        }
+        if matched {
+          let after = i + 1 + alen
+          if after == n || !is_ident_continue_cu(code.code_unit_at(after)) {
+            return true
+          }
+        }
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+async fn render_macro_shadow_moon_pkg(
+  pkg_mf : @manifest.PkgManifest?,
+  pkg_deps : PkgDeps,
+  emitted_files : Map[String, String],
+) -> String noraise {
+  guard pkg_mf is Some(mf) else { return "" }
+  let mut main_uses_elab = false
+  let mut test_uses_elab = false
+  let mut wbtest_uses_elab = false
+  for name, code in emitted_files {
+    if !code_references_pkg_alias(code, "elab") {
+      continue
+    }
+    if macro_is_wbtest_name(name) {
+      wbtest_uses_elab = true
+    } else if macro_is_blackbox_test_name(name) {
+      test_uses_elab = true
+    } else {
+      main_uses_elab = true
+    }
+  }
+  let mut main_has_elab_import = false
+  let parts : Array[String] = []
+  for scope in ["", "test", "wbtest"] {
+    let target : String? = if scope.is_empty() { None } else { Some(scope) }
+    let explicit_elab = mf.uses_for(target?).any(fn(u) {
+      u.alias_ == "elab" ||
+      canonical_builtin_std_pkg_name(u.package_name) == "graft-lang/std/elab"
+    })
+    let keep_auto_elab = if explicit_elab {
+      true
+    } else if scope.is_empty() {
+      main_uses_elab || emitted_files.is_empty()
+    } else if scope == "test" {
+      test_uses_elab
+    } else {
+      wbtest_uses_elab && !main_has_elab_import
+    }
+    let (u, c) = extract_graft_pkg_uses_for_scope(mf, scope)
+    let lib_u = filter_non_macro_uses_imports(
+      u,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+    )
+    let all : Array[@sema.PkgImport] = []
+    for imp in lib_u {
+      if mf.is_macro &&
+        !keep_auto_elab &&
+        imp.package_name == "graft-lang/std/elab" &&
+        imp.alias_ == "elab" {
+        continue
+      }
+      push_unique_import(all, imp)
+    }
+    for imp in c {
+      push_unique_import(all, imp)
+    }
+    if scope.is_empty() &&
+      all.any(fn(imp) {
+        imp.package_name == "graft-lang/std/elab" && imp.alias_ == "elab"
+      }) {
+      main_has_elab_import = true
+    }
+    let block = format_shadow_import_block(all, scope)
+    if !block.is_empty() {
+      parts.push(block)
+    }
+  }
+  parts.join("\n")
+}
+
+///|
+async fn sync_shadow_file_if_changed(
+  path : String,
+  content : String,
+) -> Unit raise DriverError {
+  let exists = @fs.exists(path) catch {
+    _ => false
+  }
+  if exists {
+    let old = @fs.read_text(path) catch {
+      _ => ""
+    }
+    if old == content {
+      return
+    }
+  }
+  @fs.write_text(path, content, create_mode=CreateOrTruncate) catch {
+    e => raise DriverError::Io("failed to write shadow file '\{path}': \{e}")
+  }
+}
+
+///|
+fn remap_shadow_output_paths(
+  text : String,
+  shadow_pkg_dir : String,
+  real_dir : String,
+  shadow_root~ : String = "",
+  mod_name~ : String = "",
+  real_pkg_name~ : String = "",
+) -> String {
+  let mut out = strip_ansi_escapes(text)
+  out = out.replace_all(old=shadow_pkg_dir, new=real_dir)
+  let seg = sanitize_shadow_pkg_seg(last_segment(real_dir))
+  if !shadow_root.is_empty() {
+    let shadow_mod_dir = join_path(shadow_root, "plugin_mod")
+    out = out.replace_all(old=shadow_mod_dir, new=real_dir)
+    out = out.replace_all(old=shadow_root, new=real_dir)
+  }
+  out = out.replace_all(old="plugin_mod/\{seg}/", new="\{real_dir}/")
+  out = out.replace_all(old="plugin_mod/\{seg}", new=real_dir)
+  if !mod_name.is_empty() {
+    let display_pkg = if !real_pkg_name.is_empty() {
+      real_pkg_name
+    } else {
+      last_segment(real_dir)
+    }
+    out = out.replace_all(old=mod_name, new=display_pkg)
+  }
+  @lower.sanitize_emitted_text(out)
+}
+
+///|
+fn macro_is_wbtest_name(name : String) -> Bool {
+  name.has_suffix("_wbtest.mbt") || name.has_suffix("_wbtest.gmbt")
+}
+
+///|
+fn macro_is_blackbox_test_name(name : String) -> Bool {
+  name.has_suffix("_test.mbt") || name.has_suffix("_test.gmbt")
+}
+
+///|
+fn macro_gmbt_out_filename(gmbt_name : String) -> String {
+  let stem = if gmbt_name.has_suffix(".gmbt") {
+    gmbt_name.clamped_view(start=0, end=gmbt_name.length() - 5).to_owned()
+  } else {
+    gmbt_name
+  }
+  "_gmbt_\{stem}.mbt"
+}
+
+///|
+/// Compiles and checks/tests a `moon.pkg`-less `macro = true` plugin package
+/// inside a persistent incremental shadow MoonBit workspace rooted under
+/// `<owner_root>/_build/.graft_macro_ws/<hash>/` with the built-in
+/// `graft-lang/std` sysroot mounted.
+async fn check_or_test_moonpkgless_macro_dir(
+  mdir : String,
+  active_target : String,
+  deny_warn~ : Bool = false,
+  run_tests~ : Bool = false,
+) -> Unit {
+  let abs_mdir = @fs.realpath(mdir) catch {
+    _ => mdir
+  }
+  let mod_dir = find_ancestor_with(abs_mdir, "moon.mod")
+  let work_dir = match mod_dir {
+    Some(md) => find_ancestor_with(md, "moon.work")
+    None => find_ancestor_with(abs_mdir, "moon.work")
+  }
+  let owner_root = match work_dir {
+    Some(wd) => wd
+    None =>
+      match mod_dir {
+        Some(md) => md
+        None => abs_mdir
+      }
+  }
+  guard ensure_builtin_std_root() is Some(std_root) else {
+    raise DriverError::Io(
+      "failed to materialize built-in graft-lang/std sysroot for macro package '\{abs_mdir}'",
+    )
+  }
+  let pkg_name = package_name_for_dir(abs_mdir)
+  let pkg_deps = discover_pkg_deps(abs_mdir, pkg_name, active_target~)
+  let pkg_mf = load_pkg_manifest(abs_mdir)
+
+  // 1. Validate that the macro plugin compiles cleanly into Graft VM bytecode.
+  let macro_alias = sanitize_shadow_pkg_seg(last_segment(abs_mdir))
+  ignore(compile_macro_snapshot_with_fp(macro_alias, abs_mdir, pkg_deps))
+
+  // 2. Collect raw `.mbt` and `.gmbt` files (normal, test, wbtest) in `abs_mdir`.
+  let entries = @fs.readdir(abs_mdir, sort=true) catch {
+    e =>
+      raise DriverError::Io(
+        "cannot read macro package dir '\{abs_mdir}': \{e}",
+      )
+  }
+  let main_mbt : Array[(String, String)] = []
+  let main_gmbt : Array[(String, String)] = []
+  let test_mbt : Array[(String, String)] = []
+  let test_gmbt : Array[(String, String)] = []
+  let wbtest_mbt : Array[(String, String)] = []
+  let wbtest_gmbt : Array[(String, String)] = []
+  for name in entries {
+    if is_graft_emitted_mbt(name) {
+      continue
+    }
+    let full = join_path(abs_mdir, name)
+    if is_dir(full) {
+      continue
+    }
+    if name.has_suffix(".mbt") {
+      let src = @fs.read_text(full) catch {
+        e => raise DriverError::Io("cannot read '\{full}': \{e}")
+      }
+      if macro_is_wbtest_name(name) {
+        wbtest_mbt.push((name, src))
+      } else if macro_is_blackbox_test_name(name) {
+        test_mbt.push((name, src))
+      } else {
+        main_mbt.push((name, src))
+      }
+    } else if name.has_suffix(".gmbt") {
+      let src = @fs.read_text(full) catch {
+        e => raise DriverError::Io("cannot read '\{full}': \{e}")
+      }
+      if macro_is_wbtest_name(name) {
+        wbtest_gmbt.push((full, src))
+      } else if macro_is_blackbox_test_name(name) {
+        test_gmbt.push((full, src))
+      } else {
+        main_gmbt.push((full, src))
+      }
+    }
+  }
+
+  // 3. Lower `.gmbt` files in memory for the shadow MoonBit package.
+  let emitted_files : Map[String, String] = Map([])
+  for pair in main_mbt {
+    emitted_files[pair.0] = pair.1
+  }
+  for pair in test_mbt {
+    emitted_files[pair.0] = pair.1
+  }
+  for pair in wbtest_mbt {
+    emitted_files[pair.0] = pair.1
+  }
+  let dep_cache : Map[String, @elab.ElabPackageResult] = Map([])
+  let dep_visiting : Map[String, Bool] = Map([(abs_mdir, true)])
+  let eff_mf = @manifest.resolve_effective_manifest(pkg_mf, moon_pkg_src="")
+  let load_scope_expander = async fn(
+    scope : @manifest.UseScope,
+    extra_imports : Array[@sema.PkgImport],
+  ) -> @elab.MacroExpander? {
+    let avail = discover_available_macros(
+      eff_mf,
+      abs_mdir,
+      pkg_deps,
+      scope~,
+      extra_imports~,
+    )
+    if avail.is_empty() {
+      return None
+    }
+    let loaded = compile_available_macros_subset(avail, pkg_deps)
+    let snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+    for item in loaded {
+      let (al, _, snap, _, _) = item
+      snaps[al] = snap
+    }
+    macro_expander_from_snapshots(snaps)
+  }
+  let mut main_elab_opt : @elab.ElabPackageResult? = None
+  let mut main_own_gmbti : @iface.GmbtiFile? = None
+  if !main_gmbt.is_empty() {
+    let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+      pkg_deps.imports,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+      active_target~,
+      dep_cache,
+      dep_visiting,
+    )
+    let sibling_mbt_full : Array[(String, String)] = []
+    for pair in main_mbt {
+      sibling_mbt_full.push((join_path(abs_mdir, pair.0), pair.1))
+    }
+    let macro_expander = load_scope_expander(.Default, [])
+    let compiled = compile_pkg_unified(
+      pkg_name~,
+      files=main_gmbt,
+      imports=pkg_deps.imports,
+      deps_mbti=pkg_deps.deps_mbti,
+      deps_gmbti=pkg_deps.deps_gmbti,
+      imported_mono=dep_mono,
+      imported_match_env=dep_match_env,
+      imported_pkg_aliases=dep_aliases,
+      sibling_mbt=sibling_mbt_full,
+      macro_expander?,
+      header="// Generated by graft — do not edit manually.",
+      validate=false,
+    )
+    main_elab_opt = Some(compiled.elab)
+    let og = @lower.emit_pkg_gmbti(compiled.elab)
+    if !og.is_empty() {
+      main_own_gmbti = Some(og)
+    }
+    for lf in compiled.lowered.files {
+      let out_name = macro_gmbt_out_filename(last_segment(lf.path))
+      emitted_files[out_name] = lf.code
+    }
+  }
+  if !wbtest_gmbt.is_empty() {
+    let (wb_imps, wb_mbti, wb_gmbti) = augment_deps_for_test_scope(
+      abs_mdir,
+      pkg_deps,
+      "wbtest",
+      active_target~,
+    )
+    let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+      wb_imps,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+      active_target~,
+      dep_cache,
+      dep_visiting,
+    )
+    let sibling_mbt_full : Array[(String, String)] = []
+    for pair in main_mbt {
+      sibling_mbt_full.push((join_path(abs_mdir, pair.0), pair.1))
+    }
+    for pair in wbtest_mbt {
+      sibling_mbt_full.push((join_path(abs_mdir, pair.0), pair.1))
+    }
+    let all_wb_gmbt : Array[(String, String)] = []
+    for pair in main_gmbt {
+      all_wb_gmbt.push(pair)
+    }
+    for pair in wbtest_gmbt {
+      all_wb_gmbt.push(pair)
+    }
+    let macro_expander = load_scope_expander(.Wbtest, wb_imps)
+    let compiled = compile_pkg_unified(
+      pkg_name~,
+      files=all_wb_gmbt,
+      imports=wb_imps,
+      deps_mbti=wb_mbti,
+      deps_gmbti=wb_gmbti,
+      imported_mono=dep_mono,
+      imported_match_env=dep_match_env,
+      imported_pkg_aliases=dep_aliases,
+      sibling_mbt=sibling_mbt_full,
+      macro_expander?,
+      header="// Generated by graft — do not edit manually.",
+      validate=false,
+    )
+    let wb_paths : Map[String, Bool] = Map([])
+    for pair in wbtest_gmbt {
+      wb_paths[pair.0] = true
+    }
+    for lf in compiled.lowered.files {
+      if wb_paths.contains(lf.path) {
+        let out_name = macro_gmbt_out_filename(last_segment(lf.path))
+        emitted_files[out_name] = lf.code
+      }
+    }
+  }
+  if !test_gmbt.is_empty() {
+    let (t_imps, t_mbti, t_gmbti) = augment_deps_for_test_scope(
+      abs_mdir,
+      pkg_deps,
+      "test",
+      active_target~,
+    )
+    let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+      t_imps,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+      active_target~,
+      dep_cache,
+      dep_visiting,
+    )
+    let merged_mono = dep_mono.copy()
+    let mut merged_match_env = dep_match_env
+    let merged_aliases = dep_aliases.copy()
+    if main_elab_opt is Some(mel) {
+      for mt in mel.mono_templates {
+        merged_mono.push(mt)
+      }
+      merged_match_env = merge_match_envs(Some(mel.match_env), merged_match_env)
+      let self_alias = last_segment(pkg_name)
+      if !self_alias.is_empty() && !merged_aliases.contains(self_alias) {
+        merged_aliases.push(self_alias)
+      }
+    }
+    let eff_t_gmbti = match main_own_gmbti {
+      Some(og) => {
+        let target_pkg = if !og.pkg.is_empty() { og.pkg } else { pkg_name }
+        replace_pkg_gmbti_entry(t_gmbti, target_pkg, Some(og))
+      }
+      None => t_gmbti
+    }
+    let test_sibling_mbt : Array[(String, String)] = []
+    for pair in test_mbt {
+      test_sibling_mbt.push((join_path(abs_mdir, pair.0), pair.1))
+    }
+    let macro_expander = load_scope_expander(.Test, t_imps)
+    let compiled = compile_pkg_unified(
+      pkg_name~,
+      files=test_gmbt,
+      imports=t_imps,
+      deps_mbti=t_mbti,
+      deps_gmbti=eff_t_gmbti,
+      imported_mono=merged_mono,
+      imported_match_env=merged_match_env,
+      imported_pkg_aliases=merged_aliases,
+      sibling_mbt=test_sibling_mbt,
+      macro_expander?,
+      header="// Generated by graft — do not edit manually.",
+      validate=false,
+    )
+    for lf in compiled.lowered.files {
+      let out_name = macro_gmbt_out_filename(last_segment(lf.path))
+      emitted_files[out_name] = lf.code
+    }
+  }
+
+  // 4. Materialize per-run isolated shadow workspace under `<owner_root>/_build/.graft_macro_ws/<id>_<run_tag>/`.
+  let shadow_id = macro_shadow_id(abs_mdir)
+  let run_tag = next_atomic_tmp_tag(blake3_hex_prefix_u64(shadow_id), 0)
+  let shadow_root = join_path(
+    join_path(owner_root, "_build/.graft_macro_ws"),
+    "\{shadow_id}_\{run_tag}",
+  )
+  defer {
+    @fs.remove(shadow_root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let seg = sanitize_shadow_pkg_seg(last_segment(abs_mdir))
+  let shadow_mod_dir = join_path(shadow_root, "plugin_mod")
+  let shadow_pkg_dir = join_path(shadow_mod_dir, seg)
+  @fs.mkdir(shadow_pkg_dir, recursive=true, allow_existing=true) catch {
+    e =>
+      raise DriverError::Io(
+        "failed to create macro shadow dir '\{shadow_pkg_dir}': \{e}",
+      )
+  }
+
+  // Collect direct and transitive local workspace module deps for shadow `moon.work`.
+  let extra_mod_dirs : Array[String] = []
+  let extra_mod_imports : Array[String] = []
+  let seen_mods : Map[String, Bool] = Map([("graft-lang/std", true)])
+  let seen_mod_dirs : Map[String, Bool] = Map([(std_root, true)])
+  let mod_bfs : Array[String] = []
+  if pkg_mf is Some(mf) {
+    for scope in ["", "test", "wbtest"] {
+      let (u, _) = extract_graft_pkg_uses_for_scope(mf, scope)
+      let lib_u = filter_non_macro_uses_imports(
+        u,
+        pkg_deps.mod_dir,
+        pkg_deps.work_dir,
+        pkg_deps.member_dirs,
+      )
+      for imp in lib_u {
+        if imp.package_name.has_prefix("graft-lang/std") ||
+          imp.package_name.has_prefix("moonbitlang/") {
+          continue
+        }
+        if resolve_pkg_dir(
+            imp.package_name,
+            pkg_deps.mod_dir,
+            pkg_deps.work_dir,
+            pkg_deps.member_dirs,
+          )
+          is Some(dep_dir) {
+          if find_ancestor_with(dep_dir, "moon.mod") is Some(dep_mod_dir) {
+            let msrc = @fs.read_text(join_path(dep_mod_dir, "moon.mod")) catch {
+              _ => ""
+            }
+            if parse_moon_mod_name(msrc) is Some(mname) &&
+              !seen_mods.contains(mname) {
+              seen_mods[mname] = true
+              let abs_dmod = @fs.realpath(dep_mod_dir) catch {
+                _ => dep_mod_dir
+              }
+              let mver = parse_moon_mod_version(msrc)
+              if !seen_mod_dirs.contains(abs_dmod) {
+                seen_mod_dirs[abs_dmod] = true
+                extra_mod_dirs.push(abs_dmod)
+                mod_bfs.push(abs_dmod)
+              }
+              extra_mod_imports.push("  \"\{mname}@\{mver}\",")
+            }
+          }
+        }
+      }
+    }
+  }
+  // Traverse transitive local `moon.mod` dependencies so shadow `moon.work`
+  // includes every local workspace module needed to resolve the dependency graph.
+  let mut bfs_i : Int32 = 0
+  while bfs_i < mod_bfs.length() {
+    let cur_mod_dir = mod_bfs[bfs_i]
+    bfs_i += 1
+    let cur_msrc = @fs.read_text(join_path(cur_mod_dir, "moon.mod")) catch {
+      _ => ""
+    }
+    for dep_mod in parse_moon_mod_deps(cur_msrc) {
+      if dep_mod == "graft-lang/std" ||
+        dep_mod.has_prefix("graft-lang/std/") ||
+        dep_mod.has_prefix("moonbitlang/") ||
+        seen_mods.contains(dep_mod) {
+        continue
+      }
+      let resolved_mod_opt : String? = match pkg_deps.member_mod_dirs.get(
+        dep_mod,
+      ) {
+        Some(d) => Some(d)
+        None =>
+          match resolve_pkg_dir(
+            dep_mod,
+            pkg_deps.mod_dir,
+            pkg_deps.work_dir,
+            pkg_deps.member_dirs,
+          ) {
+            Some(d) => find_ancestor_with(d, "moon.mod")
+            None => None
+          }
+      }
+      if resolved_mod_opt is Some(sub_mod_dir) {
+        let abs_sub = @fs.realpath(sub_mod_dir) catch {
+          _ => sub_mod_dir
+        }
+        seen_mods[dep_mod] = true
+        if !seen_mod_dirs.contains(abs_sub) {
+          seen_mod_dirs[abs_sub] = true
+          extra_mod_dirs.push(abs_sub)
+          mod_bfs.push(abs_sub)
+        }
+      }
+    }
+  }
+
+  let work_members : Array[String] = [
+    "  \"\{std_root}\",",
+    "  \"./plugin_mod\",",
+  ]
+  for emd in extra_mod_dirs {
+    work_members.push("  \"\{emd}\",")
+  }
+  let moon_work_txt = "members = [\n\{work_members.join("\n")}\n]\n"
+
+  let mod_name = "graft_macro_shadow/m_\{shadow_id}"
+  let mod_imports : Array[String] = [
+    "  \"graft-lang/std@\{builtin_std_bundle_version}\",",
+  ]
+  for emi in extra_mod_imports {
+    mod_imports.push(emi)
+  }
+  let moon_mod_txt = "name = \"\{mod_name}\"\n\nversion = \"0.1.0\"\n\nimport {\n\{mod_imports.join("\n")}\n}\n"
+  let moon_pkg_txt = render_macro_shadow_moon_pkg(
+    pkg_mf,
+    pkg_deps,
+    emitted_files,
+  )
+
+  sync_shadow_file_if_changed(join_path(shadow_root, "moon.work"), moon_work_txt)
+  sync_shadow_file_if_changed(
+    join_path(shadow_mod_dir, "moon.mod"),
+    moon_mod_txt,
+  )
+  sync_shadow_file_if_changed(
+    join_path(shadow_pkg_dir, "moon.pkg"),
+    moon_pkg_txt,
+  )
+  for fname, content in emitted_files {
+    sync_shadow_file_if_changed(join_path(shadow_pkg_dir, fname), content)
+  }
+  // Remove stale `.mbt` files in `shadow_pkg_dir` no longer present in `abs_mdir`.
+  let existing_shadow = @fs.readdir(shadow_pkg_dir, sort=true) catch {
+    _ => []
+  }
+  for name in existing_shadow {
+    if name.has_suffix(".mbt") && !emitted_files.contains(name) {
+      @fs.remove(join_path(shadow_pkg_dir, name), allow_missing=true) catch {
+        _ => ()
+      }
+    }
+  }
+
+  // 5. Run `moon check` or `moon test` against the shadow package.
+  let shadow_pkg_rel = "plugin_mod/\{seg}"
+  let argv : Array[String] = if run_tests {
+    ["test", shadow_pkg_rel]
+  } else {
+    ["check", shadow_pkg_rel]
+  }
+  if !run_tests && deny_warn {
+    argv.push("--deny-warn")
+  }
+  if !active_target.is_empty() {
+    argv.push("--target")
+    argv.push(active_target)
+  }
+  let proc_res = @process.run(
+    "moon",
+    argv,
+    cwd=shadow_root,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  ) catch {
+    e =>
+      raise DriverError::Io(
+        "failed to run `moon \{argv.join(" ")}` for macro package '\{abs_mdir}': \{e}",
+      )
+  }
+  let so = proc_res.stdout_text() catch {
+    _ => ""
+  }
+  let se = proc_res.stderr_text() catch {
+    _ => ""
+  }
+  if proc_res.exit_code != 0 {
+    let raw_detail = "\{so}\n\{se}".trim().to_owned()
+    let detail = remap_shadow_output_paths(
+      raw_detail,
+      shadow_pkg_dir,
+      abs_mdir,
+      shadow_root~,
+      mod_name~,
+      real_pkg_name=pkg_name,
+    )
+    let action = if run_tests { "tests" } else { "check" }
+    raise DriverError::Io(
+      "macro package `\{abs_mdir}` failed MoonBit \{action}:\n\{detail}",
+    )
+  }
+  if run_tests && !so.trim().is_empty() && !cli_quiet.val && !cli_json_format.val {
+    let summary = remap_shadow_output_paths(
+      so.trim().to_owned(),
+      shadow_pkg_dir,
+      abs_mdir,
+      shadow_root~,
+      mod_name~,
+      real_pkg_name=pkg_name,
+    )
+    eprintln("graft macro test (`\{abs_mdir}`):\n\{summary}")
+  }
+}

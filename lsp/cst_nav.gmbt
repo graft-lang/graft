@@ -1,0 +1,439 @@
+///|
+/// Shared CST token navigation, coordinate conversion helpers, erased-item
+/// classification, and the unified `is_synthesized_symbol` predicate used across
+/// hover, completion, diagnostics, and proxy remapping.
+
+///|
+fn sem_path_matches_doc(src_file : String, doc_path : String) -> Bool {
+  src_file == doc_path ||
+  (!src_file.is_empty() &&
+    !src_file.contains("/") &&
+    doc_path.has_suffix("/" + src_file))
+}
+
+///|
+fn copy_json_map(obj : Map[String, Json]) -> Map[String, Json] {
+  let out : Map[String, Json] = Map([])
+  for k, v in obj {
+    out[k] = v
+  }
+  out
+}
+
+///|
+fn info_entry_matches_doc(entry : @elab.InfoEntry, doc_path : String) -> Bool {
+  !entry.span.file.is_empty() && sem_path_matches_doc(entry.span.file, doc_path)
+}
+
+///|
+fn trim_cst_text(s : String) -> String {
+  s.trim().to_owned()
+}
+
+///|
+fn first_child_node(node : @coppice.SyntaxNode) -> @coppice.SyntaxNode? {
+  for ch in node.children() {
+    return Some(ch)
+  }
+  None
+}
+
+///|
+fn prev_non_trivia_token(tok : @coppice.SyntaxToken) -> @coppice.SyntaxToken? {
+  let mut cur = tok.prev_token()
+  while cur is Some(p) && @cst.GKind::from_raw(p.kind()).is_trivia() {
+    cur = p.prev_token()
+  }
+  cur
+}
+
+///|
+fn next_non_trivia_token(tok : @coppice.SyntaxToken) -> @coppice.SyntaxToken? {
+  let mut cur = tok.next_token()
+  while cur is Some(n) && @cst.GKind::from_raw(n.kind()).is_trivia() {
+    cur = n.next_token()
+  }
+  cur
+}
+
+///|
+fn pick_ident_or_right_token(
+  parsed : @cst.CstParseResult,
+  offset : @coppice.TextSize,
+) -> @coppice.SyntaxToken? {
+  match parsed.root.token_at_offset(offset) {
+    None => None
+    Single(t) => Some(t)
+    Between(l, r) => {
+      let lk = @cst.GKind::from_raw(l.kind())
+      if lk == Ident || lk == UpperIdent { Some(l) } else { Some(r) }
+    }
+  }
+}
+
+///|
+fn has_same_line_lbracket_after(tok : @coppice.SyntaxToken) -> Bool {
+  let mut cur = tok.next_token()
+  while cur is Some(n) {
+    let nk = @cst.GKind::from_raw(n.kind())
+    if nk == Whitespace {
+      cur = n.next_token()
+      continue
+    }
+    return nk == LBracket
+  }
+  false
+}
+
+///|
+fn is_qualified_type_token(tok : @coppice.SyntaxToken) -> Bool {
+  match prev_non_trivia_token(tok) {
+    Some(p) => {
+      let pk = @cst.GKind::from_raw(p.kind())
+      pk == Dot || pk == ColonColon
+    }
+    None => false
+  }
+}
+
+///|
+fn token_span_range(
+  line_index : @coppice.LineIndex,
+  tok : @coppice.SyntaxToken,
+) -> SpanRange[Src, Zero] {
+  coppice_range_to_span_range(line_index, tok.text_range())
+}
+
+///|
+fn src_range_to_client_json(
+  text : String,
+  idx : @coppice.LineIndex,
+  r : SpanRange[Src, Zero],
+  enc : PositionEncoding,
+) -> Json {
+  to_lsp_range_json(range_to_client(text, idx, r, enc))
+}
+
+///|
+fn token_client_loc_json(
+  uri : String,
+  tok : @coppice.SyntaxToken,
+  line_index : @coppice.LineIndex,
+) using (db : LspDb) -> Json {
+  let raw = token_span_range(line_index, tok)
+  let r_json = if db.client_encoding is Utf16 {
+    to_lsp_range_json(raw)
+  } else {
+    match db.get_doc_text(uri) {
+      Some(txt) =>
+        src_range_to_client_json(txt, line_index, raw, db.client_encoding)
+      None => to_lsp_range_json(raw)
+    }
+  }
+  lsp_location_json(uri, r_json)
+}
+
+///|
+fn is_erased_item_node(item : @coppice.SyntaxNode) -> Bool {
+  if @cst.GKind::from_raw(item.kind()) == MatchTypeItem {
+    return true
+  }
+  for child in item.children() {
+    if @cst.attr_view(child) is Some(av) &&
+      av.is_graft_attr &&
+      av.pkg_alias == "graft" {
+      match av.attr_name {
+        "monomorph"
+        | "erased"
+        | "decl_elab"
+        | "body_elab"
+        | "term_elab"
+        | "ide_elab" => return true
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+///|
+fn is_token_in_erased_type_context(tok : @coppice.SyntaxToken) -> Bool {
+  for anc in tok.ancestors() {
+    let ak = @cst.GKind::from_raw(anc.kind())
+    if ak == MatchTypeItem ||
+      ak == MatchType ||
+      ak == InlineMatchExpr ||
+      is_erased_item_node(anc) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_token_in_phantom_attr(tok : @coppice.SyntaxToken) -> Bool {
+  for anc in tok.ancestors() {
+    if @cst.GKind::from_raw(anc.kind()) == Attr &&
+      @cst.attr_view(anc) is Some(av) &&
+      av.is_graft_attr &&
+      av.pkg_alias == "graft" &&
+      av.attr_name == "phantom" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Extracts the package alias/path from a qualified type reference `@pkg.Name`
+/// or `@org/pkg.Name` given the trailing type identifier token `tok`.
+fn extract_qualified_type_pkg_alias(tok : @coppice.SyntaxToken) -> String? {
+  guard prev_non_trivia_token(tok) is Some(dot_tok) &&
+    @cst.GKind::from_raw(dot_tok.kind()) == Dot else {
+    return None
+  }
+  let parts : Array[String] = []
+  let mut cur = prev_non_trivia_token(dot_tok)
+  while cur is Some(t) {
+    let tk = @cst.GKind::from_raw(t.kind())
+    if tk == At {
+      if parts.is_empty() {
+        return None
+      }
+      if prev_non_trivia_token(t) is Some(prev) &&
+        @cst.GKind::from_raw(prev.kind()) == Hash {
+        return None
+      }
+      let buf = StringBuilder()
+      let mut i = parts.length() - 1
+      while i >= 0 {
+        buf.write_string(parts[i])
+        i -= 1
+      }
+      return Some(buf.to_string())
+    }
+    if tk == Ident ||
+      tk == UpperIdent ||
+      tk.is_keyword() ||
+      tk == Slash ||
+      tk == Minus {
+      parts.push(t.text())
+      cur = prev_non_trivia_token(t)
+    } else {
+      return None
+    }
+  }
+  None
+}
+
+///|
+fn extract_single_ident_from_node(node : @coppice.SyntaxNode) -> String? {
+  let mut ident : String? = None
+  let mut count : Int32 = 0
+  for el in node.descendants_with_tokens() {
+    if el is Token(t) && !@cst.GKind::from_raw(t.kind()).is_trivia() {
+      count += 1
+      if count == 1 && @cst.GKind::from_raw(t.kind()) == Ident {
+        ident = Some(t.text())
+      } else {
+        return None
+      }
+    }
+  }
+  ident
+}
+
+///|
+fn strip_symbol_qualifier(name : String) -> String {
+  let len = name.length()
+  let mut start = 0
+  let mut i = 0
+  while i < len {
+    let cu = name.code_unit_at(i)
+    if cu == 0x2e {
+      start = i + 1
+    } else if cu == 0x3a && i + 1 < len && name.code_unit_at(i + 1) == 0x3a {
+      start = i + 2
+      i += 1
+    }
+    i += 1
+  }
+  if start > 0 && start < len {
+    name.clamped_view(start~, end=len).to_owned()
+  } else {
+    name
+  }
+}
+
+///|
+fn is_hex_digest(s : StringView) -> Bool {
+  if s.length() < 6 {
+    return false
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    let is_hex = (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x61 && c <= 0x66) ||
+      (c >= 0x41 && c <= 0x46)
+    if !is_hex {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_mangled_ty_fragment(seg : StringView) -> Bool {
+  let head = match seg.find("_") {
+    Some(idx) => seg.clamped_view(start=0, end=idx)
+    None => seg
+  }
+  match head {
+    "Int"
+    | "Int32"
+    | "Int64"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "Byte"
+    | "Char"
+    | "Bool"
+    | "Float"
+    | "Double"
+    | "String"
+    | "Unit"
+    | "Bytes"
+    | "Option"
+    | "Tup"
+    | "Row"
+    | "true"
+    | "false" => true
+    "lbl" | "T" =>
+      match seg.find("_") {
+        Some(idx) => is_hex_digest(seg.clamped_view(start=idx + 1))
+        None => false
+      }
+    "neg" =>
+      match seg.find("_") {
+        Some(idx) => {
+          let rest = seg.clamped_view(start=idx + 1)
+          if rest.is_empty() {
+            false
+          } else {
+            let mut ok = true
+            for i in 0..<rest.length() {
+              let c = rest.code_unit_at(i).to_int()
+              if c < 0x30 || c > 0x39 {
+                ok = false
+                break
+              }
+            }
+            ok
+          }
+        }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Matches `#graft.specialize` manglings (`name__<mangle_ty_fragment>...`)
+/// produced by `format_specialize_name` in `graft/lower/mono_specialize.gmbt`
+/// without false-positiving normal user names like `foo__Bar`.
+fn is_mangled_spec_ident(bare : String) -> Bool {
+  let len = bare.length()
+  if len < 4 {
+    return false
+  }
+  if bare.has_suffix("__") && !bare.has_prefix("_") {
+    return true
+  }
+  let mut i = 1
+  while i + 2 < len {
+    if bare.code_unit_at(i) == 0x5f && bare.code_unit_at(i + 1) == 0x5f {
+      let mut seg_start = i + 2
+      let mut seg_count : Int32 = 0
+      while seg_start < len {
+        let mut seg_end = seg_start
+        while seg_end + 1 < len &&
+          !(bare.code_unit_at(seg_end) == 0x5f &&
+            bare.code_unit_at(seg_end + 1) == 0x5f) {
+          seg_end += 1
+        }
+        if seg_end + 1 == len {
+          seg_end = len
+        }
+        let seg = bare.clamped_view(start=seg_start, end=seg_end)
+        if seg.is_empty() || !is_mangled_ty_fragment(seg) {
+          return false
+        }
+        seg_count += 1
+        if seg_end >= len {
+          break
+        }
+        seg_start = seg_end + 2
+      }
+      return seg_count > 0
+    }
+    i += 1
+  }
+  false
+}
+
+///|
+/// Matches compiler-lowered temporaries (`_t0`, `_q0`, `_u0`, `_u0_1`, `__t0`, `__t_*`)
+/// without flagging normal user variables like `_x0`, `_a1`, or `_i0`.
+fn is_lowered_temp_ident(bare : String) -> Bool {
+  @lower.is_lowered_temp_ident(bare)
+}
+
+///|
+fn is_known_trait_dict_ctor(bare : String) -> Bool {
+  @lower.is_known_trait_dict_ctor(bare)
+}
+
+///|
+fn is_indexed_dict_temp(bare : String) -> Bool {
+  @lower.is_indexed_dict_temp(bare)
+}
+
+///|
+/// Matches compiler-synthesized trait dictionary structs (`*__Dict` and
+/// standard Graft/MoonBit trait dicts like `ShowDict`/`EqDict`/`FunctorDict`)
+/// WITHOUT false-positiving user types (`ZstdDict`, `JsonDict`, `My_Dict`).
+fn is_synthesized_trait_dict(bare : String) -> Bool {
+  @lower.is_synthesized_trait_dict(bare)
+}
+
+///|
+/// Unified predicate catching compiler-synthesized symbols (`_gmbt_*`,
+/// `__monomorph_*`, `__graft_*`, `__auto_*`, `__hkt_*`, `__gat_*`, `__given_*`,
+/// `*__mono_*`, `__dict_*`, `_dict_[0-9]+`, known trait dict ctors, `*__Dict`,
+/// standard trait dicts, `_t[0-9]+`/`_q[0-9]+`, and `#graft.specialize`
+/// manglings) WITHOUT false-positiving user names like `state_dict`,
+/// `build_dict`, `user_dict_entry`, `zstd_dict_load`, `My_Dict`, `_x0`, or
+/// `foo__Bar`.
+fn is_synthesized_symbol(name : String) -> Bool {
+  if name.is_empty() {
+    return false
+  }
+  if name.contains("#doc(hidden)") {
+    return true
+  }
+  let bare = strip_symbol_qualifier(name)
+  bare.has_prefix("_gmbt_") ||
+  bare.has_prefix("__monomorph_") ||
+  bare.has_prefix("__graft_") ||
+  bare.has_prefix("__auto_") ||
+  bare.has_prefix("__hkt_") ||
+  bare.has_prefix("__gat_") ||
+  bare.has_prefix("__given_") ||
+  bare.has_prefix("__using_") ||
+  bare.contains("__mono_") ||
+  is_indexed_dict_temp(bare) ||
+  is_known_trait_dict_ctor(bare) ||
+  is_synthesized_trait_dict(bare) ||
+  is_lowered_temp_ident(bare) ||
+  is_mangled_spec_ident(bare)
+}

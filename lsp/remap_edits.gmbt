@@ -1,0 +1,999 @@
+///|
+/// Atomic `Exact`-only `WorkspaceEdit`, `linkedEditingRange`, `*/resolve`,
+/// server-to-client request rewriting, and recursive `Command.arguments` sanitization.
+
+///|
+fn rewrite_gmbt_text_edit_exact(
+  out_uri : String,
+  item : Json,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> Json? {
+  guard item is Object(eobj) else { return None }
+  let ne = copy_json_map(eobj)
+  let mut mapped_any = false
+  for key in ["range", "insert", "replace"] {
+    if eobj.get(key) is Some(r) {
+      let u16_r = upstream_query_range_for_uri_to_utf16(db, out_uri, r)
+      guard map_out_range_exact_for_cap(out_uri, u16_r, cap_bit) is Some(
+        (gmbt_uri, src_r)
+      ) else { return None }
+      ne.set(key, convert_src_range_to_client_json(db, gmbt_uri, src_r))
+      mapped_any = true
+    }
+  }
+  if mapped_any { Some(Json::object(ne)) } else { None }
+}
+
+///|
+fn rewrite_gmbt_edit_array_exact(
+  out_uri : String,
+  items : Array[Json],
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> Array[Json]? {
+  let mapped : Array[Json] = Array(capacity=items.length())
+  for item in items {
+    match rewrite_gmbt_text_edit_exact(out_uri, item, cap_bit~) {
+      Some(safe_edit) => mapped.push(safe_edit)
+      None => return None
+    }
+  }
+  Some(mapped)
+}
+
+///|
+fn rewrite_workspace_changes(
+  changes : Map[String, Json],
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> Map[String, Json]? {
+  let next_changes : Map[String, Json] = Map([])
+  for uri, edits_j in changes {
+    match (resolve_out_mapping(uri), edits_j) {
+      (Some(mapping), Array(items)) =>
+        match rewrite_gmbt_edit_array_exact(uri, items, cap_bit~) {
+          Some(mapped) =>
+            if !mapped.is_empty() {
+              next_changes.set(mapping.gmbt_uri, Json::array(mapped))
+            }
+          None => return None
+        }
+      (Some(_), _) => return None
+      (None, Array(items)) =>
+        next_changes.set(
+          uri,
+          Json::array(
+            items.map(fn(ed) { convert_text_edit_upstream(db, uri, ed) }),
+          ),
+        )
+      (None, _) => next_changes.set(uri, edits_j)
+    }
+  }
+  Some(next_changes)
+}
+
+///|
+fn rewrite_doc_change_entry(
+  entry : Json,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> (Bool, Json?) {
+  guard entry is Object(eobj) else { return (true, Some(entry)) }
+  if get_str_field(eobj, "kind") is Some(kind) {
+    if kind == "create" || kind == "delete" {
+      if get_str_field(eobj, "uri") is Some(u) &&
+        resolve_out_mapping(u) is Some(_) {
+        return (false, None)
+      }
+      return (true, Some(entry))
+    }
+    if kind == "rename" {
+      for key in ["oldUri", "newUri"] {
+        if get_str_field(eobj, key) is Some(u) &&
+          resolve_out_mapping(u) is Some(_) {
+          return (false, None)
+        }
+      }
+      return (true, Some(entry))
+    }
+    return (true, Some(entry))
+  }
+  guard eobj.get("textDocument") is Some(td_j) &&
+    td_j is Object(td) &&
+    decode_row[#(uri : String)](td_j) is Some(#(uri~)) else {
+    return (true, Some(entry))
+  }
+  match resolve_out_mapping(uri) {
+    Some(mapping) => {
+      let safe_edits : Array[Json] = match eobj.get("edits") {
+        Some(Array(edits)) =>
+          match rewrite_gmbt_edit_array_exact(uri, edits, cap_bit~) {
+            Some(mapped) => mapped
+            None => return (false, None)
+          }
+        _ => []
+      }
+      if safe_edits.is_empty() {
+        return (true, None)
+      }
+      let ne = copy_json_map(eobj)
+      let ntd = copy_json_map(td)
+      ntd.set("uri", Json::string(mapping.gmbt_uri))
+      match db.get_by_uri(mapping.gmbt_uri) {
+        Some(st) => ntd.set("version", Json::number(st.version.to_double()))
+        None => ntd.set("version", Json::null())
+      }
+      ne.set("textDocument", Json::object(ntd))
+      ne.set("edits", Json::array(safe_edits))
+      (true, Some(Json::object(ne)))
+    }
+    None =>
+      match eobj.get("edits") {
+        Some(Array(edits)) => {
+          let ne = copy_json_map(eobj)
+          ne.set(
+            "edits",
+            Json::array(
+              edits.map(fn(ed) { convert_text_edit_upstream(db, uri, ed) }),
+            ),
+          )
+          (true, Some(Json::object(ne)))
+        }
+        _ => (true, Some(entry))
+      }
+  }
+}
+
+///|
+/// Atomically rewrites a `WorkspaceEdit` into an already client-encoded `WorkspaceEdit`.
+/// Returns `None` if ANY edit targeting `.gmbt` falls in a non-`Exact` span.
+fn rewrite_workspace_edit(
+  db : LspDb,
+  edit : Json,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) -> Json? {
+  given db : LspDb = db
+  guard edit is Object(obj) else { return None }
+  let next = copy_json_map(obj)
+  if obj.get("changes") is Some(Object(changes)) {
+    match rewrite_workspace_changes(changes, cap_bit~) {
+      Some(next_changes) => next.set("changes", Json::object(next_changes))
+      None => return None
+    }
+  }
+  if obj.get("documentChanges") is Some(Array(doc_changes)) {
+    let next_docs : Array[Json] = []
+    for entry in doc_changes {
+      let (ok, mapped_opt) = rewrite_doc_change_entry(entry, cap_bit~)
+      if !ok {
+        return None
+      }
+      if mapped_opt is Some(mapped_entry) {
+        next_docs.push(mapped_entry)
+      }
+    }
+    next.set("documentChanges", Json::array(next_docs))
+  }
+  Some(Json::object(next))
+}
+
+///|
+fn is_ident_word_cu(cu : Int32) -> Bool {
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+/// Pure sanitizer (no `LspDb` needed) delegating to `@lower.sanitize_emitted_text`.
+pub fn sanitize_emitted_text(s : String) -> String {
+  @lower.sanitize_emitted_text(s)
+}
+
+///|
+/// `LspDb`-aware wrapper over `sanitize_emitted_text` that resolves exact
+/// emitted `_gmbt_*.mbt` URIs through `resolve_out_mapping` first.
+fn sanitize_emitted_string(s : String) using (db : LspDb) -> String {
+  if resolve_out_mapping(s) is Some(m) {
+    return m.gmbt_uri
+  }
+  sanitize_emitted_text(s)
+}
+
+///|
+fn sanitize_tooltip_json(tooltip : Json) using (db : LspDb) -> Json {
+  match tooltip {
+    String(ts) => {
+      let clean = sanitize_emitted_string(ts)
+      if clean == ts { tooltip } else { Json::string(clean) }
+    }
+    Object(tobj) =>
+      match tobj.get("value") {
+        Some(String(v)) => {
+          let clean = sanitize_emitted_string(v)
+          if clean == v {
+            tooltip
+          } else {
+            let nt = copy_json_map(tobj)
+            nt.set("value", Json::string(clean))
+            Json::object(nt)
+          }
+        }
+        _ => tooltip
+      }
+    _ => tooltip
+  }
+}
+
+///|
+/// Rewrites `InlayHint` `label` (`String` or `InlayHintLabelPart[]`) and
+/// top-level `tooltip` (`String` or `MarkupContent`), enforcing `CAP_HOVER`
+/// on clickable `location`s and sanitizing emitted names everywhere.
+fn rewrite_inlay_hint_label_and_tooltip(
+  obj : Map[String, Json],
+  next : Map[String, Json],
+  origin_out_uri~ : String = "",
+) using (db : LspDb) -> Unit {
+  if obj.get("tooltip") is Some(tt) {
+    next.set("tooltip", sanitize_tooltip_json(tt))
+  }
+  match obj.get("label") {
+    Some(String(lbl)) => {
+      let clean = sanitize_emitted_string(lbl)
+      if clean != lbl {
+        next.set("label", Json::string(clean))
+      }
+    }
+    Some(Array(parts)) =>
+      next.set(
+        "label",
+        Json::array(
+          parts.map(
+            fn(part) {
+              guard part is Object(pobj) else {
+                return match part {
+                  String(ps) => {
+                    let clean = sanitize_emitted_string(ps)
+                    if clean == ps { part } else { Json::string(clean) }
+                  }
+                  _ => part
+                }
+              }
+              let np = copy_json_map(pobj)
+              if pobj.get("value") is Some(String(vs)) {
+                let clean = sanitize_emitted_string(vs)
+                if clean != vs {
+                  np.set("value", Json::string(clean))
+                }
+              }
+              if pobj.get("tooltip") is Some(tt) {
+                np.set("tooltip", sanitize_tooltip_json(tt))
+              }
+              if pobj.get("location") is Some(loc) {
+                match rewrite_location_classified(
+                  db,
+                  loc,
+                  origin_out_uri~,
+                  cap_bit=@lower.CAP_HOVER,
+                ) {
+                  Some(mloc) => np.set("location", mloc)
+                  None => np.remove("location")
+                }
+              }
+              if pobj.get("command") is Some(cmd) {
+                match rewrite_command_json_opt(db, cmd) {
+                  Some(safe_cmd) => np.set("command", safe_cmd)
+                  None => np.remove("command")
+                }
+              }
+              Json::object(np)
+            },
+          ),
+        ),
+      )
+    _ => ()
+  }
+}
+
+///|
+/// Atomically rewrites `_gmbt_*.mbt` URIs, paths, `{ uri, range }` locations,
+/// `LocationLink`s, and embedded `WorkspaceEdit`s across nested JSON Objects
+/// and Arrays. Returns `None` if ANY positional argument or object field fails
+/// rewriting so command argument arity is never shifted.
+fn rewrite_command_args_strict(args : Json) using (db : LspDb) -> Json? {
+  match args {
+    String(s) => Some(Json::string(sanitize_emitted_string(s)))
+    Array(items) => {
+      let out : Array[Json] = Array(capacity=items.length())
+      for it in items {
+        guard rewrite_command_args_strict(it) is Some(mapped) else {
+          return None
+        }
+        out.push(mapped)
+      }
+      Some(Json::array(out))
+    }
+    Object(obj) => {
+      if obj.contains("changes") || obj.contains("documentChanges") {
+        return rewrite_workspace_edit(db, args)
+      }
+      if get_str_field(obj, "uri") is Some(_) && obj.contains("range") {
+        return rewrite_location_classified(db, args)
+      }
+      if get_str_field(obj, "targetUri") is Some(_) &&
+        (obj.contains("targetRange") || obj.contains("targetSelectionRange")) {
+        return rewrite_location_classified(db, args)
+      }
+      let next : Map[String, Json] = Map([])
+      for k, v in obj {
+        guard rewrite_command_args_strict(v) is Some(mapped) else {
+          return None
+        }
+        next.set(sanitize_emitted_string(k), mapped)
+      }
+      Some(Json::object(next))
+    }
+    _ => Some(args)
+  }
+}
+
+///|
+fn sanitize_server_params_preserving_structure(
+  db : LspDb,
+  val : Json,
+) -> Json {
+  given db : LspDb = db
+  match val {
+    String(s) =>
+      if is_emitted_mbt_uri(s) {
+        match resolve_out_mapping(s) {
+          Some(m) => Json::string(m.gmbt_uri)
+          None => Json::string(sanitize_emitted_string(s))
+        }
+      } else {
+        Json::string(sanitize_emitted_string(s))
+      }
+    Array(items) =>
+      Json::array(
+        items.map(fn(it) { sanitize_server_params_preserving_structure(db, it) }),
+      )
+    Object(obj) => {
+      if get_str_field(obj, "uri") is Some(_) && obj.contains("range") {
+        if rewrite_location_classified(db, val) is Some(mapped) {
+          return mapped
+        }
+      }
+      if get_str_field(obj, "targetUri") is Some(_) &&
+        (obj.contains("targetRange") || obj.contains("targetSelectionRange")) {
+        if rewrite_location_classified(db, val) is Some(mapped) {
+          return mapped
+        }
+      }
+      let next : Map[String, Json] = Map([])
+      for k, v in obj {
+        next.set(
+          sanitize_emitted_string(k),
+          sanitize_server_params_preserving_structure(db, v),
+        )
+      }
+      Json::object(next)
+    }
+    _ => val
+  }
+}
+
+///|
+fn rewrite_command_json_opt(db : LspDb, cmd : Json) -> Json? {
+  given db : LspDb = db
+  guard cmd is Object(obj) else { return None }
+  let ncmd = copy_json_map(obj)
+  if get_str_field(obj, "title") is Some(t) {
+    ncmd.set("title", Json::string(sanitize_emitted_string(t)))
+  }
+  if obj.get("arguments") is Some(args) {
+    guard rewrite_command_args_strict(args) is Some(mapped) else {
+      return None
+    }
+    ncmd.set("arguments", mapped)
+  }
+  Some(Json::object(ncmd))
+}
+
+///|
+/// `Exact`-only `linkedEditingRange` remapping (returns `null` if ANY `.gmbt` range is non-`Exact`).
+fn rewrite_linked_editing_range_response(
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  guard result is Object(obj) && obj.get("ranges") is Some(Array(ranges)) else {
+    return result
+  }
+  if !meta.is_gmbt {
+    let next = copy_json_map(obj)
+    next.set(
+      "ranges",
+      Json::array(
+        ranges.map(
+          fn(r) { convert_range_upstream_to_client(db, meta.orig_uri, r) },
+        ),
+      ),
+    )
+    return Json::object(next)
+  }
+  guard db.get_by_uri(meta.orig_uri) is Some(st) else { return Json::null() }
+  let mapped : Array[Json] = Array(capacity=ranges.length())
+  for r in ranges {
+    let u16_r = upstream_query_range_to_utf16_json(st, r)
+    match map_out_range_exact(st.out_uri, u16_r) {
+      Some((gu, sr)) =>
+        mapped.push(convert_src_range_to_client_json(db, gu, sr))
+      None => return Json::null()
+    }
+  }
+  if mapped.length() < 2 {
+    return Json::null()
+  }
+  let next = copy_json_map(obj)
+  next.set("ranges", Json::array(mapped))
+  Json::object(next)
+}
+
+///|
+fn remap_gmbt_completion_item_edits(st : DocState, it : Json) using (
+  db : LspDb,
+) -> Json {
+  guard it is Object(obj) else { return it }
+  let next = copy_json_map(obj)
+  let mut changed = false
+  if obj.get("textEdit") is Some(te) {
+    match rewrite_gmbt_text_edit_exact(
+      st.out_uri,
+      te,
+      cap_bit=@lower.CAP_COMPLETE,
+    ) {
+      Some(mapped_te) => next.set("textEdit", mapped_te)
+      None => next.remove("textEdit")
+    }
+    changed = true
+  }
+  if obj.get("additionalTextEdits") is Some(Array(edits)) {
+    match rewrite_gmbt_edit_array_exact(
+      st.out_uri,
+      edits,
+      cap_bit=@lower.CAP_COMPLETE,
+    ) {
+      Some(mapped_eds) =>
+        next.set("additionalTextEdits", Json::array(mapped_eds))
+      None => next.remove("additionalTextEdits")
+    }
+    changed = true
+  }
+  if obj.get("detail") is Some(String(d)) {
+    let clean = sanitize_emitted_string(d)
+    if clean != d {
+      next.set("detail", Json::string(clean))
+      changed = true
+    }
+  }
+  if obj.get("documentation") is Some(doc) {
+    let clean = sanitize_tooltip_json(doc)
+    if clean != doc {
+      next.set("documentation", clean)
+      changed = true
+    }
+  }
+  if obj.get("command") is Some(cmd) {
+    match rewrite_command_json_opt(db, cmd) {
+      Some(safe_cmd) => next.set("command", safe_cmd)
+      None => next.remove("command")
+    }
+    changed = true
+  }
+  if changed { Json::object(next) } else { it }
+}
+
+///|
+fn scan_resolve_uri(
+  j : Json,
+  saw_gmbt : Ref[Bool],
+  first_uri : Ref[String],
+) -> Unit {
+  match j {
+    String(s) =>
+      if is_gmbt_uri(s) {
+        if !saw_gmbt.val {
+          first_uri.val = normalize_uri(s)
+        }
+        saw_gmbt.val = true
+      } else if first_uri.val.is_empty() && s.has_prefix("file://") {
+        first_uri.val = normalize_uri(s)
+      }
+    Array(items) =>
+      for it in items {
+        scan_resolve_uri(it, saw_gmbt, first_uri)
+      }
+    Object(obj) =>
+      for k, v in obj {
+        if is_gmbt_uri(k) {
+          if !saw_gmbt.val {
+            first_uri.val = normalize_uri(k)
+          }
+          saw_gmbt.val = true
+        } else if first_uri.val.is_empty() && k.has_prefix("file://") {
+          first_uri.val = normalize_uri(k)
+        }
+        scan_resolve_uri(v, saw_gmbt, first_uri)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn resolve_method_cap_bit(method_name : String) -> UInt32 {
+  match method_name {
+    "completionItem/resolve" => @lower.CAP_COMPLETE
+    "inlayHint/resolve" => @lower.CAP_HOVER
+    "codeAction/resolve" => @lower.CAP_VERIFY
+    "codeLens/resolve"
+    | "documentLink/resolve"
+    | "workspaceSymbol/resolve" => @lower.CAP_NAVIGATE
+    _ => lsp_method_cap_bit(method_name)
+  }
+}
+
+///|
+fn rewrite_resolve_val(j : Json, ctx_uri : String, cap_bit : UInt32) using (
+  db : LspDb,
+) -> Json? {
+  match j {
+    String(s) =>
+      if is_gmbt_uri(s) {
+        match db.get_by_uri(s) {
+          Some(st) => Some(Json::string(st.out_uri))
+          None => Some(Json::string(gmbt_uri_to_mbt_uri(s)))
+        }
+      } else {
+        Some(j)
+      }
+    Array(items) => {
+      let out : Array[Json] = Array(capacity=items.length())
+      for it in items {
+        guard rewrite_resolve_val(it, ctx_uri, cap_bit) is Some(m) else {
+          return None
+        }
+        out.push(m)
+      }
+      Some(Json::array(out))
+    }
+    Object(obj) => {
+      let local_uri = match get_str_field(obj, "uri") {
+        Some(u) => u
+        None =>
+          match get_str_field(obj, "targetUri") {
+            Some(tu) => tu
+            None =>
+              match obj.get("textDocument") {
+                Some(Object(td)) =>
+                  match get_str_field(td, "uri") {
+                    Some(tdu) => tdu
+                    None => ctx_uri
+                  }
+                _ => ctx_uri
+              }
+          }
+      }
+      let next : Map[String, Json] = Map([])
+      for k, v in obj {
+        if k == "position" && !local_uri.is_empty() {
+          if is_gmbt_uri(local_uri) {
+            guard db.get_by_uri(local_uri) is Some(st) &&
+              pos_from_lsp_json(v) is Some(rp) else {
+              return None
+            }
+            let p = convert_pos_pair(
+              st.text,
+              st.src_coppice_index,
+              rp,
+              db.client_encoding,
+              Utf16,
+            )
+            given cur_st : DocState = st
+            guard map_src_pos_to_out_for_cap(p, cap_bit, false) is Some(
+              op
+            ) else {
+              return None
+            }
+            next.set(k, out_pos_utf16_to_upstream_json(st, op))
+          } else {
+            next.set(k, convert_pos_client_to_upstream_query(db, local_uri, v))
+          }
+        } else if (k == "range" ||
+          k == "insert" ||
+          k == "replace" ||
+          k == "selectionRange" ||
+          k == "targetRange" ||
+          k == "targetSelectionRange") &&
+          !local_uri.is_empty() {
+          if is_gmbt_uri(local_uri) {
+            guard db.get_by_uri(local_uri) is Some(st) &&
+              remap_src_range_to_upstream_json(st, v, cap_bit~) is Some(
+                up_r
+              ) else {
+              return None
+            }
+            next.set(k, up_r)
+          } else {
+            next.set(
+              k,
+              convert_range_client_to_upstream_query(db, local_uri, v),
+            )
+          }
+        } else if k == "changes" && v is Object(changes_map) {
+          let nchanges : Map[String, Json] = Map([])
+          for cu, edits_v in changes_map {
+            let out_key = if is_gmbt_uri(cu) {
+              match db.get_by_uri(cu) {
+                Some(st) => st.out_uri
+                None => gmbt_uri_to_mbt_uri(cu)
+              }
+            } else {
+              cu
+            }
+            guard rewrite_resolve_val(edits_v, cu, cap_bit) is Some(mapped_v) else {
+              return None
+            }
+            nchanges.set(out_key, mapped_v)
+          }
+          next.set(k, Json::object(nchanges))
+        } else {
+          guard rewrite_resolve_val(v, local_uri, cap_bit) is Some(mv) else {
+            return None
+          }
+          next.set(k, mv)
+        }
+      }
+      Some(Json::object(next))
+    }
+    _ => Some(j)
+  }
+}
+
+///|
+/// Two-pass `*/resolve` incoming params rewriter: discovers `.gmbt` or plain `.mbt`
+/// URI first, then converts embedded URIs and `position`/`range` fields to upstream UTF-32.
+/// Returns `None` if ANY `.gmbt` position/range cannot be mapped (never sends
+/// mismatched `(out_uri, src_pos)` to `moon lsp`).
+fn rewrite_resolve_params_to_upstream(
+  method_name : String,
+  params : Json,
+) using (db : LspDb) -> (Json, Bool, String)? {
+  let saw_gmbt : Ref[Bool] = Ref(false)
+  let first_uri : Ref[String] = Ref("")
+  scan_resolve_uri(params, saw_gmbt, first_uri)
+  let cap_bit = resolve_method_cap_bit(method_name)
+  rewrite_resolve_val(params, first_uri.val, cap_bit).map(
+    fn(rw) { (rw, saw_gmbt.val, first_uri.val) },
+  )
+}
+
+///|
+fn remap_resolved_top_range(
+  meta : RewriteMeta,
+  obj : Map[String, Json],
+  next : Map[String, Json],
+) using (db : LspDb) -> Bool {
+  guard obj.get("range") is Some(r) else { return true }
+  if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+    match map_upstream_gmbt_range(st.out_uri, r, false) {
+      Some((gu, sr)) => {
+        next.set("range", convert_src_range_to_client_json(db, gu, sr))
+        true
+      }
+      None => false
+    }
+  } else if !meta.orig_uri.is_empty() {
+    next.set("range", convert_range_upstream_to_client(db, meta.orig_uri, r))
+    true
+  } else {
+    true
+  }
+}
+
+///|
+fn rewrite_resolve_response(
+  method_name : String,
+  meta : RewriteMeta,
+  result : Json,
+) using (db : LspDb) -> Json {
+  guard result is Object(obj) else { return result }
+  match method_name {
+    "completionItem/resolve" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        remap_gmbt_completion_item_edits(st, result)
+      } else {
+        let conv = convert_completion_item_upstream(db, meta.orig_uri, result)
+        match conv {
+          Object(cobj) =>
+            match cobj.get("command") {
+              Some(cmd) => {
+                let next = copy_json_map(cobj)
+                match rewrite_command_json_opt(db, cmd) {
+                  Some(safe_cmd) => next.set("command", safe_cmd)
+                  None => next.remove("command")
+                }
+                Json::object(next)
+              }
+              None => conv
+            }
+          _ => conv
+        }
+      }
+    "codeAction/resolve" => {
+      let next = copy_json_map(obj)
+      if obj.get("command") is Some(cmd) {
+        match rewrite_command_json_opt(db, cmd) {
+          Some(safe_cmd) => next.set("command", safe_cmd)
+          None => next.remove("command")
+        }
+      }
+      if obj.get("edit") is Some(ed) {
+        match rewrite_workspace_edit(db, ed, cap_bit=@lower.CAP_NAVIGATE) {
+          Some(safe_ed) => next.set("edit", safe_ed)
+          None =>
+            if next.get("command") is Some(Object(_)) {
+              next.remove("edit")
+            } else {
+              return Json::null()
+            }
+        }
+      }
+      if get_str_field(obj, "title") is Some(t) {
+        next.set("title", Json::string(sanitize_emitted_string(t)))
+      }
+      if obj.get("diagnostics") is Some(Array(diags)) {
+        let out_diags : Array[Json] = []
+        for d in diags {
+          if meta.is_gmbt {
+            let out_uri = match db.get_by_uri(meta.orig_uri) {
+              Some(st) => st.out_uri
+              None => gmbt_uri_to_mbt_uri(meta.orig_uri)
+            }
+            if rewrite_single_gmbt_diag(out_uri, d) is Some(md) {
+              out_diags.push(md)
+            }
+          } else {
+            out_diags.push(rewrite_plain_mbt_diag(meta.orig_uri, d).0)
+          }
+        }
+        next.set("diagnostics", Json::array(out_diags))
+      }
+      Json::object(next)
+    }
+    "codeLens/resolve" => {
+      let next = copy_json_map(obj)
+      if !remap_resolved_top_range(meta, obj, next) {
+        return Json::null()
+      }
+      if obj.get("command") is Some(cmd) {
+        guard rewrite_command_json_opt(db, cmd) is Some(safe_cmd) else {
+          return Json::null()
+        }
+        next.set("command", safe_cmd)
+      }
+      Json::object(next)
+    }
+    "documentLink/resolve" => {
+      let next = copy_json_map(obj)
+      if !remap_resolved_top_range(meta, obj, next) {
+        return Json::null()
+      }
+      if get_str_field(obj, "target") is Some(t) &&
+        resolve_out_mapping(t) is Some(m) {
+        next.set("target", Json::string(m.gmbt_uri))
+      }
+      Json::object(next)
+    }
+    "workspaceSymbol/resolve" => {
+      if get_str_field(obj, "name") is Some(name) &&
+        is_synthesized_symbol(name) {
+        return Json::null()
+      }
+      let next = copy_json_map(obj)
+      if obj.get("location") is Some(loc) {
+        match rewrite_location_classified(db, loc, drop_synthesized=true) {
+          Some(mloc) => next.set("location", mloc)
+          None => next.remove("location")
+        }
+      }
+      Json::object(next)
+    }
+    "inlayHint/resolve" => {
+      let next = copy_json_map(obj)
+      if obj.get("position") is Some(p) {
+        if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+          let u16_p = upstream_query_pos_for_uri_to_utf16(db, st.out_uri, p)
+          let op_opt : Pos[Out, Zero]? = pos_from_lsp_json(u16_p)
+          match op_opt {
+            Some(op) =>
+              match map_out_pos_to_src_classified_for_cap(
+                st.out_uri,
+                op.line,
+                op.col,
+                @lower.CAP_HOVER,
+              ) {
+                ExactPos(gu, sp) =>
+                  next.set(
+                    "position",
+                    convert_src_pos_to_client_json(db, gu, sp),
+                  )
+                ProjectedPos(gu, sp) =>
+                  next.set(
+                    "position",
+                    convert_src_pos_to_client_json(db, gu, sp),
+                  )
+                SynthesizedPos(gu, sp) =>
+                  next.set(
+                    "position",
+                    convert_src_pos_to_client_json(db, gu, sp),
+                  )
+                UnmappedPos => return Json::null()
+              }
+            None => ()
+          }
+        } else if !meta.orig_uri.is_empty() {
+          next.set(
+            "position",
+            convert_pos_upstream_to_client(db, meta.orig_uri, p),
+          )
+        }
+      }
+      let origin_out_uri = if meta.is_gmbt {
+        match db.get_by_uri(meta.orig_uri) {
+          Some(st) => st.out_uri
+          None => gmbt_uri_to_mbt_uri(meta.orig_uri)
+        }
+      } else {
+        meta.orig_uri
+      }
+      rewrite_inlay_hint_label_and_tooltip(obj, next, origin_out_uri~)
+      if obj.get("textEdits") is Some(Array(edits)) {
+        if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+          match rewrite_gmbt_edit_array_exact(
+            st.out_uri,
+            edits,
+            cap_bit=@lower.CAP_HOVER,
+          ) {
+            Some(mapped) => next.set("textEdits", Json::array(mapped))
+            None => next.remove("textEdits")
+          }
+        } else {
+          next.set(
+            "textEdits",
+            Json::array(
+              edits.map(
+                fn(e) { convert_text_edit_upstream(db, meta.orig_uri, e) },
+              ),
+            ),
+          )
+        }
+      }
+      Json::object(next)
+    }
+    _ => result
+  }
+}
+
+///|
+fn rewrite_formatting_response(meta : RewriteMeta, result : Json) using (
+  db : LspDb,
+) -> Json {
+  if meta.is_gmbt || meta.orig_uri.is_empty() {
+    return result
+  }
+  match result {
+    Array(edits) =>
+      Json::array(
+        edits.map(fn(e) { convert_text_edit_upstream(db, meta.orig_uri, e) }),
+      )
+    _ => result
+  }
+}
+
+///|
+/// Rewrites server-to-client requests and notifications from `moon lsp`
+/// (`workspace/applyEdit`, `client/registerCapability`, `window/showDocument`,
+/// `window/showMessage*`, `$/progress`). Returns `None` to reject unsafe `workspace/applyEdit`.
+pub fn rewrite_server_request(
+  db : LspDb,
+  method_name : String,
+  params : Json,
+) -> Json? {
+  given db : LspDb = db
+  match method_name {
+    "workspace/applyEdit" => {
+      guard params is Object(obj) && obj.get("edit") is Some(ed) else {
+        return None
+      }
+      rewrite_workspace_edit(db, ed).map(
+        fn(safe_ed) {
+          let next = copy_json_map(obj)
+          next.set("edit", safe_ed)
+          if get_str_field(obj, "label") is Some(lbl) {
+            next.set("label", Json::string(sanitize_emitted_string(lbl)))
+          }
+          Json::object(next)
+        },
+      )
+    }
+    "client/registerCapability" => {
+      guard params is Object(obj) &&
+        obj.get("registrations") is Some(Array(regs)) else {
+        return Some(params)
+      }
+      let next_regs = regs.map(
+        fn(reg) {
+          guard reg is Object(robj) &&
+            robj.get("registerOptions") is Some(Object(opts)) &&
+            opts.get("documentSelector") is Some(Array(sel)) else { return reg }
+          let mut has_mbt = false
+          let mut has_gmbt = false
+          for f in sel {
+            if f is Object(fobj) {
+              if get_str_field(fobj, "language") is Some(lang) {
+                if lang == "moonbit" { has_mbt = true } else if lang == "gmbt" {
+                  has_gmbt = true
+                }
+              }
+              if get_str_field(fobj, "pattern") is Some(pat) {
+                if pat.contains(".mbt") { has_mbt = true }
+                if pat.contains(".gmbt") { has_gmbt = true }
+              }
+            }
+          }
+          if has_mbt && !has_gmbt {
+            let nsel = sel.copy()
+            nsel.push(lsp_text_document_filter_json(language="gmbt"))
+            let nopts = copy_json_map(opts)
+            nopts.set("documentSelector", Json::array(nsel))
+            let nreg = copy_json_map(robj)
+            nreg.set("registerOptions", Json::object(nopts))
+            return Json::object(nreg)
+          }
+          reg
+        },
+      )
+      let next = copy_json_map(obj)
+      next.set("registrations", Json::array(next_regs))
+      Some(Json::object(next))
+    }
+    "window/showDocument" => {
+      guard params is Object(obj) &&
+        get_str_field(obj, "uri") is Some(uri) else {
+        return Some(params)
+      }
+      let next = copy_json_map(obj)
+      match resolve_out_mapping(uri) {
+        Some(m) => {
+          next.set("uri", Json::string(m.gmbt_uri))
+          if obj.get("selection") is Some(sel) {
+            match map_upstream_gmbt_range(uri, sel, false) {
+              Some((gu, sr)) =>
+                next.set(
+                  "selection",
+                  convert_src_range_to_client_json(db, gu, sr),
+                )
+              None => next.remove("selection")
+            }
+          }
+        }
+        None =>
+          if obj.get("selection") is Some(sel) {
+            next.set(
+              "selection",
+              convert_range_upstream_to_client(db, uri, sel),
+            )
+          }
+      }
+      Some(Json::object(next))
+    }
+    _ => Some(sanitize_server_params_preserving_structure(db, params))
+  }
+}

@@ -1,0 +1,646 @@
+///|
+/// Whitebox tests for cross-file navigation, `LocationLink`, `references`,
+/// `workspace/symbol`, `typeHierarchy/*`, pull diagnostics, `*/resolve`,
+/// `rewrite_server_request`, background `_gmbt_*.mbt` UTF-32 emoji remapping,
+/// plain `.mbt` zero-leak handling, and zero-drift error recovery.
+
+///|
+fn make_changes_edit_json(uri : String, edits : Array[Json]) -> Json {
+  let changes : Map[String, Json] = Map([])
+  changes[uri] = Json::array(edits)
+  let changes_j : Json = Json::object(changes)
+  encode_row(#(changes = changes_j))
+}
+
+///|
+test "remap: LocationLink containment, references/workspaceSymbol Synthesized filter, typeHierarchy, */resolve, pull diags, server requests & plain .mbt UTF-32" {
+  let db = LspDb::new()
+  let uri = "file:///repo/nav/m.gmbt"
+  let out_uri = gmbt_uri_to_mbt_uri(uri)
+  let plain_uri = "file:///repo/nav/plain.mbt"
+  let src = "pub fn target() -> Int {\n  42\n}\n"
+  let plain_src = "pub fn use_emoji() -> String {\n  let s = \"😀😀\" + target().to_string()\n  s\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  db.set_plain_document(plain_uri, plain_src)
+  db.set_client_encoding(Utf8)
+
+  let sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: "/repo/nav/m.gmbt",
+        src_range: @lower.TextRange::new(0, src.length()),
+        out_range: @lower.TextRange::new(0, src.length()),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: "/repo/nav/m.gmbt",
+        src_range: @lower.TextRange::new(0, 6),
+        out_range: @lower.TextRange::new(src.length(), src.length() + 10),
+        kind: Synthesized(origin=@lower.TextRange::new(0, 6)),
+        caps: @lower.SegmentCaps::verify_only(),
+      },
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=src + "\nfn __syn()\n")
+
+  // `LocationLink` enforces `targetSelectionRange ⊆ targetRange` and drops unmapped hits
+  let link = encode_row(
+    #(
+      targetUri = out_uri,
+      targetRange = lsp_range_json(0, 0, 2, 1),
+      targetSelectionRange = lsp_range_json(0, 7, 0, 13),
+    ),
+  )
+  let def_res = rewrite_server_response(
+    db,
+    "textDocument/definition",
+    make_meta(uri, 0, 7),
+    Json::array([link]),
+  )
+  assert_no_internal_leaks(def_res)
+  assert_true(def_res.stringify().contains("m.gmbt"))
+
+  // `references` filters out `Synthesized` duplicate hits
+  let refs = rewrite_server_response(
+    db,
+    "textDocument/references",
+    make_meta(uri, 0, 7),
+    Json::array(
+      [
+        lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 13)),
+        lsp_location_json(out_uri, lsp_range_json(4, 3, 4, 8)),
+      ],
+    ),
+  )
+  guard refs is Array(ref_arr) else { fail("expected references array") }
+  assert_eq(ref_arr.length(), 1)
+
+  // `workspace/symbol` filters synthesized symbols (`Show__Dict`, `__monomorph_*`, `_gmbt_*`)
+  // while preserving legitimate user `*Dict` types like `ZstdDict`!
+  let ws_syms = rewrite_server_response(
+    db,
+    "workspace/symbol",
+    make_meta(uri, 0, 0, is_gmbt=false),
+    Json::array(
+      [
+        encode_row(
+          #(
+            name = "Show__Dict",
+            kind = 23,
+            location = lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 13)),
+          ),
+        ),
+        encode_row(
+          #(
+            name = "ZstdDict",
+            kind = 23,
+            location = lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 13)),
+          ),
+        ),
+        encode_row(
+          #(
+            name = "target",
+            kind = 12,
+            location = lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 13)),
+          ),
+        ),
+      ],
+    ),
+  )
+  assert_no_internal_leaks(ws_syms)
+  assert_true(ws_syms.stringify().contains("\"name\":\"target\""))
+  assert_true(ws_syms.stringify().contains("\"name\":\"ZstdDict\""))
+  assert_false(ws_syms.stringify().contains("Show__Dict"))
+
+  // `typeHierarchy/prepare`, `textDocument/diagnostic` (pull diagnostics), and `*/resolve`
+  let th = rewrite_server_response(
+    db,
+    "textDocument/prepareTypeHierarchy",
+    make_meta(uri, 0, 7),
+    Json::array(
+      [
+        encode_row(
+          #(
+            name = "target",
+            kind = 12,
+            uri = out_uri,
+            range = lsp_range_json(0, 0, 2, 1),
+            selectionRange = lsp_range_json(0, 7, 0, 13),
+          ),
+        ),
+      ],
+    ),
+  )
+  assert_no_internal_leaks(th)
+  assert_true(th.stringify().contains("m.gmbt"))
+
+  let pull_diag = rewrite_server_response(
+    db,
+    "textDocument/diagnostic",
+    make_meta(uri, 0, 0),
+    encode_row(
+      #(
+        kind = "full",
+        items = [
+          lsp_diagnostic_json(
+            lsp_range_json(1, 2, 1, 4),
+            1,
+            "moonbit",
+            "sample",
+          ),
+        ],
+      ),
+    ),
+  )
+  assert_no_internal_leaks(pull_diag)
+  assert_true(pull_diag.stringify().contains("\"message\":\"sample\""))
+  guard pull_diag is Object(pdo) &&
+    pdo.get("items") is Some(Array(pitems)) &&
+    pitems.length() == 1 &&
+    pitems[0] is Object(pd0) &&
+    pd0.get("range") is Some(pdr) else {
+    fail("expected remapped pull diagnostic item with range")
+  }
+  assert_eq(assert_valid_range(src, Utf8, pdr), src_range_zero(1, 2, 1, 4))
+
+  // `completionItem/resolve` & `workspaceSymbol/resolve`: rewrite embedded `_gmbt_*.mbt` URIs
+  // and DROP unmapped `_gmbt_*.mbt` location in `workspaceSymbol/resolve`!
+  let resolved_comp = rewrite_server_response(
+    db,
+    "completionItem/resolve",
+    make_meta(uri, 0, 7),
+    encode_row(
+      #(
+        label = "target",
+        additionalTextEdits = [
+          lsp_text_edit_json(lsp_range_json(0, 7, 0, 13), "target"),
+        ],
+        command = lsp_command_json(
+          "Jump",
+          "demo.jump",
+          arguments=[lsp_location_json(out_uri, lsp_range_json(0, 7, 0, 13))],
+        ),
+      ),
+    ),
+  )
+  assert_no_internal_leaks(resolved_comp)
+  assert_true(resolved_comp.stringify().contains("m.gmbt"))
+
+  let resolved_ws_unmapped = rewrite_server_response(
+    db,
+    "workspaceSymbol/resolve",
+    make_meta(uri, 0, 0, is_gmbt=false),
+    encode_row(
+      #(
+        name = "target",
+        kind = 12,
+        location = lsp_location_json(out_uri, lsp_range_json(99, 0, 99, 4)),
+      ),
+    ),
+  )
+  assert_no_internal_leaks(resolved_ws_unmapped)
+  assert_false(resolved_ws_unmapped.stringify().contains("_gmbt_"))
+
+  // `rewrite_server_request`: `client/registerCapability` injects `gmbt`, `window/showDocument` remaps URI,
+  // and `workspace/applyEdit` rejects unsafe non-Exact edits with `None`!
+  let reg = rewrite_server_request(
+    db,
+    "client/registerCapability",
+    encode_row(
+      #(
+        registrations = [
+          encode_row(
+            #(
+              id = "r1",
+              method = "textDocument/hover",
+              registerOptions = encode_row(
+                #(
+                  documentSelector = [
+                    lsp_text_document_filter_json(language="moonbit"),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  )
+  assert_true(
+    reg.map(
+      fn(j) { j.stringify().contains("\"language\":\"gmbt\"") },
+    ).unwrap_or(false),
+  )
+
+  let show_doc = rewrite_server_request(
+    db,
+    "window/showDocument",
+    encode_row(#(uri = out_uri, selection = lsp_range_json(0, 7, 0, 13))),
+  )
+  assert_true(
+    show_doc.map(
+      fn(j) {
+        j.stringify().contains("m.gmbt") && !j.stringify().contains("_gmbt_")
+      },
+    ).unwrap_or(false),
+  )
+
+  let unsafe_apply = rewrite_server_request(
+    db,
+    "workspace/applyEdit",
+    encode_row(
+      #(
+        edit = make_changes_edit_json(
+          out_uri,
+          [lsp_text_edit_json(lsp_range_json(99, 0, 99, 2), "bad")],
+        ),
+      ),
+    ),
+  )
+  assert_true(unsafe_apply is None)
+
+  // Plain `.mbt` `publishDiagnostics`: remaps `relatedInformation` pointing to `_gmbt_*.mbt`
+  // AND converts upstream UTF-32 col on emoji line (`"😀😀" + target`) into UTF-8 client col.
+  let plain_diags = rewrite_publish_diagnostics(
+    db,
+    encode_row(
+      #(
+        uri = plain_uri,
+        diagnostics = [
+          lsp_diagnostic_json(
+            lsp_range_json(1, 18, 1, 24),
+            1,
+            "moonbit",
+            "type error",
+            related_information=[
+              encode_row(
+                #(
+                  location = lsp_location_json(
+                    out_uri,
+                    lsp_range_json(0, 7, 0, 13),
+                  ),
+                  message = "defined here",
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    ),
+  )
+  guard plain_diags is Some(pd) else {
+    fail("expected remapped plain .mbt diagnostics")
+  }
+  assert_no_internal_leaks(pd)
+  let pds = pd.stringify()
+  assert_true(pds.contains("m.gmbt"))
+  assert_true(pds.contains("\"character\":24"))
+}
+
+///|
+test "remap: background _gmbt_*.mbt UTF-32 emoji + plain .mbt codeAction/inlayHint/completion/semDelta" {
+  let db = LspDb::new()
+  db.set_client_encoding(Utf8)
+  let open_uri = "file:///repo/bg/open.mbt"
+  let open_src = "pub fn main_fn() -> Int {\n  let s = \"😀😀\" + sib_val()\n  0\n}\n"
+  db.set_plain_document(open_uri, open_src)
+
+  // Unopened background `.gmbt` sibling containing `"😀😀"` emoji.
+  let sib_uri = "file:///repo/bg/sib.gmbt"
+  let sib_out = gmbt_uri_to_mbt_uri(sib_uri)
+  let sib_src = "pub fn sib_val() -> String {\n  \"😀😀\" + \"ok\"\n}\n"
+  let sib_sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: "/repo/bg/sib.gmbt",
+        src_range: @lower.TextRange::new(0, sib_src.length()),
+        out_range: @lower.TextRange::new(0, sib_src.length()),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+    ],
+  )
+  db.register_segment_map(
+    sib_uri,
+    sib_out,
+    sib_sm,
+    src_text=sib_src,
+    out_text=sib_src,
+  )
+
+  // Background `_gmbt_*.mbt` cross-file definition on emoji line:
+  // Line 1: `  "😀😀" + "ok"` -> `"ok"` starts at UTF-32 col 9 -> UTF-8 col 15.
+  let bg_def = rewrite_server_response(
+    db,
+    "textDocument/definition",
+    make_meta(open_uri, 1, 20, is_gmbt=false),
+    Json::array([lsp_location_json(sib_out, lsp_range_json(1, 9, 1, 13))]),
+  )
+  assert_no_internal_leaks(bg_def)
+  let bg_def_s = bg_def.stringify()
+  assert_true(bg_def_s.contains("sib.gmbt"))
+  assert_true(bg_def_s.contains("\"character\":15"))
+
+  // Plain `.mbt` `codeAction` remaps sibling `_gmbt_*.mbt` edits with zero leaks
+  let plain_ca = rewrite_server_response(
+    db,
+    "textDocument/codeAction",
+    make_meta(open_uri, 1, 20, is_gmbt=false),
+    Json::array(
+      [
+        encode_row(
+          #(
+            title = "Rename sib",
+            kind = "quickfix",
+            edit = make_changes_edit_json(
+              sib_out,
+              [lsp_text_edit_json(lsp_range_json(0, 7, 0, 14), "sib_v2")],
+            ),
+          ),
+        ),
+      ],
+    ),
+  )
+  assert_no_internal_leaks(plain_ca)
+  assert_true(plain_ca.stringify().contains("sib.gmbt"))
+
+  // Plain `.mbt` `inlayHint` remaps clickable `_gmbt_*.mbt` label location with zero leaks
+  let plain_ih = rewrite_server_response(
+    db,
+    "textDocument/inlayHint",
+    make_meta(open_uri, 0, 0, is_gmbt=false),
+    Json::array(
+      [
+        lsp_inlay_hint_parts_json(
+          lsp_pos_json(1, 18),
+          [
+            lsp_inlay_hint_label_part_json(
+              ": String",
+              location=lsp_location_json(sib_out, lsp_range_json(0, 7, 0, 14)),
+            ),
+          ],
+        ),
+      ],
+    ),
+  )
+  assert_no_internal_leaks(plain_ih)
+  assert_true(plain_ih.stringify().contains("sib.gmbt"))
+
+  // Plain `.mbt` `completion` filters synthesized `Show__Dict`/`_gmbt_*` while preserving `ZstdDict`
+  let plain_comp = rewrite_server_response(
+    db,
+    "textDocument/completion",
+    make_meta(open_uri, 1, 20, is_gmbt=false),
+    Json::array(
+      [
+        encode_row(#(label = "Show__Dict", kind = 7)),
+        encode_row(#(label = "_gmbt_sib", kind = 3)),
+        encode_row(#(label = "ZstdDict", kind = 7)),
+      ],
+    ),
+  )
+  assert_no_internal_leaks(plain_comp)
+  assert_true(plain_comp.stringify().contains("ZstdDict"))
+  assert_false(plain_comp.stringify().contains("Show__Dict"))
+
+  // Plain `.mbt` `semanticTokens/full/delta` converts upstream UTF-32 delta tokens -> UTF-8 client.
+  let plain_delta = rewrite_server_response(
+    db,
+    "textDocument/semanticTokens/full/delta",
+    make_meta(open_uri, 0, 0, is_gmbt=false),
+    lsp_semantic_tokens_delta_json(
+      [lsp_semantic_tokens_edit_json(0, 0, data=[1, 10, 4, 18, 0])],
+      result_id="r2",
+    ),
+  )
+  assert_no_internal_leaks(plain_delta)
+  assert_true(plain_delta.stringify().contains("[1,10,10,18,0]"))
+}
+
+///|
+test "sanitize: trailing dot, __ filenames, synthesized set & InlayHint tooltip/label sanitization" {
+  let db = LspDb::new()
+  let uri = "file:///repo/san/my__mod.gmbt"
+  let out_uri = gmbt_uri_to_mbt_uri(uri)
+  let src = "pub fn ok() -> Int { 1 }\n"
+  ignore(db.set_document(uri, src, version=1))
+  let sm = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/repo/san/my__mod.gmbt",
+        src_range=@lower.TextRange::new(0, src.length()),
+        out_range=@lower.TextRange::new(0, src.length()),
+        kind=Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+      @lower.SegmentEntry::new(
+        src_file="/repo/san/my__mod.gmbt",
+        src_range=@lower.TextRange::new(0, 6),
+        out_range=@lower.TextRange::new(src.length(), src.length() + 10),
+        kind=Synthesized(origin=@lower.TextRange::new(0, 6)),
+        caps=@lower.SegmentCaps::verify_only(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=src + "\nfn x() {}\n")
+  given cur_db : LspDb = db
+
+  assert_eq(sanitize_emitted_string("see _gmbt_foo.mbt."), "see foo.gmbt.")
+  assert_eq(
+    sanitize_emitted_string("see _gmbt_my__mod.mbt."),
+    "see my__mod.gmbt.",
+  )
+  assert_eq(
+    sanitize_emitted_string(
+      "keep my_file__Dict.gmbt ZstdDict state_dict build_dict user_dict_entry zstd_dict_load My_Dict",
+    ),
+    "keep my_file__Dict.gmbt ZstdDict state_dict build_dict user_dict_entry zstd_dict_load My_Dict",
+  )
+  // `#doc(hidden)` preserved in prose and inline backticks; scrubbed in fences and decl headers.
+  assert_eq(
+    sanitize_emitted_text("Use `#doc(hidden)` for internal helpers."),
+    "Use `#doc(hidden)` for internal helpers.",
+  )
+  assert_eq(
+    sanitize_emitted_text("```gmbt\n#doc(hidden) pub fn f()\n```"),
+    "```gmbt\npub fn f()\n```",
+  )
+  let cleaned = sanitize_emitted_text(
+    "#doc(hidden) pub fn f() -> Unit __monomorph_pick_1 __graft_x _dict_0 Show__Dict",
+  )
+  assert_true(find_leaked_internal_symbol(cleaned) is None)
+  for user_name in [
+    "state_dict",
+    "build_dict",
+    "user_dict_entry",
+    "zstd_dict_load",
+    "My_Dict",
+  ] {
+    assert_false(is_synthesized_symbol(user_name))
+  }
+
+  // `inlayHint/resolve` sanitizes top-level `MarkupContent` tooltip, String `label`
+  // or `InlayHintLabelPart` tooltip, and drops `location` in `VERIFY_ONLY`.
+  let resolved_hint = rewrite_server_response(
+    db,
+    "inlayHint/resolve",
+    make_meta(uri, 0, 7),
+    encode_row(
+      #(
+        position = lsp_pos_json(0, 7),
+        label = [
+          lsp_inlay_hint_label_part_json(
+            "Show__Dict",
+            tooltip=lsp_markup_json("from _gmbt_my__mod.mbt."),
+            location=lsp_location_json(out_uri, lsp_range_json(2, 0, 2, 5)),
+          ),
+        ],
+        tooltip = lsp_markup_json("see __monomorph_pick_1 in _gmbt_foo.mbt."),
+      ),
+    ),
+  )
+  assert_no_internal_leaks(resolved_hint)
+  let rh_s = resolved_hint.stringify()
+  assert_true(rh_s.contains("my__mod.gmbt."))
+  assert_true(rh_s.contains("foo.gmbt."))
+  assert_false(rh_s.contains("\"location\""))
+}
+
+///|
+test "remap: zero-drift error recovery preserves p's spans via recover_for_compile_mapped + SegmentMap::remap_source_edits" {
+  let broken = "pub trait Origin { origin_x(Self) -> Int }\n\npub struct Point { x : Int }\n\npub fn f(p : Point) -> Int {\n  p.\n}\n"
+  let parsed = @cst.parse_cst(broken)
+  assert_false(parsed.errors.is_empty())
+  let rec = @cst.recover_for_compile_mapped(parsed)
+  assert_false(rec.edits.is_empty())
+  let fx = compile_fixture(broken, with_recovery=true)
+  let st = fx.db.get_by_uri(fx.active_uri).unwrap()
+  let sm = st.segment_map
+  assert_false(st.recovery_edits.is_empty())
+  assert_true(sm.length() > 0)
+  for e in sm.entries() {
+    assert_true(e.src_range.start >= 0 && e.src_range.end <= broken.length())
+  }
+  // Exact RawBlock declaration BEFORE recovery edit (`origin_x` in `pub trait Origin`) roundtrips 1:1 with zero drift.
+  let orig_off = broken.find("origin_x").unwrap()
+  guard sm.to_output(orig_off, src_file=fx.active_path) is Some(orig_out) else {
+    fail("expected zero-drift output mapping for `origin_x`")
+  }
+  guard sm.to_source(orig_out.offset) is Some(orig_back) else {
+    fail("expected inverse mapping for `origin_x`")
+  }
+  assert_eq(orig_back.offset, orig_off)
+  // Projected function containing the recovery edit (`fn f(p : Point)`) preserves its exact start offset and encloses `p`!
+  let fn_off = broken.find("pub fn f").unwrap()
+  let p_off = broken.find("p : Point").unwrap()
+  guard sm.to_output(p_off, src_file=fx.active_path) is Some(ohit) else {
+    fail("expected zero-drift output mapping for `p` in `fn f(p : Point)`")
+  }
+  guard sm.to_source(ohit.offset) is Some(shit) else {
+    fail("expected inverse mapping for `p`")
+  }
+  assert_true(shit.range.start == fn_off && shit.range.contains(p_off))
+  assert_true(check_diagnostics(fx.db, fx.active_uri).length() > 0)
+}
+
+///|
+test "codeLens: drops synthesized macro decl lenses and deduplicates identical (line, col, title)" {
+  let db = LspDb::new()
+  let uri = "file:///repo/app/lens.gmbt"
+  let src =
+    #|pub struct Person { id : Int }
+    #|pub const Details = sqlite#|SELECT id FROM person
+    #|
+  let out =
+    #|pub struct Person { id : Int }
+    #|pub struct DetailsRow { id : Int }
+    #|
+  ignore(db.set_document(uri, src, version=1))
+  let p_len = "pub struct Person { id : Int }".length()
+  let s_start = src.find("pub const Details").unwrap()
+  let s_end = src.length() - 1
+  let o_start = out.find("pub struct DetailsRow").unwrap()
+  let o_end = out.length() - 1
+  let sm = @lower.SegmentMap::new(
+    [
+      {
+        src_file: "/repo/app/lens.gmbt",
+        src_range: @lower.TextRange::new(0, p_len),
+        out_range: @lower.TextRange::new(0, p_len),
+        kind: Exact,
+        caps: @lower.SegmentCaps::full(),
+      },
+      {
+        src_file: "/repo/app/lens.gmbt",
+        src_range: @lower.TextRange::new(s_start, s_end),
+        out_range: @lower.TextRange::new(o_start, o_end),
+        kind: Synthesized(origin=@lower.TextRange::new(s_start, s_end)),
+        caps: @lower.SegmentCaps::verify_only(),
+      },
+    ],
+  )
+  db.update_analysis(uri, sm, [], [], out_text=out)
+  let raw_lenses = Json::array(
+    [
+      encode_row(
+        #(
+          range = lsp_range_json(0, 0, 0, 10),
+          command = encode_row(
+            #(title = "🎨 Fmt", command = "moonbit-lsp/format-nth-toplevel"),
+          ),
+        ),
+      ),
+      encode_row(
+        #(
+          range = lsp_range_json(0, 0, 0, 10),
+          command = encode_row(
+            #(title = "Local: 1", command = "moonbit.action.goToLocations"),
+          ),
+        ),
+      ),
+      encode_row(
+        #(
+          range = lsp_range_json(0, 0, 0, 10),
+          command = encode_row(
+            #(title = "Outside", command = "moonbit.executeReferenceProvider"),
+          ),
+        ),
+      ),
+      encode_row(
+        #(
+          range = lsp_range_json(0, 0, 0, 10),
+          command = encode_row(
+            #(title = "▶ Run", command = "moonbit-lsp/run-main"),
+          ),
+        ),
+      ),
+      encode_row(
+        #(
+          range = lsp_range_json(0, 0, 0, 10),
+          command = encode_row(
+            #(title = "▶ Run", command = "moonbit-lsp/run-main"),
+          ),
+        ),
+      ),
+      encode_row(
+        #(
+          range = lsp_range_json(1, 0, 1, 10),
+          command = encode_row(
+            #(title = "▶ Run", command = "moonbit-lsp/run-main"),
+          ),
+        ),
+      ),
+    ],
+  )
+  let rewritten = rewrite_server_response(
+    db,
+    "textDocument/codeLens",
+    make_meta(uri, 0, 0),
+    raw_lenses,
+  )
+  guard rewritten is Array(items) else { fail("expected array") }
+  // MoonBit-only Fmt/Local/Outside and synthesized line 1 dropped; duplicate `▶ Run` collapsed to 1.
+  assert_eq(items.length(), 1)
+  assert_true(items[0].stringify().contains("▶ Run"))
+}

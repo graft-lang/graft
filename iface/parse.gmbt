@@ -1,0 +1,1033 @@
+///|
+/// Exact, lossless `.gmbti` parser built over `@cst.lex_cst`.
+///
+/// Guarantees exact roundtrip `parse_gmbti(render_gmbti(file)) == file` across
+/// every `.gmbti` construct, including canonical `@"org/pkg".Name` paths,
+/// 0-arg nominal vs `var` Match Type patterns, `LabelSplitOnce`, `AssocProj`,
+/// `is_async` + `is_nocancel`, `raise`/`raise E`/`raise?`/`noraise`, full `where`
+/// clauses, `Int64::min_value()` const ints, HKT impl method bodies, and re-exports.
+
+///|
+const MAX_PARSE_DEPTH : Int32 = 256
+
+///|
+priv struct IfaceParser {
+  path : String
+  tokens : Array[IfaceTok]
+  paren_match : Array[Int32]
+  mut pos : Int32
+  mut depth : Int32
+}
+
+///|
+fn tokenize_gmbti(src : String) -> Array[IfaceTok] {
+  let raw = @cst.lex_cst(src)
+  let out : Array[IfaceTok] = []
+  let mut line : Int32 = 1
+  let mut col : Int32 = 1
+  for pair in raw {
+    let kind = pair.0
+    let text = pair.1
+    let tok_line = line
+    let tok_col = col
+    // Advance line/col over text (UTF-16 code units, handling \r\n, \n, \r).
+    let len = text.length()
+    let mut i = 0
+    while i < len {
+      let c = text.code_unit_at(i)
+      if c == 0x0d {
+        line += 1
+        col = 1
+        if i + 1 < len && text.code_unit_at(i + 1) == 0x0a {
+          i += 2
+        } else {
+          i += 1
+        }
+      } else if c == 0x0a {
+        line += 1
+        col = 1
+        i += 1
+      } else {
+        col += 1
+        i += 1
+      }
+    }
+    if !kind.is_trivia() && !(kind is DocComment) && !(kind is BlockSep) {
+      match kind {
+        Shl => {
+          out.push(
+            #(kind = @cst.GKind::Lt, text = "<", line = tok_line, col = tok_col),
+          )
+          out.push(
+            #(
+              kind = @cst.GKind::Lt,
+              text = "<",
+              line = tok_line,
+              col = tok_col + 1,
+            ),
+          )
+        }
+        DotDotLt => {
+          out.push(
+            #(
+              kind = @cst.GKind::DotDot,
+              text = "..",
+              line = tok_line,
+              col = tok_col,
+            ),
+          )
+          out.push(
+            #(
+              kind = @cst.GKind::Lt,
+              text = "<",
+              line = tok_line,
+              col = tok_col + 2,
+            ),
+          )
+        }
+        _ => {
+          let tok : IfaceTok = #(kind~, text~, line = tok_line, col = tok_col)
+          out.push(tok)
+        }
+      }
+    }
+  }
+  let eof_tok : IfaceTok = #(
+    kind = @cst.GKind::ErrorTok,
+    text = "<eof>",
+    line~,
+    col~,
+  )
+  out.push(eof_tok)
+  out
+}
+
+///|
+fn compute_paren_match(tokens : Array[IfaceTok]) -> Array[Int32] {
+  let n = tokens.length()
+  let matches : Array[Int32] = Array::make(n, -1)
+  let stack : Array[Int32] = []
+  let limit = if n > 0 { n - 1 } else { 0 }
+  for i in 0..<limit {
+    match tokens[i].kind {
+      LParen | LBracket | LBrace => stack.push(i)
+      RParen | RBracket | RBrace =>
+        if stack.pop() is Some(open_idx) {
+          matches[open_idx] = i
+        }
+      _ => ()
+    }
+  }
+  matches
+}
+
+///|
+fn IfaceParser::new(src : String, path : String) -> IfaceParser {
+  let tokens = tokenize_gmbti(src)
+  let paren_match = compute_paren_match(tokens)
+  { path, tokens, paren_match, pos: 0, depth: 0, }
+}
+
+///|
+fn is_eof() using (p : IfaceParser) -> Bool {
+  p.pos >= p.tokens.length() - 1
+}
+
+///|
+fn peek() using (p : IfaceParser) -> IfaceTok {
+  if p.pos < p.tokens.length() {
+    p.tokens[p.pos]
+  } else {
+    p.tokens[p.tokens.length() - 1]
+  }
+}
+
+///|
+fn peek_at(offset : Int32) using (p : IfaceParser) -> IfaceTok {
+  let idx = p.pos + offset
+  if idx >= 0 && idx < p.tokens.length() {
+    p.tokens[idx]
+  } else {
+    p.tokens[p.tokens.length() - 1]
+  }
+}
+
+///|
+fn advance() using (p : IfaceParser) -> IfaceTok {
+  let tok = peek()
+  if p.pos < p.tokens.length() - 1 {
+    p.pos += 1
+  }
+  tok
+}
+
+///|
+fn tok_span(t : IfaceTok) using (p : IfaceParser) -> @syn.Span {
+  @syn.Span::point(p.path, t.line, t.col)
+}
+
+///|
+fn fail_parse(message : String) using (p : IfaceParser) -> IfaceError {
+  .ParseError(message~, span=tok_span(peek()))
+}
+
+///|
+fn fail_at(tok : IfaceTok, message : String) using (
+  p : IfaceParser,
+) -> IfaceError {
+  .ParseError(message~, span=tok_span(tok))
+}
+
+///|
+fn is_word(word : String) using (p : IfaceParser) -> Bool {
+  !is_eof() && peek().text == word
+}
+
+///|
+fn is_word_at(offset : Int32, word : String) using (p : IfaceParser) -> Bool {
+  let idx = p.pos + offset
+  idx >= 0 && idx < p.tokens.length() - 1 && p.tokens[idx].text == word
+}
+
+///|
+fn describe_gkind(k : @cst.GKind) -> String {
+  match k {
+    LParen => "`(`"
+    RParen => "`)`"
+    LBracket => "`[`"
+    RBracket => "`]`"
+    LBrace => "`{`"
+    RBrace => "`}`"
+    Comma => "`,`"
+    Semi => "`;`"
+    Colon => "`:`"
+    ColonColon => "`::`"
+    Dot => "`.`"
+    DotDotDot => "`...`"
+    DotDotLt => "`..<`"
+    DotDotEq => "`..=`"
+    DotDot => "`..`"
+    RArrow => "`->`"
+    FatArrow => "`=>`"
+    Question => "`?`"
+    Bang => "`!`"
+    Tilde => "`~`"
+    At => "`@`"
+    Hash => "`#`"
+    Eq => "`=`"
+    EqEq => "`==`"
+    BangEq => "`!=`"
+    Lt => "`<`"
+    LtEq => "`<=`"
+    Gt => "`>`"
+    GtEq => "`>=`"
+    Plus => "`+`"
+    Minus => "`-`"
+    Star => "`*`"
+    Slash => "`/`"
+    Percent => "`%`"
+    AmpAmp => "`&&`"
+    PipePipe => "`||`"
+    Amp => "`&`"
+    Pipe => "`|`"
+    PipeGt => "`|>`"
+    Caret => "`^`"
+    Shl => "`<<`"
+    Shr => "`>>`"
+    PlusEq => "`+=`"
+    MinusEq => "`-=`"
+    StarEq => "`*=`"
+    SlashEq => "`/=`"
+    PercentEq => "`%=`"
+    Ident => "identifier"
+    UpperIdent => "type identifier"
+    IntLit | Int64Lit | UIntLit | UInt64Lit => "integer literal"
+    FloatLit | DoubleLit => "float literal"
+    StringLit | InterpStringLit | MultilineStrLine => "string literal"
+    BytesLit => "bytes literal"
+    ByteCharLit => "byte literal"
+    CharLit => "char literal"
+    TaggedStr => "tagged string"
+    KwFn => "`fn`"
+    KwPub => "`pub`"
+    KwPriv => "`priv`"
+    KwStruct => "`struct`"
+    KwEnum => "`enum`"
+    KwTrait => "`trait`"
+    KwImpl => "`impl`"
+    KwType => "`type`"
+    KwSuberror => "`suberror`"
+    KwLet => "`let`"
+    KwMut => "`mut`"
+    KwConst => "`const`"
+    KwExtern => "`extern`"
+    KwExtend => "`extend`"
+    KwTest => "`test`"
+    KwIf => "`if`"
+    KwElse => "`else`"
+    KwMatch => "`match`"
+    KwFor => "`for`"
+    KwIn => "`in`"
+    KwWhile => "`while`"
+    KwLoop => "`loop`"
+    KwBreak => "`break`"
+    KwContinue => "`continue`"
+    KwReturn => "`return`"
+    KwRaise => "`raise`"
+    KwTry => "`try`"
+    KwCatch => "`catch`"
+    KwNoraise => "`noraise`"
+    KwDefer => "`defer`"
+    KwErrdefer => "`errdefer`"
+    KwGuard => "`guard`"
+    KwWith => "`with`"
+    KwWhere => "`where`"
+    KwAs => "`as`"
+    KwIs => "`is`"
+    KwTrue => "`true`"
+    KwFalse => "`false`"
+    KwAsync => "`async`"
+    KwUsing => "`using`"
+    KwGiven => "`given`"
+    KwDerived => "`derived`"
+    KwSelf => "`Self`"
+    KwUnderscore => "`_`"
+    ErrorTok => "end of file"
+    _ => "`\{k}`"
+  }
+}
+
+///|
+fn describe_tok(tok : IfaceTok) -> String {
+  if tok.kind is ErrorTok && tok.text == "<eof>" {
+    "end of file"
+  } else {
+    "`\{tok.text}`"
+  }
+}
+
+///|
+fn expect_kind(expected : @cst.GKind) using (
+  p : IfaceParser,
+) -> IfaceTok raise IfaceError {
+  let tok = peek()
+  if !is_eof() && tok.kind == expected {
+    advance()
+  } else {
+    raise fail_at(
+      tok,
+      @graft_macros.fmt_str!(
+        "expected {:s}, got {:s}",
+        describe_gkind(expected),
+        describe_tok(tok),
+      ),
+    )
+  }
+}
+
+///|
+fn expect_word(word : String) using (p : IfaceParser) -> Unit raise IfaceError {
+  if is_word(word) {
+    ignore(advance())
+  } else {
+    let tok = peek()
+    raise fail_at(
+      tok,
+      @graft_macros.fmt_str!("expected `{word:s}`, got {:s}", describe_tok(tok)),
+    )
+  }
+}
+
+///|
+fn skip_seps() using (p : IfaceParser) -> Unit {
+  while !is_eof() && (peek().kind is Semi || peek().kind is Comma) {
+    ignore(advance())
+  }
+}
+
+///|
+fn is_ident_like_kind(k : @cst.GKind) -> Bool {
+  k is Ident || k is UpperIdent || k.is_keyword()
+}
+
+///|
+fn expect_ident() using (p : IfaceParser) -> String raise IfaceError {
+  let tok = peek()
+  if !is_eof() && is_ident_like_kind(tok.kind) {
+    ignore(advance())
+    tok.text
+  } else {
+    raise fail_at(
+      tok,
+      @graft_macros.fmt_str!(
+        "expected identifier, got {:s}",
+        describe_tok(tok),
+      ),
+    )
+  }
+}
+
+///|
+fn parse_hex_val(c : UInt16) -> Int32? {
+  if c >= 0x30 && c <= 0x39 {
+    Some((c - 0x30).to_int())
+  } else if c >= 0x61 && c <= 0x66 {
+    Some((c - 0x61 + 10).to_int())
+  } else if c >= 0x41 && c <= 0x46 {
+    Some((c - 0x41 + 10).to_int())
+  } else {
+    None
+  }
+}
+
+///|
+fn unescape_gmbti_str(
+  raw : String,
+  span : @syn.Span,
+) -> String raise IfaceError {
+  let len = raw.length()
+  if len < 2 ||
+    raw.code_unit_at(0) != 0x22 ||
+    raw.code_unit_at(len - 1) != 0x22 {
+    raise ParseError(message="malformed string literal", span~)
+  }
+  let sb = StringBuilder()
+  let mut i = 1
+  let end = len - 1
+  while i < end {
+    let c = raw.code_unit_at(i)
+    if c == 0x5c {
+      i += 1
+      if i >= end {
+        raise ParseError(message="unterminated escape in string literal", span~)
+      }
+      let esc = raw.code_unit_at(i)
+      i += 1
+      if esc == 0x5c {
+        sb.write_char('\\')
+      } else if esc == 0x22 {
+        sb.write_char('"')
+      } else if esc == 0x27 {
+        sb.write_char('\'')
+      } else if esc == 0x6e {
+        sb.write_char('\n')
+      } else if esc == 0x72 {
+        sb.write_char('\r')
+      } else if esc == 0x74 {
+        sb.write_char('\t')
+      } else if esc == 0x30 {
+        sb.write_char('\u{0}')
+      } else if esc == 0x78 {
+        if i + 2 > end {
+          raise ParseError(message="truncated \\x escape", span~)
+        }
+        guard parse_hex_val(raw.code_unit_at(i)) is Some(h1) &&
+          parse_hex_val(raw.code_unit_at(i + 1)) is Some(h2) else {
+          raise ParseError(message="invalid \\x hex escape", span~)
+        }
+        sb.write_char(((h1 << 4) | h2).unsafe_to_char())
+        i += 2
+      } else if esc == 0x75 {
+        if i < end && raw.code_unit_at(i) == 0x7b {
+          i += 1
+          let mut cp : Int32 = 0
+          let mut count = 0
+          while i < end && raw.code_unit_at(i) != 0x7d {
+            guard parse_hex_val(raw.code_unit_at(i)) is Some(d) else {
+              raise ParseError(message="invalid \\u{...} hex digit", span~)
+            }
+            if count >= 6 {
+              raise ParseError(message="\\u{...} escape overflow", span~)
+            }
+            cp = (cp << 4) | d
+            count += 1
+            i += 1
+          }
+          if i >= end || raw.code_unit_at(i) != 0x7d || count == 0 {
+            raise ParseError(message="unterminated \\u{...} escape", span~)
+          }
+          i += 1
+          if cp > 0x10ffff {
+            raise ParseError(
+              message="invalid Unicode code point (out of range)",
+              span~,
+            )
+          }
+          if cp >= 0xd800 && cp <= 0xdfff {
+            let b : Bytes = Bytes::from_array(
+              [(cp & 0xff).to_byte(), ((cp >> 8) & 0xff).to_byte()],
+            )
+            sb.write_string(b.to_unchecked_string())
+          } else {
+            sb.write_char(cp.unsafe_to_char())
+          }
+        } else {
+          if i + 4 > end {
+            raise ParseError(message="truncated \\u escape", span~)
+          }
+          let mut cp : Int32 = 0
+          for k in 0..<4 {
+            guard parse_hex_val(raw.code_unit_at(i + k)) is Some(d) else {
+              raise ParseError(message="invalid \\u hex digit", span~)
+            }
+            cp = (cp << 4) | d
+          }
+          i += 4
+          if cp >= 0xd800 && cp <= 0xdfff {
+            let b : Bytes = Bytes::from_array(
+              [(cp & 0xff).to_byte(), ((cp >> 8) & 0xff).to_byte()],
+            )
+            sb.write_string(b.to_unchecked_string())
+          } else {
+            sb.write_char(cp.unsafe_to_char())
+          }
+        }
+      } else {
+        raise ParseError(message="unknown string escape sequence", span~)
+      }
+    } else if c >= 0xd800 && c <= 0xdbff {
+      if i + 1 < end {
+        let lo = raw.code_unit_at(i + 1)
+        if lo >= 0xdc00 && lo <= 0xdfff {
+          let cp = 0x10000 + ((c.to_int() - 0xd800) << 10) +
+            (lo.to_int() - 0xdc00)
+          sb.write_char(cp.unsafe_to_char())
+          i += 2
+        } else {
+          raise ParseError(
+            message="lone UTF-16 high surrogate in string literal",
+            span~,
+          )
+        }
+      } else {
+        raise ParseError(
+          message="lone UTF-16 high surrogate in string literal",
+          span~,
+        )
+      }
+    } else if c >= 0xdc00 && c <= 0xdfff {
+      raise ParseError(
+        message="lone UTF-16 low surrogate in string literal",
+        span~,
+      )
+    } else {
+      sb.write_char(c.to_int().unsafe_to_char())
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn expect_string() using (p : IfaceParser) -> String raise IfaceError {
+  let tok = peek()
+  if !is_eof() && tok.kind is StringLit {
+    ignore(advance())
+    unescape_gmbti_str(tok.text, tok_span(tok))
+  } else {
+    raise fail_at(
+      tok,
+      @graft_macros.fmt_str!(
+        "expected string literal, got {:s}",
+        describe_tok(tok),
+      ),
+    )
+  }
+}
+
+///|
+/// Overflow-safe decimal/hex/binary/octal `Int64` parser that handles
+/// `Int64::min_value()` (`-9223372036854775808L`) without overflow.
+fn parse_i64_literal(
+  neg : Bool,
+  raw : String,
+  span : @syn.Span,
+) -> Int64 raise IfaceError {
+  let len = raw.length()
+  let mut start = 0
+  let mut end = len
+  if end > start &&
+    (raw.code_unit_at(end - 1) == 0x4c || raw.code_unit_at(end - 1) == 0x6c) {
+    end -= 1
+  }
+  let mut radix : Int64 = 10L
+  if end - start >= 2 && raw.code_unit_at(start) == 0x30 {
+    let p = raw.code_unit_at(start + 1)
+    if p == 0x78 || p == 0x58 {
+      radix = 16L
+      start += 2
+    } else if p == 0x62 || p == 0x42 {
+      radix = 2L
+      start += 2
+    } else if p == 0x6f || p == 0x4f {
+      radix = 8L
+      start += 2
+    }
+  }
+  let min_val : Int64 = -9223372036854775808L
+  let limit_div = min_val / radix
+  let mut acc : Int64 = 0L
+  let mut saw_digit = false
+  for i in start..<end {
+    let c = raw.code_unit_at(i)
+    if c == 0x5f {
+      continue
+    }
+    let d_opt : Int64? = if c >= 0x30 && c <= 0x39 {
+      Some((c - 0x30).to_int64())
+    } else if c >= 0x61 && c <= 0x66 {
+      Some((c - 0x61 + 10).to_int64())
+    } else if c >= 0x41 && c <= 0x46 {
+      Some((c - 0x41 + 10).to_int64())
+    } else {
+      None
+    }
+    guard d_opt is Some(d) && d < radix else {
+      raise ParseError(
+        message=@graft_macros.fmt_str!("invalid integer literal `{raw:s}`"),
+        span~,
+      )
+    }
+    saw_digit = true
+    if acc < limit_div {
+      raise ParseError(
+        message=@graft_macros.fmt_str!("integer literal overflow `{raw:s}`"),
+        span~,
+      )
+    }
+    let scaled = acc * radix
+    if scaled < min_val + d {
+      raise ParseError(
+        message=@graft_macros.fmt_str!("integer literal overflow `{raw:s}`"),
+        span~,
+      )
+    }
+    acc = scaled - d
+  }
+  if !saw_digit {
+    raise ParseError(
+      message=@graft_macros.fmt_str!("empty integer literal `{raw:s}`"),
+      span~,
+    )
+  }
+  if neg {
+    acc
+  } else {
+    if acc == min_val {
+      raise ParseError(
+        message=@graft_macros.fmt_str!("positive `Int64` overflow `{raw:s}`"),
+        span~,
+      )
+    }
+    -acc
+  }
+}
+
+///|
+fn expect_i32() using (p : IfaceParser) -> Int32 raise IfaceError {
+  let neg = if peek().kind is Minus {
+    ignore(advance())
+    true
+  } else {
+    false
+  }
+  let tok = peek()
+  if !is_eof() && (tok.kind is IntLit || tok.kind is Int64Lit) {
+    ignore(advance())
+    let v = parse_i64_literal(neg, tok.text, tok_span(tok))
+    if v < -2147483648L || v > 2147483647L {
+      raise fail_at(
+        tok,
+        @graft_macros.fmt_str!("`Int` literal out of range: `{tok.text:s}`"),
+      )
+    }
+    v.to_int()
+  } else {
+    raise fail_at(
+      tok,
+      @graft_macros.fmt_str!(
+        "expected integer literal, got {:s}",
+        describe_tok(tok),
+      ),
+    )
+  }
+}
+
+///|
+fn is_pkg_cont_tok(tok : IfaceTok) -> Bool {
+  if is_ident_like_kind(tok.kind) || tok.kind is Minus {
+    return true
+  }
+  match tok.kind {
+    IntLit | Int64Lit | UIntLit | UInt64Lit | BigIntLit => true
+    FloatLit | DoubleLit => !tok.text.contains(".") && !tok.text.contains("+")
+    _ => false
+  }
+}
+
+///|
+fn is_adjacent_tok(prev : IfaceTok, next : IfaceTok) -> Bool {
+  prev.line == next.line && prev.col + prev.text.length() == next.col
+}
+
+///|
+/// Parses an unquoted package path such as `my-pkg` or `graft-lang/std-v2`,
+/// consuming adjacent `-`, ident-like, and numeric continuation tokens within
+/// each `/`-separated segment (mirroring `cst/parser.gmbt`).
+fn parse_unquoted_pkg_path() using (p : IfaceParser) -> String raise IfaceError {
+  let segs : Array[String] = []
+  while true {
+    let start_tok = peek()
+    if is_eof() || !is_ident_like_kind(start_tok.kind) {
+      raise fail_at(
+        start_tok,
+        @graft_macros.fmt_str!(
+          "expected package path segment, got {:s}",
+          describe_tok(start_tok),
+        ),
+      )
+    }
+    let sb = StringBuilder()
+    let mut last = advance()
+    sb.write_string(last.text)
+    while !is_eof() {
+      let next = peek()
+      if is_adjacent_tok(last, next) && is_pkg_cont_tok(next) {
+        last = advance()
+        sb.write_string(last.text)
+      } else {
+        break
+      }
+    }
+    segs.push(sb.to_string())
+    if !is_eof() && peek().kind is Slash && is_adjacent_tok(last, peek()) {
+      ignore(advance())
+    } else {
+      break
+    }
+  }
+  segs.join("/")
+}
+
+///|
+/// Parses `@"org/pkg".Name` (canonical) or `@alias.Name` / `@my-pkg/sub.Name`.
+fn parse_qualified_pkg_and_name() using (
+  p : IfaceParser,
+) -> ParsedQualName raise IfaceError {
+  ignore(expect_kind(At))
+  let pkg = if peek().kind is StringLit {
+    expect_string()
+  } else {
+    parse_unquoted_pkg_path()
+  }
+  ignore(expect_kind(Dot))
+  let name = expect_ident()
+  #(pkg~, name~)
+}
+
+///|
+fn parse_type_id() using (p : IfaceParser) -> @sema.TypeId raise IfaceError {
+  if peek().kind is At {
+    let #(pkg~, name~) = parse_qualified_pkg_and_name()
+    { pkg, name, }
+  } else {
+    let name = expect_ident()
+    { pkg: "", name, }
+  }
+}
+
+///|
+fn parse_trait_id() using (p : IfaceParser) -> @sema.TraitId raise IfaceError {
+  if peek().kind is At {
+    let #(pkg~, name~) = parse_qualified_pkg_and_name()
+    { pkg, name, }
+  } else {
+    let name = expect_ident()
+    { pkg: "", name, }
+  }
+}
+
+///|
+fn parse_pub_vis() using (p : IfaceParser) -> PubVis raise IfaceError {
+  expect_word("pub")
+  if peek().kind is LParen {
+    ignore(advance())
+    let mode = expect_ident()
+    ignore(expect_kind(RParen))
+    if mode == "all" {
+      .PubAll
+    } else if mode == "open" {
+      .PubOpen
+    } else {
+      raise fail_parse(
+        @graft_macros.fmt_str!(
+          "expected `all` or `open` in `pub(...)`, got `{mode:s}`",
+        ),
+      )
+    }
+  } else {
+    .Pub
+  }
+}
+
+///|
+fn parse_string_pair_list() using (p : IfaceParser) -> Array[(
+  String,
+  String,
+)] raise IfaceError {
+  ignore(expect_kind(LBracket))
+  let out : Array[(String, String)] = []
+  while !is_eof() && !(peek().kind is RBracket) {
+    ignore(expect_kind(LParen))
+    let a = expect_string()
+    ignore(expect_kind(Comma))
+    let b = expect_string()
+    ignore(expect_kind(RParen))
+    out.push((a, b))
+    if peek().kind is Comma {
+      ignore(advance())
+    } else {
+      break
+    }
+  }
+  ignore(expect_kind(RBracket))
+  out
+}
+
+///|
+fn parse_string_list() using (
+  p : IfaceParser,
+) -> Array[String] raise IfaceError {
+  ignore(expect_kind(LBracket))
+  let out : Array[String] = []
+  while !is_eof() && !(peek().kind is RBracket) {
+    out.push(expect_string())
+    if peek().kind is Comma {
+      ignore(advance())
+    } else {
+      break
+    }
+  }
+  ignore(expect_kind(RBracket))
+  out
+}
+
+///|
+fn parse_item_meta() using (p : IfaceParser) -> IfaceItemMeta raise IfaceError {
+  ignore(expect_kind(LBrace))
+  let mut kind = ""
+  let mut name = ""
+  let mut attrs : Array[(String, String)] = []
+  let mut type_params : Array[String] = []
+  let mut fields : Array[IfaceMacroField] = []
+  let mut variants : Array[(String, Array[(String?, String)])] = []
+  let mut meta : Array[(String, String)] = []
+  let mut parts : Array[String] = []
+  let mut args : Array[String] = []
+  let mut raw_body = ""
+  while !is_eof() && !(peek().kind is RBrace) {
+    let field_name = expect_ident()
+    ignore(expect_kind(Colon))
+    match field_name {
+      "kind" => kind = expect_string()
+      "name" => name = expect_string()
+      "attrs" => attrs = parse_string_pair_list()
+      "type_params" => type_params = parse_string_list()
+      "fields" => {
+        ignore(expect_kind(LBracket))
+        let fs : Array[IfaceMacroField] = []
+        while !is_eof() && !(peek().kind is RBracket) {
+          ignore(expect_kind(LParen))
+          let fname = expect_string()
+          ignore(expect_kind(Comma))
+          let fty = expect_string()
+          ignore(expect_kind(Comma))
+          let fattrs = parse_string_pair_list()
+          ignore(expect_kind(RParen))
+          fs.push({ name: fname, ty: fty, attrs: fattrs, })
+          if peek().kind is Comma {
+            ignore(advance())
+          } else {
+            break
+          }
+        }
+        ignore(expect_kind(RBracket))
+        fields = fs
+      }
+      "variants" => {
+        ignore(expect_kind(LBracket))
+        let vs : Array[(String, Array[(String?, String)])] = []
+        while !is_eof() && !(peek().kind is RBracket) {
+          ignore(expect_kind(LParen))
+          let vname = expect_string()
+          ignore(expect_kind(Comma))
+          ignore(expect_kind(LBracket))
+          let vps : Array[(String?, String)] = []
+          while !is_eof() && !(peek().kind is RBracket) {
+            ignore(expect_kind(LParen))
+            let lbl : String? = if is_word("None") {
+              ignore(advance())
+              None
+            } else {
+              expect_word("Some")
+              ignore(expect_kind(LParen))
+              let s = expect_string()
+              ignore(expect_kind(RParen))
+              Some(s)
+            }
+            ignore(expect_kind(Comma))
+            let pty = expect_string()
+            ignore(expect_kind(RParen))
+            vps.push((lbl, pty))
+            if peek().kind is Comma {
+              ignore(advance())
+            } else {
+              break
+            }
+          }
+          ignore(expect_kind(RBracket))
+          ignore(expect_kind(RParen))
+          vs.push((vname, vps))
+          if peek().kind is Comma {
+            ignore(advance())
+          } else {
+            break
+          }
+        }
+        ignore(expect_kind(RBracket))
+        variants = vs
+      }
+      "meta" => meta = parse_string_pair_list()
+      "parts" => parts = parse_string_list()
+      "args" => args = parse_string_list()
+      "raw_body" => raw_body = expect_string()
+      _ =>
+        raise fail_parse(
+          @graft_macros.fmt_str!(
+            "unexpected field `{field_name:s}` in `item_meta`",
+          ),
+        )
+    }
+    skip_seps()
+  }
+  ignore(expect_kind(RBrace))
+  {
+    kind,
+    name,
+    attrs,
+    type_params,
+    fields,
+    variants,
+    meta,
+    parts,
+    args,
+    raw_body,
+  }
+}
+
+///|
+fn parse_re_export_decl(vis : PubVis) using (
+  p : IfaceParser,
+) -> IfaceReExport raise IfaceError {
+  ignore(advance())
+  ignore(expect_kind(At))
+  let source_pkg = if peek().kind is StringLit {
+    expect_string()
+  } else {
+    parse_unquoted_pkg_path()
+  }
+  ignore(expect_kind(LBrace))
+  let entries : Array[IfaceReExportEntry] = []
+  while !is_eof() && !(peek().kind is RBrace) {
+    let kind : IfaceReExportKind = if is_word("type") {
+      ignore(advance())
+      Type
+    } else if is_word("trait") {
+      ignore(advance())
+      Trait
+    } else {
+      .Value
+    }
+    let name = expect_ident()
+    let alias_ : String? = if is_word("as") {
+      ignore(advance())
+      Some(expect_ident())
+    } else {
+      None
+    }
+    entries.push({ kind, name, alias_, })
+    if peek().kind is Comma {
+      ignore(advance())
+    } else {
+      break
+    }
+  }
+  ignore(expect_kind(RBrace))
+  { vis, source_pkg, entries, }
+}
+
+///|
+fn parse_assoc_type_decl(outer_tparams : Array[String]) using (
+  p : IfaceParser,
+) -> IfaceAssocTypeDecl raise IfaceError {
+  ignore(advance())
+  let name = expect_ident()
+  given scope : ParseScope = #(tparams = outer_tparams.copy())
+  let type_params = parse_opt_type_params()
+  let bounds : Array[IfaceTraitBound] = if peek().kind is Colon {
+    ignore(advance())
+    parse_bound_list()
+  } else {
+    []
+  }
+  let default_ty : @sema.Ty? = if peek().kind is Eq {
+    ignore(advance())
+    Some(parse_ty())
+  } else {
+    None
+  }
+  { name, type_params, bounds, default_ty, }
+}
+
+///|
+fn parse_assoc_trait_decl(vis : PubVis) using (
+  p : IfaceParser,
+) -> IfaceAssocTrait raise IfaceError {
+  let is_gat = is_word("gat_trait")
+  ignore(advance())
+  let name = expect_ident()
+  given scope : ParseScope = #(tparams = ["Self"])
+  let trait_params = parse_opt_type_params()
+  let super_traits : Array[IfaceTraitBound] = if peek().kind is Colon {
+    ignore(advance())
+    parse_bound_list()
+  } else {
+    []
+  }
+  ignore(expect_kind(LBrace))
+  let assoc_types : Array[IfaceAssocTypeDecl] = []
+  let methods : Array[IfaceMethodSig] = []
+  let mut saw_gat_param = is_gat
+  while !is_eof() && !(peek().kind is RBrace) {
+    if is_word("type") {
+      let decl = parse_assoc_type_decl(scope.tparams)
+      if !decl.type_params.is_empty() {
+        saw_gat_param = true
+      }
+      assoc_types.push(decl)
+    } else {
+      methods.push(parse_method_sig(scope.tparams))
+    }
+    skip_seps()
+  }
+  ignore(expect_kind(RBrace))
+  {
+    vis,
+    name,
+    trait_params,
+    super_traits,
+    assoc_types,
+    is_gat: saw_gat_param,
+    methods,
+  }
+}

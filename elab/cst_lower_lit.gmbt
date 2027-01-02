@@ -1,0 +1,573 @@
+///|
+/// CST literal, interpolated string, field-access resolution, pending field drain,
+/// and primitive widening helpers for `CoreExpr` lowering.
+
+///|
+fn cst_hex_digit(cu : Int32) -> Int32? {
+  if cu >= 0x30 && cu <= 0x39 {
+    Some(cu - 0x30)
+  } else if cu >= 0x41 && cu <= 0x46 {
+    Some(cu - 0x41 + 10)
+  } else if cu >= 0x61 && cu <= 0x66 { Some(cu - 0x61 + 10) } else { None }
+}
+
+///|
+fn cst_decode_hex_escape(inner : String, i : Int32) -> #(
+  ch : Char,
+  next_i : Int32,
+)? {
+  if i + 3 >= inner.length() {
+    return None
+  }
+  match (
+    cst_hex_digit(inner.code_unit_at(i + 2).to_int()),
+    cst_hex_digit(inner.code_unit_at(i + 3).to_int()),
+  ) {
+    (Some(h1), Some(h2)) =>
+      Some(#(ch = ((h1 << 4) | h2).unsafe_to_char(), next_i = i + 4))
+    _ => None
+  }
+}
+
+///|
+fn cst_decode_unicode_escape(inner : String, i : Int32) -> #(
+  ch : Char,
+  next_i : Int32,
+)? {
+  let n = inner.length()
+  if i + 2 >= n {
+    return None
+  }
+  if inner.code_unit_at(i + 2).to_int() == 0x7b {
+    let mut j = i + 3
+    let mut acc : Int32 = 0
+    let mut ok = true
+    let mut count = 0
+    while j < n && inner.code_unit_at(j).to_int() != 0x7d {
+      match cst_hex_digit(inner.code_unit_at(j).to_int()) {
+        Some(d) =>
+          if count >= 6 {
+            ok = false
+          } else {
+            acc = (acc << 4) | d
+            count += 1
+          }
+        None => ok = false
+      }
+      j += 1
+    }
+    if ok &&
+      count > 0 &&
+      acc <= 0x10ffff &&
+      j < n &&
+      inner.code_unit_at(j).to_int() == 0x7d {
+      Some(#(ch = acc.unsafe_to_char(), next_i = j + 1))
+    } else {
+      None
+    }
+  } else if i + 5 < n {
+    match (
+      cst_hex_digit(inner.code_unit_at(i + 2).to_int()),
+      cst_hex_digit(inner.code_unit_at(i + 3).to_int()),
+      cst_hex_digit(inner.code_unit_at(i + 4).to_int()),
+      cst_hex_digit(inner.code_unit_at(i + 5).to_int()),
+    ) {
+      (Some(h1), Some(h2), Some(h3), Some(h4)) => {
+        let cp = (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+        Some(#(ch = cp.unsafe_to_char(), next_i = i + 6))
+      }
+      _ => None
+    }
+  } else {
+    None
+  }
+}
+
+///|
+fn cst_unescape_string(inner : String) -> String {
+  let buf = StringBuilder()
+  let n = inner.length()
+  let mut i = 0
+  while i < n {
+    let cu = inner.code_unit_at(i).to_int()
+    if cu == 0x5c && i + 1 < n {
+      let next = inner.code_unit_at(i + 1).to_int()
+      match next {
+        0x22 => {
+          buf.write_char('"')
+          i += 2
+        }
+        0x27 => {
+          buf.write_char('\'')
+          i += 2
+        }
+        0x5c => {
+          buf.write_char('\\')
+          i += 2
+        }
+        0x62 => {
+          buf.write_char('\u{08}')
+          i += 2
+        }
+        0x6e => {
+          buf.write_char('\n')
+          i += 2
+        }
+        0x72 => {
+          buf.write_char('\r')
+          i += 2
+        }
+        0x74 => {
+          buf.write_char('\t')
+          i += 2
+        }
+        0x30 => {
+          buf.write_char('\u{0}')
+          i += 2
+        }
+        0x78 =>
+          match cst_decode_hex_escape(inner, i) {
+            Some(#(ch~, next_i~)) => {
+              buf.write_char(ch)
+              i = next_i
+            }
+            None => {
+              @graft_macros.sb_fmt!(buf, "\\x")
+              i += 2
+            }
+          }
+        0x75 =>
+          match cst_decode_unicode_escape(inner, i) {
+            Some(#(ch~, next_i~)) => {
+              buf.write_char(ch)
+              i = next_i
+            }
+            None => {
+              @graft_macros.sb_fmt!(buf, "\\u")
+              i += 2
+            }
+          }
+        _ => {
+          @graft_macros.sb_fmt!(buf, "\\{}", next.unsafe_to_char())
+          i += 2
+        }
+      }
+    } else if cu >= 0xd800 && cu <= 0xdbff && i + 1 < inner.length() {
+      let lo = inner.code_unit_at(i + 1).to_int()
+      if lo >= 0xdc00 && lo <= 0xdfff {
+        let cp = 0x10000 + ((cu - 0xd800) << 10) + (lo - 0xdc00)
+        buf.write_char(cp.unsafe_to_char())
+        i += 2
+      } else {
+        buf.write_char(cu.unsafe_to_char())
+        i += 1
+      }
+    } else {
+      buf.write_char(cu.unsafe_to_char())
+      i += 1
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn cst_parse_literal(raw : String) -> Literal {
+  if raw == "true" {
+    .Bool(true)
+  } else if raw == "false" {
+    .Bool(false)
+  } else if raw == "()" {
+    .Unit
+  } else if raw.has_prefix("\"") && raw.has_suffix("\"") && raw.length() >= 2 {
+    let inner = raw.clamped_view(start=1, end=raw.length() - 1).to_owned()
+    Literal::String(cst_unescape_string(inner))
+  } else if raw.has_prefix("b\"") && raw.has_suffix("\"") && raw.length() >= 3 {
+    .Bytes(raw)
+  } else if raw.has_prefix("b'") {
+    .Byte(raw)
+  } else if raw.has_prefix("'") {
+    .Char(raw)
+  } else if raw.has_suffix("UL") {
+    .UInt64(raw)
+  } else if raw.has_suffix("U") {
+    .UInt(raw)
+  } else if raw.has_suffix("L") {
+    .Int64(raw)
+  } else if !raw.has_prefix("0x") &&
+    !raw.has_prefix("0X") &&
+    (raw.has_suffix("F") || raw.has_suffix("f")) {
+    .Float(raw)
+  } else if raw.contains(".") { .Double(raw) } else { .Int(raw) }
+}
+
+///|
+/// Scans from `expr_start` (just after `\{`) to the matching `}`, skipping
+/// nested `{ ... }`, double-quoted string literals (with `\"` / `\\`), and char
+/// literals (with `\'` / `\\`).
+fn cst_scan_interp_expr_end(inner : String, expr_start : Int32) -> Int32 {
+  let n = inner.length()
+  let mut depth = 1
+  let mut j = expr_start
+  let mut in_str = false
+  let mut in_char = false
+  while j < n && depth > 0 {
+    let c = inner.code_unit_at(j).to_int()
+    if in_str {
+      if c == 0x5c && j + 1 < n {
+        j += 2
+        continue
+      }
+      if c == 0x22 {
+        in_str = false
+      }
+      j += 1
+      continue
+    }
+    if in_char {
+      if c == 0x5c && j + 1 < n {
+        j += 2
+        continue
+      }
+      if c == 0x27 {
+        in_char = false
+      }
+      j += 1
+      continue
+    }
+    if c == 0x22 {
+      in_str = true
+      j += 1
+      continue
+    }
+    if c == 0x27 {
+      in_char = true
+      j += 1
+      continue
+    }
+    if c == 0x7b {
+      depth += 1
+    } else if c == 0x7d {
+      depth -= 1
+      if depth == 0 {
+        break
+      }
+    }
+    j += 1
+  }
+  j
+}
+
+///|
+fn cst_scan_backslash_run(inner : String, start : Int32) -> #(
+  count : Int32,
+  end_idx : Int32,
+) {
+  let n = inner.length()
+  let mut bs_end = start
+  while bs_end < n && inner.code_unit_at(bs_end).to_int() == 0x5c {
+    bs_end += 1
+  }
+  #(count = bs_end - start, end_idx = bs_end)
+}
+
+///|
+/// Splits an interpolated string literal `"prefix \{expr} suffix"` into `CoreInterpPart`s,
+/// enforcing exact backslash parity (`\\{` is literal, `\\\{x}` is `\\` + `\{x}`)
+/// and skipping string/char literals inside `\{...}`.
+fn lower_interp_string(raw : String, sp : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> CoreExpr raise ElabError {
+  let inner = if raw.length() >= 2 &&
+    raw.code_unit_at(0) == 0x22 &&
+    raw.code_unit_at(raw.length() - 1) == 0x22 {
+    raw.clamped_view(start=1, end=raw.length() - 1).to_owned()
+  } else {
+    raw
+  }
+  let parts : Array[CoreInterpPart] = []
+  let text_buf = StringBuilder()
+  let n = inner.length()
+  let mut i = 0
+  while i < n {
+    let cu = inner.code_unit_at(i).to_int()
+    if cu == 0x5c {
+      let #(count = bs_count, end_idx = bs_end) = cst_scan_backslash_run(
+        inner,
+        i,
+      )
+      if bs_end < n &&
+        inner.code_unit_at(bs_end).to_int() == 0x7b &&
+        bs_count % 2 == 1 {
+        for _ in 0..<(bs_count - 1) {
+          text_buf.write_char('\\')
+        }
+        let cur_txt = text_buf.to_string()
+        if !cur_txt.is_empty() {
+          parts.push(Text(cur_txt))
+          text_buf.reset()
+        }
+        let expr_start = bs_end + 1
+        let j = cst_scan_interp_expr_end(inner, expr_start)
+        let expr_src = inner.clamped_view(start=expr_start, end=j).to_owned()
+        let parsed_expr = @cst.parse_cst(
+          @graft_macros.fmt_str!("fn __i() {{ {:s} }}", expr_src),
+        )
+        let mut lowered_part : CoreExpr =.Raw(
+          code=expr_src,
+          ty=Prim(String),
+          span=sp,
+        )
+        for item in cst_child_nodes(parsed_expr.root) {
+          if @cst.GKind::from_raw(item.kind()) == FnItem {
+            if cst_find_child(item, BlockExpr) is Some(blk) {
+              lowered_part = ctx.lower_block(blk, None)
+            }
+          }
+        }
+        parts.push(Expr(lowered_part))
+        i = if j < n { j + 1 } else { n }
+      } else {
+        for k in i..<bs_end {
+          text_buf.write_char(inner.code_unit_at(k).to_int().unsafe_to_char())
+        }
+        i = bs_end
+      }
+    } else {
+      text_buf.write_char(cu.unsafe_to_char())
+      i += 1
+    }
+  }
+  let tail_txt = text_buf.to_string()
+  if !tail_txt.is_empty() {
+    parts.push(Text(tail_txt))
+  }
+  CoreExpr::Interp(parts~, span=sp)
+}
+
+///|
+/// Lowers a CST `FieldExpr` receiver/field into `TupleIndex`, `NamedTupleField`,
+/// `Field`, or a postponed `Hole` when the receiver is an unsolved `Meta`.
+fn resolve_field_access(
+  rec : CoreExpr,
+  field_tok : String,
+  is_index : Bool,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+  field_span~ : @syn.Span = sp,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let rec_ty = expand_alias_head(
+    ctx.eval_ty(ctx.meta_ctx.zonk(rec.ty()), sp),
+    sp,
+  )
+  if rec_ty is Meta(_) {
+    let pending_ty = ctx.meta_ctx.fresh(
+      span=sp,
+      hint=@graft_macros.fmt_str!("field_{:s}", field_tok),
+    )
+    let hid = ctx.fresh_hole_id()
+    ctx.pending_fields.push(
+      {
+        hole_id: hid,
+        record: rec,
+        field_name: field_tok,
+        is_index,
+        pending_ty,
+        span: sp,
+        field_span,
+      },
+    )
+    return CoreExpr::Hole(id=hid, ty=pending_ty, span=sp)
+  }
+  if is_index {
+    let idx = cst_parse_int64_text(field_tok).unwrap_or(0L).to_int()
+    let elem_ty : @sema.Ty = match rec_ty {
+      Tuple(es) if idx >= 0 && idx < es.length() => es[idx]
+      _ => expected.unwrap_or(Error)
+    }
+    return CoreExpr::TupleIndex(tuple=rec, index=idx, ty=elem_ty, span=sp)
+  }
+  match rec_ty {
+    NamedTuple(fields) => {
+      for i, f in fields {
+        if f.0 == field_tok {
+          return CoreExpr::NamedTupleField(
+            record=rec,
+            name=field_tok,
+            index=i,
+            arity=fields.length(),
+            ty=f.1,
+            span=sp,
+          )
+        }
+      }
+      raise UnknownField(ty=rec_ty, field=field_tok, span=field_span)
+    }
+    Named(..) => {
+      let adt = ctx.sema_env.inspect_adt(
+        rec_ty,
+        from_pkg=ctx.pkg_name,
+        span=sp,
+      ) catch {
+        _ => OpaqueSealed
+      }
+      if adt is Record(fields~, ..) {
+        for fv in fields {
+          if fv.name == field_tok {
+            return CoreExpr::Field(
+              record=rec,
+              name=field_tok,
+              ty=fv.ty,
+              span=sp,
+            )
+          }
+        }
+      }
+      CoreExpr::Field(
+        record=rec,
+        name=field_tok,
+        ty=expected.unwrap_or(Error),
+        span=sp,
+      )
+    }
+    _ =>
+      .Field(record=rec, name=field_tok, ty=expected.unwrap_or(Error), span=sp)
+  }
+}
+
+///|
+/// Drains any postponed `FieldExpr` holes accumulated during body lowering
+/// once receiver `Meta`s have been solved.
+fn BodyElabCtx::drain_pending_fields(
+  self : BodyElabCtx,
+  body : CoreExpr,
+) -> CoreExpr raise ElabError {
+  if self.pending_fields.is_empty() {
+    return body
+  }
+  given ctx : BodyElabCtx = self
+  let items = self.pending_fields.copy()
+  self.pending_fields.clear()
+  for pf in items {
+    let zrec_ty = self.eval_ty(self.meta_ctx.zonk(pf.record.ty()), pf.span)
+    let resolved : CoreExpr = if zrec_ty is Meta(_) {
+      .Field(
+        record=pf.record,
+        name=pf.field_name,
+        ty=self.meta_ctx.zonk(pf.pending_ty),
+        span=pf.span,
+      )
+    } else {
+      let expr = resolve_field_access(
+        pf.record,
+        pf.field_name,
+        pf.is_index,
+        None,
+        pf.span,
+        field_span=pf.field_span,
+      )
+      ignore(self.meta_ctx.try_unify(pf.pending_ty, expr.ty(), span=pf.span))
+      expr
+    }
+    self.holes[pf.hole_id] = resolved
+  }
+  zonk_expr(body, self.meta_ctx, self.holes, strict_holes=false)
+}
+
+///|
+/// Applies standard value-preserving primitive widening coercions
+/// (`Int32 -> Int64`, `UInt32 -> UInt64`, `Float -> Double`) when an expression
+/// with a concrete narrow primitive type is checked against a wider expected type.
+fn maybe_widen_expr(
+  expr : CoreExpr,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr {
+  guard expected is Some(exp) else { return expr }
+  match expr {
+    Local(_, ..)
+    | Field(..)
+    | NamedTupleField(..)
+    | TupleIndex(..)
+    | Call(..)
+    | MethodCall(..)
+    | Global(..) => ()
+    _ => return expr
+  }
+  let to_ty = match exp {
+    Prim(Int64 | UInt64 | Double) => exp
+    Prim(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Option(_)
+    | Tuple(_)
+    | NamedTuple(_)
+    | Arrow(..)
+    | Error => return expr
+    _ => ctx.eval_ty_quiet(exp, sp)
+  }
+  if !(to_ty is Prim(Int64 | UInt64 | Double)) {
+    return expr
+  }
+  let from_ty = ctx.eval_ty_quiet(expr.ty(), sp)
+  if from_ty == to_ty {
+    return expr
+  }
+  match (from_ty, to_ty) {
+    (Prim(Int32), Prim(Int64)) =>
+      .MethodCall(
+        receiver=expr,
+        name="to_int64",
+        args=[],
+        cascade=false,
+        ty=Prim(Int64),
+        span=sp,
+      )
+    (Prim(UInt32), Prim(UInt64)) =>
+      .MethodCall(
+        receiver=expr,
+        name="to_uint64",
+        args=[],
+        cascade=false,
+        ty=Prim(UInt64),
+        span=sp,
+      )
+    (Prim(Float), Prim(Double)) =>
+      .MethodCall(
+        receiver=expr,
+        name="to_double",
+        args=[],
+        cascade=false,
+        ty=Prim(Double),
+        span=sp,
+      )
+    _ => expr
+  }
+}
+
+///|
+fn ty_is_concrete_membrane_head(ty : @sema.Ty) -> Bool {
+  match ty {
+    Prim(_) | Named(..) | Option(_) | Tuple(_) | NamedTuple(_) => true
+    _ => false
+  }
+}
+
+///|
+fn tys_clearly_mismatched(expected : @sema.Ty, actual : @sema.Ty) -> Bool {
+  if expected == actual {
+    return false
+  }
+  match (expected, actual) {
+    (Prim(a), Prim(b)) => a != b
+    (Prim(_), Named(..) | Option(_) | Tuple(_) | NamedTuple(_)) => true
+    (Named(..) | Option(_) | Tuple(_) | NamedTuple(_), Prim(_)) => true
+    (Named(def=d1, ..), Named(def=d2, ..)) =>
+      !d1.name.is_empty() && !d2.name.is_empty() && d1.name != d2.name
+    _ => false
+  }
+}

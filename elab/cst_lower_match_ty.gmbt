@@ -1,0 +1,476 @@
+///|
+#@graft_macros.enum_meta
+priv enum WhereBoundOp {
+  NoneOp
+  ColonOp
+  EqOp
+  EqEqOp
+}
+
+///|
+fn parse_where_bound_parts(ch : @coppice.SyntaxNode) -> #(
+  op : WhereBoundOp,
+  lhs : @coppice.SyntaxNode?,
+  rhs : Array[@coppice.SyntaxNode],
+) {
+  let mut op : WhereBoundOp =.NoneOp
+  let mut lhs : @coppice.SyntaxNode? = None
+  let rhs : Array[@coppice.SyntaxNode] = []
+  for el in cst_sig_elements(ch) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == Colon {
+          op = ColonOp
+        } else if tk == Eq {
+          op = EqOp
+        } else if tk == EqEq {
+          op = EqEqOp
+        }
+      }
+      Node(sub) =>
+        if !op.is_none_op() {
+          rhs.push(sub)
+        } else if lhs is None {
+          lhs = Some(sub)
+        }
+    }
+  }
+  #(op~, lhs~, rhs~)
+}
+
+///|
+fn lower_const_where_expr_as_ty(
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String,
+) using (ctx : BodyElabCtx) -> @sema.Ty raise ElabError {
+  let raw = node.text().trim().to_owned()
+  if cst_parse_int64_text(raw) is Some(n) {
+    return ConstInt(n)
+  }
+  if raw == "true" {
+    return ConstBool(true)
+  }
+  if raw == "false" {
+    return ConstBool(false)
+  }
+  let parsed = @cst.parse_cst(@graft_macros.fmt_str!("type __W = {:s}", raw))
+  for item in cst_child_nodes(parsed.root) {
+    if @cst.GKind::from_raw(item.kind()) == TypeAliasItem {
+      let mut saw_eq = false
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) =>
+            if @cst.GKind::from_raw(tok.kind()) == Eq {
+              saw_eq = true
+            }
+          Node(sub) => if saw_eq { return ctx.lower_ty(sub, owner_hint~) }
+        }
+      }
+    }
+  }
+  let res : @sema.Ty =.Param(raw)
+  res
+}
+
+///|
+fn parse_subset_op_name(sop : String) -> @sema.SubsetOp? {
+  match sop {
+    "pick" => Some(Pick)
+    "drop" => Some(Drop)
+    "drop_if_present" => Some(DropIfPresent)
+    "diff" => Some(Diff)
+    "canonical" => Some(Canonical)
+    _ => None
+  }
+}
+
+///|
+fn register_subset_op_attr(
+  attrs : Array[String],
+  id : @sema.TypeId,
+  span : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  if cst_extract_attr_string_arg(attrs, "#graft.subset_op(") is Some(sop) {
+    match parse_subset_op_name(sop) {
+      Some(op) => {
+        if op is Canonical && ctx.pkg_name != "graft-lang/std/tuple" {
+          raise Custom(
+            message=@graft_macros.fmt_str!(
+              "`#graft.subset_op(\"canonical\")` is restricted strictly to `graft-lang/std/tuple` (found in `{:s}`)",
+              ctx.pkg_name,
+            ),
+            span~,
+          )
+        }
+        if !ctx.subset_defs.any(fn(pair) { pair.0 == id }) {
+          ctx.subset_defs.push((id, op))
+        }
+      }
+      None =>
+        raise Custom(
+          message=@graft_macros.fmt_str!(
+            "unknown `#graft.subset_op(\"{:s}\")`; expected \"pick\", \"drop\", \"drop_if_present\", \"diff\", or \"canonical\"",
+            sop,
+          ),
+          span~,
+        )
+    }
+  }
+}
+
+///|
+fn register_fast_path_attr(
+  attrs : Array[String],
+  id : @sema.TypeId,
+  span : @syn.Span,
+) using (ctx : BodyElabCtx) -> Unit raise ElabError {
+  if cst_extract_attr_string_arg(attrs, "#graft.fast_path(") is Some(fp) {
+    if ctx.pkg_name != "graft-lang/std/tuple" {
+      raise Custom(
+        message=@graft_macros.fmt_str!(
+          "`#graft.fast_path({:s})` is restricted strictly to `graft-lang/std/tuple` (found in `{:s}`)",
+          fp,
+          ctx.pkg_name,
+        ),
+        span~,
+      )
+    }
+    match fp {
+      "concat" => ctx.match_env.register_fast_path(concat_id=id)
+      "map" => ctx.match_env.register_fast_path(map_id=id)
+      "size" => ctx.match_env.register_fast_path(size_id=id)
+      "has_key" => ctx.match_env.register_fast_path(has_key_id=id)
+      "field_type" => ctx.match_env.register_fast_path(field_type_id=id)
+      "canonical" => ctx.match_env.register_fast_path(canonical_id=id)
+      _ => ()
+    }
+  }
+}
+
+///|
+/// Lowers a CST `WhereClause` into `Array[CoreWhereBound]` covering:
+/// `All[R, Tr]`, `AllDistinct[N]`, `Size[N] == Size[V]`, `C::Elem : Bound`, `C::Elem = Ty`.
+fn BodyElabCtx::lower_where_clause(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String = "where",
+) -> Array[CoreWhereBound] raise ElabError {
+  given ctx : BodyElabCtx = self
+  let out : Array[CoreWhereBound] = []
+  for ch in cst_child_nodes(node) {
+    if @cst.GKind::from_raw(ch.kind()) != WhereBound {
+      continue
+    }
+    let #(op~, lhs~, rhs~) = parse_where_bound_parts(ch)
+    guard lhs is Some(ln) else { continue }
+    let lk = @cst.GKind::from_raw(ln.kind())
+    if lk == BinaryExpr {
+      // Const guard parsed as `BinaryExpr`: e.g. `N == M`
+      let bchs = cst_child_nodes(ln)
+      let mut bop = ""
+      for bel in cst_sig_elements(ln) {
+        if bel is Token(btok) {
+          bop = btok.text()
+          break
+        }
+      }
+      if bop == "==" && bchs.length() >= 2 {
+        let l_ty = lower_const_where_expr_as_ty(bchs[0], owner_hint~)
+        let r_ty = lower_const_where_expr_as_ty(bchs[1], owner_hint~)
+        out.push(ConstEq(lhs=l_ty, rhs=r_ty))
+      } else if bchs.length() >= 2 {
+        let op_name = match bop {
+          "!=" => Some("ConstNe")
+          "<" => Some("ConstIntLt")
+          "<=" => Some("ConstIntLe")
+          ">" => Some("ConstIntGt")
+          ">=" => Some("ConstIntGe")
+          _ => None
+        }
+        match op_name {
+          Some(oname) => {
+            let l_ty = lower_const_where_expr_as_ty(bchs[0], owner_hint~)
+            let r_ty = lower_const_where_expr_as_ty(bchs[1], owner_hint~)
+            out.push(
+              ConstEq(
+                lhs=cst_fold_const_bin_ty(oname, l_ty, r_ty),
+                rhs=ConstBool(true),
+              ),
+            )
+          }
+          None =>
+            raise Custom(
+              message=@graft_macros.fmt_str!(
+                "unsupported where-clause const constraint operator '{:s}'",
+                bop,
+              ),
+              span=ctx.span_of(ln),
+            )
+        }
+      }
+      continue
+    }
+    if op.is_eq_eq_op() && !rhs.is_empty() {
+      let lhs_ty = ctx.lower_ty(ln, owner_hint~)
+      let rhs_ty = ctx.lower_ty(rhs[0], owner_hint~)
+      out.push(ConstEq(lhs=lhs_ty, rhs=rhs_ty))
+      continue
+    }
+    if op.is_colon_op() && !rhs.is_empty() {
+      let lhs_ty = ctx.lower_ty(ln, owner_hint~)
+      for rn in rhs {
+        let tid = ctx.resolve_trait_ref(rn.text().trim().to_owned())
+        out.push(AssocBound(proj=lhs_ty, trait_id=tid))
+      }
+      continue
+    }
+    if op.is_eq_op() && !rhs.is_empty() {
+      let lhs_ty = ctx.lower_ty(ln, owner_hint~)
+      let rhs_ty = ctx.lower_ty(rhs[0], owner_hint~)
+      out.push(AssocEq(proj=lhs_ty, rhs=rhs_ty))
+      continue
+    }
+    if lk == NamedType {
+      let (_, wname, wargs) = cst_parse_named_type_parts(ln)
+      if wname == "All" && wargs.length() == 2 {
+        let target_ty = ctx.lower_ty(wargs[0], owner_hint~)
+        let tid = ctx.resolve_trait_ref(wargs[1].text().trim().to_owned())
+        out.push(All(target=target_ty, trait_id=tid))
+      } else if wname == "AllDistinct" && wargs.length() == 1 {
+        let target_ty = ctx.lower_ty(wargs[0], owner_hint~)
+        out.push(AllDistinct(target=target_ty))
+      }
+    }
+  }
+  out
+}
+
+///|
+fn BodyElabCtx::lower_match_ty_arm(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  owner_hint~ : String,
+) -> @sema.MatchTyArm raise ElabError {
+  let chs = cst_child_nodes(node)
+  let sp = self.span_of(node)
+  if chs.length() < 2 {
+    return { pat: Wildcard, rhs: Error, span: sp, }
+  }
+  let pat = self.lower_match_ty_pat(chs[0], top_rhs_text=chs[1].text())
+  let pat_vars : Array[String] = []
+  cst_collect_free_params_pat(pat, pat_vars)
+  let pat_const_kinds : Map[String, @sema.ErasedTypeParamKind] = Map([])
+  collect_pat_erased_const_kinds(self.sema_env, pat, pat_const_kinds)
+  self.push_type_params(pat_vars, [], const_kinds=pat_const_kinds)
+  defer self.pop_type_params()
+  let rhs = self.lower_ty(chs[1], owner_hint~)
+  { pat, rhs, span: sp, }
+}
+
+///|
+/// Lowers a `MatchTypeItem` (`pub type Foo[A, B] = match ... { ... }`) into a
+/// `@sema.MatchTypeDecl` and registers it in `match_env`.
+/// Enforces that `#graft.fast_path(...)` is restricted strictly to `graft-lang/std/tuple`,
+/// and parses `#graft.subset_op("pick"|"drop"|"drop_if_present"|"diff")` into `subset_defs`.
+fn BodyElabCtx::register_match_type_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> Unit raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let attrs = cst_extract_attrs(node)
+  let mut name = ""
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut hkts : Array[String] = []
+  let mut const_kinds : Map[String, @sema.ErasedTypeParamKind] = Map([])
+  let mut scrut_node : @coppice.SyntaxNode? = None
+  let arm_nodes : Array[@coppice.SyntaxNode] = []
+  let mut saw_type_kw = false
+  let mut saw_match_kw = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwType {
+          saw_type_kw = true
+        } else if tk == KwMatch {
+          saw_match_kw = true
+        } else if saw_type_kw &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList {
+          let (t, h, _) = cst_parse_type_param_list(sub)
+          tps = t
+          hkts = h
+          const_kinds = cst_parse_const_param_kinds(sub)
+        } else if saw_match_kw && sk == MatchTyArm {
+          arm_nodes.push(sub)
+        } else if saw_match_kw && scrut_node is None {
+          scrut_node = Some(sub)
+        }
+      }
+    }
+  }
+  if name.is_empty() {
+    return
+  }
+  let tp_names = tps.map(fn(tp) { tp.name })
+  let id : @sema.TypeId = { pkg: ctx.pkg_name, name, }
+  ctx.match_type_names[name] = id
+  ctx.push_type_params(tp_names, hkts, const_kinds~)
+  defer ctx.pop_type_params()
+  let scrutinee : @sema.Ty = match scrut_node {
+    Some(sn) => ctx.lower_ty(sn, owner_hint=name)
+    None => if tp_names.is_empty() { .Error } else { .Param(tp_names[0]) }
+  }
+  let arms : Array[@sema.MatchTyArm] = []
+  for an in arm_nodes {
+    arms.push(ctx.lower_match_ty_arm(an, owner_hint=name))
+  }
+  ctx.match_env.register(
+    {
+      id,
+      type_params: tp_names,
+      scrutinee,
+      arms,
+      origin:.UserDeclared,
+      span: sp,
+    },
+  ) catch {
+    e => raise SemaFailed(e)
+  }
+  register_fast_path_attr(attrs, id, sp)
+  register_subset_op_attr(attrs, id, sp)
+}
+
+///|
+/// Registers a parameterized `TypeAliasItem` in `match_env` as a 1-arm Match Type
+/// when it expands structural/Match-Type expressions, or returns `CoreDecl::TypeAlias`.
+fn BodyElabCtx::register_type_alias_item(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+) -> CoreDecl? raise ElabError {
+  given ctx : BodyElabCtx = self
+  let sp = ctx.span_of(node)
+  let vis = cst_parse_visibility(node)
+  let docs = cst_extract_docs(node)
+  let attrs = cst_extract_attrs(node)
+  let mut name = ""
+  let mut tps : Array[@syn.TypeParam] = []
+  let mut hkts : Array[String] = []
+  let mut const_kinds : Map[String, @sema.ErasedTypeParamKind] = Map([])
+  let mut rhs_node : @coppice.SyntaxNode? = None
+  let mut saw_type_kw = false
+  let mut saw_eq = false
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwType {
+          saw_type_kw = true
+        } else if tk == Eq {
+          saw_eq = true
+        } else if saw_type_kw &&
+          !saw_eq &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList && !saw_eq {
+          let (t, h, _) = cst_parse_type_param_list(sub)
+          tps = t
+          hkts = h
+          const_kinds = cst_parse_const_param_kinds(sub)
+        } else if saw_eq && rhs_node is None {
+          rhs_node = Some(sub)
+        }
+      }
+    }
+  }
+  if name.is_empty() {
+    return None
+  }
+  if attrs.any(attr_is_erased) {
+    return None
+  }
+  if rhs_node is None {
+    if !saw_eq {
+      if cst_extract_attr_string_arg(attrs, "#graft.intrinsic(") is Some(_) {
+        return None
+      }
+      let raw_code = node.text().trim().to_owned()
+      if !raw_code.is_empty() {
+        return Some(.RawBlock(code=raw_code, span=sp))
+      }
+    }
+    return None
+  }
+  let tp_names = tps.map(fn(tp) { tp.name })
+  let id : @sema.TypeId = { pkg: ctx.pkg_name, name, }
+  ctx.push_type_params(tp_names, hkts, const_kinds~)
+  defer ctx.pop_type_params()
+  let target = ctx.lower_ty(rhs_node.unwrap(), owner_hint=name)
+  if ty_contains_maybe_error(target) {
+    raise EffectMismatch(
+      reason="E4168: error polymorphism `raise?` is not allowed in type aliases",
+      span=sp,
+    )
+  }
+  register_fast_path_attr(attrs, id, sp)
+  register_subset_op_attr(attrs, id, sp)
+  let target_is_structural = match target {
+    MatchTypeApp(..)
+    | FromStructApp(_)
+    | Tuple(_)
+    | NamedTuple(_)
+    | RowSpine(_)
+    | TupleSpine(_) => true
+    _ => false
+  }
+  let is_structural = ty_requires_monomorph(target, []) ||
+    (!tp_names.is_empty() && target_is_structural)
+  if is_structural {
+    ctx.match_type_names[name] = id
+    let scrut : @sema.Ty = if tp_names.is_empty() {
+      .Prim(Unit)
+    } else {
+      .Param(tp_names[0])
+    }
+    ctx.match_env.register(
+      {
+        id,
+        type_params: tp_names,
+        scrutinee: scrut,
+        arms: [{ pat: Wildcard, rhs: target, span: sp, }],
+        origin:.UserDeclared,
+        span: sp,
+      },
+    ) catch {
+      e => raise SemaFailed(e)
+    }
+    ctx.sema_env.suppress_mbti_alias(id)
+    return None
+  }
+  ctx.match_type_names.remove(name)
+  ctx.sema_env.register_gmbt_alias(id, type_params=tp_names, target~)
+  ctx.plain_aliases[id] = (tp_names, target)
+  let decl : CoreDecl =.TypeAlias(
+    vis~,
+    name~,
+    type_params=tp_names,
+    target~,
+    attrs~,
+    docs~,
+    span=sp,
+  )
+  Some(decl)
+}

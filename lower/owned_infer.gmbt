@@ -1,0 +1,3063 @@
+///|
+/// Conservative FBIP / Perceus codegen passes for MoonBit 1.0:
+/// 1. Pre-projection upfront destructuring (`let (__f0, __f1, ...) = r`) when
+///    projections of an immutable tuple/row local are interleaved with calls,
+///    preventing `Moonc.Drop_specialization.flush_all_increfs`.
+/// 2. Immutable snapshotting (`let __snap = cur`) when a non-captured `mut`
+///    local is projected multiple times inside an aggregate rebuild, restoring
+///    `Drop_specialization` pairing.
+/// 3. Strictly sound automatic `#owned(p1, p2, ...)` inference for synthesized
+///    `#doc(hidden)` functions and `#graft.export_mbt` functions whose
+///    non-scalar parameters are definitively consumed on all normal return paths.
+
+///|
+/// Returns `true` iff `ty` is definitely a scalar / unboxed primitive or unit
+/// type where `#owned(...)` carries no Perceus RC benefit.
+fn is_definitely_scalar_ty(ty : @sema.Ty) -> Bool {
+  match normalize_spine_for_lower(ty) {
+    Prim(
+      Unit
+      | Bool
+      | Byte
+      | Char
+      | Int16
+      | Int32
+      | Int64
+      | UInt16
+      | UInt32
+      | UInt64
+      | Float
+      | Double,
+    ) => true
+    Tuple(items) =>
+      if items.is_empty() {
+        true
+      } else if items.length() == 1 {
+        is_definitely_scalar_ty(items[0])
+      } else {
+        false
+      }
+    NamedTuple(fields) =>
+      if fields.is_empty() {
+        true
+      } else if fields.length() == 1 {
+        is_definitely_scalar_ty(fields[0].1)
+      } else {
+        false
+      }
+    Option(inner) => is_definitely_scalar_ty(inner)
+    Named(def~, args~) =>
+      if args.is_empty() && (def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg)) {
+        match def.name {
+          "Unit"
+          | "Bool"
+          | "Byte"
+          | "Char"
+          | "Int"
+          | "Int16"
+          | "Int32"
+          | "Int64"
+          | "UInt"
+          | "UInt16"
+          | "UInt32"
+          | "UInt64"
+          | "Float"
+          | "Double" => true
+          _ => false
+        }
+      } else if args.length() == 1 && def.is_builtin("Option") {
+        is_definitely_scalar_ty(args[0])
+      } else {
+        false
+      }
+    Error
+    | Meta(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | CompileError(_) => true
+    _ => false
+  }
+}
+
+///|
+/// Parses all parameter names listed inside `#<attr_name>(p1, p2, ...)` attributes.
+/// Returns `(has_bare_attr, param_set)`.
+fn parse_attr_param_set(
+  attrs : Array[String],
+  attr_name : String,
+) -> (Bool, Map[String, Bool]) {
+  let bare = @graft_macros.fmt_str!("#{:s}", attr_name)
+  let prefix = @graft_macros.fmt_str!("#{:s}(", attr_name)
+  let out : Map[String, Bool] = Map([])
+  let mut has_bare = false
+  for raw in attrs {
+    let trimmed = raw.trim().to_owned()
+    if trimmed == bare {
+      has_bare = true
+    } else if trimmed.has_prefix(prefix) && trimmed.has_suffix(")") {
+      let inner = trimmed.clamped_view(
+        start=prefix.length(),
+        end=trimmed.length() - 1,
+      ).to_owned()
+      for part in split_top_level_commas(inner) {
+        let name = part.trim().to_owned()
+        if !name.is_empty() {
+          out[name] = true
+        }
+      }
+    }
+  }
+  (has_bare, out)
+}
+
+///|
+/// Returns `true` iff `attrs` contains more than one `#owned(...)` attribute.
+fn has_duplicate_owned_attrs(attrs : Array[String]) -> Bool {
+  let mut count = 0
+  for raw in attrs {
+    let trimmed = raw.trim().to_owned()
+    if trimmed.has_prefix("#owned(") && trimmed.has_suffix(")") {
+      count += 1
+      if count >= 2 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Merges all existing `#owned(...)` attributes in `attrs` together with
+/// `new_params` into a single `#owned(p1, p2, ...)` attribute (preventing
+/// `moonc` `[0043]` duplicate attribute warnings), inserting cleanly before
+/// `#doc(hidden)` if no `#owned(...)` was present.
+fn merge_owned_attr(
+  attrs : Array[String],
+  new_params : Array[String],
+) -> Array[String] {
+  if new_params.is_empty() && !has_duplicate_owned_attrs(attrs) {
+    return attrs
+  }
+  let out : Array[String] = []
+  let names : Array[String] = []
+  let seen : Map[String, Bool] = Map([])
+  let mut first_owned_idx : Int32 = -1
+  for raw in attrs {
+    let trimmed = raw.trim().to_owned()
+    if trimmed.has_prefix("#owned(") && trimmed.has_suffix(")") {
+      if first_owned_idx < 0 {
+        first_owned_idx = out.length()
+        out.push("")
+      }
+      let inner = trimmed.clamped_view(start=7, end=trimmed.length() - 1).to_owned()
+      for part in split_top_level_commas(inner) {
+        let p = part.trim().to_owned()
+        if !p.is_empty() && !seen.contains(p) {
+          seen[p] = true
+          names.push(p)
+        }
+      }
+    } else {
+      out.push(raw)
+    }
+  }
+  for np in new_params {
+    let p = np.trim().to_owned()
+    if !p.is_empty() && !seen.contains(p) {
+      seen[p] = true
+      names.push(p)
+    }
+  }
+  if names.is_empty() {
+    return attrs
+  }
+  let merged_attr = @graft_macros.fmt_str!("#owned({:s})", names.join(", "))
+  if first_owned_idx >= 0 {
+    out[first_owned_idx] = merged_attr
+    return out
+  }
+  let mut hidden_idx = -1
+  for i, a in out {
+    if is_doc_hidden_attr(a) {
+      hidden_idx = i
+      break
+    }
+  }
+  if hidden_idx >= 0 {
+    out.insert(hidden_idx, merged_attr)
+  } else {
+    out.push(merged_attr)
+  }
+  out
+}
+
+///|
+/// Returns `true` iff `expr` contains any opaque `Passthrough`/`Raw` node or
+/// unlowered `Hole`/`InlineMatch`/`TuplePrim`.
+fn expr_has_opaque_for_owned(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Passthrough(..) | Raw(..) | Hole(..) | InlineMatch(..) | TuplePrim(..) =>
+      true
+    _ => any_core_expr_children(expr, expr_has_opaque_for_owned)
+  }
+}
+
+///|
+fn is_direct_local_id(expr : @elab.CoreExpr, pid : Int32) -> Bool {
+  match expr {
+    Local(id, ..) => id.id() == pid
+    Ascribe(expr=inner, ..) => is_direct_local_id(inner, pid)
+    _ => false
+  }
+}
+
+///|
+fn pat_collect_bound_ids(pat : @elab.CorePat, out : Array[Int32]) -> Unit {
+  match pat {
+    Wildcard | Lit(_) => ()
+    Bind(id, ..) => out.push(id.id())
+    Array(prefix~, rest~, suffix~) => {
+      for p in prefix {
+        pat_collect_bound_ids(p, out)
+      }
+      if rest is Some(rid) {
+        out.push(rid.id())
+      }
+      for p in suffix {
+        pat_collect_bound_ids(p, out)
+      }
+    }
+    Alias(pat=inner, binder~, ..) => {
+      out.push(binder.id())
+      pat_collect_bound_ids(inner, out)
+    }
+    _ => visit_core_pat_children(pat, fn(p) { pat_collect_bound_ids(p, out) })
+  }
+}
+
+///|
+fn unwrap_ascribe_local_id(expr : @elab.CoreExpr) -> (Int32, @sema.Ty)? {
+  match expr {
+    Local(id, ty~, ..) => Some((id.id(), ty))
+    Ascribe(expr=inner, ..) => unwrap_ascribe_local_id(inner)
+    _ => None
+  }
+}
+
+///|
+fn is_tracked_local_bool(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, Bool],
+) -> Bool {
+  match expr {
+    Local(id, ..) => tracked.contains(id.id())
+    Ascribe(expr=inner, ..) => is_tracked_local_bool(inner, tracked)
+    _ => false
+  }
+}
+
+///|
+fn is_direct_projection_of_bool(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, Bool],
+) -> Bool {
+  match expr {
+    Ascribe(expr=inner, ..) => is_direct_projection_of_bool(inner, tracked)
+    Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..) => is_tracked_local_bool(e, tracked)
+    _ => false
+  }
+}
+
+///|
+fn with_added_bool_ids(
+  tracked : Map[Int32, Bool],
+  ids : Array[Int32],
+  f : () -> Bool,
+) -> Bool {
+  let added : Array[Int32] = []
+  for id in ids {
+    if !tracked.contains(id) {
+      tracked[id] = true
+      added.push(id)
+    }
+  }
+  let res = f()
+  for id in added {
+    tracked.remove(id)
+  }
+  res
+}
+
+///|
+/// Single-pass O(N) check returning `true` iff `tracked` has ANY borrowed /
+/// non-consuming wholesale use (passed to unknown call/method, indexed,
+/// compared, projected in non-tail position, or discarded).
+fn param_has_borrowed_use_set(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, Bool],
+  in_tail : Bool,
+) -> Bool {
+  let check_tail_slot = fn(slot : @elab.CoreExpr) -> Bool {
+    if in_tail &&
+      (is_tracked_local_bool(slot, tracked) ||
+        is_direct_projection_of_bool(slot, tracked)) {
+      false
+    } else {
+      param_has_borrowed_use_set(slot, tracked, false)
+    }
+  }
+  match expr {
+    Local(id, ..) => tracked.contains(id.id()) && !in_tail
+    Lit(_, ..)
+    | Global(..)
+    | MethodRef(..)
+    | ConstValue(..)
+    | Hole(..)
+    | Passthrough(..)
+    | Raw(..) => false
+    Ascribe(expr=e, ..) => param_has_borrowed_use_set(e, tracked, in_tail)
+    Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..) =>
+      if is_tracked_local_bool(e, tracked) {
+        !in_tail
+      } else {
+        param_has_borrowed_use_set(e, tracked, false)
+      }
+    Tuple(elems~, ..) | Array(elems~, ..) => elems.any(check_tail_slot)
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      fields.any(fn(f) { check_tail_slot(f.1) })
+    RecordUpdate(base~, fields~, ..) =>
+      check_tail_slot(base) || fields.any(fn(f) { check_tail_slot(f.1) })
+    NamedTupleUpdate(base~, updates~, ..) =>
+      check_tail_slot(base) || updates.any(fn(u) { check_tail_slot(u.1) })
+    Ctor(args~, ..) | DotVariant(args~, ..) =>
+      args.any(fn(a) { check_tail_slot(a.1) })
+    MapLit(entries~, ..) => entries.any(fn(e) { check_tail_slot(e.1) })
+    Let(val~, body~, ..) =>
+      param_has_borrowed_use_set(val, tracked, false) ||
+        param_has_borrowed_use_set(body, tracked, in_tail)
+    LetPat(pat~, val~, body~, ..) => {
+      if is_tracked_local_bool(val, tracked) {
+        let bound : Array[Int32] = []
+        pat_collect_bound_ids(pat, bound)
+        return with_added_bool_ids(
+          tracked,
+          bound,
+          fn() { param_has_borrowed_use_set(body, tracked, in_tail) },
+        )
+      }
+      if val is Tuple(elems~, ..) {
+        let slots : Array[Int32] = []
+        let mut other_bad = false
+        for idx, el in elems {
+          if is_tracked_local_bool(el, tracked) {
+            slots.push(idx)
+          } else if param_has_borrowed_use_set(el, tracked, false) {
+            other_bad = true
+          }
+        }
+        if other_bad {
+          return true
+        }
+        if !slots.is_empty() {
+          let bound : Array[Int32] = []
+          pat_collect_tuple_slot_bound_ids(pat, slots, bound)
+          return with_added_bool_ids(
+            tracked,
+            bound,
+            fn() { param_has_borrowed_use_set(body, tracked, in_tail) },
+          )
+        }
+      }
+      param_has_borrowed_use_set(val, tracked, false) ||
+        param_has_borrowed_use_set(body, tracked, in_tail)
+    }
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) =>
+      stmts.any(fn(s) { param_has_borrowed_use_set(s, tracked, false) }) ||
+        param_has_borrowed_use_set(last, tracked, in_tail)
+    Guard(cond~, otherwise~, body~, ..) =>
+      param_has_borrowed_use_set(cond, tracked, false) ||
+        any_opt_core_expr(
+          otherwise,
+          fn(o) { param_has_borrowed_use_set(o, tracked, false) },
+        ) ||
+        param_has_borrowed_use_set(body, tracked, in_tail)
+    Defer(expr=d, body~, ..) =>
+      param_has_borrowed_use_set(d, tracked, false) ||
+        param_has_borrowed_use_set(body, tracked, in_tail)
+    If(cond~, then_~, else_~, ..) =>
+      param_has_borrowed_use_set(cond, tracked, false) ||
+        param_has_borrowed_use_set(then_, tracked, in_tail) ||
+        any_opt_core_expr(
+          else_,
+          fn(el) { param_has_borrowed_use_set(el, tracked, in_tail) },
+        )
+    Match(scrut~, arms~, ..) => {
+      if is_tracked_local_bool(scrut, tracked) {
+        return arms.any(
+          fn(a) {
+            let bound : Array[Int32] = []
+            pat_collect_bound_ids(a.pat, bound)
+            with_added_bool_ids(
+              tracked,
+              bound,
+              fn() {
+                any_opt_core_expr(
+                  a.guard_,
+                  fn(g) { param_has_borrowed_use_set(g, tracked, false) },
+                ) ||
+                  param_has_borrowed_use_set(a.body, tracked, in_tail)
+              },
+            )
+          },
+        )
+      }
+      if scrut is Tuple(elems~, ..) {
+        let slots : Array[Int32] = []
+        let mut other_bad = false
+        for idx, el in elems {
+          if is_tracked_local_bool(el, tracked) {
+            slots.push(idx)
+          } else if param_has_borrowed_use_set(el, tracked, false) {
+            other_bad = true
+          }
+        }
+        if other_bad {
+          return true
+        }
+        if !slots.is_empty() {
+          return arms.any(
+            fn(a) {
+              let bound : Array[Int32] = []
+              pat_collect_tuple_slot_bound_ids(a.pat, slots, bound)
+              with_added_bool_ids(
+                tracked,
+                bound,
+                fn() {
+                  any_opt_core_expr(
+                    a.guard_,
+                    fn(g) { param_has_borrowed_use_set(g, tracked, false) },
+                  ) ||
+                    param_has_borrowed_use_set(a.body, tracked, in_tail)
+                },
+              )
+            },
+          )
+        }
+      }
+      param_has_borrowed_use_set(scrut, tracked, false) ||
+        arms.any(
+          fn(a) {
+            any_opt_core_expr(
+              a.guard_,
+              fn(g) { param_has_borrowed_use_set(g, tracked, false) },
+            ) ||
+              param_has_borrowed_use_set(a.body, tracked, in_tail)
+          },
+        )
+    }
+    Try(body~, catch_~, noraise_~, ..) =>
+      param_has_borrowed_use_set(body, tracked, in_tail && noraise_ is None) ||
+        catch_.any(
+          fn(a) {
+            any_opt_core_expr(
+              a.guard_,
+              fn(g) { param_has_borrowed_use_set(g, tracked, false) },
+            ) ||
+              param_has_borrowed_use_set(a.body, tracked, in_tail)
+          },
+        ) ||
+        (match noraise_ {
+          Some(nr) =>
+            nr.any(
+              fn(a) {
+                any_opt_core_expr(
+                  a.guard_,
+                  fn(g) { param_has_borrowed_use_set(g, tracked, false) },
+                ) ||
+                  param_has_borrowed_use_set(a.body, tracked, in_tail)
+              },
+            )
+          None => false
+        })
+    Return(value~, ..) =>
+      any_opt_core_expr(
+        value,
+        fn(v) { param_has_borrowed_use_set(v, tracked, true) },
+      )
+    LetFn(params~, fn_body~, body~, ..) =>
+      any_core_params_defaults(
+        params,
+        fn(de) { param_has_borrowed_use_set(de, tracked, false) },
+      ) ||
+        param_has_borrowed_use_set(fn_body, tracked, false) ||
+        param_has_borrowed_use_set(body, tracked, in_tail)
+    InlineMatch(..) | TuplePrim(..) => true
+    _ =>
+      any_core_expr_children(
+        expr,
+        fn(c) { param_has_borrowed_use_set(c, tracked, false) },
+      )
+  }
+}
+
+///|
+fn param_has_borrowed_use(
+  expr : @elab.CoreExpr,
+  pid : Int32,
+  in_tail : Bool,
+) -> Bool {
+  let tracked : Map[Int32, Bool] = Map([(pid, true)])
+  param_has_borrowed_use_set(expr, tracked, in_tail)
+}
+
+///|
+/// Returns `true` iff every early `Return` inside `expr` also consumes `pid`.
+fn all_early_returns_consume_param(expr : @elab.CoreExpr, pid : Int32) -> Bool {
+  match expr {
+    Return(value~, ..) =>
+      match value {
+        Some(v) => expr_definitely_consumes_param(v, pid)
+        None => false
+      }
+    Lambda(..) => true
+    LetFn(body~, ..) => all_early_returns_consume_param(body, pid)
+    InlineMatch(..) | TuplePrim(..) => false
+    _ =>
+      !any_core_expr_children(
+        expr,
+        fn(c) { !all_early_returns_consume_param(c, pid) },
+      )
+  }
+}
+
+///|
+/// Collects bound local IDs ONLY from the sub-patterns corresponding to `slots`
+/// of a tuple pattern (plus any whole-tuple `Bind`/`Alias` binder that aliases
+/// the entire tuple, so escaping tuple aliases cannot bypass `#owned` gates).
+fn pat_collect_tuple_slot_bound_ids(
+  pat : @elab.CorePat,
+  slots : Array[Int32],
+  out : Array[Int32],
+) -> Unit {
+  match pat {
+    Bind(id, ..) => out.push(id.id())
+    Tuple(sub_pats) =>
+      for slot in slots {
+        if slot >= 0 && slot < sub_pats.length() {
+          pat_collect_bound_ids(sub_pats[slot], out)
+        }
+      }
+    Alias(binder~, pat=inner, ..) => {
+      out.push(binder.id())
+      pat_collect_tuple_slot_bound_ids(inner, slots, out)
+    }
+    Or(lhs, rhs) => {
+      pat_collect_tuple_slot_bound_ids(lhs, slots, out)
+      pat_collect_tuple_slot_bound_ids(rhs, slots, out)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn pat_collect_bound_tys(
+  pat : @elab.CorePat,
+  out : Map[Int32, @sema.Ty],
+) -> Unit {
+  match pat {
+    Wildcard | Lit(_) => ()
+    Bind(id, ty~) => out[id.id()] = ty
+    Alias(pat=inner, binder~, ty~) => {
+      out[binder.id()] = ty
+      pat_collect_bound_tys(inner, out)
+    }
+    _ => visit_core_pat_children(pat, fn(p) { pat_collect_bound_tys(p, out) })
+  }
+}
+
+///|
+fn pat_collect_tuple_slot_bound_tys(
+  pat : @elab.CorePat,
+  slots : Array[Int32],
+  out : Map[Int32, @sema.Ty],
+) -> Unit {
+  match pat {
+    Bind(id, ty~) => out[id.id()] = ty
+    Tuple(sub_pats) =>
+      for slot in slots {
+        if slot >= 0 && slot < sub_pats.length() {
+          pat_collect_bound_tys(sub_pats[slot], out)
+        }
+      }
+    Alias(binder~, pat=inner, ty~) => {
+      out[binder.id()] = ty
+      pat_collect_tuple_slot_bound_tys(inner, slots, out)
+    }
+    Or(lhs, rhs) => {
+      pat_collect_tuple_slot_bound_tys(lhs, slots, out)
+      pat_collect_tuple_slot_bound_tys(rhs, slots, out)
+    }
+    _ => ()
+  }
+}
+
+///|
+priv enum TrackedConsumeKind {
+  RootParam
+  PatNonScalar
+  PatScalar
+}
+
+///|
+priv enum ConsumeOutcome {
+  Consumes
+  Diverges
+  No
+}
+
+///|
+fn combine_branch_consume(
+  a : ConsumeOutcome,
+  b : ConsumeOutcome,
+) -> ConsumeOutcome {
+  match (a, b) {
+    (No, _) | (_, No) => No
+    (Consumes, _) | (_, Consumes) => Consumes
+    (Diverges, Diverges) => Diverges
+  }
+}
+
+///|
+fn combine_all_branch_consumes(
+  outcomes : Array[ConsumeOutcome],
+) -> ConsumeOutcome {
+  if outcomes.is_empty() {
+    return No
+  }
+  let mut acc : ConsumeOutcome = Diverges
+  for o in outcomes {
+    acc = combine_branch_consume(acc, o)
+  }
+  acc
+}
+
+///|
+fn bool_to_consume(b : Bool) -> ConsumeOutcome {
+  if b {
+    Consumes
+  } else {
+    No
+  }
+}
+
+///|
+fn is_tracked_consume_local(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, TrackedConsumeKind],
+) -> Bool {
+  match expr {
+    Local(id, ..) => tracked.contains(id.id())
+    Ascribe(expr=inner, ..) => is_tracked_consume_local(inner, tracked)
+    _ => false
+  }
+}
+
+///|
+fn direct_projection_of_tracked(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, TrackedConsumeKind],
+) -> (Int32, String, @sema.Ty)? {
+  match expr {
+    Ascribe(expr=inner, ..) => direct_projection_of_tracked(inner, tracked)
+    Field(record=e, name~, ty~, ..) =>
+      match unwrap_ascribe_local_id(e) {
+        Some((lid, _)) if tracked.contains(lid) =>
+          Some((lid, @graft_macros.fmt_str!("f:{:s}", name), ty))
+        _ => None
+      }
+    TupleIndex(tuple=e, index~, ty~, ..)
+    | NamedTupleField(record=e, index~, ty~, ..) =>
+      match unwrap_ascribe_local_id(e) {
+        Some((lid, _)) if tracked.contains(lid) =>
+          Some((lid, @graft_macros.fmt_str!("i:{}", index), ty))
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn expr_uses_any_tracked_consume(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, TrackedConsumeKind],
+) -> Bool {
+  match expr {
+    Local(id, ..) => tracked.contains(id.id())
+    Passthrough(..) | Raw(..) => true
+    _ =>
+      any_core_expr_children(
+        expr,
+        fn(c) { expr_uses_any_tracked_consume(c, tracked) },
+      )
+  }
+}
+
+///|
+fn check_tail_aggregate_consumes_set(
+  slots : Array[@elab.CoreExpr],
+  tracked : Map[Int32, TrackedConsumeKind],
+  allow_multi_proj~ : Bool = true,
+) -> Bool {
+  let seen_whole : Map[Int32, Bool] = Map([])
+  let proj_bases : Map[Int32, Bool] = Map([])
+  let seen_projs : Map[String, Bool] = Map([])
+  let mut non_scalar_whole = 0
+  let mut non_scalar_projs = 0
+  for slot in slots {
+    if unwrap_ascribe_local_id(slot) is Some((lid, lty)) &&
+      tracked.get(lid) is Some(kind) {
+      if seen_whole.contains(lid) || proj_bases.contains(lid) {
+        return false
+      }
+      seen_whole[lid] = true
+      if kind is RootParam || (kind is PatNonScalar && !is_definitely_scalar_ty(lty)) {
+        non_scalar_whole += 1
+      }
+    } else if allow_multi_proj &&
+      direct_projection_of_tracked(slot, tracked) is Some((lid, key, fty)) {
+      if seen_whole.contains(lid) {
+        return false
+      }
+      let pkey = @graft_macros.fmt_str!("{}:{:s}", lid, key)
+      if seen_projs.contains(pkey) {
+        return false
+      }
+      seen_projs[pkey] = true
+      proj_bases[lid] = true
+      if !is_definitely_scalar_ty(fty) {
+        non_scalar_projs += 1
+      }
+    } else if expr_uses_any_tracked_consume(slot, tracked) {
+      return false
+    }
+  }
+  non_scalar_whole >= 1 ||
+    (allow_multi_proj && seen_projs.length() >= 2 && non_scalar_projs >= 1)
+}
+
+///|
+fn with_added_consume_pat_ids(
+  tracked : Map[Int32, TrackedConsumeKind],
+  bound : Array[Int32],
+  bound_tys : Map[Int32, @sema.Ty],
+  f : () -> ConsumeOutcome,
+) -> ConsumeOutcome {
+  let added : Array[Int32] = []
+  for bid in bound {
+    if !tracked.contains(bid) {
+      let kind : TrackedConsumeKind = match bound_tys.get(bid) {
+        Some(pty) =>
+          if is_definitely_scalar_ty(pty) { PatScalar } else { PatNonScalar }
+        None => PatNonScalar
+      }
+      tracked[bid] = kind
+      added.push(bid)
+    }
+  }
+  let res = f()
+  for bid in added {
+    tracked.remove(bid)
+  }
+  res
+}
+
+///|
+/// Single-pass O(N) tail-consumption analysis over `tracked` (root param +
+/// pattern-derived bindings), eliminating O(B^depth * N) blowup on nested
+/// `LetPat` / `Match` destructuring.
+fn expr_consume_outcome_set(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, TrackedConsumeKind],
+) -> ConsumeOutcome {
+  match expr {
+    Local(id, ty~, ..) =>
+      match tracked.get(id.id()) {
+        Some(RootParam) => Consumes
+        Some(PatNonScalar) => bool_to_consume(!is_definitely_scalar_ty(ty))
+        Some(PatScalar) | None => No
+      }
+    Ascribe(expr=inner, ..) => expr_consume_outcome_set(inner, tracked)
+    Raise(..) => Diverges
+    Return(value=Some(v), ..) => expr_consume_outcome_set(v, tracked)
+    Tuple(elems~, ..) =>
+      bool_to_consume(check_tail_aggregate_consumes_set(elems, tracked))
+    NamedTuple(fields~, ..) | Record(fields~, ..) =>
+      bool_to_consume(
+        check_tail_aggregate_consumes_set(fields.map(fn(f) { f.1 }), tracked),
+      )
+    RecordUpdate(base~, fields~, ..) => {
+      let slots : Array[@elab.CoreExpr] = [base]
+      for f in fields {
+        slots.push(f.1)
+      }
+      bool_to_consume(check_tail_aggregate_consumes_set(slots, tracked))
+    }
+    NamedTupleUpdate(base~, updates~, ..) => {
+      let slots : Array[@elab.CoreExpr] = [base]
+      for u in updates {
+        slots.push(u.1)
+      }
+      bool_to_consume(check_tail_aggregate_consumes_set(slots, tracked))
+    }
+    Ctor(args~, ..) | DotVariant(args~, ..) =>
+      bool_to_consume(
+        check_tail_aggregate_consumes_set(args.map(fn(a) { a.1 }), tracked),
+      )
+    Array(elems~, ..) =>
+      bool_to_consume(
+        check_tail_aggregate_consumes_set(
+          elems,
+          tracked,
+          allow_multi_proj=false,
+        ),
+      )
+    MapLit(entries~, ..) =>
+      bool_to_consume(
+        check_tail_aggregate_consumes_set(
+          entries.map(fn(e) { e.1 }),
+          tracked,
+          allow_multi_proj=false,
+        ),
+      )
+    Let(body~, ..) => expr_consume_outcome_set(body, tracked)
+    LetPat(pat~, val~, body~, ..) =>
+      if is_tracked_consume_local(val, tracked) {
+        let bound : Array[Int32] = []
+        let bound_tys : Map[Int32, @sema.Ty] = Map([])
+        pat_collect_bound_ids(pat, bound)
+        pat_collect_bound_tys(pat, bound_tys)
+        with_added_consume_pat_ids(
+          tracked,
+          bound,
+          bound_tys,
+          fn() { expr_consume_outcome_set(body, tracked) },
+        )
+      } else if val is Tuple(elems~, ..) {
+        let slots : Array[Int32] = []
+        for idx, el in elems {
+          if is_tracked_consume_local(el, tracked) {
+            slots.push(idx)
+          }
+        }
+        if !slots.is_empty() {
+          let bound : Array[Int32] = []
+          let bound_tys : Map[Int32, @sema.Ty] = Map([])
+          pat_collect_tuple_slot_bound_ids(pat, slots, bound)
+          pat_collect_tuple_slot_bound_tys(pat, slots, bound_tys)
+          with_added_consume_pat_ids(
+            tracked,
+            bound,
+            bound_tys,
+            fn() { expr_consume_outcome_set(body, tracked) },
+          )
+        } else {
+          expr_consume_outcome_set(body, tracked)
+        }
+      } else {
+        expr_consume_outcome_set(body, tracked)
+      }
+    Seq(last~, ..) | Block(last~, ..) | Guard(body=last, ..) | Defer(
+      body=last,
+      ..,
+    ) => expr_consume_outcome_set(last, tracked)
+    If(then_~, else_=Some(el), ..) =>
+      combine_branch_consume(
+        expr_consume_outcome_set(then_, tracked),
+        expr_consume_outcome_set(el, tracked),
+      )
+    Match(scrut~, arms~, ..) => {
+      if arms.is_empty() {
+        return No
+      }
+      if is_tracked_consume_local(scrut, tracked) {
+        let outcomes = arms.map(
+          fn(arm) {
+            let bound : Array[Int32] = []
+            let bound_tys : Map[Int32, @sema.Ty] = Map([])
+            pat_collect_bound_ids(arm.pat, bound)
+            pat_collect_bound_tys(arm.pat, bound_tys)
+            with_added_consume_pat_ids(
+              tracked,
+              bound,
+              bound_tys,
+              fn() { expr_consume_outcome_set(arm.body, tracked) },
+            )
+          },
+        )
+        return combine_all_branch_consumes(outcomes)
+      }
+      if scrut is Tuple(elems~, ..) {
+        let slots : Array[Int32] = []
+        for idx, el in elems {
+          if is_tracked_consume_local(el, tracked) {
+            slots.push(idx)
+          }
+        }
+        if !slots.is_empty() {
+          let outcomes = arms.map(
+            fn(arm) {
+              let bound : Array[Int32] = []
+              let bound_tys : Map[Int32, @sema.Ty] = Map([])
+              pat_collect_tuple_slot_bound_ids(arm.pat, slots, bound)
+              pat_collect_tuple_slot_bound_tys(arm.pat, slots, bound_tys)
+              with_added_consume_pat_ids(
+                tracked,
+                bound,
+                bound_tys,
+                fn() { expr_consume_outcome_set(arm.body, tracked) },
+              )
+            },
+          )
+          return combine_all_branch_consumes(outcomes)
+        }
+      }
+      combine_all_branch_consumes(
+        arms.map(fn(a) { expr_consume_outcome_set(a.body, tracked) }),
+      )
+    }
+    Try(body~, catch_~, noraise_~, ..) => {
+      let body_out = match noraise_ {
+        Some(nr) =>
+          combine_all_branch_consumes(
+            nr.map(fn(a) { expr_consume_outcome_set(a.body, tracked) }),
+          )
+        None => expr_consume_outcome_set(body, tracked)
+      }
+      if catch_.is_empty() {
+        body_out
+      } else {
+        combine_branch_consume(
+          body_out,
+          combine_all_branch_consumes(
+            catch_.map(fn(a) { expr_consume_outcome_set(a.body, tracked) }),
+          ),
+        )
+      }
+    }
+    _ => No
+  }
+}
+
+///|
+fn expr_definitely_consumes_param(expr : @elab.CoreExpr, pid : Int32) -> Bool {
+  let tracked : Map[Int32, TrackedConsumeKind] = Map([(pid, RootParam)])
+  expr_consume_outcome_set(expr, tracked) is Consumes
+}
+
+///|
+fn is_unit_or_bool_ty(ty : @sema.Ty) -> Bool {
+  match normalize_spine_for_lower(ty) {
+    Prim(Unit | Bool) => true
+    Named(def~, args=[]) if def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg) =>
+      def.name == "Unit" || def.name == "Bool"
+    _ => false
+  }
+}
+
+///|
+fn is_builtin_container_ty(ty : @sema.Ty, container_name : String) -> Bool {
+  match normalize_spine_for_lower(ty) {
+    Named(def~, ..) =>
+      def.name == container_name &&
+      (def.pkg.is_empty() || @sema.is_builtin_pkg(def.pkg))
+    _ => false
+  }
+}
+
+///|
+fn expr_contains_raise_or_trybang(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Raise(..) | Try(..) | TryBang(..) => true
+    Lambda(..) => false
+    LetFn(body=b, ..) => expr_contains_raise_or_trybang(b)
+    _ => any_core_expr_children(expr, expr_contains_raise_or_trybang)
+  }
+}
+
+///|
+/// Returns `true` iff `MethodCall(receiver, name, args)` is a known `#owned`
+/// sink that unambiguously stores `pid` (without referencing `pid` in the
+/// receiver or any other argument).
+fn is_known_owned_sink_method(
+  receiver : @elab.CoreExpr,
+  name : String,
+  args : Array[(String?, @elab.CoreExpr)],
+  pid : Int32,
+) -> Bool {
+  if expr_uses_local(receiver, pid) || expr_contains_return(receiver) {
+    return false
+  }
+  let rty = receiver.ty()
+  if name == "push" &&
+    args.length() == 1 &&
+    args[0].0 is None &&
+    is_builtin_container_ty(rty, "Array") &&
+    is_direct_local_id(args[0].1, pid) {
+    return true
+  }
+  if name == "set" &&
+    args.length() == 2 &&
+    args[0].0 is None &&
+    args[1].0 is None &&
+    (is_builtin_container_ty(rty, "Array") ||
+      is_builtin_container_ty(rty, "FixedArray") ||
+      is_builtin_container_ty(rty, "Map")) &&
+    !expr_uses_local(args[0].1, pid) &&
+    !expr_contains_return(args[0].1) &&
+    is_direct_local_id(args[1].1, pid) {
+    return true
+  }
+  false
+}
+
+///|
+/// Returns `true` iff `Call(callee, args)` is a known static `#owned` sink
+/// (`Array::push`, `Array::set`, `FixedArray::set`, `Map::set`) that
+/// unambiguously stores `pid`.
+fn is_known_owned_sink_call(
+  callee : @elab.CoreExpr,
+  args : Array[(String?, @elab.CoreExpr)],
+  pid : Int32,
+) -> Bool {
+  let sink_kind : Int32 = match callee {
+    MethodRef(owner~, name~, ..) if owner.pkg.is_empty() ||
+      @sema.is_builtin_pkg(owner.pkg) =>
+      if owner.name == "Array" && name == "push" {
+        1
+      } else if (owner.name == "Array" ||
+          owner.name == "FixedArray" ||
+          owner.name == "Map") &&
+        name == "set" {
+        2
+      } else {
+        0
+      }
+    Global(name~, ..) =>
+      if name == "Array::push" {
+        1
+      } else if name == "Array::set" ||
+        name == "FixedArray::set" ||
+        name == "Map::set" {
+        2
+      } else {
+        0
+      }
+    _ => 0
+  }
+  if sink_kind == 1 &&
+    args.length() == 2 &&
+    args[0].0 is None &&
+    args[1].0 is None &&
+    !expr_uses_local(args[0].1, pid) &&
+    !expr_contains_return(args[0].1) &&
+    is_direct_local_id(args[1].1, pid) {
+    return true
+  }
+  if sink_kind == 2 &&
+    args.length() == 3 &&
+    args[0].0 is None &&
+    args[1].0 is None &&
+    args[2].0 is None &&
+    !expr_uses_local(args[0].1, pid) &&
+    !expr_contains_return(args[0].1) &&
+    !expr_uses_local(args[1].1, pid) &&
+    !expr_contains_return(args[1].1) &&
+    is_direct_local_id(args[2].1, pid) {
+    return true
+  }
+  false
+}
+
+///|
+#derive(Eq)
+priv enum MutatorStoreState {
+  Unstored
+  Stored
+  ReturnedStored
+  Invalid
+}
+
+///|
+fn join_mutator_state(
+  a : MutatorStoreState,
+  b : MutatorStoreState,
+) -> MutatorStoreState {
+  match (a, b) {
+    (Invalid, _) | (_, Invalid) => Invalid
+    (ReturnedStored, other) | (other, ReturnedStored) => other
+    (Stored, Stored) => Stored
+    (Unstored, Unstored) => Unstored
+    (Stored, Unstored) | (Unstored, Stored) => Invalid
+  }
+}
+
+///|
+/// Flow-sensitive abstract interpretation for `-> Unit` / `-> Bool` mutators.
+/// Enforces:
+/// - `pid` is stored into a mutable field, array/index write, or known `#owned`
+///   sink on EVERY normal path (including early `return`s),
+/// - ZERO duplicate stores,
+/// - ZERO reads of `pid` after store,
+/// - ZERO borrowed wholesale uses of `pid`,
+/// - ZERO loop / closure / defer captures and ZERO `Raise` escapes.
+fn mutator_analyze_expr(
+  expr : @elab.CoreExpr,
+  pid : Int32,
+  st : MutatorStoreState,
+) -> MutatorStoreState {
+  match st {
+    Invalid => return Invalid
+    ReturnedStored =>
+      return if expr_uses_local(expr, pid) { Invalid } else { ReturnedStored }
+    _ => ()
+  }
+  // 1. Check consuming stores / known `#owned` sinks.
+  match expr {
+    Assign(target~, op="=", value~, ..) if is_direct_local_id(value, pid) &&
+      match target {
+        Field(..) => true
+        Index(target=recv, ..) => {
+          let rty = recv.ty()
+          is_builtin_container_ty(rty, "Array") ||
+          is_builtin_container_ty(rty, "FixedArray") ||
+          is_builtin_container_ty(rty, "Map")
+        }
+        _ => false
+      } => {
+      if st is Stored ||
+        expr_uses_local(target, pid) ||
+        expr_contains_return(target) {
+        return Invalid
+      }
+      return Stored
+    }
+    MethodCall(receiver~, name~, args~, ..) if is_known_owned_sink_method(
+      receiver,
+      name,
+      args,
+      pid,
+    ) => {
+      if st is Stored {
+        return Invalid
+      }
+      return Stored
+    }
+    Call(callee~, args~, ..) if is_known_owned_sink_call(callee, args, pid) => {
+      if st is Stored {
+        return Invalid
+      }
+      return Stored
+    }
+    _ => ()
+  }
+  // 2. Control flow & sequencing.
+  match expr {
+    Lit(_, ..) | Global(..) | MethodRef(..) | ConstValue(..) => st
+    Local(id, ..) =>
+      if id.id() == pid {
+        // Borrowed wholesale use (or read-after-store).
+        Invalid
+      } else {
+        st
+      }
+    Ascribe(expr=inner, ..) => mutator_analyze_expr(inner, pid, st)
+    Field(record~, ..) | TupleIndex(tuple=record, ..) | NamedTupleField(
+      record~,
+      ..,
+    ) =>
+      if is_direct_local_id(record, pid) {
+        // Read-after-store is strictly forbidden; pre-store pure field read is allowed.
+        if st is Stored {
+          Invalid
+        } else {
+          st
+        }
+      } else {
+        mutator_analyze_expr(record, pid, st)
+      }
+    Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+      let mut cur = st
+      for s in stmts {
+        cur = mutator_analyze_expr(s, pid, cur)
+        if cur is Invalid {
+          return Invalid
+        }
+      }
+      mutator_analyze_expr(last, pid, cur)
+    }
+    Let(binder~, val~, body~, ..) => {
+      let cur = mutator_analyze_expr(val, pid, st)
+      if cur is Invalid {
+        return Invalid
+      }
+      if binder.id() == pid {
+        return if cur is Stored || cur is ReturnedStored { cur } else { Invalid }
+      }
+      mutator_analyze_expr(body, pid, cur)
+    }
+    LetPat(pat~, val~, body~, ..) => {
+      if expr_uses_local(val, pid) {
+        return Invalid
+      }
+      let cur = mutator_analyze_expr(val, pid, st)
+      if cur is Invalid {
+        return Invalid
+      }
+      let bound : Array[Int32] = []
+      pat_collect_bound_ids(pat, bound)
+      if bound.any(fn(b) { b == pid }) {
+        return if cur is Stored || cur is ReturnedStored { cur } else { Invalid }
+      }
+      mutator_analyze_expr(body, pid, cur)
+    }
+    Return(value~, ..) => {
+      let cur = match value {
+        Some(v) => mutator_analyze_expr(v, pid, st)
+        None => st
+      }
+      match cur {
+        Stored | ReturnedStored => ReturnedStored
+        Unstored | Invalid => Invalid
+      }
+    }
+    If(cond~, then_~, else_~, ..) => {
+      let after_cond = mutator_analyze_expr(cond, pid, st)
+      if after_cond is Invalid {
+        return Invalid
+      }
+      let st_t = mutator_analyze_expr(then_, pid, after_cond)
+      let st_e = match else_ {
+        Some(el) => mutator_analyze_expr(el, pid, after_cond)
+        None => after_cond
+      }
+      join_mutator_state(st_t, st_e)
+    }
+    Match(scrut~, arms~, ..) => {
+      if arms.is_empty() || expr_uses_local(scrut, pid) {
+        return Invalid
+      }
+      let after_scrut = mutator_analyze_expr(scrut, pid, st)
+      if after_scrut is Invalid {
+        return Invalid
+      }
+      let mut acc : MutatorStoreState? = None
+      for arm in arms {
+        if arm.guard_ is Some(g) {
+          let g_st = mutator_analyze_expr(g, pid, after_scrut)
+          if g_st != after_scrut {
+            return Invalid
+          }
+        }
+        let arm_st = mutator_analyze_expr(arm.body, pid, after_scrut)
+        acc = match acc {
+          None => Some(arm_st)
+          Some(prev) => Some(join_mutator_state(prev, arm_st))
+        }
+        if acc is Some(Invalid) {
+          return Invalid
+        }
+      }
+      acc.unwrap_or(Invalid)
+    }
+    Guard(cond~, otherwise~, body~, ..) => {
+      let after_cond = mutator_analyze_expr(cond, pid, st)
+      if after_cond is Invalid {
+        return Invalid
+      }
+      match otherwise {
+        Some(o) => {
+          let st_o = mutator_analyze_expr(o, pid, after_cond)
+          if !(st_o is ReturnedStored) {
+            return Invalid
+          }
+        }
+        None => return Invalid
+      }
+      mutator_analyze_expr(body, pid, after_cond)
+    }
+    Binary(op~, lhs~, rhs~, ..) if op == "&&" || op == "||" => {
+      let after_lhs = mutator_analyze_expr(lhs, pid, st)
+      if after_lhs is Invalid {
+        return Invalid
+      }
+      let after_rhs = mutator_analyze_expr(rhs, pid, after_lhs)
+      join_mutator_state(after_lhs, after_rhs)
+    }
+    Binary(lhs~, rhs~, ..) => {
+      let cur = mutator_analyze_expr(lhs, pid, st)
+      mutator_analyze_expr(rhs, pid, cur)
+    }
+    Unary(expr=e, ..) | AsTrait(expr=e, ..) | IsPat(expr=e, ..) =>
+      mutator_analyze_expr(e, pid, st)
+    Index(target~, index~, ..) => {
+      let cur = mutator_analyze_expr(target, pid, st)
+      mutator_analyze_expr(index, pid, cur)
+    }
+    Slice(target~, start~, end~, ..) => {
+      let mut cur = mutator_analyze_expr(target, pid, st)
+      if start is Some(s) {
+        cur = mutator_analyze_expr(s, pid, cur)
+      }
+      if end is Some(e) {
+        cur = mutator_analyze_expr(e, pid, cur)
+      }
+      cur
+    }
+    Assign(target~, value~, ..) => {
+      let cur = mutator_analyze_expr(target, pid, st)
+      mutator_analyze_expr(value, pid, cur)
+    }
+    Call(callee~, args~, ..) => {
+      let mut cur = mutator_analyze_expr(callee, pid, st)
+      for a in args {
+        cur = mutator_analyze_expr(a.1, pid, cur)
+      }
+      cur
+    }
+    MethodCall(receiver~, args~, ..) => {
+      let mut cur = mutator_analyze_expr(receiver, pid, st)
+      for a in args {
+        cur = mutator_analyze_expr(a.1, pid, cur)
+      }
+      cur
+    }
+    Record(fields~, ..) | NamedTuple(fields~, ..) => {
+      let mut cur = st
+      for f in fields {
+        cur = mutator_analyze_expr(f.1, pid, cur)
+      }
+      cur
+    }
+    RecordUpdate(base~, fields~, ..) => {
+      let mut cur = mutator_analyze_expr(base, pid, st)
+      for f in fields {
+        cur = mutator_analyze_expr(f.1, pid, cur)
+      }
+      cur
+    }
+    NamedTupleUpdate(base~, updates~, ..) => {
+      let mut cur = mutator_analyze_expr(base, pid, st)
+      for u in updates {
+        cur = mutator_analyze_expr(u.1, pid, cur)
+      }
+      cur
+    }
+    Ctor(args~, ..) | DotVariant(args~, ..) => {
+      let mut cur = st
+      for a in args {
+        cur = mutator_analyze_expr(a.1, pid, cur)
+      }
+      cur
+    }
+    Tuple(elems~, ..) | Array(elems~, ..) => {
+      let mut cur = st
+      for el in elems {
+        cur = mutator_analyze_expr(el, pid, cur)
+      }
+      cur
+    }
+    MapLit(entries~, ..) => {
+      let mut cur = st
+      for e in entries {
+        cur = mutator_analyze_expr(e.1, pid, cur)
+      }
+      cur
+    }
+    Interp(parts~, ..) => {
+      let mut cur = st
+      for p in parts {
+        if p is Expr(e) {
+          cur = mutator_analyze_expr(e, pid, cur)
+        }
+      }
+      cur
+    }
+    While(..) | For(..) | ForEach(..) =>
+      if expr_uses_local(expr, pid) ||
+        (st is Unstored && expr_contains_return(expr)) {
+        Invalid
+      } else {
+        st
+      }
+    Lambda(..) =>
+      if expr_uses_local(expr, pid) {
+        Invalid
+      } else {
+        st
+      }
+    LetFn(params=lfn_params, fn_body~, body~, ..) =>
+      if expr_uses_local(fn_body, pid) ||
+        lfn_params.any(
+          fn(lp) { lp.kind is Defaulted(de) && expr_uses_local(de, pid) },
+        ) {
+        Invalid
+      } else {
+        mutator_analyze_expr(body, pid, st)
+      }
+    Defer(expr=d, body~, ..) =>
+      if expr_uses_local(d, pid) || expr_contains_return(d) {
+        Invalid
+      } else {
+        mutator_analyze_expr(body, pid, st)
+      }
+    Raise(..)
+    | Try(..)
+    | TryBang(..)
+    | Break(..)
+    | Continue(..)
+    | Hole(..)
+    | Passthrough(..)
+    | Raw(..)
+    | InlineMatch(..)
+    | TuplePrim(..) => Invalid
+  }
+}
+
+///|
+fn mutator_definitely_stores_param(expr : @elab.CoreExpr, pid : Int32) -> Bool {
+  match mutator_analyze_expr(expr, pid, Unstored) {
+    Stored | ReturnedStored => true
+    Unstored | Invalid => false
+  }
+}
+
+///|
+fn collect_local_ids_in_expr(
+  expr : @elab.CoreExpr,
+  out : Map[Int32, Bool],
+) -> Unit {
+  match expr {
+    Local(id, ..) => out[id.id()] = true
+    _ =>
+      visit_core_expr_children(expr, fn(c) { collect_local_ids_in_expr(c, out) })
+  }
+}
+
+///|
+/// Infers conservative, strictly sound `#owned(p1, p2, ...)` annotations for a
+/// synthesized `#doc(hidden)` or `#graft.export_mbt` `CoreDecl::Func`.
+/// Never attaches `#owned` to `CoreDecl::Impl`.
+fn infer_owned_attrs_decl(decl : @elab.CoreDecl) -> @elab.CoreDecl {
+  guard decl is Func(
+    vis~,
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs~,
+    docs~,
+    span~,
+  ) else {
+    return decl
+  }
+  if params.is_empty() {
+    return decl
+  }
+  let ret_is_scalar = is_definitely_scalar_ty(ret)
+  let ret_is_mutator = is_unit_or_bool_ty(ret)
+  if ret_is_scalar && !ret_is_mutator {
+    return decl
+  }
+  // Fast-Exit Gate 1: check bare `#owned`/`#borrow` and collect eligible
+  // non-scalar, unannotated, uniquely named params BEFORE scanning `body`.
+  let (has_bare_owned, existing_owned) = parse_attr_param_set(attrs, "owned")
+  let (has_bare_borrow, existing_borrow) = parse_attr_param_set(attrs, "borrow")
+  if has_bare_owned || has_bare_borrow {
+    return decl
+  }
+  let seen_names : Map[String, Bool] = Map([])
+  let candidates : Array[(Int32, String)] = []
+  let mut has_defaulted_param = false
+  for p in params {
+    if p.kind is Defaulted(_) {
+      has_defaulted_param = true
+    }
+    let hint = p.id.hint()
+    if hint == "_" {
+      continue
+    }
+    let base = if hint.is_empty() {
+      "v"
+    } else if hint == "self" {
+      "self"
+    } else {
+      @quote.sanitize_ident(hint)
+    }
+    let collided = seen_names.contains(base)
+    let mut candidate = base
+    let mut suffix = 1
+    while seen_names.contains(candidate) {
+      candidate = @graft_macros.fmt_str!("{:s}_{}", base, suffix)
+      suffix += 1
+    }
+    seen_names[candidate] = true
+    if collided ||
+      hint.is_empty() ||
+      hint.has_prefix("_") ||
+      base != hint ||
+      !(p.kind is Positional || p.kind is Labelled) {
+      continue
+    }
+    if existing_owned.contains(candidate) || existing_borrow.contains(candidate) {
+      continue
+    }
+    if is_definitely_scalar_ty(p.ty) {
+      continue
+    }
+    candidates.push((p.id.id(), candidate))
+  }
+  let has_dup_owned = has_duplicate_owned_attrs(attrs)
+  if candidates.is_empty() && !has_dup_owned {
+    return decl
+  }
+  // Soundness Gate 2: skip if body or any default parameter contains opaque code.
+  if expr_has_opaque_for_owned(body) {
+    return decl
+  }
+  if has_defaulted_param {
+    for p in params {
+      if p.kind is Defaulted(de) && expr_has_opaque_for_owned(de) {
+        return decl
+      }
+    }
+  }
+  let owned_names : Array[String] = []
+  if !candidates.is_empty() {
+    let mutator_no_raise = ret_is_scalar &&
+      ret_is_mutator &&
+      (err is None || err is Noraise) &&
+      !expr_contains_raise_or_trybang(body)
+    let occ = analyze_occ(body)
+    let defaulted_used : Map[Int32, Bool] = Map([])
+    if has_defaulted_param {
+      for p in params {
+        if p.kind is Defaulted(de) {
+          collect_local_ids_in_expr(de, defaulted_used)
+        }
+      }
+    }
+    for cand in candidates {
+      let (pid, candidate) = cand
+      // Soundness Gate 3: skip unused, mutated, default-referenced, loop/closure-captured,
+      // or defer-used params — INCLUDING all aliases derived via Match/LetPat/IsPat/Let!
+      if defaulted_used.contains(pid) || occ.uses(pid) == 0 {
+        continue
+      }
+      let derived_ids = collect_pat_derived_ids(body, pid)
+      let mut alias_blocked = false
+      for aid in derived_ids {
+        if occ.is_mutated(aid) || occ.in_loop_or_lam(aid) {
+          alias_blocked = true
+          break
+        }
+      }
+      if alias_blocked {
+        continue
+      }
+      if !ret_is_scalar {
+        // Soundness Gate 4 (value-returning): no borrowed wholesale uses & definitively consumed on all normal return paths.
+        if param_has_borrowed_use(body, pid, true) {
+          continue
+        }
+        if !all_early_returns_consume_param(body, pid) {
+          continue
+        }
+        if expr_definitely_consumes_param(body, pid) {
+          owned_names.push(candidate)
+        }
+      } else if mutator_no_raise {
+        // Soundness Gate 4 (`-> Unit` / `-> Bool` mutator): definitively stored into mutable field / array / known `#owned` sink on all normal paths.
+        if mutator_definitely_stores_param(body, pid) {
+          owned_names.push(candidate)
+        }
+      }
+    }
+  }
+  if owned_names.is_empty() && !has_dup_owned {
+    return decl
+  }
+  @elab.CoreDecl::Func(
+    vis~,
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    body~,
+    attrs=merge_owned_attr(attrs, owned_names),
+    docs~,
+    span~,
+  )
+}
+
+///|
+fn expr_directly_derives_from_set(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, Bool],
+) -> Bool {
+  match expr {
+    Ascribe(expr=inner, ..) => expr_directly_derives_from_set(inner, tracked)
+    Local(id, ..) => tracked.contains(id.id())
+    Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..) =>
+      expr_directly_derives_from_set(e, tracked)
+    _ => false
+  }
+}
+
+///|
+fn collect_pat_derived_in(
+  expr : @elab.CoreExpr,
+  tracked : Map[Int32, Bool],
+  order : Array[Int32],
+) -> Unit {
+  let add_id = fn(id : Int32) -> Unit {
+    if !tracked.contains(id) {
+      tracked[id] = true
+      order.push(id)
+    }
+  }
+  let add_pat = fn(pat : @elab.CorePat) -> Unit {
+    let ids : Array[Int32] = []
+    pat_collect_bound_ids(pat, ids)
+    for id in ids {
+      add_id(id)
+    }
+  }
+  match expr {
+    Let(binder~, val~, body~, ..) => {
+      collect_pat_derived_in(val, tracked, order)
+      if expr_directly_derives_from_set(val, tracked) {
+        add_id(binder.id())
+      }
+      collect_pat_derived_in(body, tracked, order)
+    }
+    LetPat(pat~, val~, body~, ..) => {
+      collect_pat_derived_in(val, tracked, order)
+      if expr_directly_derives_from_set(val, tracked) {
+        add_pat(pat)
+      } else if val is Tuple(elems~, ..) {
+        let slots : Array[Int32] = []
+        for idx, el in elems {
+          if expr_directly_derives_from_set(el, tracked) {
+            slots.push(idx)
+          }
+        }
+        if !slots.is_empty() {
+          let ids : Array[Int32] = []
+          pat_collect_tuple_slot_bound_ids(pat, slots, ids)
+          for id in ids {
+            add_id(id)
+          }
+        }
+      }
+      collect_pat_derived_in(body, tracked, order)
+    }
+    IsPat(expr=e, pat~, ..) => {
+      collect_pat_derived_in(e, tracked, order)
+      if expr_directly_derives_from_set(e, tracked) {
+        add_pat(pat)
+      }
+    }
+    Match(scrut~, arms~, ..) => {
+      collect_pat_derived_in(scrut, tracked, order)
+      let scrut_direct = expr_directly_derives_from_set(scrut, tracked)
+      let slots : Array[Int32] = []
+      if !scrut_direct && scrut is Tuple(elems~, ..) {
+        for idx, el in elems {
+          if expr_directly_derives_from_set(el, tracked) {
+            slots.push(idx)
+          }
+        }
+      }
+      for a in arms {
+        if scrut_direct {
+          add_pat(a.pat)
+        } else if !slots.is_empty() {
+          let ids : Array[Int32] = []
+          pat_collect_tuple_slot_bound_ids(a.pat, slots, ids)
+          for id in ids {
+            add_id(id)
+          }
+        }
+        if a.guard_ is Some(g) {
+          collect_pat_derived_in(g, tracked, order)
+        }
+        collect_pat_derived_in(a.body, tracked, order)
+      }
+    }
+    _ =>
+      visit_core_expr_children(
+        expr,
+        fn(c) { collect_pat_derived_in(c, tracked, order) },
+      )
+  }
+}
+
+///|
+/// Single-pass O(N) top-down lexical collection of `root_pid` and every local
+/// ID transitively aliased/destructured from it via `Match`, `LetPat`, `IsPat`,
+/// or `Let` projections.
+fn collect_pat_derived_ids(
+  body : @elab.CoreExpr,
+  root_pid : Int32,
+) -> Array[Int32] {
+  let tracked : Map[Int32, Bool] = Map([(root_pid, true)])
+  let order : Array[Int32] = [root_pid]
+  collect_pat_derived_in(body, tracked, order)
+  order
+}
+
+///|
+/// Scans `expr` and `params` to compute the maximum `LocalId.id()` in use so
+/// freshly synthesized locals (`__f0`, `__snap`) never collide.
+fn max_local_id_in_pat(pat : @elab.CorePat, best : Ref[Int32]) -> Unit {
+  let ids : Array[Int32] = []
+  pat_collect_bound_ids(pat, ids)
+  for id in ids {
+    if id > best.val {
+      best.val = id
+    }
+  }
+}
+
+///|
+fn max_local_id_in_expr(expr : @elab.CoreExpr, best : Ref[Int32]) -> Unit {
+  match expr {
+    Local(id, ..) => if id.id() > best.val { best.val = id.id() }
+    IsPat(pat~, ..) | LetPat(pat~, ..) => max_local_id_in_pat(pat, best)
+    Let(binder~, ..) => if binder.id() > best.val { best.val = binder.id() }
+    Lambda(params~, ..) =>
+      for p in params {
+        if p.id.id() > best.val {
+          best.val = p.id.id()
+        }
+      }
+    LetFn(binder~, params~, ..) => {
+      if binder.id() > best.val {
+        best.val = binder.id()
+      }
+      for p in params {
+        if p.id.id() > best.val {
+          best.val = p.id.id()
+        }
+      }
+    }
+    Match(arms~, ..) =>
+      for a in arms {
+        max_local_id_in_pat(a.pat, best)
+      }
+    For(inits~, ..) =>
+      for it in inits {
+        if it.0.id() > best.val {
+          best.val = it.0.id()
+        }
+      }
+    ForEach(pats~, ..) =>
+      for p in pats {
+        max_local_id_in_pat(p, best)
+      }
+    Try(catch_~, noraise_~, ..) => {
+      for a in catch_ {
+        max_local_id_in_pat(a.pat, best)
+      }
+      if noraise_ is Some(nr) {
+        for a in nr {
+          max_local_id_in_pat(a.pat, best)
+        }
+      }
+    }
+    _ => ()
+  }
+  visit_core_expr_children(expr, fn(c) { max_local_id_in_expr(c, best) })
+}
+
+///|
+priv struct LazyIdAlloc {
+  params : Array[@elab.CoreParam]
+  body : @elab.CoreExpr
+  mut initialized : Bool
+  mut next_id : Int32
+}
+
+///|
+fn LazyIdAlloc::new(
+  params : Array[@elab.CoreParam],
+  body : @elab.CoreExpr,
+) -> LazyIdAlloc {
+  { params, body, initialized: false, next_id: 0 }
+}
+
+///|
+fn LazyIdAlloc::from_start(start_id : Int32) -> LazyIdAlloc {
+  {
+    params: [],
+    body: .Lit(.Unit, ty=.Prim(.Unit), span=@syn.Span::point("", 0, 0)),
+    initialized: true,
+    next_id: start_id,
+  }
+}
+
+///|
+fn LazyIdAlloc::fresh(self : LazyIdAlloc) -> Int32 {
+  if !self.initialized {
+    let max_id : Ref[Int32] = { val: 0, }
+    for p in self.params {
+      if p.id.id() > max_id.val {
+        max_id.val = p.id.id()
+      }
+    }
+    max_local_id_in_expr(self.body, max_id)
+    self.next_id = max_id.val + 1
+    self.initialized = true
+  }
+  let id = self.next_id
+  self.next_id += 1
+  id
+}
+
+///|
+fn expr_contains_call_or_method(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Call(..) | MethodCall(..) => true
+    Lambda(..) | InlineMatch(..) | TuplePrim(..) => false
+    LetFn(body~, ..) => expr_contains_call_or_method(body)
+    _ => any_core_expr_children(expr, expr_contains_call_or_method)
+  }
+}
+
+///|
+fn tuple_slot_tys_of(ty : @sema.Ty) -> Array[@sema.Ty]? {
+  match normalize_spine_for_lower(ty) {
+    Tuple(elems) if elems.length() >= 2 && elems.length() <= 16 => Some(elems)
+    NamedTuple(fields) if fields.length() >= 2 && fields.length() <= 16 =>
+      Some(fields.map(fn(f) { f.1 }))
+    _ => None
+  }
+}
+
+///|
+priv struct TupleProjInfo {
+  id : @elab.LocalId
+  ty : @sema.Ty
+  slot_tys : Array[@sema.Ty]
+  span : @syn.Span
+  used_slots : Map[Int32, Bool]
+  mut first_item : Int32
+  mut last_item : Int32
+  mut wholesale_used : Bool
+}
+
+///|
+fn scan_tuple_projs_in_item(
+  expr : @elab.CoreExpr,
+  item_idx : Int32,
+  mutated : Map[Int32, Bool],
+  cands : Array[TupleProjInfo],
+) -> Unit {
+  let mark_wholesale = fn(lid : Int32) -> Unit {
+    for c in cands {
+      if c.id.id() == lid {
+        c.wholesale_used = true
+      }
+    }
+  }
+  match expr {
+    TupleIndex(tuple=Local(id, ty~, span~), index~, ..)
+    | NamedTupleField(record=Local(id, ty~, span~), index~, ..) =>
+      if !mutated.contains(id.id()) &&
+        tuple_slot_tys_of(ty) is Some(slot_tys) &&
+        index >= 0 &&
+        index < slot_tys.length() {
+        let mut found = false
+        for c in cands {
+          if c.id.id() == id.id() {
+            c.used_slots[index] = true
+            if item_idx < c.first_item {
+              c.first_item = item_idx
+            }
+            if item_idx > c.last_item {
+              c.last_item = item_idx
+            }
+            found = true
+            break
+          }
+        }
+        if !found {
+          let us : Map[Int32, Bool] = Map([])
+          us[index] = true
+          cands.push(
+            {
+              id,
+              ty,
+              slot_tys,
+              span,
+              used_slots: us,
+              first_item: item_idx,
+              last_item: item_idx,
+              wholesale_used: false,
+            },
+          )
+        }
+      }
+    Local(id, ..) => mark_wholesale(id.id())
+    Lambda(body~, ..) =>
+      for c in cands {
+        if expr_uses_local(body, c.id.id()) {
+          c.wholesale_used = true
+        }
+      }
+    LetFn(fn_body~, body~, ..) => {
+      for c in cands {
+        if expr_uses_local(fn_body, c.id.id()) {
+          c.wholesale_used = true
+        }
+      }
+      scan_tuple_projs_in_item(body, item_idx, mutated, cands)
+    }
+    InlineMatch(..) | TuplePrim(..) => ()
+    _ =>
+      visit_core_expr_children(
+        expr,
+        fn(ch) { scan_tuple_projs_in_item(ch, item_idx, mutated, cands) },
+      )
+  }
+}
+
+///|
+fn replace_tuple_projs_in_expr(
+  expr : @elab.CoreExpr,
+  target_id : Int32,
+  slot_map : Map[Int32, (@elab.LocalId, @sema.Ty)],
+) -> @elab.CoreExpr {
+  let rec = fn(e : @elab.CoreExpr) {
+    replace_tuple_projs_in_expr(e, target_id, slot_map)
+  }
+  match expr {
+    TupleIndex(tuple=Local(id, ..), index~, span~, ..)
+    | NamedTupleField(record=Local(id, ..), index~, span~, ..) if id.id() ==
+      target_id =>
+      match slot_map.get(index) {
+        Some((fid, fty)) => .Local(fid, ty=fty, span~)
+        None => expr
+      }
+    Let(binder~, mutable~, ty~, val~, body~, result_ty~, span~) =>
+      if binder.id() == target_id {
+        .Let(binder~, mutable~, ty~, val=rec(val), body~, result_ty~, span~)
+      } else {
+        .Let(
+          binder~,
+          mutable~,
+          ty~,
+          val=rec(val),
+          body=rec(body),
+          result_ty~,
+          span~,
+        )
+      }
+    LetPat(pat~, val~, body~, ty~, span~) => {
+      let bound : Array[Int32] = []
+      pat_collect_bound_ids(pat, bound)
+      if bound.contains(target_id) {
+        .LetPat(pat~, val=rec(val), body~, ty~, span~)
+      } else {
+        .LetPat(pat~, val=rec(val), body=rec(body), ty~, span~)
+      }
+    }
+    Match(scrut~, arms~, ty~, span~) =>
+      .Match(
+        scrut=rec(scrut),
+        arms=arms.map(
+          fn(a) {
+            let bound : Array[Int32] = []
+            pat_collect_bound_ids(a.pat, bound)
+            if bound.contains(target_id) {
+              a
+            } else {
+              {
+                ..a,
+                guard_: a.guard_.map(rec),
+                body: rec(a.body),
+              }
+            }
+          },
+        ),
+        ty~,
+        span~,
+      )
+    Try(body~, catch_~, noraise_~, ty~, span~) =>
+      .Try(
+        body=rec(body),
+        catch_=catch_.map(
+          fn(a) {
+            let bound : Array[Int32] = []
+            pat_collect_bound_ids(a.pat, bound)
+            if bound.contains(target_id) {
+              a
+            } else {
+              {
+                ..a,
+                guard_: a.guard_.map(rec),
+                body: rec(a.body),
+              }
+            }
+          },
+        ),
+        noraise_=noraise_.map(
+          fn(nr) {
+            nr.map(
+              fn(a) {
+                let bound : Array[Int32] = []
+                pat_collect_bound_ids(a.pat, bound)
+                if bound.contains(target_id) {
+                  a
+                } else {
+                  {
+                    ..a,
+                    guard_: a.guard_.map(rec),
+                    body: rec(a.body),
+                  }
+                }
+              },
+            )
+          },
+        ),
+        ty~,
+        span~,
+      )
+    Lambda(..)
+    | LetFn(..)
+    | While(..)
+    | For(..)
+    | ForEach(..)
+    | InlineMatch(..)
+    | TuplePrim(..) => expr
+    _ => map_core_expr_children(expr, rec)
+  }
+}
+
+///|
+/// Rewrites an aggregate expression (`Tuple`/`NamedTuple`/`Record`/`Ctor`) that
+/// interleaves function calls between multiple projections of an immutable
+/// tuple/row local `r` into `let (__f0, __f1, ...) = r; <aggregate>` so `moonc`
+/// can drop/free `r` before the calls without `flush_all_increfs`.
+fn try_hoist_interleaved_aggregate(
+  agg : @elab.CoreExpr,
+  items : Array[@elab.CoreExpr],
+  item_has_call : Array[Bool],
+  any_opaque : Bool,
+  any_call : Bool,
+  mutated : Map[Int32, Bool],
+  id_alloc : LazyIdAlloc,
+) -> @elab.CoreExpr {
+  if items.length() < 2 || any_opaque || !any_call {
+    return agg
+  }
+  let cands : Array[TupleProjInfo] = []
+  for i, it in items {
+    scan_tuple_projs_in_item(it, i, mutated, cands)
+  }
+  // Check wholesale use across every item cleanly.
+  let chosen : Array[TupleProjInfo] = []
+  for c in cands {
+    if c.wholesale_used || c.used_slots.length() < 2 {
+      continue
+    }
+    // Check that no item has a non-projected use of `c.id`.
+    let mut has_wholesale = false
+    for it in items {
+      if expr_has_non_projected_local(it, c.id.id()) {
+        has_wholesale = true
+        break
+      }
+    }
+    if has_wholesale {
+      continue
+    }
+    // Trigger ONLY when at least one call occurs in `[first_item, last_item)`.
+    let mut interleaved_call = false
+    for k in c.first_item..<c.last_item {
+      if item_has_call[k] {
+        interleaved_call = true
+        break
+      }
+    }
+    if interleaved_call {
+      chosen.push(c)
+    }
+  }
+  if chosen.is_empty() {
+    return agg
+  }
+  let mut cur_agg = agg
+  let wrappers : Array[(@elab.CorePat, @elab.CoreExpr)] = []
+  for c in chosen {
+    let pats : Array[@elab.CorePat] = []
+    let slot_map : Map[Int32, (@elab.LocalId, @sema.Ty)] = Map([])
+    for i, st in c.slot_tys {
+      if c.used_slots.contains(i) {
+        let fid_num = id_alloc.fresh()
+        let fid = @elab.LocalId::synthetic(
+          id=fid_num,
+          hint=@graft_macros.fmt_str!("__f{}", i),
+        )
+        slot_map[i] = (fid, st)
+        pats.push(.Bind(fid, ty=st))
+      } else {
+        pats.push(.Wildcard)
+      }
+    }
+    cur_agg = replace_tuple_projs_in_expr(cur_agg, c.id.id(), slot_map)
+    wrappers.push((.Tuple(pats), .Local(c.id, ty=c.ty, span=c.span)))
+  }
+  let mut wrapped = cur_agg
+  let agg_ty = agg.ty()
+  let agg_sp = agg.span()
+  let mut wi = wrappers.length() - 1
+  while wi >= 0 {
+    let (pat, val) = wrappers[wi]
+    wrapped = .LetPat(pat~, val~, body=wrapped, ty=agg_ty, span=agg_sp)
+    wi -= 1
+  }
+  wrapped
+}
+
+///|
+fn expr_has_non_projected_local(expr : @elab.CoreExpr, target_id : Int32) -> Bool {
+  match expr {
+    Local(id, ..) => id.id() == target_id
+    TupleIndex(tuple=Local(id, ..), ..)
+    | NamedTupleField(record=Local(id, ..), ..) if id.id() == target_id => false
+    Let(binder~, val~, body~, ..) =>
+      expr_has_non_projected_local(val, target_id) ||
+        (binder.id() != target_id &&
+          expr_has_non_projected_local(body, target_id))
+    LetPat(pat~, val~, body~, ..) => {
+      let bound : Array[Int32] = []
+      pat_collect_bound_ids(pat, bound)
+      expr_has_non_projected_local(val, target_id) ||
+        (!bound.contains(target_id) &&
+          expr_has_non_projected_local(body, target_id))
+    }
+    Match(scrut~, arms~, ..) =>
+      expr_has_non_projected_local(scrut, target_id) ||
+        arms.any(
+          fn(a) {
+            let bound : Array[Int32] = []
+            pat_collect_bound_ids(a.pat, bound)
+            !bound.contains(target_id) &&
+              (any_opt_core_expr(
+                a.guard_,
+                fn(g) { expr_has_non_projected_local(g, target_id) },
+              ) ||
+                expr_has_non_projected_local(a.body, target_id))
+          },
+        )
+    Try(body~, catch_~, noraise_~, ..) => {
+      let check_arm = fn(a : @elab.CoreArm) -> Bool {
+        let bound : Array[Int32] = []
+        pat_collect_bound_ids(a.pat, bound)
+        !bound.contains(target_id) &&
+          (any_opt_core_expr(
+            a.guard_,
+            fn(g) { expr_has_non_projected_local(g, target_id) },
+          ) ||
+            expr_has_non_projected_local(a.body, target_id))
+      }
+      expr_has_non_projected_local(body, target_id) ||
+        catch_.any(check_arm) ||
+        (match noraise_ {
+          Some(nr) => nr.any(check_arm)
+          None => false
+        })
+    }
+    Lambda(..) | LetFn(..) | While(..) | For(..) | ForEach(..) =>
+      expr_uses_local(expr, target_id)
+    InlineMatch(..) | TuplePrim(..) => false
+    _ =>
+      any_core_expr_children(
+        expr,
+        fn(c) { expr_has_non_projected_local(c, target_id) },
+      )
+  }
+}
+
+///|
+fn collect_closure_captured_in(
+  expr : @elab.CoreExpr,
+  depth : Int32,
+  def_depth : Map[Int32, Int32],
+  out : Map[Int32, Bool],
+  has_opaque_in_closure : Ref[Bool],
+) -> Unit {
+  let save_enter = fn(
+    ids : Array[Int32],
+    bind_depth : Int32,
+  ) -> Array[(Int32, Int32?)] {
+    let saved : Array[(Int32, Int32?)] = []
+    for id in ids {
+      saved.push((id, def_depth.get(id)))
+      def_depth[id] = bind_depth
+    }
+    saved
+  }
+  let restore = fn(saved : Array[(Int32, Int32?)]) -> Unit {
+    let mut i = saved.length() - 1
+    while i >= 0 {
+      let (id, prev) = saved[i]
+      match prev {
+        Some(d) => def_depth[id] = d
+        None => def_depth.remove(id)
+      }
+      i -= 1
+    }
+  }
+  match expr {
+    Local(id, ..) =>
+      if depth > def_depth.get(id.id()).unwrap_or(0) {
+        out[id.id()] = true
+      }
+    Passthrough(..) | Raw(..) =>
+      // Any opaque raw/passthrough snippet (even at depth == 0) may itself
+      // contain a closure that captures outer `mut` locals.
+      has_opaque_in_closure.val = true
+    Lambda(params~, body~, ..) => {
+      let lam_depth = depth + 1
+      let p_ids : Array[Int32] = []
+      for p in params {
+        if p.kind is Defaulted(de) {
+          collect_closure_captured_in(
+            de,
+            lam_depth,
+            def_depth,
+            out,
+            has_opaque_in_closure,
+          )
+        }
+        p_ids.push(p.id.id())
+      }
+      let saved = save_enter(p_ids, lam_depth)
+      collect_closure_captured_in(
+        body,
+        lam_depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(saved)
+    }
+    LetFn(binder~, params~, fn_body~, body~, ..) => {
+      let fn_depth = depth + 1
+      let b_saved = save_enter([binder.id()], depth)
+      let p_ids : Array[Int32] = []
+      for p in params {
+        if p.kind is Defaulted(de) {
+          collect_closure_captured_in(
+            de,
+            fn_depth,
+            def_depth,
+            out,
+            has_opaque_in_closure,
+          )
+        }
+        p_ids.push(p.id.id())
+      }
+      let p_saved = save_enter(p_ids, fn_depth)
+      collect_closure_captured_in(
+        fn_body,
+        fn_depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(p_saved)
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(b_saved)
+    }
+    Let(binder~, val~, body~, ..) => {
+      collect_closure_captured_in(
+        val,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      let saved = save_enter([binder.id()], depth)
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(saved)
+    }
+    LetPat(pat~, val~, body~, ..) => {
+      collect_closure_captured_in(
+        val,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      let bound : Array[Int32] = []
+      pat_collect_bound_ids(pat, bound)
+      let saved = save_enter(bound, depth)
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(saved)
+    }
+    For(inits~, cond~, steps~, body~, else_~, ..) => {
+      let i_ids : Array[Int32] = []
+      for it in inits {
+        collect_closure_captured_in(
+          it.2,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+        i_ids.push(it.0.id())
+      }
+      let saved = save_enter(i_ids, depth)
+      if cond is Some(c) {
+        collect_closure_captured_in(
+          c,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+      }
+      for st in steps {
+        collect_closure_captured_in(
+          st.1,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+      }
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(saved)
+      if else_ is Some(el) {
+        collect_closure_captured_in(
+          el,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+      }
+    }
+    ForEach(pats~, iter~, body~, else_~, ..) => {
+      collect_closure_captured_in(
+        iter,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      let bound : Array[Int32] = []
+      for p in pats {
+        pat_collect_bound_ids(p, bound)
+      }
+      let saved = save_enter(bound, depth)
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      restore(saved)
+      if else_ is Some(el) {
+        collect_closure_captured_in(
+          el,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+      }
+    }
+    Match(scrut~, arms~, ..) => {
+      collect_closure_captured_in(
+        scrut,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      for a in arms {
+        let bound : Array[Int32] = []
+        pat_collect_bound_ids(a.pat, bound)
+        let saved = save_enter(bound, depth)
+        if a.guard_ is Some(g) {
+          collect_closure_captured_in(
+            g,
+            depth,
+            def_depth,
+            out,
+            has_opaque_in_closure,
+          )
+        }
+        collect_closure_captured_in(
+          a.body,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+        restore(saved)
+      }
+    }
+    Try(body~, catch_~, noraise_~, ..) => {
+      collect_closure_captured_in(
+        body,
+        depth,
+        def_depth,
+        out,
+        has_opaque_in_closure,
+      )
+      let visit_arm = fn(a : @elab.CoreArm) -> Unit {
+        let bound : Array[Int32] = []
+        pat_collect_bound_ids(a.pat, bound)
+        let saved = save_enter(bound, depth)
+        if a.guard_ is Some(g) {
+          collect_closure_captured_in(
+            g,
+            depth,
+            def_depth,
+            out,
+            has_opaque_in_closure,
+          )
+        }
+        collect_closure_captured_in(
+          a.body,
+          depth,
+          def_depth,
+          out,
+          has_opaque_in_closure,
+        )
+        restore(saved)
+      }
+      for a in catch_ {
+        visit_arm(a)
+      }
+      if noraise_ is Some(nr) {
+        for a in nr {
+          visit_arm(a)
+        }
+      }
+    }
+    InlineMatch(..) | TuplePrim(..) => ()
+    _ =>
+      visit_core_expr_children(
+        expr,
+        fn(c) {
+          collect_closure_captured_in(
+            c,
+            depth,
+            def_depth,
+            out,
+            has_opaque_in_closure,
+          )
+        },
+      )
+  }
+}
+
+///|
+/// Single-pass O(N) collection of all mutated locals captured by any nested
+/// `Lambda` or `LetFn`, replacing the O(M * N) `local_captured_by_closure` loop.
+fn collect_closure_captured(
+  body : @elab.CoreExpr,
+  mutated : Map[Int32, Bool],
+) -> Map[Int32, Bool] {
+  let out : Map[Int32, Bool] = Map([])
+  if mutated.is_empty() {
+    return out
+  }
+  let def_depth : Map[Int32, Int32] = Map([])
+  let has_opaque_in_closure : Ref[Bool] = { val: false, }
+  collect_closure_captured_in(body, 0, def_depth, out, has_opaque_in_closure)
+  if has_opaque_in_closure.val {
+    for mid, _ in mutated {
+      out[mid] = true
+    }
+  }
+  out
+}
+
+///|
+fn collect_mut_proj_cands(
+  expr : @elab.CoreExpr,
+  mutated : Map[Int32, Bool],
+  closure_captured : Map[Int32, Bool],
+  cands : Array[(@elab.LocalId, @sema.Ty, @syn.Span, Int32)],
+) -> Unit {
+  let bump = fn(id : @elab.LocalId, ty : @sema.Ty, span : @syn.Span) -> Unit {
+    if !mutated.contains(id.id()) ||
+      closure_captured.contains(id.id()) ||
+      ty_contains_error(ty) {
+      return
+    }
+    for i in 0..<cands.length() {
+      if cands[i].0.id() == id.id() {
+        cands[i] = (cands[i].0, cands[i].1, cands[i].2, cands[i].3 + 1)
+        return
+      }
+    }
+    cands.push((id, ty, span, 1))
+  }
+  match expr {
+    Field(record=Local(id, ty~, span~), ..)
+    | TupleIndex(tuple=Local(id, ty~, span~), ..)
+    | NamedTupleField(record=Local(id, ty~, span~), ..) => bump(id, ty, span)
+    Lit(_, ..)
+    | Local(_, ..)
+    | Global(..)
+    | MethodRef(..)
+    | ConstValue(..)
+    | Hole(..)
+    | Passthrough(..)
+    | Raw(..)
+    | Lambda(..)
+    | LetFn(..) => ()
+    Unary(expr=e, ..)
+    | Field(record=e, ..)
+    | TupleIndex(tuple=e, ..)
+    | NamedTupleField(record=e, ..)
+    | Ascribe(expr=e, ..)
+    | AsTrait(expr=e, ..)
+    | IsPat(expr=e, ..)
+    | TryBang(body=e, ..)
+    | Raise(value=e, ..) =>
+      collect_mut_proj_cands(e, mutated, closure_captured, cands)
+    Binary(lhs~, rhs~, ..) => {
+      collect_mut_proj_cands(lhs, mutated, closure_captured, cands)
+      collect_mut_proj_cands(rhs, mutated, closure_captured, cands)
+    }
+    Index(target~, index~, ..) => {
+      collect_mut_proj_cands(target, mutated, closure_captured, cands)
+      collect_mut_proj_cands(index, mutated, closure_captured, cands)
+    }
+    Call(callee~, args~, ..) => {
+      collect_mut_proj_cands(callee, mutated, closure_captured, cands)
+      for a in args {
+        collect_mut_proj_cands(a.1, mutated, closure_captured, cands)
+      }
+    }
+    MethodCall(receiver~, args~, ..) => {
+      collect_mut_proj_cands(receiver, mutated, closure_captured, cands)
+      for a in args {
+        collect_mut_proj_cands(a.1, mutated, closure_captured, cands)
+      }
+    }
+    Record(fields~, ..) | NamedTuple(fields~, ..) =>
+      for f in fields {
+        collect_mut_proj_cands(f.1, mutated, closure_captured, cands)
+      }
+    RecordUpdate(base~, fields~, ..) => {
+      collect_mut_proj_cands(base, mutated, closure_captured, cands)
+      for f in fields {
+        collect_mut_proj_cands(f.1, mutated, closure_captured, cands)
+      }
+    }
+    NamedTupleUpdate(base~, updates~, ..) => {
+      collect_mut_proj_cands(base, mutated, closure_captured, cands)
+      for u in updates {
+        collect_mut_proj_cands(u.1, mutated, closure_captured, cands)
+      }
+    }
+    Ctor(args~, ..) | DotVariant(args~, ..) =>
+      for a in args {
+        collect_mut_proj_cands(a.1, mutated, closure_captured, cands)
+      }
+    Tuple(elems~, ..) | Array(elems~, ..) =>
+      for el in elems {
+        collect_mut_proj_cands(el, mutated, closure_captured, cands)
+      }
+    If(cond~, then_~, else_~, ..) => {
+      collect_mut_proj_cands(cond, mutated, closure_captured, cands)
+      collect_mut_proj_cands(then_, mutated, closure_captured, cands)
+      if else_ is Some(el) {
+        collect_mut_proj_cands(el, mutated, closure_captured, cands)
+      }
+    }
+    Match(scrut~, arms~, ..) => {
+      collect_mut_proj_cands(scrut, mutated, closure_captured, cands)
+      for a in arms {
+        collect_mut_proj_cands(a.body, mutated, closure_captured, cands)
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+fn expr_assigns_any_local(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Assign(..) | Passthrough(..) | Raw(..) => true
+    _ => any_core_expr_children(expr, expr_assigns_any_local)
+  }
+}
+
+///|
+/// Snapshots non-captured `mut` locals that are projected >= 2 times inside an
+/// aggregate rebuild (`let __snap = cur; ...`) so `Moonc.Drop_specialization`
+/// can pair all field projections with a single immutable SSA local.
+fn try_snapshot_mut_locals_in_aggregate(
+  agg : @elab.CoreExpr,
+  items : Array[@elab.CoreExpr],
+  any_opaque : Bool,
+  any_assign : Bool,
+  mutated : Map[Int32, Bool],
+  closure_captured : Map[Int32, Bool],
+  id_alloc : LazyIdAlloc,
+) -> @elab.CoreExpr {
+  if mutated.is_empty() || items.length() < 2 || any_opaque || any_assign {
+    return agg
+  }
+  let cands : Array[(@elab.LocalId, @sema.Ty, @syn.Span, Int32)] = []
+  for it in items {
+    collect_mut_proj_cands(it, mutated, closure_captured, cands)
+  }
+  let mut cur_agg = agg
+  let snaps : Array[(@elab.LocalId, @sema.Ty, @elab.CoreExpr, @syn.Span)] = []
+  for c in cands {
+    let (cid, cty, csp, cnt) = c
+    if cnt < 2 {
+      continue
+    }
+    let sid_num = id_alloc.fresh()
+    let sid = @elab.LocalId::synthetic(id=sid_num, hint="__snap_\{cid.hint()}")
+    given target : Int32 = cid.id()
+    given replacement : @elab.CoreExpr = .Local(sid, ty=cty, span=csp)
+    cur_agg = subst_local_expr(cur_agg)
+    snaps.push((sid, cty, .Local(cid, ty=cty, span=csp), csp))
+  }
+  if snaps.is_empty() {
+    return agg
+  }
+  let mut wrapped = cur_agg
+  let agg_ty = agg.ty()
+  let mut si = snaps.length() - 1
+  while si >= 0 {
+    let (sid, sty, sval, ssp) = snaps[si]
+    wrapped = .Let(
+      binder=sid,
+      mutable=false,
+      ty=sty,
+      val=sval,
+      body=wrapped,
+      result_ty=agg_ty,
+      span=ssp,
+    )
+    si -= 1
+  }
+  wrapped
+}
+
+///|
+/// Bottom-up summary returned by `hoist_interleaved_destruct_in_expr` so nested
+/// aggregate gates (`has_opaque`, `has_call`, `has_assign`) are O(1).
+priv struct AggSummary {
+  expr : @elab.CoreExpr
+  has_opaque : Bool
+  has_call : Bool
+  has_assign : Bool
+}
+
+///|
+fn finish_aggregate_hoist(
+  rebuilt : @elab.CoreExpr,
+  item_sums : Array[AggSummary],
+  mutated : Map[Int32, Bool],
+  closure_captured : Map[Int32, Bool],
+  id_alloc : LazyIdAlloc,
+) -> AggSummary {
+  let items : Array[@elab.CoreExpr] = []
+  let item_has_call : Array[Bool] = []
+  let mut any_opaque = false
+  let mut any_call = false
+  let mut any_assign = false
+  for s in item_sums {
+    items.push(s.expr)
+    item_has_call.push(s.has_call)
+    if s.has_opaque {
+      any_opaque = true
+    }
+    if s.has_call {
+      any_call = true
+    }
+    if s.has_assign {
+      any_assign = true
+    }
+  }
+  let destr = try_hoist_interleaved_aggregate(
+    rebuilt,
+    items,
+    item_has_call,
+    any_opaque,
+    any_call,
+    mutated,
+    id_alloc,
+  )
+  let snapped = try_snapshot_mut_locals_in_aggregate(
+    destr,
+    items,
+    any_opaque,
+    any_assign,
+    mutated,
+    closure_captured,
+    id_alloc,
+  )
+  {
+    expr: snapped,
+    has_opaque: any_opaque,
+    has_call: any_call,
+    has_assign: any_assign,
+  }
+}
+
+///|
+fn hoist_interleaved_destruct_in_expr_agg(
+  expr : @elab.CoreExpr,
+  mutated : Map[Int32, Bool],
+  closure_captured : Map[Int32, Bool],
+  id_alloc : LazyIdAlloc,
+) -> AggSummary {
+  let rec = fn(e : @elab.CoreExpr) {
+    hoist_interleaved_destruct_in_expr_agg(
+      e,
+      mutated,
+      closure_captured,
+      id_alloc,
+    )
+  }
+  match expr {
+    Tuple(elems~, ty~, span~) => {
+      let sums = elems.map(rec)
+      let relems = sums.map(fn(s) { s.expr })
+      finish_aggregate_hoist(
+        .Tuple(elems=relems, ty~, span~),
+        sums,
+        mutated,
+        closure_captured,
+        id_alloc,
+      )
+    }
+    NamedTuple(fields~, ty~, span~) => {
+      let sums : Array[AggSummary] = []
+      let rfields : Array[(String, @elab.CoreExpr)] = []
+      for f in fields {
+        let s = rec(f.1)
+        sums.push(s)
+        rfields.push((f.0, s.expr))
+      }
+      finish_aggregate_hoist(
+        .NamedTuple(fields=rfields, ty~, span~),
+        sums,
+        mutated,
+        closure_captured,
+        id_alloc,
+      )
+    }
+    Record(def~, fields~, ty~, span~) => {
+      let sums : Array[AggSummary] = []
+      let rfields : Array[(String, @elab.CoreExpr)] = []
+      for f in fields {
+        let s = rec(f.1)
+        sums.push(s)
+        rfields.push((f.0, s.expr))
+      }
+      finish_aggregate_hoist(
+        .Record(def~, fields=rfields, ty~, span~),
+        sums,
+        mutated,
+        closure_captured,
+        id_alloc,
+      )
+    }
+    Ctor(def~, name~, args~, ty~, span~) => {
+      let sums : Array[AggSummary] = []
+      let rargs : Array[(String?, @elab.CoreExpr)] = []
+      for a in args {
+        let s = rec(a.1)
+        sums.push(s)
+        rargs.push((a.0, s.expr))
+      }
+      finish_aggregate_hoist(
+        .Ctor(def~, name~, args=rargs, ty~, span~),
+        sums,
+        mutated,
+        closure_captured,
+        id_alloc,
+      )
+    }
+    Lambda(params~, body~, is_nocancel~, ty~, span~) => {
+      let mut has_opaque = false
+      let mut has_assign = false
+      let nparams = params.map(
+        fn(p) -> @elab.CoreParam {
+          match p.kind {
+            Defaulted(de) => {
+              let ds = rec(de)
+              if ds.has_opaque {
+                has_opaque = true
+              }
+              if ds.has_assign {
+                has_assign = true
+              }
+              { ..p, kind: .Defaulted(ds.expr) }
+            }
+            _ => p
+          }
+        },
+      )
+      let bs = rec(body)
+      {
+        expr: .Lambda(params=nparams, body=bs.expr, is_nocancel~, ty~, span~),
+        has_opaque: has_opaque || bs.has_opaque,
+        has_call: false,
+        has_assign: has_assign || bs.has_assign,
+      }
+    }
+    LetFn(
+      binder~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      fn_body~,
+      body~,
+      ty~,
+      span~,
+    ) => {
+      let mut has_opaque = false
+      let mut has_assign = false
+      for p in params {
+        if p.kind is Defaulted(de) {
+          if expr_has_opaque_passthrough(de) {
+            has_opaque = true
+          }
+          if expr_assigns_any_local(de) {
+            has_assign = true
+          }
+        }
+      }
+      let fs = rec(fn_body)
+      let bs = rec(body)
+      {
+        expr: .LetFn(
+          binder~,
+          params~,
+          ret~,
+          err~,
+          is_async~,
+          is_nocancel~,
+          fn_body=fs.expr,
+          body=bs.expr,
+          ty~,
+          span~,
+        ),
+        has_opaque: has_opaque || fs.has_opaque || bs.has_opaque,
+        has_call: bs.has_call,
+        has_assign: has_assign || fs.has_assign || bs.has_assign,
+      }
+    }
+    Interp(parts~, ..) => {
+      let mut has_opaque = false
+      let mut has_call = false
+      let mut has_assign = false
+      for p in parts {
+        if p is Expr(e) {
+          if expr_has_opaque_passthrough(e) {
+            has_opaque = true
+          }
+          if expr_contains_call_or_method(e) {
+            has_call = true
+          }
+          if expr_assigns_any_local(e) {
+            has_assign = true
+          }
+        }
+      }
+      { expr, has_opaque, has_call, has_assign }
+    }
+    InlineMatch(..) | TuplePrim(..) => {
+      let has_opaque_ref : Ref[Bool] = { val: false, }
+      let has_assign_ref : Ref[Bool] = { val: false, }
+      let mapped = map_core_expr_children(
+        expr,
+        fn(c) {
+          let s = rec(c)
+          if s.has_opaque {
+            has_opaque_ref.val = true
+          }
+          if s.has_assign {
+            has_assign_ref.val = true
+          }
+          s.expr
+        },
+      )
+      {
+        expr: mapped,
+        has_opaque: has_opaque_ref.val,
+        has_call: false,
+        has_assign: has_assign_ref.val,
+      }
+    }
+    _ => {
+      let is_opaque = expr is Passthrough(..) || expr is Raw(..)
+      let has_opaque_ref : Ref[Bool] = { val: is_opaque, }
+      let has_call_ref : Ref[Bool] = {
+        val: expr is Call(..) || expr is MethodCall(..),
+      }
+      let has_assign_ref : Ref[Bool] = {
+        val: expr is Assign(..) || is_opaque,
+      }
+      let mapped = map_core_expr_children(
+        expr,
+        fn(c) {
+          let s = rec(c)
+          if s.has_opaque {
+            has_opaque_ref.val = true
+          }
+          if s.has_call {
+            has_call_ref.val = true
+          }
+          if s.has_assign {
+            has_assign_ref.val = true
+          }
+          s.expr
+        },
+      )
+      {
+        expr: mapped,
+        has_opaque: has_opaque_ref.val,
+        has_call: has_call_ref.val,
+        has_assign: has_assign_ref.val,
+      }
+    }
+  }
+}
+
+///|
+/// Backwards-compatible wrapper for direct expression callers (e.g. whitebox tests).
+#warnings("-unused_value")
+fn hoist_interleaved_destruct_in_expr(
+  expr : @elab.CoreExpr,
+  mutated : Map[Int32, Bool],
+  closure_captured : Map[Int32, Bool],
+  next_id : Ref[Int32],
+) -> @elab.CoreExpr {
+  let id_alloc = LazyIdAlloc::from_start(next_id.val)
+  let res = hoist_interleaved_destruct_in_expr_agg(
+    expr,
+    mutated,
+    closure_captured,
+    id_alloc,
+  ).expr
+  next_id.val = id_alloc.next_id
+  res
+}
+
+///|
+/// Applies pre-projection upfront tuple/row destructuring and `mut`-local
+/// snapshotting to a lowered `CoreDecl` to prevent `Moonc.Drop_specialization`
+/// regressions.
+fn hoist_interleaved_destruct_decl(decl : @elab.CoreDecl) -> @elab.CoreDecl {
+  match decl {
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      let mutated : Map[Int32, Bool] = Map([])
+      collect_mutated_locals(body, using out = mutated)
+      let closure_captured = collect_closure_captured(body, mutated)
+      let id_alloc = LazyIdAlloc::new(params, body)
+      let new_body = hoist_interleaved_destruct_in_expr_agg(
+        body,
+        mutated,
+        closure_captured,
+        id_alloc,
+      ).expr
+      @elab.CoreDecl::Func(
+        vis~,
+        owner~,
+        name~,
+        type_params~,
+        where_bounds~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        body=new_body,
+        attrs~,
+        docs~,
+        span~,
+      )
+    }
+    _ => decl
+  }
+}

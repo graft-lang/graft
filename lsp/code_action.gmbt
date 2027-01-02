@@ -1,0 +1,995 @@
+///|
+/// Graft-native `textDocument/codeAction` merging, `context.only` filtering,
+/// `DiagnosticSuggestion` quickfixes, structural Graft quickfixes (`MissingImplicit`,
+/// `PubMonoRequired`, `UnknownField`), `#(a~)` <-> `#(a = a)` assist, and safe
+/// `moon lsp` `CodeAction` remapping (including `diagnostics` & `command.arguments`).
+
+///|
+fn code_action_kind_allowed(
+  context_only : Array[String]?,
+  action_kind : String,
+) -> Bool {
+  match context_only {
+    None => true
+    Some(only) =>
+      only.is_empty() ||
+        only.any(
+          fn(req) { action_kind == req || action_kind.has_prefix(req + ".") },
+        )
+  }
+}
+
+///|
+fn build_suggestion_code_action(
+  db : LspDb,
+  sug : DiagnosticSuggestion,
+) -> Json {
+  let raw_range = src_range_zero(
+    sug.start_line,
+    sug.start_col,
+    sug.end_line,
+    sug.end_col,
+  )
+  let sug_range = if db.client_encoding is Utf16 {
+    to_lsp_range_json(raw_range)
+  } else {
+    match resolve_diag_coppice_source(sug.uri, None, Some(db)) {
+      Some((txt, idx)) =>
+        src_range_to_client_json(txt, idx, raw_range, db.client_encoding)
+      None => to_lsp_range_json(raw_range)
+    }
+  }
+  let changes : Map[String, Json] = Map([])
+  changes[sug.uri] = Json::array([lsp_text_edit_json(sug_range, sug.new_text)])
+  let changes_j : Json = Json::object(changes)
+  let edit = encode_row(#(changes = changes_j))
+  lsp_code_action_json(sug.title, kind="quickfix", edit~)
+}
+
+///|
+fn make_single_edit_code_action(
+  st : DocState,
+  title : String,
+  kind : String,
+  raw_range : SpanRange[Src, Zero],
+  new_text : String,
+  enc : PositionEncoding,
+) -> Json {
+  let r_json = src_range_to_client_json(
+    st.text,
+    st.src_coppice_index,
+    raw_range,
+    enc,
+  )
+  let changes : Map[String, Json] = Map([])
+  changes[st.uri] = Json::array([lsp_text_edit_json(r_json, new_text)])
+  let changes_j : Json = Json::object(changes)
+  let edit = encode_row(#(changes = changes_j))
+  lsp_code_action_json(title, kind~, edit~)
+}
+
+///|
+fn edit_distance(a : String, b : String) -> Int32 {
+  let (m, n) = (a.length(), b.length())
+  if m == 0 {
+    return n
+  }
+  if n == 0 {
+    return m
+  }
+  let mut prev : Array[Int32] = Array::makei(n + 1, fn(j) { j })
+  let mut curr : Array[Int32] = Array::make(n + 1, 0)
+  for i in 1..<=m {
+    curr[0] = i
+    let ac = a.code_unit_at(i - 1)
+    for j in 1..<=n {
+      let cost : Int32 = if ac == b.code_unit_at(j - 1) { 0 } else { 1 }
+      let del = prev[j] + 1
+      let ins = curr[j - 1] + 1
+      let sub = prev[j - 1] + cost
+      let m1 = if del < ins { del } else { ins }
+      curr[j] = if m1 < sub { m1 } else { sub }
+    }
+    let tmp = prev
+    prev = curr
+    curr = tmp
+  }
+  prev[n]
+}
+
+///|
+fn ranges_overlap_lines(
+  a_start : Int32,
+  a_end : Int32,
+  vp : SpanRange[Src, Zero],
+) -> Bool {
+  a_end >= vp.start.line && a_start <= vp.end.line
+}
+
+///|
+fn extract_missing_implicit_ty(msg : String) -> String {
+  for marker in ["of type `", "type `", "for `"] {
+    if msg.find(marker) is Some(idx) {
+      let rest = msg.clamped_view(start=idx + marker.length()).to_owned()
+      if rest.find("`") is Some(q) && q > 0 {
+        let ty = rest.clamped_view(start=0, end=q).to_owned().trim().to_owned()
+        if !ty.is_empty() && ty != "_" && !ty.contains("\n") {
+          return ty
+        }
+      }
+    }
+  }
+  ""
+}
+
+///|
+fn pick_non_colliding_using_name(
+  item : @coppice.SyntaxNode,
+  base : String,
+) -> String {
+  let used : Map[String, Bool] = Map([])
+  for ch in item.children() {
+    let ck = @cst.GKind::from_raw(ch.kind())
+    if ck == ParamList || ck == UsingClause {
+      for el in ch.descendants_with_tokens() {
+        if el is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+          used[t.text()] = true
+        }
+      }
+    }
+  }
+  if !used.contains(base) {
+    return base
+  }
+  let mut idx : Int32 = 2
+  while used.contains("\{base}\{idx}") {
+    idx += 1
+  }
+  "\{base}\{idx}"
+}
+
+///|
+fn is_small_single_expr_span(
+  text : String,
+  start : Int32,
+  end : Int32,
+) -> Bool {
+  if end <= start || end - start > 48 {
+    return false
+  }
+  let slice = text.clamped_view(start~, end~).to_owned()
+  if slice.contains("\n") {
+    return false
+  }
+  let mut count : Int32 = 0
+  for tok in @cst.lex_cst(slice) {
+    if !tok.0.is_trivia() {
+      count += 1
+      if count > 3 {
+        return false
+      }
+    }
+  }
+  count > 0
+}
+
+///|
+fn find_fn_using_insert_pos(
+  item : @coppice.SyntaxNode,
+  line_index : @coppice.LineIndex,
+) -> (Pos[Src, Zero], Bool)? {
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) == UsingClause {
+      let mut close_off : @coppice.TextSize? = None
+      for el in ch.descendants_with_tokens() {
+        if el is Token(t) && @cst.GKind::from_raw(t.kind()) == RParen {
+          close_off = Some(t.text_range().start())
+        }
+      }
+      if close_off is Some(co) {
+        return Some(
+          (coppice_offset_to_pos(line_index, src_off(co.to_int())), true),
+        )
+      }
+    }
+  }
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) == ParamList {
+      return Some(
+        (
+          coppice_offset_to_pos(
+            line_index,
+            src_off(ch.text_range().end().to_int()),
+          ),
+          false,
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+fn find_item_decl_header_start(
+  item : @coppice.SyntaxNode,
+  skip_attrs~ : Bool = true,
+) -> @coppice.TextSize? {
+  for el in item.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk.is_trivia() || tk == DocComment || tk == BlockSep {
+          continue
+        }
+        return Some(t.text_range().start())
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if skip_attrs && sk == Attr {
+          continue
+        }
+        return Some(sub.text_range().start())
+      }
+    }
+  }
+  None
+}
+
+///|
+fn collect_interleaved_header_doc_comments(
+  item : @coppice.SyntaxNode,
+  from_off : @coppice.TextSize,
+) -> Array[String] {
+  let out : Array[String] = []
+  for el in item.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk.is_trivia() || tk == BlockSep {
+          continue
+        }
+        if tk == DocComment {
+          if t.text_range().start() >= from_off {
+            out.push(t.text())
+          }
+          continue
+        }
+        break
+      }
+      Node(sub) => {
+        if @cst.GKind::from_raw(sub.kind()) == Attr {
+          continue
+        }
+        break
+      }
+    }
+  }
+  out
+}
+
+///|
+fn find_item_last_non_trivia_end(
+  item : @coppice.SyntaxNode,
+) -> @coppice.TextSize? {
+  let mut last_end : @coppice.TextSize? = None
+  for el in item.descendants_with_tokens() {
+    if el is Token(t) && !@cst.GKind::from_raw(t.kind()).is_trivia() {
+      last_end = Some(t.text_range().end())
+    }
+  }
+  last_end
+}
+
+///|
+fn is_droppable_erased_candidate_attr(attr : @coppice.SyntaxNode) -> Bool {
+  guard @cst.attr_view(attr) is Some(av) else { return false }
+  if av.is_graft_attr {
+    return false
+  }
+  if av.attr_name == "derive" {
+    return true
+  }
+  if av.attr_name == "warnings" {
+    let txt = attr.text()
+    return !txt.contains("unused_erased_type") &&
+      !txt.contains("unannotated_erased_type")
+  }
+  false
+}
+
+///|
+fn extract_empty_decl_name_and_tparams(
+  item : @coppice.SyntaxNode,
+) -> (String, String)? {
+  let kw = match @cst.GKind::from_raw(item.kind()) {
+    StructItem => @cst.GKind::KwStruct
+    EnumItem => @cst.GKind::KwEnum
+    _ => return None
+  }
+  let mut saw_kw = false
+  let mut saw_priv = false
+  let mut name = ""
+  let mut tp_text = ""
+  for el in item.children_with_tokens() {
+    match el {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if !saw_kw {
+          if tk == KwPub {
+            return None
+          } else if tk == KwPriv {
+            saw_priv = true
+          } else if tk == kw {
+            saw_kw = true
+          }
+        } else if name.is_empty() && tk == UpperIdent {
+          name = t.text()
+        } else if tk == LParen {
+          // Tuple struct `priv struct Foo(Int)` is non-empty.
+          return None
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == FieldDecl ||
+          sk == VariantDecl ||
+          sk == DeriveClause ||
+          sk == TraitMethodDecl {
+          return None
+        }
+        if sk == Attr && !is_droppable_erased_candidate_attr(sub) {
+          return None
+        }
+        if !saw_kw && sk == Visibility {
+          for vel in sub.descendants_with_tokens() {
+            if vel is Token(vt) {
+              let vtk = @cst.GKind::from_raw(vt.kind())
+              if vtk == KwPub {
+                return None
+              } else if vtk == KwPriv {
+                saw_priv = true
+              }
+            }
+          }
+        } else if saw_kw && tp_text.is_empty() && sk == TypeParamList {
+          tp_text = trim_cst_text(sub.text())
+        }
+      }
+    }
+  }
+  if !saw_priv || name.is_empty() {
+    None
+  } else {
+    Some((name, tp_text))
+  }
+}
+
+///|
+fn line_indent_before(text : String, offset : Int32) -> String {
+  let len = text.length()
+  let off = if offset < 0 { 0 } else if offset > len { len } else { offset }
+  let mut start = off
+  while start > 0 && text.code_unit_at(start - 1) != 0x0a {
+    start -= 1
+  }
+  for i in start..<off {
+    let cu = text.code_unit_at(i).to_int()
+    if cu != 0x20 && cu != 0x09 {
+      return ""
+    }
+  }
+  text.clamped_view(start~, end=off).to_owned()
+}
+
+///|
+fn extract_unused_type_param_name(msg : String) -> String {
+  for pair in [
+    ("unused type parameter `", "`"),
+    ("unused type parameter '", "'"),
+  ] {
+    let (marker, close) = pair
+    if msg.find(marker) is Some(idx) {
+      let rest = msg.clamped_view(start=idx + marker.length()).to_owned()
+      if rest.find(close) is Some(q) && q > 0 {
+        let p = rest.clamped_view(start=0, end=q).to_owned().trim().to_owned()
+        if !p.is_empty() && !p.contains(" ") && !p.contains("\n") {
+          return p
+        }
+      }
+    }
+  }
+  ""
+}
+
+///|
+fn find_phantom_attr_node(
+  item : @coppice.SyntaxNode,
+) -> @coppice.SyntaxNode? {
+  for ch in item.children() {
+    if @cst.GKind::from_raw(ch.kind()) == Attr &&
+      @cst.attr_view(ch) is Some(av) &&
+      av.is_graft_attr &&
+      av.pkg_alias == "graft" &&
+      av.attr_name == "phantom" {
+      return Some(ch)
+    }
+  }
+  None
+}
+
+///|
+fn phantom_attr_has_param(attr : @coppice.SyntaxNode, param : String) -> Bool {
+  let mut in_parens = false
+  for el in attr.descendants_with_tokens() {
+    if el is Token(t) {
+      let tk = @cst.GKind::from_raw(t.kind())
+      if tk == LParen {
+        in_parens = true
+      } else if tk == RParen {
+        break
+      } else if in_parens &&
+        (tk == UpperIdent || tk == Ident) &&
+        t.text() == param {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn find_attr_rparen_offset(attr : @coppice.SyntaxNode) -> @coppice.TextSize? {
+  let mut rp : @coppice.TextSize? = None
+  for el in attr.descendants_with_tokens() {
+    if el is Token(t) && @cst.GKind::from_raw(t.kind()) == RParen {
+      rp = Some(t.text_range().start())
+    }
+  }
+  rp
+}
+
+///|
+fn phantom_attr_append_edit(
+  text : String,
+  rp_off : Int32,
+  param : String,
+) -> (Int32, Int32, String) {
+  let len = text.length()
+  let rp = if rp_off < 0 { 0 } else if rp_off > len { len } else { rp_off }
+  let mut ins_start = rp
+  while ins_start > 0 {
+    let cu = text.code_unit_at(ins_start - 1).to_int()
+    if cu == 0x20 || cu == 0x09 {
+      ins_start -= 1
+    } else {
+      break
+    }
+  }
+  if ins_start == 0 || text.code_unit_at(ins_start - 1).to_int() == 0x0a {
+    ins_start = rp
+  }
+  let new_text = if ins_start > 0 {
+    let prev = text.code_unit_at(ins_start - 1).to_int()
+    if prev == 0x28 {
+      param
+    } else if prev == 0x2c {
+      " \{param}"
+    } else {
+      ", \{param}"
+    }
+  } else {
+    ", \{param}"
+  }
+  (ins_start, rp, new_text)
+}
+
+///|
+fn append_graft_quickfixes(
+  parsed : @cst.CstParseResult,
+  vp : SpanRange[Src, Zero],
+  out : Array[Json],
+) using (db : LspDb, st : DocState) -> Unit {
+  let sug_lines : Map[Int32, Bool] = Map([])
+  let covered_lines : Map[String, Bool] = Map([])
+  let seen_actions : Map[String, Bool] = Map([])
+  // Prefer structured `DiagnosticSuggestion` entries first (same file only).
+  for sug in st.graft_suggestions {
+    if normalize_uri(sug.uri) != st.uri {
+      continue
+    }
+    if ranges_overlap_lines(sug.start_line, sug.end_line, vp) {
+      let clean_title = sanitize_emitted_string(sug.title)
+      let key = "\{clean_title}:\{sug.start_line}:\{sug.start_col}"
+      if !seen_actions.contains(key) {
+        seen_actions[key] = true
+        let clean_sug : DiagnosticSuggestion = { ..sug, title: clean_title, }
+        out.push(build_suggestion_code_action(db, clean_sug))
+        sug_lines[sug.start_line] = true
+      }
+    }
+  }
+  // Structural quickfixes derived from `st.graft_diags` + CST.
+  for diag in st.graft_diags {
+    guard decode_row[#(range : Json, message : String, code : String?)](
+      diag,
+    ) is Some(#(range = dr_j, message~, code~)) else {
+      continue
+    }
+    let raw_dr_opt : SpanRange[Src, Zero]? = range_from_lsp_json(dr_j)
+    guard raw_dr_opt is Some(raw_dr) else { continue }
+    let dr = range_to_utf16(
+      st.text,
+      st.src_coppice_index,
+      raw_dr,
+      db.client_encoding,
+    )
+    if !ranges_overlap_lines(dr.start.line, dr.end.line, vp) {
+      continue
+    }
+    if sug_lines.contains(dr.start.line) {
+      continue
+    }
+    let d_off = parsed.line_index.offset_clamped(
+      @coppice.LineCol::new(dr.start.line, dr.start.col),
+    )
+    let code_str = code.unwrap_or("")
+    let mono_key = "\{dr.start.line}:mono"
+    if (code_str == "E-PUB-MONO-REQUIRED" ||
+      message.contains("PubMonoRequired") ||
+      message.contains("requires `#graft.monomorph`") ||
+      message.contains("requires #graft.monomorph")) &&
+      !covered_lines.contains(mono_key) {
+      if find_enclosing_item(parsed.root, d_off) is Some(item) &&
+        @cst.GKind::from_raw(item.kind()) == FnItem &&
+        !is_erased_item_node(item) {
+        let ipos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(item.text_range().start().to_int()),
+        )
+        let title = "Add #graft.monomorph"
+        let key = "\{title}:\{ipos.line}:\{ipos.col}"
+        if !seen_actions.contains(key) {
+          seen_actions[key] = true
+          covered_lines[mono_key] = true
+          out.push(
+            make_single_edit_code_action(
+              st,
+              title,
+              "quickfix",
+              SpanRange::new(ipos, ipos),
+              "#graft.monomorph\n",
+              db.client_encoding,
+            ),
+          )
+        }
+      }
+    }
+    let using_key = "\{dr.start.line}:using"
+    if (code_str == "G0303" ||
+      message.contains("missing implicit") ||
+      message.contains("Missing implicit") ||
+      message.contains("no `given`")) &&
+      !covered_lines.contains(using_key) {
+      let ty_s = extract_missing_implicit_ty(message)
+      if !ty_s.is_empty() &&
+        find_enclosing_item(parsed.root, d_off) is Some(item) &&
+        @cst.GKind::from_raw(item.kind()) == FnItem &&
+        find_fn_using_insert_pos(item, parsed.line_index) is Some(
+          (upos, has_existing)
+        ) {
+        let pname = pick_non_colliding_using_name(item, "ctx")
+        let txt = if has_existing {
+          ", \{pname} : \{ty_s}"
+        } else {
+          " using (\{pname} : \{ty_s})"
+        }
+        let title = "Add `using (\{pname} : \{ty_s})` to function"
+        let key = "\{title}:\{upos.line}:\{upos.col}"
+        if !seen_actions.contains(key) {
+          seen_actions[key] = true
+          covered_lines[using_key] = true
+          out.push(
+            make_single_edit_code_action(
+              st,
+              title,
+              "quickfix",
+              SpanRange::new(upos, upos),
+              txt,
+              db.client_encoding,
+            ),
+          )
+        }
+      }
+    }
+    let field_key = "\{dr.start.line}:field"
+    if (code_str == "G0205" ||
+      message.contains("unknown field") ||
+      message.contains("Unknown field") ||
+      message.contains("no field")) &&
+      !covered_lines.contains(field_key) {
+      if pick_ident_or_right_token(parsed, d_off) is Some(ftok) &&
+        @cst.GKind::from_raw(ftok.kind()) == Ident &&
+        prev_non_trivia_token(ftok) is Some(dot_tok) &&
+        @cst.GKind::from_raw(dot_tok.kind()) == Dot &&
+        find_field_expr_receiver(ftok, dot_tok) is Some(recv_node) {
+        let bad_name = ftok.text()
+        let max_dist : Int32 = if bad_name.length() <= 3 { 1 } else { 2 }
+        let mut best_name = ""
+        let mut best_dist : Int32 = max_dist + 1
+        for f in resolve_named_tuple_fields_for_node(parsed, recv_node) {
+          let dist = edit_distance(bad_name, f.0)
+          let cand_max : Int32 = if f.0.length() <= 3 { 1 } else { max_dist }
+          if dist > 0 && dist <= cand_max && dist < best_dist {
+            best_dist = dist
+            best_name = f.0
+          }
+        }
+        if !best_name.is_empty() {
+          let fr = token_span_range(parsed.line_index, ftok)
+          let title = "Replace `.\{bad_name}` with `.\{best_name}`"
+          let key = "\{title}:\{fr.start.line}:\{fr.start.col}"
+          if !seen_actions.contains(key) {
+            seen_actions[key] = true
+            covered_lines[field_key] = true
+            out.push(
+              make_single_edit_code_action(
+                st,
+                title,
+                "quickfix",
+                fr,
+                best_name,
+                db.client_encoding,
+              ),
+            )
+          }
+        }
+      }
+    }
+    let erased_key = "\{dr.start.line}:erased_cand"
+    if (code_str == "H-ERASED-CANDIDATE" ||
+      message.contains("only referenced in Match Types")) &&
+      !covered_lines.contains(erased_key) {
+      if find_enclosing_item(parsed.root, d_off) is Some(item) &&
+        (@cst.GKind::from_raw(item.kind()) == EnumItem ||
+          @cst.GKind::from_raw(item.kind()) == StructItem) &&
+        !is_erased_item_node(item) &&
+        extract_empty_decl_name_and_tparams(item) is Some((tname, tp_text)) &&
+        find_item_decl_header_start(item, skip_attrs=false) is Some(decl_start) &&
+        find_item_last_non_trivia_end(item) is Some(decl_end) {
+        let start_pos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(decl_start.to_int()),
+        )
+        let end_pos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(decl_end.to_int()),
+        )
+        let indent = line_indent_before(st.text, decl_start.to_int())
+        let interleaved_docs = collect_interleaved_header_doc_comments(
+          item,
+          decl_start,
+        )
+        let docs_prefix = if interleaved_docs.is_empty() {
+          ""
+        } else {
+          interleaved_docs.join("\n\{indent}") + "\n\{indent}"
+        }
+        let new_text = "\{docs_prefix}#graft.erased\n\{indent}priv type \{tname}\{tp_text}"
+        let title = "Convert to `#graft.erased priv type \{tname}\{tp_text}`"
+        let key = "\{title}:\{start_pos.line}:\{start_pos.col}"
+        if !seen_actions.contains(key) {
+          seen_actions[key] = true
+          covered_lines[erased_key] = true
+          out.push(
+            make_single_edit_code_action(
+              st,
+              title,
+              "quickfix",
+              SpanRange::new(start_pos, end_pos),
+              new_text,
+              db.client_encoding,
+            ),
+          )
+        }
+      }
+    }
+    if code_str == "E-UNUSED-TYPE-PARAM" ||
+      message.contains("is not listed in `#graft.phantom(...)`") {
+      let param = extract_unused_type_param_name(message)
+      let phantom_key = "\{dr.start.line}:phantom:\{param}"
+      if !param.is_empty() &&
+        !covered_lines.contains(phantom_key) &&
+        find_enclosing_item(parsed.root, d_off) is Some(item) &&
+        (@cst.GKind::from_raw(item.kind()) == StructItem ||
+          @cst.GKind::from_raw(item.kind()) == EnumItem) {
+        match find_phantom_attr_node(item) {
+          Some(pattr) =>
+            if !phantom_attr_has_param(pattr, param) &&
+              find_attr_rparen_offset(pattr) is Some(rp_off) {
+              let (ins_start, ins_end, ins_text) = phantom_attr_append_edit(
+                st.text,
+                rp_off.to_int(),
+                param,
+              )
+              let ins_start_pos = coppice_offset_to_pos(
+                st.src_coppice_index,
+                src_off(ins_start),
+              )
+              let ins_end_pos = coppice_offset_to_pos(
+                st.src_coppice_index,
+                src_off(ins_end),
+              )
+              let title = "Add `\{param}` to `#graft.phantom(...)`"
+              let key = "\{title}:\{ins_start_pos.line}:\{ins_start_pos.col}"
+              if !seen_actions.contains(key) {
+                seen_actions[key] = true
+                covered_lines[phantom_key] = true
+                out.push(
+                  make_single_edit_code_action(
+                    st,
+                    title,
+                    "quickfix",
+                    SpanRange::new(ins_start_pos, ins_end_pos),
+                    ins_text,
+                    db.client_encoding,
+                  ),
+                )
+              }
+            }
+          None =>
+            if find_item_decl_header_start(item, skip_attrs=false) is Some(
+              ins_off
+            ) {
+              let ins_pos = coppice_offset_to_pos(
+                st.src_coppice_index,
+                src_off(ins_off.to_int()),
+              )
+              let indent = line_indent_before(st.text, ins_off.to_int())
+              let title = "Add `#graft.phantom(\{param})`"
+              let key = "\{title}:\{ins_pos.line}:\{ins_pos.col}"
+              if !seen_actions.contains(key) {
+                seen_actions[key] = true
+                covered_lines[phantom_key] = true
+                out.push(
+                  make_single_edit_code_action(
+                    st,
+                    title,
+                    "quickfix",
+                    SpanRange::new(ins_pos, ins_pos),
+                    "#graft.phantom(\{param})\n\{indent}",
+                    db.client_encoding,
+                  ),
+                )
+              }
+            }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Valid hole-fit quickfixes derived from ranged `InfoKind::HoleContext`
+/// entries intersecting `vp` (strictly replacing only the exact `[start, end)` span).
+fn append_hole_fit_code_actions(
+  parsed : @cst.CstParseResult,
+  vp : SpanRange[Src, Zero],
+  out : Array[Json],
+) using (db : LspDb, st : DocState) -> Unit {
+  if !st.info_index.has_entries() {
+    return
+  }
+  let tr = coppice_span_range_to_text_range(st.src_coppice_index, vp)
+  let seen_titles : Map[String, Bool] = Map([])
+  for item in st.info_index.query_range(
+    tr.start().to_int(),
+    tr.end().to_int(),
+  ) {
+    if !info_entry_matches_doc(item.entry, st.path) ||
+      !item.is_ranged ||
+      item.end <= item.start {
+      continue
+    }
+    if item.entry.kind is HoleContext(
+      hole_id=_,
+      expected_ty~,
+      local_bindings~,
+      origin~,
+    ) {
+      let gnames = collect_visible_given_names(
+        parsed.root,
+        @coppice.TextSize::from_int(item.start),
+      )
+      let fits = matching_hole_locals(
+        expected_ty,
+        local_bindings,
+        given_names=gnames,
+      )
+      if fits.is_empty() {
+        continue
+      }
+      if origin is ErrorMembrane(..) &&
+        !is_small_single_expr_span(st.text, item.start, item.end) {
+        continue
+      }
+      let hole_sr = SpanRange::new(
+        coppice_offset_to_pos(st.src_coppice_index, src_off(item.start)),
+        coppice_offset_to_pos(st.src_coppice_index, src_off(item.end)),
+      )
+      let limit = if fits.length() > 6 { 6 } else { fits.length() }
+      for i in 0..<limit {
+        let (fname, fty, is_given) = fits[i]
+        if fname == "_given" {
+          continue
+        }
+        let tag = if is_given { " (given)" } else { "" }
+        let title = match origin {
+          ErrorMembrane(..) => "Replace with `\{fname}` : \{fty}\{tag}"
+          _ => "Fill hole with `\{fname}` : \{fty}\{tag}"
+        }
+        if !seen_titles.contains(title) {
+          seen_titles[title] = true
+          out.push(
+            make_single_edit_code_action(
+              st,
+              title,
+              "quickfix",
+              hole_sr,
+              fname,
+              db.client_encoding,
+            ),
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+fn append_named_tuple_shorthand_assists(
+  parsed : @cst.CstParseResult,
+  vp : SpanRange[Src, Zero],
+  out : Array[Json],
+) using (db : LspDb, st : DocState) -> Unit {
+  let off = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(vp.start.line, vp.start.col),
+  )
+  guard pick_ident_or_right_token(parsed, off) is Some(tok) else { return }
+  let mut nt_node : @coppice.SyntaxNode? = None
+  for anc in tok.ancestors() {
+    if @cst.GKind::from_raw(anc.kind()) == NamedTupleExpr {
+      nt_node = Some(anc)
+      break
+    }
+  }
+  guard nt_node is Some(nt) else { return }
+  for f in @cst.extract_named_tuple_expr_fields(nt) {
+    if f.is_splice || f.name.is_empty() || !f.range.contains_inclusive(off) {
+      continue
+    }
+    let fr = coppice_range_to_span_range(parsed.line_index, f.range)
+    if f.is_shorthand {
+      out.push(
+        make_single_edit_code_action(
+          st,
+          "Expand shorthand `\{f.name}~` to `\{f.name} = \{f.name}`",
+          "refactor.rewrite",
+          fr,
+          "\{f.name} = \{f.name}",
+          db.client_encoding,
+        ),
+      )
+      return
+    }
+    if f.value_node is Some(vn) &&
+      extract_single_ident_from_node(vn) == Some(f.name) {
+      out.push(
+        make_single_edit_code_action(
+          st,
+          "Convert `\{f.name} = \{f.name}` to shorthand `\{f.name}~`",
+          "refactor.rewrite",
+          fr,
+          "\{f.name}~",
+          db.client_encoding,
+        ),
+      )
+      return
+    }
+  }
+}
+
+///|
+/// Rewrites a `moon lsp` `CodeAction` item: drops actions whose `WorkspaceEdit`
+/// fails atomic `Exact` remapping, remaps `diagnostics[]` back to `.gmbt` & client
+/// encoding, and rewrites `command.arguments`.
+fn rewrite_moon_code_action_item(out_uri : String, it : Json) using (
+  db : LspDb,
+) -> Json? {
+  guard it is Object(obj) else { return Some(it) }
+  let mut changed = false
+  let next = copy_json_map(obj)
+  if get_str_field(obj, "title") is Some(t) {
+    let clean = sanitize_emitted_string(t)
+    if clean != t {
+      next.set("title", Json::string(clean))
+      changed = true
+    }
+  }
+  if obj.get("edit") is Some(ed) {
+    match rewrite_workspace_edit(db, ed) {
+      Some(mapped_ed) => {
+        next.set("edit", mapped_ed)
+        changed = true
+      }
+      None => return None
+    }
+  }
+  if obj.get("diagnostics") is Some(Array(diags)) {
+    let remapped : Array[Json] = []
+    for d in diags {
+      if rewrite_single_gmbt_diag(out_uri, d) is Some(md) {
+        remapped.push(md)
+      }
+    }
+    next.set("diagnostics", Json::array(remapped))
+    changed = true
+  }
+  if obj.get("command") is Some(cmd) {
+    match rewrite_command_json_opt(db, cmd) {
+      Some(safe_cmd) => next.set("command", safe_cmd)
+      None => next.remove("command")
+    }
+    changed = true
+  }
+  Some(if changed { Json::object(next) } else { it })
+}
+
+///|
+fn merge_code_actions_response(
+  db : LspDb,
+  st : DocState,
+  orig_range : SpanRange[Src, Zero]?,
+  context_only : Array[String]?,
+  res : Json,
+) -> Json {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let vp = orig_range.unwrap_or(src_range_zero(0, 0, 0, 0))
+  let parsed = db.cst_of(st.uri)
+  let graft_actions : Array[Json] = []
+  if code_action_kind_allowed(context_only, "quickfix") {
+    append_graft_quickfixes(parsed, vp, graft_actions)
+    append_hole_fit_code_actions(parsed, vp, graft_actions)
+  }
+  if code_action_kind_allowed(context_only, "refactor.rewrite") {
+    append_named_tuple_shorthand_assists(parsed, vp, graft_actions)
+  }
+  if allows_source_inspect_actions(context_only) {
+    for act in graft_inspect_code_actions(db, st.uri, vp, context_only) {
+      graft_actions.push(act)
+    }
+  }
+  match res {
+    Array(items) => {
+      let out : Array[Json] = graft_actions.copy()
+      for it in items {
+        if it is Object(obj) {
+          let k = match obj.get("kind") {
+            Some(String(ks)) => ks
+            _ => ""
+          }
+          if !code_action_kind_allowed(context_only, k) {
+            continue
+          }
+        }
+        if rewrite_moon_code_action_item(st.out_uri, it) is Some(mapped) {
+          out.push(mapped)
+        }
+      }
+      Json::array(out)
+    }
+    Null =>
+      if graft_actions.is_empty() { res } else { Json::array(graft_actions) }
+    _ => res
+  }
+}

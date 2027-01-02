@@ -1,0 +1,1844 @@
+///|
+/// Pass-4 static type-directed `@graft.quote!{ ... }` desugaring (zero VM trait dispatch,
+/// rejecting bare `String` with `G0711`) AND hygienic `Quote` assembly via
+/// `@cst.assemble_quote_tokens` + `@cst.parse_{expr,decls,type}_tokens` + `QuoteTokenMeta`
+/// + `GKind::PreElabExpr` / `GKind::PreElabTy` + `G0710` fail-closed `Ident::pkg`.
+
+///|
+fn std_elab_pkg_qualifier(ctx : BodyElabCtx) -> String {
+  if ctx.pkg_name == "graft-lang/std/elab" {
+    ""
+  } else {
+    match ctx.pkg_alias_for_pkg("graft-lang/std/elab") {
+      Some(al) => "@\{al}."
+      None => "@elab."
+    }
+  }
+}
+
+///|
+fn mk_std_elab_global_call(
+  qual : String,
+  fn_name : String,
+  args : Array[(String?, CoreExpr)],
+  ret_ty : @sema.Ty,
+  sp : @syn.Span,
+) -> CoreExpr {
+  let full = qual + fn_name
+  CoreExpr::Call(
+    callee=CoreExpr::Global(name=full, ty=Error, span=sp),
+    args~,
+    ty=ret_ty,
+    span=sp,
+  )
+}
+
+///|
+fn mk_qb_method_call(
+  qb_id : LocalId,
+  qb_ty : @sema.Ty,
+  method_name : String,
+  args : Array[(String?, CoreExpr)],
+  sp : @syn.Span,
+) -> CoreExpr {
+  CoreExpr::MethodCall(
+    receiver=CoreExpr::Local(qb_id, ty=qb_ty, span=sp),
+    name=method_name,
+    args~,
+    cascade=false,
+    ty=Prim(Unit),
+    span=sp,
+  )
+}
+
+///|
+fn std_elab_named_ty(name : String) -> @sema.Ty {
+  @sema.Ty::Named(def={ pkg: "graft-lang/std/elab", name, }, args=[])
+}
+
+///|
+///|
+/// Formats a `@sema.Ty` for user-facing diagnostics without leaking raw `?mN`
+/// metavariable identifiers (respecting quoted label strings).
+fn format_ty_no_meta(ty : @sema.Ty, current_pkg~ : String = "") -> String {
+  let raw = ty.to_display_source(current_pkg~)
+  if !raw.contains("?m") {
+    return raw
+  }
+  let sb = StringBuilder()
+  let n = raw.length()
+  let mut i : Int32 = 0
+  let mut in_str = false
+  let mut escaped = false
+  while i < n {
+    let cu = raw.code_unit_at(i).to_int()
+    if in_str {
+      sb.write_char(Int::unsafe_to_char(cu))
+      if escaped {
+        escaped = false
+      } else if cu == 0x5c {
+        escaped = true
+      } else if cu == 0x22 {
+        in_str = false
+      }
+      i += 1
+      continue
+    }
+    if cu == 0x22 {
+      in_str = true
+      sb.write_char('"')
+      i += 1
+      continue
+    }
+    if cu == 0x3f && i + 2 < n && raw.code_unit_at(i + 1).to_int() == 0x6d {
+      let d0 = raw.code_unit_at(i + 2).to_int()
+      if d0 >= 0x30 && d0 <= 0x39 {
+        let mut j = i + 2
+        while j < n {
+          let dj = raw.code_unit_at(j).to_int()
+          if dj >= 0x30 && dj <= 0x39 {
+            j += 1
+          } else {
+            break
+          }
+        }
+        sb.write_char('_')
+        i = j
+        continue
+      }
+    }
+    sb.write_char(Int::unsafe_to_char(cu))
+    i += 1
+  }
+  sb.to_string()
+}
+
+///|
+/// Emits a monomorphic `QuoteBuilder::push_*` statement for a single spliced expression
+/// based strictly on its static type `expr_ty`. Rejects bare `String` and unsupported
+/// types with `G0711`.
+fn lower_quote_splice_push(
+  ctx : BodyElabCtx,
+  qb_id : LocalId,
+  qb_ty : @sema.Ty,
+  qual : String,
+  expr : CoreExpr,
+  expr_ty : @sema.Ty,
+  sp : @syn.Span,
+) -> CoreExpr {
+  let zty = ctx.eval_ty_quiet(ctx.meta_ctx.zonk(expr_ty), sp)
+  let lit_ty = std_elab_named_ty("Lit")
+  match zty {
+    Named(def~, ..) if def.name == "Quote" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_quote", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "Ident" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_ident", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "ExprId" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_expr", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "ElabExpr" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_elab_expr", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "LocalId" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_local", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "PatId" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_pat", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "Ty" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_ty", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "Syntax" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_syntax", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "Lit" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "Visibility" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_vis", [(None, expr)], sp)
+    Named(def~, ..) if def.name == "AttrView" &&
+      (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty()) =>
+      mk_qb_method_call(qb_id, qb_ty, "push_attr", [(None, expr)], sp)
+    Prim(Int32) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::int",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Int64) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::int64",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(UInt32) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::uint",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(UInt64) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::uint64",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Double) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::double",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Bool) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::bool",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Byte) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::byte",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Bytes) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::bytes",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Named(def~, args=[]) if def.is_builtin("Bytes") => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::bytes",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Prim(Int16) => {
+      let open_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [
+          (
+            None,
+            CoreExpr::Lit(String("Int16::from_int("), ty=Prim(String), span=sp),
+          ),
+        ],
+        sp,
+      )
+      let as_int = CoreExpr::MethodCall(
+        receiver=expr,
+        name="to_int",
+        args=[],
+        cascade=false,
+        ty=Prim(Int32),
+        span=sp,
+      )
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::int",
+        [(None, as_int)],
+        lit_ty,
+        sp,
+      )
+      let push_num = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_lit",
+        [(None, wrapped)],
+        sp,
+      )
+      let close_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [(None, CoreExpr::Lit(String(")"), ty=Prim(String), span=sp))],
+        sp,
+      )
+      CoreExpr::Block(
+        stmts=[open_tok, push_num],
+        last=close_tok,
+        ty=Prim(Unit),
+        span=sp,
+      )
+    }
+    Prim(UInt16) => {
+      let open_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [
+          (
+            None,
+            CoreExpr::Lit(
+              String("UInt16::from_int("),
+              ty=Prim(String),
+              span=sp,
+            ),
+          ),
+        ],
+        sp,
+      )
+      let as_int = CoreExpr::MethodCall(
+        receiver=expr,
+        name="to_int",
+        args=[],
+        cascade=false,
+        ty=Prim(Int32),
+        span=sp,
+      )
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::int",
+        [(None, as_int)],
+        lit_ty,
+        sp,
+      )
+      let push_num = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_lit",
+        [(None, wrapped)],
+        sp,
+      )
+      let close_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [(None, CoreExpr::Lit(String(")"), ty=Prim(String), span=sp))],
+        sp,
+      )
+      CoreExpr::Block(
+        stmts=[open_tok, push_num],
+        last=close_tok,
+        ty=Prim(Unit),
+        span=sp,
+      )
+    }
+    Prim(Float) => {
+      let open_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [
+          (
+            None,
+            CoreExpr::Lit(
+              String("Float::from_double("),
+              ty=Prim(String),
+              span=sp,
+            ),
+          ),
+        ],
+        sp,
+      )
+      let as_dbl = CoreExpr::MethodCall(
+        receiver=expr,
+        name="to_double",
+        args=[],
+        cascade=false,
+        ty=Prim(Double),
+        span=sp,
+      )
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::double",
+        [(None, as_dbl)],
+        lit_ty,
+        sp,
+      )
+      let push_num = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_lit",
+        [(None, wrapped)],
+        sp,
+      )
+      let close_tok = mk_qb_method_call(
+        qb_id,
+        qb_ty,
+        "push_tokens",
+        [(None, CoreExpr::Lit(String(")"), ty=Prim(String), span=sp))],
+        sp,
+      )
+      CoreExpr::Block(
+        stmts=[open_tok, push_num],
+        last=close_tok,
+        ty=Prim(Unit),
+        span=sp,
+      )
+    }
+    Prim(Char) => {
+      let wrapped = mk_std_elab_global_call(
+        qual,
+        "Lit::char",
+        [(None, expr)],
+        lit_ty,
+        sp,
+      )
+      mk_qb_method_call(qb_id, qb_ty, "push_lit", [(None, wrapped)], sp)
+    }
+    Error => CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+    Meta(_) => {
+      ctx.diagnostics.push(
+        Diagnostic::error(
+          span=sp,
+          code="G0711",
+          message="cannot splice expression with unresolved type into `@graft.quote!{ ... }`",
+          primary_label="spliced expression type is not yet known",
+          help="add an explicit type annotation (e.g. `Quote`, `Ident`, `ExprId`, `LocalId`, `PatId`, `Ty`, `Lit`, or a primitive scalar) before splicing",
+        ),
+      )
+      CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+    }
+    Prim(String) => {
+      ctx.diagnostics.push(
+        Diagnostic::error(
+          span=sp,
+          code="G0711",
+          message="bare `String` cannot be spliced into `@graft.quote!{ ... }`",
+          primary_label="bare `String` splice is forbidden",
+          help="wrap with `Lit::str(s)` for a string literal, `Ident::raw(s)` for an identifier, or `Quote::raw_tokens(s)` for explicit raw tokens",
+        ),
+      )
+      CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+    }
+    _ => {
+      let rendered = format_ty_no_meta(zty, current_pkg=ctx.pkg_name)
+      ctx.diagnostics.push(
+        Diagnostic::error(
+          span=sp,
+          code="G0711",
+          message=@graft_macros.fmt_str!(
+            "unsupported type `{:s}` spliced into `@graft.quote!{{ ... }}`",
+            rendered,
+          ),
+          primary_label="unsupported quote splice type",
+          help="splice a `Quote`, `Ident`, `ExprId`, `ElabExpr`, `LocalId`, `PatId`, `Ty`, `Syntax`, `Lit`, or primitive (`Int`, `Int16`, `Int64`, `UInt`, `UInt16`, `UInt64`, `Float`, `Double`, `Bool`, `Char`, `Byte`, `Bytes`)",
+        ),
+      )
+      CoreExpr::Lit(Unit, ty=Prim(Unit), span=sp)
+    }
+  }
+}
+
+///|
+fn extract_quote_repeat_elem_ty(arr_ty : @sema.Ty) -> @sema.Ty? {
+  match arr_ty.as_builtin_array_like() {
+    Some((_, elem)) => Some(elem)
+    None => None
+  }
+}
+
+///|
+/// Parses `@alias.Sym`, `@org/pkg.Sym`, `@org-name/pkg/sub.Sym`, or `@"org/pkg".Sym`
+/// starting at `elems[start]` (which must be `Token(At)`).
+/// Returns `(alias_or_path, sym_name, next_index)` on match.
+fn parse_quote_pkg_ref(
+  elems : Array[@coppice.SyntaxElement],
+  start : Int32,
+  end_i : Int32,
+) -> (String, String, Int32)? {
+  // Quoted package path `@"org/pkg".Sym`
+  if start + 3 < end_i {
+    match (elems[start + 1], elems[start + 2], elems[start + 3]) {
+      (Token(str_t), Token(dot_t), Token(sym_t)) if @cst.GKind::from_raw(
+          str_t.kind(),
+        ) ==
+        StringLit &&
+        @cst.GKind::from_raw(dot_t.kind()) == Dot => {
+        let symk = @cst.GKind::from_raw(sym_t.kind())
+        if symk == Ident || symk == UpperIdent {
+          let raw = str_t.text()
+          if raw.length() >= 2 && raw.has_prefix("\"") && raw.has_suffix("\"") {
+            let unquoted = raw.clamped_view(start=1, end=raw.length() - 1).to_owned()
+            if !unquoted.is_empty() {
+              return Some((unquoted, sym_t.text(), start + 4))
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  let mut j = start + 1
+  if j >= end_i {
+    return None
+  }
+  let buf = StringBuilder()
+  let mut seg_count : Int32 = 0
+  while j < end_i {
+    guard elems[j] is Token(seg_t) else { return None }
+    let sk = @cst.GKind::from_raw(seg_t.kind())
+    if sk != Ident && sk != UpperIdent {
+      return None
+    }
+    buf.write_string(seg_t.text())
+    seg_count += 1
+    j += 1
+    while j + 1 < end_i {
+      match (elems[j], elems[j + 1]) {
+        (Token(m_t), Token(n_t)) if @cst.GKind::from_raw(m_t.kind()) == Minus => {
+          let nk = @cst.GKind::from_raw(n_t.kind())
+          if nk == Ident || nk == UpperIdent {
+            buf.write_char('-')
+            buf.write_string(n_t.text())
+            j += 2
+          } else {
+            break
+          }
+        }
+        _ => break
+      }
+    }
+    if j < end_i &&
+      elems[j] is Token(sep_t) &&
+      @cst.GKind::from_raw(sep_t.kind()) == Slash {
+      buf.write_char('/')
+      j += 1
+      continue
+    }
+    break
+  }
+  if seg_count == 0 || j + 1 >= end_i {
+    return None
+  }
+  match (elems[j], elems[j + 1]) {
+    (Token(dot_t), Token(sym_t)) => {
+      let dotk = @cst.GKind::from_raw(dot_t.kind())
+      let symk = @cst.GKind::from_raw(sym_t.kind())
+      if dotk == Dot && (symk == Ident || symk == UpperIdent) {
+        Some((buf.to_string(), sym_t.text(), j + 2))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Resolves a single-segment (`alias`) or multi-segment (`org/pkg`, `core/json`)
+/// package alias inside `@graft.quote!{ ... }` against `ctx.pkg_aliases` / `ctx.rev_pkg_aliases`.
+fn resolve_quote_pkg_alias(ctx : BodyElabCtx, al_name : String) -> String? {
+  if ctx.pkg_aliases.get(al_name) is Some(canon) {
+    return Some(canon)
+  }
+  if !ctx.pkg_name.is_empty() && al_name == ctx.pkg_name {
+    return Some(ctx.pkg_name)
+  }
+  if ctx.rev_pkg_aliases.contains(al_name) {
+    return Some(al_name)
+  }
+  if al_name.contains("/") {
+    let suffix = "/" + al_name
+    let mut matched : String? = None
+    let mut count : Int32 = 0
+    for canon_pkg, _ in ctx.rev_pkg_aliases {
+      if canon_pkg == al_name || canon_pkg.has_suffix(suffix) {
+        matched = Some(canon_pkg)
+        count += 1
+      }
+    }
+    if count == 1 {
+      return matched
+    }
+  }
+  None
+}
+
+///|
+/// Pass-4 static type-directed desugaring of `@graft.quote!{ ... }` into monomorphic
+/// `QuoteBuilder` calls. Resolves `@alias.Sym` strictly against imports of the current
+/// macro package (erroring with guidance to use `Ident::pkg` if unimported) and rejects
+/// bare `String` splices with `G0711`.
+fn BodyElabCtx::lower_quote_block(
+  self : BodyElabCtx,
+  node : @coppice.SyntaxNode,
+  expected : @sema.Ty?,
+  sp : @syn.Span,
+) -> CoreExpr raise ElabError {
+  let quote_ty = std_elab_named_ty("Quote")
+  let qb_ty = std_elab_named_ty("QuoteBuilder")
+  let qual = std_elab_pkg_qualifier(self)
+  guard @cst.quote_block_body(node) is Some(body_group) else {
+    let empty_q = mk_std_elab_global_call(
+      qual,
+      "Quote::empty",
+      [],
+      quote_ty,
+      sp,
+    )
+    return empty_q
+  }
+  let qb_id = self.fresh_synthetic_local("__qb")
+  let stmts : Array[CoreExpr] = []
+  let tok_buf = StringBuilder()
+
+  fn flush_tokens(buf : StringBuilder, out : Array[CoreExpr]) -> Unit {
+    let s = buf.to_string()
+    if !s.is_empty() {
+      buf.reset()
+      let lit_expr : CoreExpr = CoreExpr::Lit(
+        String(s),
+        ty=Prim(String),
+        span=sp,
+      )
+      out.push(
+        mk_qb_method_call(qb_id, qb_ty, "push_tokens", [(None, lit_expr)], sp),
+      )
+    }
+  }
+
+  fn walk_group(
+    ctx : BodyElabCtx,
+    group_node : @coppice.SyntaxNode,
+    is_outermost : Bool,
+  ) -> Unit raise ElabError {
+    let elems : Array[@coppice.SyntaxElement] = group_node.children_with_tokens().collect()
+    let mut start_i : Int32 = 0
+    let mut end_i : Int32 = elems.length()
+    if is_outermost {
+      if start_i < end_i &&
+        elems[start_i] is Token(t) &&
+        @cst.GKind::from_raw(t.kind()) == LBrace {
+        start_i += 1
+      }
+      if end_i > start_i &&
+        elems[end_i - 1] is Token(t) &&
+        @cst.GKind::from_raw(t.kind()) == RBrace {
+        end_i -= 1
+      }
+    }
+    let mut i = start_i
+    while i < end_i {
+      match elems[i] {
+        Token(tok) => {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == Dollar &&
+            i + 1 < end_i &&
+            elems[i + 1] is Token(next_t) &&
+            @cst.GKind::from_raw(next_t.kind()) == Dollar {
+            tok_buf.write_string("$")
+            i += 2
+            continue
+          }
+          // Check `@alias.Sym`, `@org/pkg.Sym`, or `@"org/pkg".Sym` package-anchored
+          // identifier inside quote block (skip attribute syntax `#@pkg.attr`).
+          let preceded_by_hash = i > start_i &&
+            (match elems[i - 1] {
+              Token(prev_t) => @cst.GKind::from_raw(prev_t.kind()) == Hash
+              _ => false
+            })
+          if tk == At && !preceded_by_hash {
+            if parse_quote_pkg_ref(elems, i, end_i) is Some(
+              (al_name, sym_name, next_i)
+            ) {
+              if al_name != "graft" {
+                match resolve_quote_pkg_alias(ctx, al_name) {
+                  Some(canon_pkg) => {
+                    flush_tokens(tok_buf, stmts)
+                    let pkg_lit : CoreExpr = CoreExpr::Lit(
+                      String(canon_pkg),
+                      ty=Prim(String),
+                      span=sp,
+                    )
+                    let sym_lit : CoreExpr = CoreExpr::Lit(
+                      String(sym_name),
+                      ty=Prim(String),
+                      span=sp,
+                    )
+                    stmts.push(
+                      mk_qb_method_call(
+                        qb_id,
+                        qb_ty,
+                        "push_pkg_ident",
+                        [(None, pkg_lit), (None, sym_lit)],
+                        sp,
+                      ),
+                    )
+                    i = next_i
+                    continue
+                  }
+                  None => {
+                    let at_sp = ctx.span_of(group_node)
+                    ctx.diagnostics.push(
+                      Diagnostic::error(
+                        span=at_sp,
+                        code="G0710",
+                        message=@graft_macros.fmt_str!(
+                          "package alias `@{:s}` inside `@graft.quote!{{ ... }}` is not imported in this macro package",
+                          al_name,
+                        ),
+                        primary_label="unimported package alias in quote block",
+                        help=@graft_macros.fmt_str!(
+                          "bind `let sym = Ident::pkg(\"org/repo/{:s}\", \"{:s}\")` and splice `$sym` instead",
+                          al_name,
+                          sym_name,
+                        ),
+                      ),
+                    )
+                    i = next_i
+                    continue
+                  }
+                }
+              }
+            }
+          }
+          tok_buf.write_string(tok.text())
+        }
+        Node(sub) => {
+          let sk = @cst.GKind::from_raw(sub.kind())
+          if sk == QuoteSpliceNode {
+            flush_tokens(tok_buf, stmts)
+            let ssp = ctx.span_of(sub)
+            if @cst.quote_splice_view(sub) is Some(sv) {
+              match sv.kind {
+                IdentSplice | ExprSplice =>
+                  if sv.expr is Some(enode) {
+                    let lowered = ctx.lower_expr(enode, None)
+                    stmts.push(
+                      lower_quote_splice_push(
+                        ctx,
+                        qb_id,
+                        qb_ty,
+                        qual,
+                        lowered,
+                        lowered.ty(),
+                        ssp,
+                      ),
+                    )
+                  }
+                RepeatSplice =>
+                  if sv.expr is Some(arr_node) {
+                    let arr_expr = ctx.lower_expr(arr_node, None)
+                    let arr_ty = ctx.eval_ty_quiet(
+                      ctx.meta_ctx.zonk(arr_expr.ty()),
+                      ssp,
+                    )
+                    let sep_str = sv.sep.unwrap_or("")
+                    match extract_quote_repeat_elem_ty(arr_ty) {
+                      Some(elem_ty) => {
+                        let item_id = ctx.fresh_synthetic_local("__qitem")
+                        let item_ref : CoreExpr = CoreExpr::Local(
+                          item_id,
+                          ty=elem_ty,
+                          span=ssp,
+                        )
+                        let push_item = lower_quote_splice_push(
+                          ctx,
+                          qb_id,
+                          qb_ty,
+                          qual,
+                          item_ref,
+                          elem_ty,
+                          ssp,
+                        )
+                        if sep_str.is_empty() {
+                          stmts.push(
+                            CoreExpr::ForEach(
+                              pats=[CorePat::Bind(item_id, ty=elem_ty)],
+                              iter=arr_expr,
+                              body=push_item,
+                              else_=None,
+                              ty=Prim(Unit),
+                              span=ssp,
+                            ),
+                          )
+                        } else {
+                          let idx_id = ctx.fresh_synthetic_local("__qi")
+                          let sep_lit : CoreExpr = CoreExpr::Lit(
+                            String(sep_str),
+                            ty=Prim(String),
+                            span=ssp,
+                          )
+                          let push_sep = mk_qb_method_call(
+                            qb_id,
+                            qb_ty,
+                            "push_tokens",
+                            [(None, sep_lit)],
+                            ssp,
+                          )
+                          let cond : CoreExpr = CoreExpr::Binary(
+                            op=">",
+                            lhs=CoreExpr::Local(
+                              idx_id,
+                              ty=Prim(Int32),
+                              span=ssp,
+                            ),
+                            rhs=CoreExpr::Lit(
+                              Int("0"),
+                              ty=Prim(Int32),
+                              span=ssp,
+                            ),
+                            ty=Prim(Bool),
+                            span=ssp,
+                          )
+                          let sep_if : CoreExpr = CoreExpr::If(
+                            cond~,
+                            then_=push_sep,
+                            else_=None,
+                            ty=Prim(Unit),
+                            span=ssp,
+                          )
+                          let loop_body : CoreExpr = CoreExpr::Block(
+                            stmts=[sep_if],
+                            last=push_item,
+                            ty=Prim(Unit),
+                            span=ssp,
+                          )
+                          stmts.push(
+                            CoreExpr::ForEach(
+                              pats=[
+                                CorePat::Bind(idx_id, ty=Prim(Int32)),
+                                CorePat::Bind(item_id, ty=elem_ty),
+                              ],
+                              iter=arr_expr,
+                              body=loop_body,
+                              else_=None,
+                              ty=Prim(Unit),
+                              span=ssp,
+                            ),
+                          )
+                        }
+                      }
+                      None =>
+                        if !(arr_ty is Error) {
+                          let got_ty = if arr_ty is Meta(_) {
+                            "an unresolved type"
+                          } else {
+                            format_ty_no_meta(arr_ty, current_pkg=ctx.pkg_name)
+                          }
+                          ctx.diagnostics.push(
+                            Diagnostic::error(
+                              span=ssp,
+                              code="G0711",
+                              message=@graft_macros.fmt_str!(
+                                "`$*(arr, sep)` requires an `Array[T]` / `ArrayView[T]`, got `{:s}`",
+                                got_ty,
+                              ),
+                              primary_label="expected `Array[T]` or `ArrayView[T]`",
+                              help="pass an `Array[T]` or `ArrayView[T]` whose element type is spliceable into `@graft.quote!`",
+                            ),
+                          )
+                        }
+                    }
+                  }
+                AttrSplice =>
+                  if sv.expr is Some(enode) {
+                    let lowered = ctx.lower_expr(enode, None)
+                    let zty = ctx.eval_ty_quiet(
+                      ctx.meta_ctx.zonk(lowered.ty()),
+                      ssp,
+                    )
+                    let ok = match zty {
+                      Named(def~, ..) =>
+                        def.name == "AttrView" &&
+                        (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty())
+                      Error => true
+                      _ => false
+                    }
+                    if ok {
+                      stmts.push(
+                        mk_qb_method_call(
+                          qb_id,
+                          qb_ty,
+                          "push_attr",
+                          [(None, lowered)],
+                          ssp,
+                        ),
+                      )
+                    } else {
+                      let got_ty = format_ty_no_meta(
+                        zty,
+                        current_pkg=ctx.pkg_name,
+                      )
+                      ctx.diagnostics.push(
+                        Diagnostic::error(
+                          span=ssp,
+                          code="G0711",
+                          message=@graft_macros.fmt_str!(
+                            "`$#attr` requires `AttrView`, got `{:s}`",
+                            got_ty,
+                          ),
+                          primary_label="expected `AttrView` for `$#` splice",
+                          help="pass an `@elab.AttrView` to `$#attr` or use `$#*attrs` for `Array[AttrView]`",
+                        ),
+                      )
+                    }
+                    // Consume a single immediately-following newline since `push_attr`
+                    // terminates the rendered attribute with `\n`.
+                    if i + 1 < end_i &&
+                      elems[i + 1] is Token(nt) &&
+                      @cst.GKind::from_raw(nt.kind()) == Newline {
+                      i += 1
+                    }
+                  }
+                AttrRepeatSplice =>
+                  if sv.expr is Some(arr_node) {
+                    let arr_expr = ctx.lower_expr(arr_node, None)
+                    let arr_ty = ctx.eval_ty_quiet(
+                      ctx.meta_ctx.zonk(arr_expr.ty()),
+                      ssp,
+                    )
+                    let ok = match extract_quote_repeat_elem_ty(arr_ty) {
+                      Some(Named(def~, ..)) =>
+                        def.name == "AttrView" &&
+                        (def.pkg == "graft-lang/std/elab" || def.pkg.is_empty())
+                      _ => arr_ty is Error
+                    }
+                    if ok {
+                      stmts.push(
+                        mk_qb_method_call(
+                          qb_id,
+                          qb_ty,
+                          "push_attrs",
+                          [(None, arr_expr)],
+                          ssp,
+                        ),
+                      )
+                    } else {
+                      let got_ty = format_ty_no_meta(
+                        arr_ty,
+                        current_pkg=ctx.pkg_name,
+                      )
+                      ctx.diagnostics.push(
+                        Diagnostic::error(
+                          span=ssp,
+                          code="G0711",
+                          message=@graft_macros.fmt_str!(
+                            "`$#*attrs` requires `Array[AttrView]`, got `{:s}`",
+                            got_ty,
+                          ),
+                          primary_label="expected `Array[AttrView]` for `$#*` splice",
+                          help="pass an `Array[@elab.AttrView]` to `$#*attrs`",
+                        ),
+                      )
+                    }
+                    // Consume a single immediately-following newline so an empty
+                    // `attrs` array emits zero blank lines and non-empty attrs don't double-newline.
+                    if i + 1 < end_i &&
+                      elems[i + 1] is Token(nt) &&
+                      @cst.GKind::from_raw(nt.kind()) == Newline {
+                      i += 1
+                    }
+                  }
+                OptSplice =>
+                  if sv.expr is Some(opt_node) {
+                    let opt_expr = ctx.lower_expr(opt_node, None)
+                    let opt_ty = ctx.eval_ty_quiet(
+                      ctx.meta_ctx.zonk(opt_expr.ty()),
+                      ssp,
+                    )
+                    let inner_ty_opt : @sema.Ty? = match opt_ty {
+                      Option(inner) => Some(inner)
+                      Named(def~, args=[inner]) if def.is_builtin("Option") =>
+                        Some(inner)
+                      _ => None
+                    }
+                    match inner_ty_opt {
+                      Some(inner_ty) => {
+                        let val_id = ctx.fresh_synthetic_local("__qopt")
+                        let val_ref : CoreExpr = CoreExpr::Local(
+                          val_id,
+                          ty=inner_ty,
+                          span=ssp,
+                        )
+                        let push_val = lower_quote_splice_push(
+                          ctx,
+                          qb_id,
+                          qb_ty,
+                          qual,
+                          val_ref,
+                          inner_ty,
+                          ssp,
+                        )
+                        let some_arm : CoreArm = {
+                          pat: CorePat::Ctor(
+                            def={ pkg: "", name: "Option", },
+                            name="Some",
+                            args=[(None, CorePat::Bind(val_id, ty=inner_ty))],
+                          ),
+                          guard_: None,
+                          body: push_val,
+                          span: ssp,
+                        }
+                        let none_arm : CoreArm = {
+                          pat: CorePat::Ctor(
+                            def={ pkg: "", name: "Option", },
+                            name="None",
+                            args=[],
+                          ),
+                          guard_: None,
+                          body: CoreExpr::Lit(Unit, ty=Prim(Unit), span=ssp),
+                          span: ssp,
+                        }
+                        stmts.push(
+                          CoreExpr::Match(
+                            scrut=opt_expr,
+                            arms=[some_arm, none_arm],
+                            ty=Prim(Unit),
+                            span=ssp,
+                          ),
+                        )
+                      }
+                      None =>
+                        if !(opt_ty is Error) {
+                          let got_ty = format_ty_no_meta(
+                            opt_ty,
+                            current_pkg=ctx.pkg_name,
+                          )
+                          ctx.diagnostics.push(
+                            Diagnostic::error(
+                              span=ssp,
+                              code="G0711",
+                              message=@graft_macros.fmt_str!(
+                                "`$?opt` requires `Option[T]`, got `{:s}`",
+                                got_ty,
+                              ),
+                              primary_label="expected `Option[T]` for `$?` splice",
+                              help="pass an `Option[T]` whose inner `T` is spliceable into `@graft.quote!`",
+                            ),
+                          )
+                        }
+                    }
+                  }
+              }
+            }
+          } else if sk == BraceGroup || sk == ParenGroup || sk == BracketGroup {
+            walk_group(ctx, sub, false)
+          } else {
+            tok_buf.write_string(sub.text())
+          }
+        }
+      }
+      i += 1
+    }
+  }
+
+  walk_group(self, body_group, true)
+  flush_tokens(tok_buf, stmts)
+  let init_qb = mk_std_elab_global_call(
+    qual,
+    "QuoteBuilder::new",
+    [],
+    qb_ty,
+    sp,
+  )
+  let finish_qb = CoreExpr::MethodCall(
+    receiver=CoreExpr::Local(qb_id, ty=qb_ty, span=sp),
+    name="finish",
+    args=[],
+    cascade=false,
+    ty=quote_ty,
+    span=sp,
+  )
+  let body_expr : CoreExpr = if stmts.is_empty() {
+    finish_qb
+  } else {
+    CoreExpr::Block(stmts~, last=finish_qb, ty=quote_ty, span=sp)
+  }
+  let let_expr : CoreExpr = CoreExpr::Let(
+    binder=qb_id,
+    mutable=false,
+    ty=qb_ty,
+    val=init_qb,
+    body=body_expr,
+    result_ty=quote_ty,
+    span=sp,
+  )
+  if expected is Some(exp) && !(exp is Error) {
+    self.unify(exp, quote_ty, span=sp)
+  }
+  let_expr
+}
+
+///|
+/// Flattened quote token stream paired with parallel `QuoteTokenMeta` side-table,
+/// pre-elaborated `ExprHandle`/`@sema.Ty` slots, virtual part side-table, and
+/// recorded spanned output slices.
+priv struct AssembledQuote {
+  tokens : Array[(@cst.GKind, String)]
+  metas : Array[@cst.QuoteTokenMeta]
+  expr_slots : Array[ExprHandle]
+  ty_slots : Array[@sema.Ty]
+  local_slots : Array[LocalId]
+  pat_slots : Array[PatHandle]
+  virtual_parts : Array[(Int32, Int32)]
+  rendered_code : String
+  spans : Array[(HostSpan, Int32, Int32, Int32, Bool)]
+}
+
+///|
+fn AssembledQuote::decode_virtual_part(
+  self : AssembledQuote,
+  fid : Int32,
+) -> (Int32, Int32)? {
+  let vp_idx = -fid - 2
+  if vp_idx >= 0 && vp_idx < self.virtual_parts.length() {
+    Some(self.virtual_parts[vp_idx])
+  } else {
+    None
+  }
+}
+
+///|
+/// Returns whether `path` is a blackbox test file (`*_test.gmbt` / `*_test.mbt`,
+/// excluding whitebox `*_wbtest.*`), where MoonBit requires `@<pkg_alias>.sym`
+/// for own-package references (`W0025`).
+fn is_blackbox_test_path(path : String) -> Bool {
+  (path.has_suffix("_test.gmbt") || path.has_suffix("_test.mbt")) &&
+  !path.has_suffix("_wbtest.gmbt") &&
+  !path.has_suffix("_wbtest.mbt")
+}
+
+///|
+/// Extracts the default MoonBit package alias (last `/`-separated segment).
+fn default_pkg_alias_segment(pkg : String) -> String? {
+  let mut last_slash = -1
+  for i in 0..<pkg.length() {
+    if pkg.code_unit_at(i) == 0x2f {
+      last_slash = i
+    }
+  }
+  let seg = if last_slash >= 0 && last_slash + 1 < pkg.length() {
+    pkg.clamped_view(start=last_slash + 1, end=pkg.length()).to_owned()
+  } else {
+    pkg
+  }
+  if seg.is_empty() { None } else { Some(seg) }
+}
+
+///|
+/// Splits a single- or multi-segment package alias (e.g. `json`, `org/pkg`, `graft-lang/std`)
+/// into valid `@cst.GKind` tokens for `@<alias>.<sym>`.
+fn emit_pkg_alias_tokens(
+  al : String,
+  sym_kind : @cst.GKind,
+  name : String,
+) -> Array[(@cst.GKind, String)] {
+  let out : Array[(@cst.GKind, String)] = [(At, "@")]
+  let mut first_seg = true
+  for seg_view in al.split("/") {
+    if !first_seg {
+      out.push((Slash, "/"))
+    }
+    first_seg = false
+    let seg = seg_view.to_owned()
+    let mut first_part = true
+    for part_view in seg.split("-") {
+      if !first_part {
+        out.push((Minus, "-"))
+      }
+      first_part = false
+      let part = part_view.to_owned()
+      let pk : @cst.GKind = if cst_is_upper_ident_str(part) {
+        UpperIdent
+      } else {
+        Ident
+      }
+      out.push((pk, part))
+    }
+  }
+  out.push((Dot, "."))
+  out.push((sym_kind, name))
+  out
+}
+
+///|
+/// Resolves a package-anchored `Ident { pkg: Some(target_pkg), name }` via caller's
+/// `rev_pkg_aliases`. Fail-closed with **`G0710`** if unimported (never falls back to
+/// capturing a local name!).
+fn resolve_pkg_ident_tokens(
+  target_pkg : String,
+  name : String,
+  current_pkg : String,
+  rev_pkg_aliases : Map[String, String],
+  fallback_span : @syn.Span,
+  diagnostics : Array[Diagnostic],
+  is_blackbox_test~ : Bool = false,
+) -> Array[(@cst.GKind, String)] {
+  let sym_kind : @cst.GKind = if cst_is_upper_ident_str(name) {
+    UpperIdent
+  } else {
+    Ident
+  }
+  if target_pkg.is_empty() || @sema.is_builtin_pkg(target_pkg) {
+    return [(sym_kind, name)]
+  }
+  if target_pkg == current_pkg {
+    if !is_blackbox_test {
+      return [(sym_kind, name)]
+    }
+    let self_alias : String? = match rev_pkg_aliases.get(target_pkg) {
+      Some(al) => Some(al)
+      None => default_pkg_alias_segment(current_pkg)
+    }
+    return match self_alias {
+      Some(al) => emit_pkg_alias_tokens(al, sym_kind, name)
+      None => [(sym_kind, name)]
+    }
+  }
+  let alias_opt : String? = match rev_pkg_aliases.get(target_pkg) {
+    Some(al) => Some(al)
+    None =>
+      if current_pkg.has_suffix("_blackbox_test") {
+        let base_pkg = current_pkg.clamped_view(
+          start=0,
+          end=current_pkg.length() - 14,
+        ).to_owned()
+        if target_pkg == base_pkg {
+          default_pkg_alias_segment(base_pkg)
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+  }
+  match alias_opt {
+    Some(al) => emit_pkg_alias_tokens(al, sym_kind, name)
+    None => {
+      diagnostics.push(
+        Diagnostic::error(
+          span=fallback_span,
+          code="G0710",
+          message=@graft_macros.fmt_str!(
+            "macro emitted `Ident::pkg(\"{:s}\", \"{:s}\")`, but package `{:s}` is not imported in `{:s}`",
+            target_pkg,
+            name,
+            target_pkg,
+            current_pkg,
+          ),
+          primary_label="unimported package reference",
+          help=@graft_macros.fmt_str!(
+            "add `\"{:s}\"` to `moon.pkg` imports",
+            target_pkg,
+          ),
+        ),
+      )
+      // Fail-closed: emit invalid sentinel rather than silently capturing local `name`.
+      [(ErrorTok, "__graft_unimported_pkg_ident")]
+    }
+  }
+}
+
+///|
+fn host_span_to_meta(
+  sp : HostSpan,
+  scope_id : Int32,
+  caps : Int32,
+  exact : Bool,
+  pkg_anchor : String,
+  register_virtual_part : (Int32, Int32) -> Int32,
+) -> @cst.QuoteTokenMeta {
+  match sp.origin {
+    Empty =>
+      @cst.QuoteTokenMeta::new(
+        scope_id~,
+        origin_file_id=-1,
+        origin_start=0,
+        origin_end=0,
+        span_caps=caps,
+        exact~,
+        pkg_anchor~,
+      )
+    File(fid) =>
+      @cst.QuoteTokenMeta::new(
+        scope_id~,
+        origin_file_id=fid,
+        origin_start=sp.start,
+        origin_end=sp.end,
+        span_caps=caps,
+        exact~,
+        pkg_anchor~,
+      )
+    VirtualPart(site_id~, part_idx~) => {
+      let vp_idx = register_virtual_part(site_id, part_idx)
+      @cst.QuoteTokenMeta::new(
+        scope_id~,
+        origin_file_id=-(vp_idx + 2),
+        origin_start=sp.start,
+        origin_end=sp.end,
+        span_caps=caps,
+        exact~,
+        pkg_anchor~,
+      )
+    }
+  }
+}
+
+///|
+/// Renders a semantic `@sema.Ty` into caller-alias-qualified CST tokens, failing closed
+/// with `G0710` if any nominal `Named` or `TraitObj` package is unimported in caller.
+fn render_sema_ty_tokens(
+  ty : @sema.Ty,
+  current_pkg~ : String,
+  rev_pkg_aliases~ : Map[String, String],
+  fallback_span~ : @syn.Span,
+  diagnostics~ : Array[Diagnostic],
+  is_blackbox_test~ : Bool = false,
+) -> Array[(@cst.GKind, String)] {
+  let out : Array[(@cst.GKind, String)] = []
+  fn append_ty(t : @sema.Ty) -> Unit {
+    match t {
+      Prim(p) =>
+        for pair in @cst.lex_cst(p.to_display_name()) {
+          out.push(pair)
+        }
+      Named(def~, args~) => {
+        for tok in resolve_pkg_ident_tokens(
+          def.pkg,
+          def.name,
+          current_pkg,
+          rev_pkg_aliases,
+          fallback_span,
+          diagnostics,
+          is_blackbox_test~,
+        ) {
+          out.push(tok)
+        }
+        if !args.is_empty() {
+          out.push((LBracket, "["))
+          for i, a in args {
+            if i > 0 {
+              out.push((Comma, ","))
+              out.push((Whitespace, " "))
+            }
+            append_ty(a)
+          }
+          out.push((RBracket, "]"))
+        }
+      }
+      Option(inner) => {
+        if inner is Arrow(..) {
+          out.push((LParen, "("))
+          append_ty(inner)
+          out.push((RParen, ")"))
+        } else {
+          append_ty(inner)
+        }
+        out.push((Question, "?"))
+      }
+      Tuple(es) => {
+        out.push((LParen, "("))
+        for i, e in es {
+          if i > 0 {
+            out.push((Comma, ","))
+            out.push((Whitespace, " "))
+          }
+          append_ty(e)
+        }
+        if es.length() == 1 {
+          out.push((Comma, ","))
+        }
+        out.push((RParen, ")"))
+      }
+      NamedTuple(fs) => {
+        out.push((Hash, "#"))
+        out.push((LParen, "("))
+        for i, f in fs {
+          if i > 0 {
+            out.push((Comma, ","))
+            out.push((Whitespace, " "))
+          }
+          out.push((Ident, f.0))
+          out.push((Whitespace, " "))
+          out.push((Colon, ":"))
+          out.push((Whitespace, " "))
+          append_ty(f.1)
+        }
+        out.push((RParen, ")"))
+      }
+      Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+        if is_async {
+          out.push((KwAsync, "async"))
+          out.push((Whitespace, " "))
+        }
+        out.push((LParen, "("))
+        for i, p in params {
+          if i > 0 {
+            out.push((Comma, ","))
+            out.push((Whitespace, " "))
+          }
+          append_ty(p)
+        }
+        out.push((RParen, ")"))
+        if !using_tys.is_empty() {
+          out.push((Whitespace, " "))
+          out.push((KwUsing, "using"))
+          out.push((Whitespace, " "))
+          out.push((LParen, "("))
+          for i, u in using_tys {
+            if i > 0 {
+              out.push((Comma, ","))
+              out.push((Whitespace, " "))
+            }
+            append_ty(u)
+          }
+          out.push((RParen, ")"))
+        }
+        out.push((Whitespace, " "))
+        out.push((RArrow, "->"))
+        out.push((Whitespace, " "))
+        append_ty(ret)
+        match err {
+          None => ()
+          Noraise => {
+            out.push((Whitespace, " "))
+            out.push((KwNoraise, "noraise"))
+          }
+          DefaultError => {
+            out.push((Whitespace, " "))
+            out.push((KwRaise, "raise"))
+          }
+          Typed(et) => {
+            out.push((Whitespace, " "))
+            out.push((KwRaise, "raise"))
+            out.push((Whitespace, " "))
+            append_ty(et)
+          }
+          MaybeError(et) => {
+            out.push((Whitespace, " "))
+            out.push((KwRaise, "raise"))
+            out.push((Question, "?"))
+            if !(et is Named(def={ name: "Error", .. }, ..)) {
+              out.push((Whitespace, " "))
+              append_ty(et)
+            }
+          }
+        }
+        if is_nocancel {
+          out.push((Whitespace, " "))
+          out.push((KwNocancel, "nocancel"))
+        }
+      }
+      TraitObj(def~) => {
+        out.push((Amp, "&"))
+        for tok in resolve_pkg_ident_tokens(
+          def.pkg,
+          def.name,
+          current_pkg,
+          rev_pkg_aliases,
+          fallback_span,
+          diagnostics,
+          is_blackbox_test~,
+        ) {
+          out.push(tok)
+        }
+      }
+      Param(n) | Skolem(name=n, ..) => out.push((UpperIdent, n))
+      ConstInt(n) => out.push((IntLit, n.to_string()))
+      ConstBool(true) => out.push((KwTrue, "true"))
+      ConstBool(false) => out.push((KwFalse, "false"))
+      other =>
+        for pair in @cst.lex_cst(other.to_gmbt_source(current_pkg~)) {
+          out.push(pair)
+        }
+    }
+  }
+  append_ty(ty)
+  out
+}
+
+///|
+/// Builds the UTF-16 offset -> `ScopeId` hygiene map from an `AssembledQuote` token stream.
+fn build_quote_scope_by_offset(
+  assembled : AssembledQuote,
+) -> Map[Int32, Int32] {
+  let scope_by_offset : Map[Int32, Int32] = Map([])
+  let mut tok_off : Int32 = 0
+  for i, tok in assembled.tokens {
+    if i < assembled.metas.length() && assembled.metas[i].scope_id != 0 {
+      scope_by_offset[tok_off] = assembled.metas[i].scope_id
+    }
+    tok_off += tok.1.length()
+  }
+  scope_by_offset
+}
+
+///|
+/// Flattens `HostQuoteNode` trees into token + `QuoteTokenMeta` streams using
+/// `@cst.assemble_quote_tokens` (`TokenBoundary` gate), resolving `Ident::pkg`
+/// fail-closed (`G0710`) and lowering `SpliceExpr`/`SpliceTy` (rendering `SpliceTy`
+/// inline as caller-qualified type tokens when `render_tys_inline=true` for `decl_elab`).
+fn flatten_host_quote(
+  nodes : Array[HostQuoteNode],
+  current_pkg~ : String,
+  rev_pkg_aliases~ : Map[String, String],
+  default_scope~ : Int32 = 0,
+  render_tys_inline~ : Bool = false,
+  is_blackbox_test~ : Bool = false,
+  fallback_span~ : @syn.Span = @syn.Span::empty(),
+  diagnostics~ : Array[Diagnostic] = [],
+) -> AssembledQuote {
+  let raw_tokens : Array[(@cst.GKind, String)] = []
+  let raw_metas : Array[@cst.QuoteTokenMeta] = []
+  let expr_slots : Array[ExprHandle] = []
+  let ty_slots : Array[@sema.Ty] = []
+  let local_slots : Array[LocalId] = []
+  let pat_slots : Array[PatHandle] = []
+  let virtual_parts : Array[(Int32, Int32)] = []
+  let virtual_part_map : Map[(Int32, Int32), Int32] = Map([])
+  let span_ranges : Array[(HostSpan, Int32, Int32, Int32, Bool)] = []
+  let cur_out_off : Ref[Int32] = { val: 0, }
+
+  let register_virtual_part = fn(site_id : Int32, part_idx : Int32) -> Int32 {
+    let key = (site_id, part_idx)
+    match virtual_part_map.get(key) {
+      Some(idx) => idx
+      None => {
+        let idx = virtual_parts.length()
+        virtual_parts.push(key)
+        virtual_part_map[key] = idx
+        idx
+      }
+    }
+  }
+
+  fn push_tok(k : @cst.GKind, txt : String, m : @cst.QuoteTokenMeta) -> Unit {
+    raw_tokens.push((k, txt))
+    raw_metas.push(m)
+    cur_out_off.val += txt.length()
+  }
+
+  fn emit_lexed(
+    src : String,
+    scope_id : Int32,
+    origin : HostSpan,
+    caps : Int32,
+    exact : Bool,
+    pkg_anchor : String,
+  ) -> Unit {
+    let m = host_span_to_meta(
+      origin,
+      scope_id,
+      caps,
+      exact,
+      pkg_anchor,
+      register_virtual_part,
+    )
+    for pair in @cst.lex_cst(src) {
+      push_tok(pair.0, pair.1, m)
+    }
+  }
+
+  fn walk(
+    list : Array[HostQuoteNode],
+    origin : HostSpan,
+    caps : Int32,
+    exact : Bool,
+  ) -> Unit {
+    for qn in list {
+      match qn {
+        Tokens(s) => emit_lexed(s, default_scope, origin, caps, exact, "")
+        Ident(id) => {
+          let eff_origin = if id.span.origin is Empty {
+            origin
+          } else {
+            id.span
+          }
+          let eff_scope = if id.scope != 0 { id.scope } else { default_scope }
+          match id.pkg {
+            Some(target_pkg) => {
+              let toks = resolve_pkg_ident_tokens(
+                target_pkg,
+                id.name,
+                current_pkg,
+                rev_pkg_aliases,
+                fallback_span,
+                diagnostics,
+                is_blackbox_test~,
+              )
+              let m = host_span_to_meta(
+                eff_origin,
+                eff_scope,
+                caps,
+                exact,
+                target_pkg,
+                register_virtual_part,
+              )
+              for t in toks {
+                push_tok(t.0, t.1, m)
+              }
+            }
+            None => {
+              let sk : @cst.GKind = if cst_is_upper_ident_str(id.name) {
+                UpperIdent
+              } else {
+                Ident
+              }
+              let m = host_span_to_meta(
+                eff_origin,
+                eff_scope,
+                caps,
+                exact,
+                "",
+                register_virtual_part,
+              )
+              push_tok(sk, id.name, m)
+            }
+          }
+        }
+        SpliceExpr(h) => {
+          let slot = expr_slots.length()
+          expr_slots.push(h)
+          let m = host_span_to_meta(
+            origin,
+            default_scope,
+            caps,
+            exact,
+            "",
+            register_virtual_part,
+          )
+          push_tok(PreElabExpr, slot.to_string(), m)
+        }
+        SpliceLocal(lid) => {
+          let slot = local_slots.length()
+          local_slots.push(lid)
+          let m = host_span_to_meta(
+            origin,
+            default_scope,
+            caps,
+            exact,
+            "",
+            register_virtual_part,
+          )
+          push_tok(PreElabLocal, slot.to_string(), m)
+        }
+        SplicePat(ph) => {
+          let slot = pat_slots.length()
+          pat_slots.push(ph)
+          let m = host_span_to_meta(
+            origin,
+            default_scope,
+            caps,
+            exact,
+            "",
+            register_virtual_part,
+          )
+          push_tok(PreElabPat, slot.to_string(), m)
+        }
+        SpliceTy(ty) =>
+          if render_tys_inline {
+            let m = host_span_to_meta(
+              origin,
+              default_scope,
+              caps,
+              exact,
+              "",
+              register_virtual_part,
+            )
+            let toks = render_sema_ty_tokens(
+              ty,
+              current_pkg~,
+              rev_pkg_aliases~,
+              fallback_span~,
+              diagnostics~,
+              is_blackbox_test~,
+            )
+            for t in toks {
+              push_tok(t.0, t.1, m)
+            }
+          } else {
+            let slot = ty_slots.length()
+            ty_slots.push(ty)
+            let m = host_span_to_meta(
+              origin,
+              default_scope,
+              caps,
+              exact,
+              "",
+              register_virtual_part,
+            )
+            push_tok(PreElabTy, slot.to_string(), m)
+          }
+        SpliceSyntax(raw~, scope~, span~) => {
+          let eff_origin = if span.origin is Empty { origin } else { span }
+          let eff_scope = if scope != 0 { scope } else { -1 }
+          emit_lexed(raw, eff_scope, eff_origin, caps, exact, "")
+        }
+        Lit(lit_src) =>
+          emit_lexed(lit_src, default_scope, origin, caps, exact, "")
+        Doc(doc_txt) => {
+          let m = host_span_to_meta(
+            origin,
+            default_scope,
+            caps,
+            exact,
+            "",
+            register_virtual_part,
+          )
+          for line in doc_txt.split("\n") {
+            let l = line.to_owned()
+            if l.is_empty() {
+              push_tok(DocComment, "///", m)
+            } else {
+              push_tok(DocComment, "/// " + l, m)
+            }
+            push_tok(Newline, "\n", m)
+          }
+        }
+        ItemSep => {
+          let m = host_span_to_meta(
+            origin,
+            default_scope,
+            caps,
+            exact,
+            "",
+            register_virtual_part,
+          )
+          push_tok(Newline, "\n", m)
+          push_tok(BlockSep, "///|", m)
+          push_tok(Newline, "\n", m)
+        }
+        Spanned(origin=sub_origin, caps=sub_caps, exact=sub_exact, inner~) => {
+          let start_off = cur_out_off.val
+          walk(inner, sub_origin, sub_caps, sub_exact)
+          let end_off = cur_out_off.val
+          if !(sub_origin.origin is Empty) && end_off > start_off {
+            span_ranges.push(
+              (sub_origin, start_off, end_off, sub_caps, sub_exact),
+            )
+          }
+        }
+      }
+    }
+  }
+
+  walk(nodes, HostSpan::empty(), 1, false)
+  let (assembled_tokens, assembled_metas) = @cst.assemble_quote_tokens(
+    raw_tokens,
+    raw_metas,
+  )
+  let sb = StringBuilder()
+  for t in assembled_tokens {
+    sb.write_string(t.1)
+  }
+  {
+    tokens: assembled_tokens,
+    metas: assembled_metas,
+    expr_slots,
+    ty_slots,
+    local_slots,
+    pat_slots,
+    virtual_parts,
+    rendered_code: sb.to_string(),
+    spans: span_ranges,
+  }
+}
+
+///|
+/// Checks whether a diagnostic range in an assembled quote maps affinely to a single
+/// caller origin span (affine diagnostic provenance law). If all covered tokens share
+/// one `origin_file_id` and affine offset delta, returns the mapped caller span;
+/// otherwise returns `fallback_span` with a secondary expansion label.
+fn map_quote_diag_span(
+  assembled : AssembledQuote,
+  err_range : @coppice.TextRange,
+  fallback_span : @syn.Span,
+  resolve_origin : (Int32, Int32, Int32) -> @syn.Span?,
+  macro_tag~ : String = "",
+) -> (@syn.Span, Array[DiagLabel]) {
+  let target_start = err_range.start().to_int()
+  let target_end = err_range.end().to_int()
+  let mut cur_off : Int32 = 0
+  let mut common_fid : Int32 = -999999
+  let mut min_orig : Int32 = 2147483647
+  let mut max_orig : Int32 = -1
+  let mut affine_ok = true
+  let mut saw_any = false
+  for i, tok in assembled.tokens {
+    let tlen = tok.1.length()
+    let t_end = cur_off + tlen
+    if t_end > target_start && cur_off <= target_end {
+      if i < assembled.metas.length() {
+        let m = assembled.metas[i]
+        if m.has_origin() {
+          if !saw_any {
+            common_fid = m.origin_file_id
+            min_orig = m.origin_start
+            max_orig = m.origin_end
+            saw_any = true
+          } else if m.origin_file_id != common_fid {
+            affine_ok = false
+          } else {
+            if m.origin_start < min_orig {
+              min_orig = m.origin_start
+            }
+            if m.origin_end > max_orig {
+              max_orig = m.origin_end
+            }
+          }
+        } else if !cst_is_trivia_kind(tok.0) {
+          affine_ok = false
+        }
+      }
+    }
+    cur_off = t_end
+  }
+  let expand_label = if macro_tag.is_empty() {
+    "expanded from macro invocation here"
+  } else {
+    "expanded from `\{macro_tag}` here"
+  }
+  if saw_any && affine_ok && max_orig >= min_orig {
+    if resolve_origin(common_fid, min_orig, max_orig) is Some(mapped) {
+      let sec : Array[DiagLabel] = if fallback_span.is_valid() &&
+        mapped != fallback_span {
+        [{ span: fallback_span, message: expand_label, }]
+      } else {
+        []
+      }
+      return (mapped, sec)
+    }
+  }
+  if saw_any && max_orig >= min_orig {
+    if resolve_origin(common_fid, min_orig, max_orig) is Some(sec) {
+      return (
+        fallback_span,
+        [{ span: sec, message: "originating from macro splice here", }],
+      )
+    }
+  }
+  (fallback_span, [])
+}

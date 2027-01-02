@@ -1,0 +1,311 @@
+///|
+/// End-to-end tests for unified diagnostic codes (`G0101`, `G0701`–`G0712`),
+/// full CST token ranges, cascade deduplication, opening-delimiter secondary
+/// labels, and macro/quasiquote diagnostic quality.
+
+///|
+fn build_diag_cst_test_plugin(body_src : String) -> @vm.ModuleSnapshot raise {
+  let prelude =
+    #|pub enum SpanOrigin {
+    #|  Empty
+    #|  File(Int)
+    #|  Virtual(Int, Int)
+    #|}
+    #|pub struct Span {
+    #|  origin : SpanOrigin
+    #|  start : Int
+    #|  end : Int
+    #|}
+    #|pub fn empty_span() -> Span {
+    #|  { origin: SpanOrigin::Empty, start: 0, end: 0 }
+    #|}
+    #|pub struct Ident {
+    #|  name : String
+    #|  scope : Int
+    #|  pkg : String?
+    #|  span : Span
+    #|}
+    #|pub fn pkg_ident(pkg : String, name : String) -> Ident {
+    #|  { name, scope: 0, pkg: Some(pkg), span: empty_span() }
+    #|}
+    #|pub enum QuoteNode {
+    #|  Tokens(String)
+    #|  Ident(Ident)
+    #|  SpliceExpr(Int)
+    #|  Spanned(origin~ : Span, caps~ : Int, exact~ : Bool, inner~ : Array[QuoteNode])
+    #|}
+    #|pub struct Quote {
+    #|  nodes : Array[QuoteNode]
+    #|}
+    #|pub struct DeclOut {
+    #|  items : Quote
+    #|  const_meta : Array[(String, String)]
+    #|  detail : String
+    #|  embedded_language : String?
+    #|}
+    #|pub enum BodyOut {
+    #|  Unchanged
+    #|  Replace(Quote)
+    #|}
+    #|pub enum TermOut {
+    #|  Quoted(quote~ : Quote, ty~ : Unit?, detail~ : String, embedded_language~ : String?)
+    #|}
+    #|pub enum DiagSeverity {
+    #|  Error
+    #|  Warning
+    #|  Note
+    #|}
+    #|pub struct Diag {
+    #|  severity : DiagSeverity
+    #|  message : String
+    #|  span : Span
+    #|  notes : Array[String]
+    #|}
+    #|pub fn decl_ok(nodes : Array[QuoteNode]) -> DeclOut {
+    #|  { items: { nodes }, const_meta: [], detail: "", embedded_language: None }
+    #|}
+  @vm.ModuleSnapshot::build(@vm.compile_single(prelude + "\n" + body_src))
+}
+
+///|
+test "elab pipeline: CST syntax diagnostics use G0101, full token spans, cascade dedup, and opening-delimiter secondary labels" {
+  let struct_comma_src =
+    #|pub struct Foo {
+    #|  a : Int, b : Int
+    #|}
+  let res_comma = @elab.elaborate_gmbt_package(
+    pkg_name="acme/cst_comma",
+    files=[("foo.gmbt", struct_comma_src)],
+    tolerant=true,
+  )
+  let g0101 = res_comma.diagnostics.filter(fn(d) { d.code == "G0101" })
+  assert_eq(g0101.length(), 1)
+  assert_eq(g0101[0].span.line, 2)
+  assert_eq(g0101[0].span.end_line, 2)
+  assert_true(g0101[0].span.end_col > g0101[0].span.col)
+  assert_true(g0101[0].primary_label is Some(_))
+  match g0101[0].help {
+    Some(h) => {
+      assert_true(h.contains("newline"))
+      assert_true(h.contains("`;`"))
+    }
+    None => fail("expected actionable help for comma between struct fields")
+  }
+
+  let unclosed_src =
+    #|pub fn open_only() -> Int {
+    #|  let x = 1
+    #|  x + 2
+  let res_unclosed = @elab.elaborate_gmbt_package(
+    pkg_name="acme/cst_unclosed",
+    files=[("u.gmbt", unclosed_src)],
+    tolerant=true,
+  )
+  let unclosed_diags = res_unclosed.diagnostics.filter(
+    fn(d) { d.code == "G0101" },
+  )
+  assert_eq(unclosed_diags.length(), 1)
+  assert_true(unclosed_diags[0].help is Some(_))
+  assert_true(
+    unclosed_diags[0].secondary_labels.any(
+      fn(lbl) { lbl.span.line == 1 && lbl.message.contains("opened here") },
+    ),
+  )
+
+  let missing_colon_src =
+    #|pub struct Pair {
+    #|  left Int
+    #|  right : Int
+    #|}
+  let res_colon = @elab.elaborate_gmbt_package(
+    pkg_name="acme/cst_colon",
+    files=[("p.gmbt", missing_colon_src)],
+    tolerant=true,
+  )
+  let colon_diags = res_colon.diagnostics.filter(fn(d) { d.code == "G0101" })
+  assert_eq(colon_diags.length(), 1)
+  assert_eq(colon_diags[0].span.line, 2)
+  assert_true(colon_diags[0].span.end_col > colon_diags[0].span.col)
+  match colon_diags[0].help {
+    Some(h) => assert_true(h.contains("name : Type"))
+    None => fail("expected help hint for missing ':' in struct field")
+  }
+}
+
+///|
+test "macro and quote diagnostics: G0701-G0712 collision-free codes, macro call-site secondary labels, and zero ?mN leakage" {
+  let plugin_a_src =
+    #|#graft.decl_elab("bad_syntax")
+    #|pub fn elab_bad_syntax(_ctx, _site) -> DeclOut {
+    #|  decl_ok([
+    #|    Tokens("pub struct Broken { a : Int, b : Int }"),
+    #|  ])
+    #|}
+    #|#graft.term_elab("ambig")
+    #|pub fn elab_ambig_a(_ctx, _site) -> TermOut {
+    #|  TermOut::Quoted(quote={ nodes: [Tokens("1")] }, ty=None, detail="", embedded_language=None)
+    #|}
+    #|#graft.term_elab("warn_me")
+    #|pub fn elab_warn(ctx, site) -> TermOut {
+    #|  (ctx.emit_diag_fn)({
+    #|    severity: DiagSeverity::Warning,
+    #|    message: "deprecated macro usage",
+    #|    span: empty_span(),
+    #|    notes: [],
+    #|  })
+    #|  TermOut::Quoted(quote={ nodes: [Tokens("42")] }, ty=None, detail="", embedded_language=None)
+    #|}
+  let plugin_b_src =
+    #|#graft.term_elab("ambig")
+    #|pub fn elab_ambig_b(_ctx, _site) -> TermOut {
+    #|  TermOut::Quoted(quote={ nodes: [Tokens("2")] }, ty=None, detail="", embedded_language=None)
+    #|}
+  let snap_a = build_diag_cst_test_plugin(plugin_a_src)
+  let snap_b = build_diag_cst_test_plugin(plugin_b_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(
+    Map([("pa", snap_a), ("pb", snap_b)]),
+  )
+
+  let bad_decl_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/m_bad_syn",
+    files=[("m.gmbt", "#@pa.bad_syntax\npub struct Seed { x : Int }\n")],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  let g0701 = bad_decl_res.diagnostics.filter(fn(d) { d.code == "G0701" })
+  assert_eq(g0701.length(), 1)
+  assert_true(g0701[0].primary_label is Some(_))
+  assert_true(g0701[0].help is Some(_))
+
+  let ambig_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/m_ambig",
+    files=[("a.gmbt", "pub fn f() -> Int { ambig!() }\n")],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  let g0705 = ambig_res.diagnostics.filter(fn(d) { d.code == "G0705" })
+  assert_eq(g0705.length(), 1)
+  assert_true(g0705[0].primary_label is Some(_))
+  assert_true(g0705[0].help is Some(_))
+
+  let warn_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/m_warn",
+    files=[("w.gmbt", "pub fn f() -> Int { @pa.warn_me!() }\n")],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  let g0712 = warn_res.diagnostics.filter(fn(d) { d.code == "G0712" })
+  assert_eq(g0712.length(), 1)
+  assert_eq(g0712[0].severity, @elab.Severity::Warning)
+  assert_true(g0712[0].message.contains("deprecated macro usage"))
+
+  let std_elab_mbti_src =
+    #|package "graft-lang/std/elab"
+    #|pub struct Quote {}
+    #|pub struct QuoteBuilder {}
+    #|pub fn QuoteBuilder::new() -> QuoteBuilder
+    #|pub fn QuoteBuilder::push_tokens(QuoteBuilder, String) -> Unit
+    #|pub fn QuoteBuilder::push_lit(QuoteBuilder, Lit) -> Unit
+    #|pub fn QuoteBuilder::finish(QuoteBuilder) -> Quote
+    #|pub struct Lit {}
+    #|pub fn Lit::int(Int) -> Lit
+  let std_elab_mbti = @syn.parse_mbti(std_elab_mbti_src, path="std_elab.mbti")
+  let meta_quote_src =
+    #|pub fn bad_quote_meta() -> @elab.Quote {
+    #|  let xs = []
+    #|  @graft.quote! {
+    #|    let y = $xs
+    #|  }
+    #|}
+  let mq_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/q_meta",
+    files=[("qm.gmbt", meta_quote_src)],
+    imports=[{ alias_: "elab", package_name: "graft-lang/std/elab", }],
+    deps_mbti=[std_elab_mbti],
+    tolerant=true,
+  )
+  let g0711 = mq_res.diagnostics.filter(fn(d) { d.code == "G0711" })
+  assert_true(!g0711.is_empty())
+  for d in g0711 {
+    assert_false(d.message.contains("?m"))
+    assert_true(d.primary_label is Some(_))
+    assert_true(d.help is Some(_))
+  }
+
+  let bad_repeat_src =
+    #|pub fn bad_repeat(n : Int) -> @elab.Quote {
+    #|  @graft.quote! {
+    #|    let y = $*(n, ", ")
+    #|  }
+    #|}
+  let rep_res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/q_rep",
+    files=[("qr.gmbt", bad_repeat_src)],
+    imports=[{ alias_: "elab", package_name: "graft-lang/std/elab", }],
+    deps_mbti=[std_elab_mbti],
+    tolerant=true,
+  )
+  let g0711_rep = rep_res.diagnostics.filter(fn(d) { d.code == "G0711" })
+  assert_eq(g0711_rep.length(), 1)
+  assert_false(g0711_rep[0].message.contains("?m"))
+  assert_true(g0711_rep[0].help is Some(_))
+}
+
+///|
+test "validate_macro_decl_output uses G0701 and G0702 with normalized CST diagnostics" {
+  let (_, syn_diags) = @elab.validate_macro_decl_output(
+    "pub struct S { a : Int, b : Int }",
+    span=@syn.Span::point("gen.gmbt", 1, 1),
+  )
+  assert_eq(syn_diags.length(), 1)
+  assert_eq(syn_diags[0].code, "G0701")
+  assert_true(syn_diags[0].primary_label is Some(_))
+  assert_true(syn_diags[0].help is Some(_))
+
+  let (_, imp_diags) = @elab.validate_macro_decl_output(
+    "import \"foo/bar\"",
+    span=@syn.Span::point("gen.gmbt", 1, 1),
+  )
+  assert_eq(imp_diags.length(), 1)
+  assert_eq(imp_diags[0].code, "G0702")
+  assert_true(imp_diags[0].primary_label is Some(_))
+  assert_true(imp_diags[0].help is Some(_))
+}
+
+///|
+test "macro expansion parse failure maps to caller splice with secondary label to macro call site" {
+  let plugin_src =
+    #|#graft.decl_elab("emit_at_line1")
+    #|pub fn elab_emit(_ctx, _site) -> DeclOut {
+    #|  decl_ok([
+    #|    Spanned(
+    #|      origin={ origin: SpanOrigin::File(0), start: 0, end: 18 },
+    #|      caps=1,
+    #|      exact=true,
+    #|      inner=[Tokens("pub struct Bad { a : Int, b : Int }")],
+    #|    ),
+    #|  ])
+    #|}
+  let snap = build_diag_cst_test_plugin(plugin_src)
+  let expander = @elab.MacroExpander::from_vm_snapshots(Map([("p", snap)]))
+  let src =
+    #|pub fn anchor() {}
+    #|#@p.emit_at_line1
+    #|pub struct Target { x : Int }
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="acme/m_sec_lbl",
+    files=[("sec.gmbt", src)],
+    macro_expander=expander,
+    tolerant=true,
+  )
+  let g0701 = res.diagnostics.filter(fn(d) { d.code == "G0701" })
+  assert_eq(g0701.length(), 1)
+  assert_eq(g0701[0].span.line, 1)
+  assert_true(
+    g0701[0].secondary_labels.any(
+      fn(lbl) {
+        lbl.span.line == 2 && lbl.message.contains("#@p.emit_at_line1")
+      },
+    ),
+  )
+}

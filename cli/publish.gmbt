@@ -1,0 +1,1128 @@
+///|
+/// Strips a single boolean flag (e.g. `"--mbt-compat"`) from CLI args before forwarding to `moon`.
+fn strip_cli_flag(args : Array[String], flag : String) -> Array[String] {
+  let out : Array[String] = []
+  for a in args {
+    if a != flag {
+      out.push(a)
+    }
+  }
+  out
+}
+
+///|
+/// Parsed CLI options for `graft publish` and `graft package`.
+priv struct PublishOpts {
+  dry_run : Bool
+  allow_dirty : Bool
+  skip_tests : Bool
+  target : String
+  forward_args : Array[String]
+}
+
+///|
+priv enum PublishGateStatus {
+  Pass
+  Skip
+}
+
+///|
+/// Ambient publish/package preflight context threaded implicitly via `using`/`given`.
+priv struct PublishCtx {
+  mod_root : String
+  opts : PublishOpts
+  is_publish : Bool
+  has_gmbt : Bool
+  has_export_macros : Bool
+}
+
+///|
+fn make_gate_pass(gate : Int32, detail : String) -> #(
+  gate : Int32,
+  status : PublishGateStatus,
+  detail : String,
+) {
+  let status : PublishGateStatus =.Pass
+  #(gate~, status~, detail~)
+}
+
+///|
+fn make_gate_skip(gate : Int32, detail : String) -> #(
+  gate : Int32,
+  status : PublishGateStatus,
+  detail : String,
+) {
+  let status : PublishGateStatus =.Skip
+  #(gate~, status~, detail~)
+}
+
+///|
+fn format_publish_gate(
+  res : #(gate : Int32, status : PublishGateStatus, detail : String),
+) -> String {
+  let tag = match res.status {
+    Pass => "[PASS]"
+    Skip => "[SKIP]"
+  }
+  "\{tag} \{res.gate}. \{res.detail}"
+}
+
+///|
+fn parse_publish_args(
+  args : Array[String],
+) -> PublishOpts raise DriverError {
+  let mut dry_run = false
+  let mut allow_dirty = false
+  let mut skip_tests = false
+  let mut target = "native"
+  let forward_args : Array[String] = []
+  let mut i = 0
+  while i < args.length() {
+    let a = args[i]
+    match a {
+      "--dry-run" => dry_run = true
+      "--allow-dirty" => allow_dirty = true
+      "--skip-tests" => skip_tests = true
+      "--target" => {
+        if i + 1 >= args.length() || args[i + 1].is_empty() {
+          raise DriverError::Usage("missing value for --target")
+        }
+        target = args[i + 1]
+        i += 1
+      }
+      _ =>
+        if a.has_prefix("--target=") {
+          let v = a.clamped_view(start=9, end=a.length()).to_owned()
+          if v.is_empty() {
+            raise DriverError::Usage("missing value for --target=")
+          }
+          target = v
+        } else {
+          forward_args.push(a)
+        }
+    }
+    i += 1
+  }
+  { dry_run, allow_dirty, skip_tests, target, forward_args, }
+}
+
+///|
+/// Matches a gitignore/moonignore glob pattern against a path string,
+/// supporting `*` (non-`/`), `**` (cross-`/`), `**/` (zero or more dirs), and `?` (non-`/`).
+fn moonignore_glob_match(pat : String, text : String) -> Bool {
+  let plen = pat.length()
+  let tlen = text.length()
+  let memo : Map[Int64, Bool] = Map([])
+  fn go(pi : Int32, ti : Int32) -> Bool {
+    let key : Int64 = (pi.to_int64() << 32) | ti.to_int64()
+    if memo.get(key) is Some(cached) {
+      return cached
+    }
+    let res = if pi == plen {
+      ti == tlen
+    } else if pat.code_unit_at(pi) == 0x2a {
+      if pi + 1 < plen && pat.code_unit_at(pi + 1) == 0x2a {
+        // `**/` matches zero or more whole path segments.
+        if pi + 2 < plen && pat.code_unit_at(pi + 2) == 0x2f {
+          if go(pi + 3, ti) {
+            true
+          } else {
+            let mut slash = ti
+            while slash < tlen && text.code_unit_at(slash) != 0x2f {
+              slash += 1
+            }
+            slash < tlen && go(pi, slash + 1)
+          }
+        } else {
+          go(pi + 2, ti) || (ti < tlen && go(pi, ti + 1))
+        }
+      } else {
+        // Single `*` matches any sequence of non-`/` characters.
+        go(pi + 1, ti) ||
+        (ti < tlen && text.code_unit_at(ti) != 0x2f && go(pi, ti + 1))
+      }
+    } else if ti < tlen &&
+      pat.code_unit_at(pi) == 0x3f &&
+      text.code_unit_at(ti) != 0x2f {
+      go(pi + 1, ti + 1)
+    } else if ti < tlen && pat.code_unit_at(pi) == text.code_unit_at(ti) {
+      go(pi + 1, ti + 1)
+    } else {
+      false
+    }
+    memo[key] = res
+    res
+  }
+
+  go(0, 0)
+}
+
+///|
+/// Returns `true` when a non-negated `.moonignore` rule ignores the file `(rel_path, basename)`.
+fn moonignore_pattern_matches_file(
+  raw_pat : String,
+  rel_path : String,
+  basename : String,
+) -> Bool {
+  // Trailing `/` matches directories only, never regular files.
+  if raw_pat.is_empty() || raw_pat.has_suffix("/") {
+    return false
+  }
+  let mut pat = raw_pat
+  if pat.has_prefix("./") {
+    pat = pat.clamped_view(start=2, end=pat.length()).to_owned()
+  }
+  let anchored = pat.contains("/")
+  if pat.has_prefix("/") {
+    pat = pat.clamped_view(start=1, end=pat.length()).to_owned()
+  }
+  if anchored {
+    moonignore_glob_match(pat, rel_path)
+  } else {
+    moonignore_glob_match(pat, basename)
+  }
+}
+
+///|
+/// Validates `.moonignore` contents for modules containing `.gmbt` sources:
+/// verifies required `!_gmbt_*.mbt` and `!**/pkg.generated.gmbti` un-ignore rules
+/// are present AND that no subsequent pattern re-ignores them.
+fn check_moonignore_text(
+  src : String,
+  require_gmbt_mbt~ : Bool = true,
+  require_gmbti~ : Bool = true,
+) -> Array[String] {
+  let mut seen_gmbt_unignore = false
+  let mut gmbt_effective = false
+  let mut gmbt_reignored_by = ""
+  let mut seen_gmbti_unignore = false
+  let mut gmbti_effective = false
+  let mut gmbti_reignored_by = ""
+  for raw_line in src.split("\n") {
+    let line = raw_line.to_owned().trim().to_owned()
+    if line.is_empty() || line.has_prefix("#") {
+      continue
+    }
+    if line == "!_gmbt_*.mbt" || line == "!**/_gmbt_*.mbt" {
+      seen_gmbt_unignore = true
+      gmbt_effective = true
+      gmbt_reignored_by = ""
+    } else if line == "!pkg.generated.gmbti" ||
+      line == "!**/pkg.generated.gmbti" {
+      seen_gmbti_unignore = true
+      gmbti_effective = true
+      gmbti_reignored_by = ""
+    } else if !line.has_prefix("!") {
+      if seen_gmbt_unignore &&
+        (moonignore_pattern_matches_file(
+          line,
+          "_gmbt_lib.mbt",
+          "_gmbt_lib.mbt",
+        ) ||
+          moonignore_pattern_matches_file(
+            line,
+            "sub/_gmbt_lib.mbt",
+            "_gmbt_lib.mbt",
+          )) {
+        gmbt_effective = false
+        gmbt_reignored_by = line
+      }
+      if seen_gmbti_unignore &&
+        (moonignore_pattern_matches_file(
+          line,
+          "pkg.generated.gmbti",
+          "pkg.generated.gmbti",
+        ) ||
+          moonignore_pattern_matches_file(
+            line,
+            "sub/pkg.generated.gmbti",
+            "pkg.generated.gmbti",
+          )) {
+        gmbti_effective = false
+        gmbti_reignored_by = line
+      }
+    }
+  }
+  let issues : Array[String] = []
+  if require_gmbt_mbt {
+    if !seen_gmbt_unignore {
+      issues.push(
+        ".moonignore must contain `!_gmbt_*.mbt` so published tarballs include lowered .mbt sources",
+      )
+    } else if !gmbt_effective {
+      issues.push(
+        ".moonignore re-ignores lowered .mbt sources via `\{gmbt_reignored_by}` after `!_gmbt_*.mbt` (move `!_gmbt_*.mbt` after it)",
+      )
+    }
+  }
+  if require_gmbti {
+    if !seen_gmbti_unignore {
+      issues.push(
+        ".moonignore must contain `!**/pkg.generated.gmbti` (or `!pkg.generated.gmbti`) so published tarballs include .gmbti metadata",
+      )
+    } else if !gmbti_effective {
+      issues.push(
+        ".moonignore re-ignores .gmbti metadata via `\{gmbti_reignored_by}` after `!**/pkg.generated.gmbti` (move `!**/pkg.generated.gmbti` after it)",
+      )
+    }
+  }
+  issues
+}
+
+///|
+/// Extracts runtime module dependencies from `moon.mod` (`import { ... }` / `deps { ... }`).
+fn parse_moon_mod_deps(src : String) -> Array[String] {
+  @manifest.parse_moon_mod_deps(src)
+}
+
+///|
+/// Extracts top-level `keywords = [...]` entries from `moon.mod`.
+fn parse_moon_mod_keywords(src : String) -> Array[String] {
+  @manifest.parse_moon_mod_keywords(src)
+}
+
+///|
+/// Validates `moon.mod` for publish preflight:
+/// zero runtime dependency on `graft-lang/graft` (except `graft-lang/graft_cli` itself),
+/// and `"graft"` present in `keywords` whenever the module has `.gmbt` files or `export_macros`.
+fn check_moon_mod_preflight(
+  src : String,
+  has_gmbt~ : Bool,
+  has_export_macros~ : Bool = false,
+) -> Array[String] {
+  let issues : Array[String] = []
+  let mod_name = parse_moon_mod_name(src).unwrap_or("")
+  for dep in parse_moon_mod_deps(src) {
+    if mod_name != "graft-lang/graft_cli" &&
+      (dep == "graft-lang/graft" || dep.has_prefix("graft-lang/graft/")) {
+      issues.push(
+        "moon.mod must have zero runtime dependency on `graft-lang/graft` (found `\{dep}`)",
+      )
+    }
+    if mod_name != "graft-lang/std" &&
+      (dep == "graft-lang/std" || dep.has_prefix("graft-lang/std/")) {
+      issues.push(
+        "moon.mod must not depend on `graft-lang/std` (it is built into `graft`; declare `uses { \"graft-lang/std/...\" }` in `graft.pkg` instead, found `\{dep}`)",
+      )
+    }
+  }
+  if has_gmbt || has_export_macros {
+    let kws = parse_moon_mod_keywords(src)
+    if !kws.contains("graft") {
+      let reason = if has_gmbt {
+        "modules containing `.gmbt` sources"
+      } else {
+        "modules exporting Graft macros (`export_macros`)"
+      }
+      issues.push(
+        "moon.mod must include `\"graft\"` in `keywords = [...]` for \{reason}",
+      )
+    }
+  }
+  issues
+}
+
+///|
+fn is_octal_digit_cu(cu : UInt16) -> Bool {
+  cu >= 0x30 && cu <= 0x37
+}
+
+///|
+/// Unescapes a git C-quoted path (`"..."` with `\"`, `\\`, `\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v`,
+/// and `\NNN` octal UTF-8 byte escapes). Returns `raw` unchanged when not quoted.
+fn unescape_git_c_path(raw : String) -> String {
+  let len = raw.length()
+  if len < 2 ||
+    raw.code_unit_at(0) != 0x22 ||
+    raw.code_unit_at(len - 1) != 0x22 {
+    return raw
+  }
+  let bytes : Array[Byte] = []
+  let mut i : Int32 = 1
+  let end = len - 1
+  while i < end {
+    let cu = raw.code_unit_at(i)
+    if cu == 0x5c && i + 1 < end {
+      let esc = raw.code_unit_at(i + 1)
+      if i + 3 < end &&
+        is_octal_digit_cu(esc) &&
+        is_octal_digit_cu(raw.code_unit_at(i + 2)) &&
+        is_octal_digit_cu(raw.code_unit_at(i + 3)) {
+        let d0 = esc.to_int() - 0x30
+        let d1 = raw.code_unit_at(i + 2).to_int() - 0x30
+        let d2 = raw.code_unit_at(i + 3).to_int() - 0x30
+        bytes.push(((d0 * 64 + d1 * 8 + d2) & 0xff).to_byte())
+        i += 4
+        continue
+      }
+      match esc {
+        0x22 => bytes.push((0x22).to_byte())
+        0x5c => bytes.push((0x5c).to_byte())
+        0x61 => bytes.push((0x07).to_byte())
+        0x62 => bytes.push((0x08).to_byte())
+        0x66 => bytes.push((0x0c).to_byte())
+        0x6e => bytes.push((0x0a).to_byte())
+        0x72 => bytes.push((0x0d).to_byte())
+        0x74 => bytes.push((0x09).to_byte())
+        0x76 => bytes.push((0x0b).to_byte())
+        _ =>
+          for b in @utf8.encode(
+            raw.clamped_view(start=i + 1, end=i + 2).to_owned(),
+          ) {
+            bytes.push(b)
+          }
+      }
+      i += 2
+    } else if cu < 0x80 {
+      bytes.push(cu.to_int().to_byte())
+      i += 1
+    } else {
+      let next_i = if cu >= 0xd800 && cu <= 0xdbff && i + 1 < end {
+        i + 2
+      } else {
+        i + 1
+      }
+      for b in @utf8.encode(raw.clamped_view(start=i, end=next_i).to_owned()) {
+        bytes.push(b)
+      }
+      i = next_i
+    }
+  }
+  let raw_bytes = Bytes::from_array(bytes)
+  @utf8.decode(raw_bytes) catch {
+    _ => @utf8.decode_lossy(raw_bytes)
+  }
+}
+
+///|
+/// Extracts and unescapes the effective path from the payload after `XY ` in
+/// `git status --porcelain`, properly handling C-escaped quoted paths and
+/// `old -> new` renames (including quoted names containing `" -> "`).
+fn parse_porcelain_path(payload : String) -> String {
+  let len = payload.length()
+  if len == 0 {
+    return ""
+  }
+  if payload.code_unit_at(0) == 0x22 {
+    // Scan to the matching unescaped closing quote of the first path token.
+    let mut i : Int32 = 1
+    while i < len {
+      let cu = payload.code_unit_at(i)
+      if cu == 0x5c && i + 1 < len {
+        i += 2
+      } else if cu == 0x22 {
+        let after = payload.clamped_view(start=i + 1, end=len).to_owned()
+        if after.has_prefix(" -> ") {
+          let dst = after.clamped_view(start=4, end=after.length()).to_owned()
+          return unescape_git_c_path(dst)
+        }
+        return unescape_git_c_path(
+          payload.clamped_view(start=0, end=i + 1).to_owned(),
+        )
+      } else {
+        i += 1
+      }
+    }
+    return unescape_git_c_path(payload)
+  }
+  if payload.find(" -> ") is Some(arrow_idx) {
+    let dst = payload.clamped_view(start=arrow_idx + 4, end=len).to_owned()
+    return unescape_git_c_path(dst)
+  }
+  payload
+}
+
+///|
+/// Filters `git status --porcelain` lines to dirty non-generated paths,
+/// unescaping git C-quoted paths and ignoring `_gmbt_*.mbt` and `pkg.generated.gmbti`.
+fn filter_dirty_vcs_paths(porcelain_out : String) -> Array[String] {
+  let dirty : Array[String] = []
+  for raw_line in porcelain_out.split("\n") {
+    let mut line = raw_line.to_owned()
+    if line.has_suffix("\r") {
+      line = line.clamped_view(start=0, end=line.length() - 1).to_owned()
+    }
+    if line.length() <= 3 {
+      continue
+    }
+    let payload = line.clamped_view(start=3, end=line.length()).to_owned()
+    let path = parse_porcelain_path(payload)
+    if path.is_empty() ||
+      is_graft_emitted_mbt(path) ||
+      last_segment(path) == "pkg.generated.gmbti" {
+      continue
+    }
+    dirty.push(path)
+  }
+  dirty
+}
+
+///|
+async fn collect_module_moon_pkg_relpaths_rec(
+  dir : String,
+  out : Array[String],
+) using (mod_root : String) -> Unit noraise {
+  if dir != mod_root &&
+    (@fs.exists(join_path(dir, "moon.mod")) catch {
+      _ => false
+    }) {
+    return
+  }
+  if (@fs.exists(join_path(dir, "moon.pkg")) catch {
+    _ => false
+  }) {
+    let rel = relative_subpath(mod_root, dir)
+    let entry = if rel.is_empty() { "." } else { rel }
+    if !out.contains(entry) {
+      out.push(entry)
+    }
+  }
+  let entries = @fs.readdir(dir, sort=true) catch {
+    _ => return
+  }
+  for name in entries {
+    if should_skip_dir(name) {
+      continue
+    }
+    let full = join_path(dir, name)
+    if is_dir(full) {
+      collect_module_moon_pkg_relpaths_rec(full, out)
+    }
+  }
+}
+
+///|
+/// Collects relative paths (`"."`, `"sub/pkg"`, ...) of all `moon.pkg` packages belonging
+/// strictly to the module at `mod_root` (stopping at nested `moon.mod` boundaries) so
+/// `moon info` / `moon check` / `moon test` never walk up into unrelated parent `moon.work` siblings.
+async fn collect_module_moon_pkg_relpaths(
+  mod_root : String,
+) -> Array[String] noraise {
+  given root : String = mod_root
+  let out : Array[String] = []
+  collect_module_moon_pkg_relpaths_rec(root, out)
+  out.sort()
+  out
+}
+
+///|
+/// Evaluates `moon.pkg` `supported_targets = "..."` against `target`.
+fn pkg_supported_targets_allows(
+  moon_pkg_src : String,
+  target : String,
+) -> Bool {
+  @manifest.moon_pkg_supports_target(moon_pkg_src, target)
+}
+
+///|
+async fn filter_pkg_relpaths_for_target(relpaths : Array[String]) using (
+  ctx : PublishCtx,
+) -> Array[String] noraise {
+  let out : Array[String] = []
+  for rel in relpaths {
+    let pdir = if rel == "." {
+      ctx.mod_root
+    } else {
+      join_path(ctx.mod_root, rel)
+    }
+    let mpkg = @fs.read_text(join_path(pdir, "moon.pkg")) catch {
+      _ => ""
+    }
+    if mpkg.is_empty() || pkg_supported_targets_allows(mpkg, ctx.opts.target) {
+      out.push(rel)
+    }
+  }
+  out
+}
+
+///|
+async fn run_moon_checked(subcmd : String, args : Array[String]) using (
+  ctx : PublishCtx,
+) -> Unit raise DriverError {
+  let argv : Array[String] = [subcmd]
+  for a in args {
+    argv.push(a)
+  }
+  let proc_res = @process.run(
+    "moon",
+    argv,
+    cwd=ctx.mod_root,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  ) catch {
+    e =>
+      raise DriverError::Io("failed to invoke `moon \{subcmd}`: \{e}")
+  }
+  if proc_res.exit_code != 0 {
+    let so = proc_res.stdout_text() catch {
+      _ => ""
+    }
+    let se = proc_res.stderr_text() catch {
+      _ => ""
+    }
+    let raw_detail = "\{so}\n\{se}".trim().to_owned()
+    let detail = @lower.sanitize_emitted_text(strip_ansi_escapes(raw_detail))
+    raise DriverError::Io(
+      "`moon \{argv.join(" ")}` failed (exit \{proc_res.exit_code}):\n\{detail}",
+    )
+  }
+}
+
+///|
+/// Validates `.moonignore` rules whenever the module contains `.gmbt` sources or `export_macros`.
+async fn check_publish_gate_moonignore() using (ctx : PublishCtx) -> #(
+  gate : Int32,
+  status : PublishGateStatus,
+  detail : String,
+) {
+  if !ctx.has_gmbt && !ctx.has_export_macros {
+    return make_gate_skip(
+      2,
+      ".moonignore check (no .gmbt files or export_macros in module)",
+    )
+  }
+  let mi_path = join_path(ctx.mod_root, ".moonignore")
+  let mi_exists = @fs.exists(mi_path) catch {
+    _ => false
+  }
+  if !mi_exists {
+    let required_rules = if ctx.has_gmbt {
+      "`!_gmbt_*.mbt` and `!**/pkg.generated.gmbti`"
+    } else {
+      "`!**/pkg.generated.gmbti`"
+    }
+    raise DriverError::Io(
+      "publish preflight failed: missing `\{mi_path}` (required with \{required_rules} so mooncakes tarballs include Graft metadata/sources)",
+    )
+  }
+  let mi_src = @fs.read_text(mi_path) catch {
+    e => raise DriverError::Io("cannot read `\{mi_path}`: \{e}")
+  }
+  let mi_issues = check_moonignore_text(
+    mi_src,
+    require_gmbt_mbt=ctx.has_gmbt,
+    require_gmbti=true,
+  )
+  if !mi_issues.is_empty() {
+    raise DriverError::Io(
+      "publish preflight failed in `\{mi_path}`:\n  - \{mi_issues.join("\n  - ")}",
+    )
+  }
+  let verified_rules = if ctx.has_gmbt {
+    "`!_gmbt_*.mbt` & `!**/pkg.generated.gmbti`"
+  } else {
+    "`!**/pkg.generated.gmbti`"
+  }
+  make_gate_pass(2, ".moonignore verified (\{verified_rules})")
+}
+
+///|
+/// Validates `moon.mod` has zero runtime `graft-lang/graft` dep and `"graft"` keyword.
+async fn check_publish_gate_moon_mod() using (ctx : PublishCtx) -> #(
+  gate : Int32,
+  status : PublishGateStatus,
+  detail : String,
+) {
+  let mod_path = join_path(ctx.mod_root, "moon.mod")
+  let mod_exists = @fs.exists(mod_path) catch {
+    _ => false
+  }
+  if !mod_exists {
+    raise DriverError::Io(
+      "publish preflight failed: missing `moon.mod` in `\{ctx.mod_root}`",
+    )
+  }
+  let mod_src = @fs.read_text(mod_path) catch {
+    e => raise DriverError::Io("cannot read `\{mod_path}`: \{e}")
+  }
+  let mod_issues = check_moon_mod_preflight(
+    mod_src,
+    has_gmbt=ctx.has_gmbt,
+    has_export_macros=ctx.has_export_macros,
+  )
+  if !mod_issues.is_empty() {
+    raise DriverError::Io(
+      "publish preflight failed in `\{mod_path}`:\n  - \{mod_issues.join("\n  - ")}",
+    )
+  }
+  let mod_name = parse_moon_mod_name(mod_src).unwrap_or("")
+  let dep_note = if mod_name == "graft-lang/graft_cli" {
+    "graft-lang/graft_cli binary"
+  } else {
+    "zero runtime `graft-lang/graft` dep"
+  }
+  let kw_note = if ctx.has_gmbt || ctx.has_export_macros {
+    ", \"graft\" keyword present"
+  } else {
+    ""
+  }
+  make_gate_pass(3, "moon.mod verified (\{dep_note}\{kw_note})")
+}
+
+///|
+/// Checks every target-enabled `.gmbt` package in `ctx.mod_root` with the unified
+/// `@elab` `mbt_compat = "strict"` and `#doc(hidden)` validator, reusing `cached_elab`
+/// entries populated during Gate 1 sync when available to avoid redundant re-elaboration.
+async fn audit_workspace_publish_compat(
+  cached_elab? : Map[String, @elab.ElabPackageResult],
+  allowed_pkg_dirs? : Map[String, Bool],
+) using (ctx : PublishCtx) -> #(
+  strict_pkgs : Int32,
+  audited_emitted : Int32,
+) {
+  let raw_pkgs = discover_gmbt_packages_raw(
+    ctx.mod_root,
+    follow_moon_work=false,
+  )
+  let scoped_pkgs : Array[String] = match allowed_pkg_dirs {
+    Some(allowed) => {
+      let filtered : Array[String] = []
+      for d in raw_pkgs {
+        let abs = @fs.realpath(d) catch {
+          _ => d
+        }
+        if allowed.contains(abs) || allowed.contains(d) {
+          filtered.push(d)
+        }
+      }
+      filtered
+    }
+    None => raw_pkgs
+  }
+  let pkgs = topo_levels_gmbt_packages(scoped_pkgs)
+  let mut strict_pkgs : Int32 = 0
+  let mut audited_emitted : Int32 = 0
+  let all_reports : Array[@briar.Report] = []
+  let cache = @briar.SourceCache::new()
+  let dep_cache : Map[String, @elab.ElabPackageResult] = match cached_elab {
+    Some(c) => c
+    None => Map([])
+  }
+  for level in pkgs {
+    for pkg_dir in level {
+      let abs_pkg_dir = @fs.realpath(pkg_dir) catch {
+        _ => pkg_dir
+      }
+      let mpkg = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+        _ => ""
+      }
+      if !mpkg.is_empty() &&
+        !pkg_supported_targets_allows(mpkg, ctx.opts.target) {
+        continue
+      }
+      let pkg_deps = discover_pkg_deps(
+        pkg_dir,
+        "",
+        active_target=ctx.opts.target,
+      )
+      let pkg_mf = load_pkg_manifest(pkg_dir)
+      let eff_mf = @manifest.resolve_effective_manifest(
+        pkg_mf,
+        moon_pkg_src=mpkg,
+      )
+      let out_dir = pkg_dir
+      let is_strict = eff_mf.mbt_compat is Strict
+      if is_strict {
+        strict_pkgs += 1
+      }
+      let (main_all, _) = scan_sources(
+        pkg_dir,
+        include_tests=false,
+        active_target=ctx.opts.target,
+      )
+      let main_gmbt : Array[(String, String)] = []
+      let main_mbt : Array[(String, String)] = []
+      let expected_emitted_names : Map[String, Bool] = Map([])
+      for pair in main_all {
+        if pair.0.has_suffix(".gmbt") {
+          main_gmbt.push(pair)
+          cache.add_file(pair.0, pair.1)
+          let out_name = last_segment(@manifest.gmbt_output_path(pair.0))
+          expected_emitted_names[out_name] = true
+        } else if pair.0.has_suffix(".mbt") {
+          main_mbt.push(pair)
+        }
+      }
+      let emitted_pairs : Array[(String, String)] = []
+      let entries = @fs.readdir(out_dir, sort=true) catch {
+        _ => []
+      }
+      for name in entries {
+        if is_graft_emitted_mbt(name) && expected_emitted_names.contains(name) {
+          let full = join_path(out_dir, name)
+          let txt = @fs.read_text(full) catch {
+            _ => continue
+          }
+          emitted_pairs.push((full, txt))
+          cache.add_file(full, txt)
+          audited_emitted += 1
+        }
+      }
+      if main_gmbt.is_empty() {
+        continue
+      }
+      let compat_mode : @manifest.MbtCompatMode = if is_strict {
+        .Strict
+      } else {
+        .Off
+      }
+      let elab_pkg_opt : @elab.ElabPackageResult? = match dep_cache.get(
+        abs_pkg_dir,
+      ) {
+        Some(reused) => Some(reused)
+        None =>
+          match dep_cache.get(pkg_dir) {
+            Some(reused) => Some(reused)
+            None => {
+              let (macro_snaps, _) = load_manifest_macro_snapshots_for_manifest(
+                eff_mf,
+                pkg_dir,
+                pkg_deps,
+              )
+              let macro_expander = macro_expander_from_snapshots(macro_snaps)
+              let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+                pkg_deps.imports,
+                pkg_deps.mod_dir,
+                pkg_deps.work_dir,
+                pkg_deps.member_dirs,
+                active_target=ctx.opts.target,
+                dep_cache,
+                Map([(abs_pkg_dir, true)]),
+              )
+              let eff_max_steps = resolve_max_match_ty_steps()
+              Some(
+                @elab.elaborate_pkg(
+                  @elab.ElabPkgInput::new(
+                    pkg_name=pkg_deps.pkg_name,
+                    files=main_gmbt,
+                    imports=pkg_deps.imports,
+                    deps_mbti=pkg_deps.deps_mbti,
+                    deps_gmbti=pkg_deps.deps_gmbti,
+                    imported_mono=dep_mono,
+                    imported_match_env=dep_match_env,
+                    imported_pkg_aliases=dep_aliases,
+                    sibling_mbt=main_mbt,
+                    macro_expander?,
+                    mbt_compat=compat_mode,
+                    active_target=ctx.opts.target,
+                    max_match_ty_steps?=eff_max_steps,
+                    tolerant=true,
+                  ),
+                ),
+              ) catch {
+                e => {
+                  all_reports.push(elab_error_to_report(e).report)
+                  None
+                }
+              }
+            }
+          }
+      }
+      if elab_pkg_opt is Some(elab_pkg) {
+        dep_cache[abs_pkg_dir] = elab_pkg
+        let violations = audit_compiled_mbt_compat(
+          elab_pkg,
+          emitted_pairs,
+          deps_gmbti=pkg_deps.deps_gmbti,
+          sibling_mbt=main_mbt,
+          strict=is_strict,
+        )
+        for rep in compat_violations_to_reports(violations) {
+          all_reports.push(rep)
+        }
+      }
+    }
+  }
+  if !all_reports.is_empty() {
+    given diag_opts : DiagRenderOpts = current_diag_render_opts()
+    let unique = dedup_reports(all_reports)
+    if diag_opts.json_format {
+      let combined = take_pending_json_reports_with(unique)
+      eprintln(ToJson::to_json(combined).stringify())
+    } else {
+      let rendered = render_reports_with_cache(unique, cache)
+      if !rendered.is_empty() {
+        eprintln(rendered)
+      }
+    }
+    let codes = unique.map(fn(r) { r.code }).join(", ")
+    raise DriverError::AlreadyReported(1, "publish preflight failed (\{codes})")
+  }
+  #(strict_pkgs~, audited_emitted~)
+}
+
+///|
+/// Verifies zero drift across main, `*_test.gmbt`, `*_wbtest.gmbt`,
+/// and `pkg.generated.gmbti` for `mod_pkg_paths`, failing if any
+/// stale `_gmbt_*.mbt` or orphaned `pkg.generated.gmbti` remains on disk.
+async fn verify_no_gmbt_drift(
+  mod_pkg_paths : Array[String],
+  allowed_pkg_dirs? : Map[String, Bool],
+) using (ctx : PublishCtx) -> Unit {
+  let has_syncable_pkgs = ctx.has_gmbt ||
+    ctx.has_export_macros ||
+    !discover_gmbt_packages_raw(ctx.mod_root, follow_moon_work=false).is_empty()
+  if has_syncable_pkgs {
+    ignore(
+      sync_workspace_unified(
+        ctx.mod_root,
+        active_target=ctx.opts.target,
+        check_drift=true,
+        load_segment_maps=false,
+        allowed_pkg_dirs?,
+      ),
+    )
+  }
+  let stale_paths : Array[String] = []
+  for rel in mod_pkg_paths {
+    let pkg_dir = if rel == "." {
+      ctx.mod_root
+    } else {
+      join_path(ctx.mod_root, rel)
+    }
+    let out_dir = pkg_dir
+    let entries = @fs.readdir(out_dir, sort=true) catch {
+      _ => continue
+    }
+    for name in entries {
+      if is_graft_emitted_mbt(name) {
+        let is_stale = match @lower.emitted_mbt_path_to_gmbt_path(name) {
+          Some(orig_name) =>
+            !(@fs.exists(join_path(pkg_dir, orig_name)) catch {
+              _ => false
+            })
+          None => true
+        }
+        if is_stale {
+          stale_paths.push(join_path(out_dir, name))
+        }
+      }
+    }
+  }
+  if !stale_paths.is_empty() {
+    raise DriverError::CheckFailed(stale_paths)
+  }
+}
+
+///|
+/// Runs offline pure `moon check --deny-warn`, `moon test`, and `gmbt check` doctests.
+async fn check_publish_gate_tests(target_pkg_paths : Array[String]) using (
+  ctx : PublishCtx,
+) -> #(gate : Int32, status : PublishGateStatus, detail : String) {
+  if !ctx.is_publish || ctx.opts.skip_tests {
+    let reason = if !ctx.is_publish {
+      "graft package mode"
+    } else {
+      "--skip-tests requested"
+    }
+    return make_gate_skip(5, "test gate (\{reason})")
+  }
+  let check_args : Array[String] = ["--deny-warn", "--target", ctx.opts.target]
+  let test_args : Array[String] = ["--target", ctx.opts.target]
+  for p in target_pkg_paths {
+    check_args.push(p)
+    test_args.push(p)
+  }
+  run_moon_checked("check", check_args)
+  run_moon_checked("test", test_args)
+  check_macro_kind_packages_under(
+    ctx.mod_root,
+    ctx.opts.target,
+    deny_warn=true,
+    run_tests=false,
+    follow_moon_work=false,
+  )
+  check_macro_kind_packages_under(
+    ctx.mod_root,
+    ctx.opts.target,
+    run_tests=true,
+    follow_moon_work=false,
+  )
+  let doctest_blocks = run_readme_gmbt_doctests(
+    ctx.mod_root,
+    active_target=ctx.opts.target,
+    follow_moon_work=false,
+  )
+  let blk_w = @sema.plural(doctest_blocks, "block", "blocks")
+  make_gate_pass(
+    5,
+    "offline pure `moon check --deny-warn` + `moon test` + `gmbt check` doctests (\{doctest_blocks} \{blk_w})",
+  )
+}
+
+///|
+/// Checks VCS working tree cleanliness (ignoring `_gmbt_*.mbt`).
+async fn check_publish_gate_vcs() using (ctx : PublishCtx) -> #(
+  gate : Int32,
+  status : PublishGateStatus,
+  detail : String,
+) {
+  let git_res = @process.run(
+    "git",
+    ["status", "--porcelain", "--untracked-files=all"],
+    cwd=ctx.mod_root,
+    stdin=Empty,
+    stdout=Collect,
+    stderr=Collect,
+    accepted_exit_code=_ => true,
+  ) catch {
+    _ => return make_gate_skip(6, "VCS cleanliness check (git unavailable)")
+  }
+  if git_res.exit_code != 0 {
+    return make_gate_skip(6, "VCS cleanliness check (not a git repository)")
+  }
+  let out = git_res.stdout_text() catch {
+    _ => ""
+  }
+  let dirty = filter_dirty_vcs_paths(out)
+  if dirty.is_empty() {
+    make_gate_pass(6, "VCS working tree clean (ignoring _gmbt_*.mbt)")
+  } else if ctx.opts.allow_dirty || ctx.opts.dry_run {
+    let mode = if ctx.opts.dry_run { "--dry-run" } else { "--allow-dirty" }
+    let file_w = @sema.plural(dirty.length(), "file", "files")
+    make_gate_skip(
+      6,
+      "VCS working tree has \{dirty.length()} dirty \{file_w} (allowed by \{mode})",
+    )
+  } else {
+    raise DriverError::Io(
+      "publish preflight failed: VCS working tree has uncommitted non-generated changes (pass `--allow-dirty` to override):\n  - \{dirty.join("\n  - ")}",
+    )
+  }
+}
+
+///|
+/// Executes the publish preflight pipeline shared by `graft publish` and `graft package`.
+async fn run_publish_preflight(
+  cwd : String,
+  opts : PublishOpts,
+  is_publish~ : Bool,
+) -> (SyncReport, Array[String]) {
+  let abs_cwd = @fs.realpath(cwd) catch {
+    _ => cwd
+  }
+  let mod_root = find_ancestor_with(abs_cwd, "moon.mod").unwrap_or(abs_cwd)
+  validate_no_moon_pkg_in_macro_packages_under(
+    mod_root,
+    follow_moon_work=false,
+  )
+  let gmbt_files : Array[String] = []
+  collect_gmbt_files_under(mod_root, gmbt_files, stop_at_nested_mod=true)
+  let has_gmbt = !gmbt_files.is_empty()
+  let mod_pkg_paths = collect_module_moon_pkg_relpaths(mod_root)
+  let mut has_export_macros = false
+  for rel in mod_pkg_paths {
+    let pdir = if rel == "." { mod_root } else { join_path(mod_root, rel) }
+    if load_pkg_manifest(pdir) is Some(pm) && pm.export_macros is Some(_) {
+      has_export_macros = true
+      break
+    }
+  }
+  given ctx : PublishCtx = {
+    mod_root,
+    opts,
+    is_publish,
+    has_gmbt,
+    has_export_macros,
+  }
+
+  // Validate fast static manifest/VCS gates (2, 3, and 6) BEFORE invoking heavy
+  // compilation, `moon info`, or `moon test` so missing `.moonignore`, forbidden
+  // dependencies, or dirty VCS trees fail fast immediately.
+  let gate2 = check_publish_gate_moonignore()
+  let gate3 = check_publish_gate_moon_mod()
+  let gate6_opt = if is_publish { Some(check_publish_gate_vcs()) } else { None }
+
+  let target_pkg_paths = filter_pkg_relpaths_for_target(mod_pkg_paths)
+  let allowed_pkg_dirs : Map[String, Bool] = Map([])
+  for rel in target_pkg_paths {
+    let pdir = if rel == "." { mod_root } else { join_path(mod_root, rel) }
+    let abs_pdir = @fs.realpath(pdir) catch {
+      _ => pdir
+    }
+    allowed_pkg_dirs[abs_pdir] = true
+    allowed_pkg_dirs[pdir] = true
+  }
+
+  // Sync `.gmbt` (`_gmbt_*.mbt` + `pkg.generated.gmbti`), run `moon info`, and check drift.
+  let gate1_dep_cache : Map[String, @elab.ElabPackageResult] = Map([])
+  let sr = sync_workspace_unified(
+    mod_root,
+    active_target=opts.target,
+    load_segment_maps=false,
+    allowed_pkg_dirs~,
+    shared_dep_cache=gate1_dep_cache,
+  )
+  if !target_pkg_paths.is_empty() {
+    run_moon_checked("info", target_pkg_paths)
+  }
+  verify_no_gmbt_drift(target_pkg_paths, allowed_pkg_dirs~)
+  let pkg_w = @sema.plural(sr.pkg_count, "pkg", "pkgs")
+  let file_w = @sema.plural(gmbt_files.length(), "file", "files")
+  let gate1 = make_gate_pass(
+    1,
+    "sync .gmbt + moon info + drift check (\{sr.pkg_count} .gmbt \{pkg_w}, \{gmbt_files.length()} .gmbt \{file_w})",
+  )
+
+  // Run `mbt_compat = "strict"` and `#doc(hidden)` checks on `_gmbt_*.mbt`, reusing Gate 1 elaborations.
+  let counts = audit_workspace_publish_compat(
+    cached_elab=gate1_dep_cache,
+    allowed_pkg_dirs~,
+  )
+  let strict_w = @sema.plural(counts.strict_pkgs, "pkg", "pkgs")
+  let emitted_w = @sema.plural(counts.audited_emitted, "file", "files")
+  let gate4 = make_gate_pass(
+    4,
+    "mbt_compat & #doc(hidden) audit (\{counts.strict_pkgs} strict \{strict_w}, \{counts.audited_emitted} emitted _gmbt_*.mbt \{emitted_w})",
+  )
+
+  // Run offline pure `moon check --deny-warn`, `moon test`, and `gmbt check` doctests.
+  let gate5 = check_publish_gate_tests(target_pkg_paths)
+
+  let gates : Array[#(
+    gate : Int32,
+    status : PublishGateStatus,
+    detail : String,
+  )] = [gate1, gate2, gate3, gate4, gate5]
+  if gate6_opt is Some(gate6) {
+    gates.push(gate6)
+  }
+  let summary = gates.map(format_publish_gate)
+  (sr, summary)
+}
+
+///|
+async fn cmd_package(rest : Array[String]) -> Unit {
+  let opts = parse_publish_args(rest)
+  let (sr, summary) = run_publish_preflight(".", opts, is_publish=false)
+  if !cli_quiet.val && !cli_json_format.val {
+    eprintln("graft package preflight:")
+    for line in summary {
+      eprintln("  \{line}")
+    }
+  }
+  run_moon_passthrough("package", opts.forward_args, sync_report=sr)
+}
+
+///|
+async fn cmd_publish(rest : Array[String]) -> Unit {
+  let opts = parse_publish_args(rest)
+  let (sr, summary) = run_publish_preflight(".", opts, is_publish=true)
+  if !cli_quiet.val && !cli_json_format.val {
+    eprintln("graft publish preflight summary:")
+    for line in summary {
+      eprintln("  \{line}")
+    }
+  }
+  if opts.dry_run {
+    if !cli_quiet.val && !cli_json_format.val {
+      eprintln(
+        "graft publish --dry-run: all preflight checks passed; skipping upload",
+      )
+    }
+    return
+  }
+  run_moon_passthrough("publish", opts.forward_args, sync_report=sr)
+}

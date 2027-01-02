@@ -1,0 +1,268 @@
+///|
+/// Interactive TTY single-line progress bar and concise stderr status formatting.
+///
+/// Design invariants:
+/// - All build progress and status summaries write exclusively to `stderr` (never `stdout`).
+/// - ANSI cursor/erase control sequences (`\r\x1b[2K`) are emitted ONLY when `stderr` is an
+///   interactive TTY, `CI` is unset/empty, `TERM != "dumb"`, and neither `--quiet`, `--verbose`,
+///   nor `--format=json` is active.
+/// - Every active progress line is cleared before errors, warnings, or handing off to `moon`.
+let active_tty_progress : Ref[Bool] = { val: false, }
+
+///|
+async fn write_raw_stderr(s : String) -> Unit noraise {
+  @stdio.stderr.write(@utf8.encode(s)) catch {
+    _ => ()
+  }
+}
+
+///|
+async fn clear_tty_progress_if_active() -> Unit noraise {
+  if active_tty_progress.val {
+    write_raw_stderr("\r\u{1b}[2K")
+    active_tty_progress.val = false
+  }
+}
+
+///|
+fn resolve_stderr_term_width() -> Int32 {
+  let w = c_terminal_width(2)
+  if w > 0 {
+    return w
+  }
+  if @env.get_env_vars().get("COLUMNS") is Some(raw) {
+    if parse_positive_int32(raw) is Some(cols) {
+      return cols
+    }
+  }
+  80
+}
+
+///|
+fn should_enable_tty_progress(
+  is_tty~ : Bool,
+  quiet~ : Bool,
+  verbose~ : Bool,
+  json_format~ : Bool,
+  in_main_process~ : Bool,
+  ci_env? : String,
+  term_env? : String,
+) -> Bool {
+  if !is_tty || quiet || verbose || json_format || !in_main_process {
+    return false
+  }
+  match ci_env {
+    Some(v) if !v.is_empty() && v != "0" && v != "false" => return false
+    _ => ()
+  }
+  match term_env {
+    Some("dumb") => return false
+    _ => ()
+  }
+  true
+}
+
+///|
+fn format_elapsed_secs(ns : Int64) -> String {
+  let clamped = if ns < 0L { 0L } else { ns }
+  let tenths = clamped / 100_000_000L
+  let whole = tenths / 10L
+  let frac = tenths % 10L
+  "\{whole}.\{frac}s"
+}
+
+///|
+fn format_progress_bar(
+  done : Int32,
+  total : Int32,
+  width~ : Int32 = 12,
+) -> String {
+  let w = if width < 4 { 4 } else { width }
+  let filled = if total <= 0 {
+    0
+  } else if done >= total {
+    w
+  } else if done <= 0 {
+    0
+  } else {
+    (done.to_int64() * w.to_int64() / total.to_int64()).to_int()
+  }
+  let buf = StringBuilder()
+  buf.write_char('[')
+  for i in 0..<w {
+    if i < filled {
+      buf.write_char('█')
+    } else {
+      buf.write_char('░')
+    }
+  }
+  buf.write_char(']')
+  buf.to_string()
+}
+
+///|
+fn truncate_progress_label(label : String, max_chars : Int32) -> String {
+  if max_chars <= 0 {
+    return ""
+  }
+  let chars = label.to_array()
+  if chars.length() <= max_chars {
+    return label
+  }
+  if max_chars <= 3 {
+    let buf = StringBuilder()
+    for _ in 0..<max_chars {
+      buf.write_char('.')
+    }
+    return buf.to_string()
+  }
+  let keep = max_chars - 3
+  let buf = StringBuilder()
+  for i in 0..<keep {
+    buf.write_char(chars[i])
+  }
+  buf.write_string("...")
+  buf.to_string()
+}
+
+///|
+fn render_progress_line(
+  phase : String,
+  done : Int32,
+  total : Int32,
+  label : String,
+  elapsed_ns : Int64,
+  term_width : Int32,
+  color_level : @ansi.ColorLevel,
+) -> String {
+  let cols = if term_width > 20 { term_width } else { 80 }
+  let elapsed = format_elapsed_secs(elapsed_ns)
+  let phase_styled = @ansi.Style::new()
+    .fg(Cyan)
+    .bold()
+    .paint_for(phase, color_level)
+  let dim_elapsed = @ansi.Style::new()
+    .dim()
+    .paint_for("(\{elapsed})", color_level)
+  if total <= 0 {
+    let plain_len = phase.length() + 1 + elapsed.length() + 2
+    if label.is_empty() || plain_len + 2 >= cols {
+      return "\{phase_styled} \{dim_elapsed}"
+    }
+    let avail = cols - plain_len - 2
+    let short_lbl = truncate_progress_label(label, avail)
+    return "\{phase_styled} \{short_lbl} \{dim_elapsed}"
+  }
+  let bar_width = if cols >= 64 { 12 } else { 8 }
+  let bar = format_progress_bar(done, total, width=bar_width)
+  let bar_styled = @ansi.Style::new().fg(Green).paint_for(bar, color_level)
+  let counter = "\{done}/\{total}"
+  let fixed_len = phase.length() +
+    1 +
+    (bar_width + 2) +
+    1 +
+    counter.length() +
+    1 +
+    (elapsed.length() + 2) +
+    1
+  let avail = cols - fixed_len - 1
+  if label.is_empty() || avail <= 4 {
+    "\{phase_styled} \{bar_styled} \{counter} \{dim_elapsed}"
+  } else {
+    let short_lbl = truncate_progress_label(label, avail)
+    "\{phase_styled} \{bar_styled} \{counter} \{short_lbl} \{dim_elapsed}"
+  }
+}
+
+///|
+fn format_sync_summary(
+  pkg_count : Int32,
+  written_count : Int32,
+  elapsed_ns : Int64,
+  color_level : @ansi.ColorLevel,
+) -> String {
+  let pkg_word = if pkg_count == 1 { "package" } else { "packages" }
+  let file_word = if written_count == 1 { "file" } else { "files" }
+  let elapsed = format_elapsed_secs(elapsed_ns)
+  let prefix = @ansi.Style::new()
+    .fg(Green)
+    .bold()
+    .paint_for("graft:", color_level)
+  "\{prefix} lowered \{pkg_count} \{pkg_word} (\{written_count} \{file_word}) in \{elapsed}"
+}
+
+///|
+fn display_rel_path(path : String, cwd_abs : String) -> String {
+  let norm_cwd = if cwd_abs.length() > 1 && cwd_abs.has_suffix("/") {
+    cwd_abs.clamped_view(start=0, end=cwd_abs.length() - 1).to_owned()
+  } else {
+    cwd_abs
+  }
+  let prefix = "\{norm_cwd}/"
+  if !norm_cwd.is_empty() && path.has_prefix(prefix) {
+    path.clamped_view(start=prefix.length(), end=path.length()).to_owned()
+  } else {
+    path
+  }
+}
+
+///|
+priv struct CliProgress {
+  enabled : Bool
+  color_level : @ansi.ColorLevel
+  term_width : Int32
+  start_ns : Int64
+}
+
+///|
+fn CliProgress::new(start_ns : Int64) -> CliProgress {
+  let env = @env.get_env_vars()
+  let enabled = should_enable_tty_progress(
+    is_tty=stderr_is_tty(),
+    quiet=cli_quiet.val,
+    verbose=cli_verbose.val,
+    json_format=cli_json_format.val,
+    in_main_process=cli_in_main_process.val,
+    ci_env?=env.get("CI"),
+    term_env?=env.get("TERM"),
+  )
+  let color_level = if enabled {
+    resolve_color_level()
+  } else {
+    @ansi.ColorLevel::None
+  }
+  let term_width = if enabled { resolve_stderr_term_width() } else { 0 }
+  { enabled, color_level, term_width, start_ns, }
+}
+
+///|
+async fn CliProgress::update(
+  self : CliProgress,
+  phase : String,
+  done : Int32,
+  total : Int32,
+  label : String,
+) -> Unit noraise {
+  if !self.enabled {
+    return
+  }
+  let elapsed = cli_monotonic_ns() - self.start_ns
+  let line = render_progress_line(
+    phase,
+    done,
+    total,
+    label,
+    elapsed,
+    self.term_width,
+    self.color_level,
+  )
+  active_tty_progress.val = true
+  write_raw_stderr("\r\u{1b}[2K\{line}")
+}
+
+///|
+async fn CliProgress::clear(self : CliProgress) -> Unit noraise {
+  if self.enabled {
+    clear_tty_progress_if_active()
+  }
+}

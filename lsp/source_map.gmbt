@@ -1,0 +1,890 @@
+///|
+/// Bidirectional `.gmbt` <-> `_gmbt_*.mbt` source mapping, token-based ordinal
+/// identifier snapping, and erased-item classification backed by `@lower.SegmentMap`.
+
+///|
+priv enum MappedSpan {
+  Exact(String, SpanRange[Src, Zero])
+  Projected(String, SpanRange[Src, Zero])
+  Synthesized(String, SpanRange[Src, Zero])
+  Unmapped
+}
+
+///|
+priv enum MappedPos {
+  ExactPos(String, Pos[Src, Zero])
+  ProjectedPos(String, Pos[Src, Zero])
+  SynthesizedPos(String, Pos[Src, Zero])
+  UnmappedPos
+}
+
+///|
+priv struct OutMapping {
+  gmbt_uri : String
+  segment_map : @lower.SegmentMap?
+  src_idx : @coppice.LineIndex?
+  out_idx : @coppice.LineIndex?
+}
+
+///|
+fn resolve_out_mapping(out_uri : String) using (db : LspDb) -> OutMapping? {
+  if db.get_by_out_uri(out_uri) is Some(st) {
+    return Some(
+      {
+        gmbt_uri: st.uri,
+        segment_map: if st.segment_map.is_empty() {
+          None
+        } else {
+          Some(st.segment_map)
+        },
+        src_idx: Some(st.src_coppice_index),
+        out_idx: Some(st.out_coppice_index),
+      },
+    )
+  }
+  if db.get_bg_segment_map(out_uri) is Some((gmbt_uri, seg, sidx, oidx)) {
+    return Some(
+      {
+        gmbt_uri,
+        segment_map: if seg.is_empty() { None } else { Some(seg) },
+        src_idx: Some(sidx),
+        out_idx: Some(oidx),
+      },
+    )
+  }
+  emitted_mbt_uri_to_gmbt_uri(out_uri).map(
+    fn(gmbt_uri) {
+      { gmbt_uri, segment_map: None, src_idx: None, out_idx: None, }
+    },
+  )
+}
+
+///|
+fn out_pos_to_lower_off(mapping : OutMapping, pos : Pos[Out, Zero]) -> Int32? {
+  if pos.line < 0 || pos.col < 0 {
+    return None
+  }
+  match mapping.out_idx {
+    Some(idx) =>
+      match idx.line_range_trimmed(pos.line) {
+        Some(_) => Some(coppice_pos_to_offset(idx, pos).val)
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn lower_off_to_src_pos(mapping : OutMapping, off : Int32) -> Pos[Src, Zero]? {
+  mapping.src_idx.map(fn(idx) { coppice_offset_to_pos(idx, src_off(off)) })
+}
+
+///|
+fn lower_tr_to_src_range(
+  mapping : OutMapping,
+  tr : @lower.TextRange,
+) -> SpanRange[Src, Zero]? {
+  match (
+    lower_off_to_src_pos(mapping, tr.start),
+    lower_off_to_src_pos(mapping, tr.end),
+  ) {
+    (Some(s), Some(e)) =>
+      if s.line < e.line || (s.line == e.line && s.col <= e.col) {
+        Some(SpanRange::new(s, e))
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn is_ident_cu(cu : UInt16) -> Bool {
+  let c = cu.to_int()
+  (c >= 0x61 && c <= 0x7a) ||
+  (c >= 0x41 && c <= 0x5a) ||
+  (c >= 0x30 && c <= 0x39) ||
+  c == 0x5f
+}
+
+///|
+fn is_ident_gkind(k : @cst.GKind) -> Bool {
+  k == Ident || k == UpperIdent || k == KwSelf
+}
+
+///|
+priv struct LexIdentOcc {
+  off : Int32
+  text : String
+  qual : #(lhs : String, sep : @cst.GKind)?
+  is_dot : Bool
+}
+
+///|
+fn scan_interp_spans(text : String) -> Array[(Int32, Int32)] {
+  let out : Array[(Int32, Int32)] = []
+  let len = text.length()
+  let mut i : Int32 = 0
+  while i < len {
+    if text.code_unit_at(i) == 0x5c && i + 1 < len {
+      if text.code_unit_at(i + 1) == 0x7b {
+        let start = i + 2
+        let mut j = start
+        let mut depth : Int32 = 1
+        let mut quote : UInt16 = 0
+        while j < len && depth > 0 {
+          let c = text.code_unit_at(j)
+          if quote != 0 {
+            if c == 0x5c && j + 1 < len {
+              j += 2
+              continue
+            }
+            if c == quote {
+              quote = 0
+            }
+          } else if c == 0x22 || c == 0x27 {
+            quote = c
+          } else if c == 0x7b {
+            depth += 1
+          } else if c == 0x7d {
+            depth -= 1
+            if depth == 0 {
+              if j > start {
+                out.push((start, j))
+              }
+              j += 1
+              break
+            }
+          }
+          j += 1
+        }
+        i = j
+        continue
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  out
+}
+
+///|
+/// Lossless `@cst.lex_cst` identifier collector (recursing into `\{...}`
+/// interpolations while ignoring comments, char literals, and raw/multiline strings).
+fn collect_lex_idents(
+  slice : String,
+  base_off : Int32,
+  out : Array[LexIdentOcc],
+) -> Unit {
+  let mut off = base_off
+  let mut prev1 : (@cst.GKind, String)? = None
+  let mut prev2 : (@cst.GKind, String)? = None
+  for tok in @cst.lex_cst(slice) {
+    let (kind, text) = tok
+    if kind == InterpStringLit ||
+      (kind == MultilineStrLine && text.has_prefix("$|")) {
+      for span in scan_interp_spans(text) {
+        collect_lex_idents(
+          text.clamped_view(start=span.0, end=span.1).to_owned(),
+          off + span.0,
+          out,
+        )
+      }
+      prev2 = prev1
+      prev1 = Some((kind, text))
+      off += text.length()
+      continue
+    }
+    if is_ident_gkind(kind) {
+      let is_dot = prev1 is Some((Dot, _))
+      let qual : #(lhs : String, sep : @cst.GKind)? = match (prev2, prev1) {
+        (Some((lk, lt)), Some((pk, _))) =>
+          if is_ident_gkind(lk) && (pk == ColonColon || pk == Dot) {
+            Some(#(lhs = lt, sep = pk))
+          } else {
+            None
+          }
+        _ => None
+      }
+      out.push({ off, text, qual, is_dot, })
+    }
+    if !kind.is_trivia() {
+      prev2 = prev1
+      prev1 = Some((kind, text))
+    }
+    off += text.length()
+  }
+}
+
+///|
+fn pick_ordinal_or_closest(
+  matches : Array[Int32],
+  hit_off : Int32,
+  ordinal : Int32?,
+) -> ByteOff[Out]? {
+  if matches.is_empty() {
+    return None
+  }
+  if ordinal is Some(k) && k >= 0 && k < matches.length() {
+    return Some(out_off(matches[k]))
+  }
+  let mut best = matches[0]
+  let mut best_dist = if best >= hit_off {
+    best - hit_off
+  } else {
+    hit_off - best
+  }
+  for i in 1..<matches.length() {
+    let m = matches[i]
+    let d = if m >= hit_off { m - hit_off } else { hit_off - m }
+    if d < best_dist {
+      best_dist = d
+      best = m
+    }
+  }
+  Some(out_off(best))
+}
+
+///|
+fn filter_occ_offsets(
+  occs : Array[LexIdentOcc],
+  needle : String,
+  qual : #(lhs : String, sep : @cst.GKind)?,
+  require_dot : Bool,
+) -> Array[Int32] {
+  let out : Array[Int32] = []
+  for occ in occs {
+    if occ.text != needle {
+      continue
+    }
+    let ok = match qual {
+      Some(#(lhs~, sep~)) =>
+        occ.qual is Some(#(lhs = ol, sep = os)) && ol == lhs && os == sep
+      None => if require_dot { occ.is_dot } else { true }
+    }
+    if ok {
+      out.push(occ.off)
+    }
+  }
+  out
+}
+
+///|
+/// Snaps `hit_off` inside a `Projected` output slice `[range_start..range_end)` to
+/// the k-th matching occurrence of the source identifier at `src_off` in `[src_ws..src_we)`.
+fn snap_projected_ident_in_range(
+  src_off : ByteOff[Src],
+  src_ws : Int32,
+  src_we : Int32,
+  hit_off : ByteOff[Out],
+  range_start : ByteOff[Out],
+  range_end : ByteOff[Out],
+) using (st : DocState) -> ByteOff[Out] {
+  let (slen, olen) = (st.text.length(), st.out_text.length())
+  let ws = if src_ws < 0 { 0 } else if src_ws > slen { slen } else { src_ws }
+  let we = if src_we < ws { ws } else if src_we > slen { slen } else { src_we }
+  if olen == 0 || we <= ws || src_off.val < ws || src_off.val >= we {
+    return hit_off
+  }
+  let src_occs : Array[LexIdentOcc] = []
+  collect_lex_idents(
+    st.text.clamped_view(start=ws, end=we).to_owned(),
+    ws,
+    src_occs,
+  )
+  let mut hit_idx : Int32 = -1
+  for i in 0..<src_occs.length() {
+    let o = src_occs[i]
+    if src_off.val >= o.off && src_off.val < o.off + o.text.length() {
+      hit_idx = i
+      break
+    }
+  }
+  if hit_idx < 0 {
+    return hit_off
+  }
+  let target = src_occs[hit_idx]
+  let mut q_ord : Int32 = 0
+  let mut d_ord : Int32 = 0
+  let mut p_ord : Int32 = 0
+  for i in 0..<hit_idx {
+    let p = src_occs[i]
+    if p.text == target.text {
+      p_ord += 1
+      if p.is_dot {
+        d_ord += 1
+      }
+      if target.qual is Some(#(lhs~, sep~)) &&
+        p.qual is Some(#(lhs = pl, sep = ps)) &&
+        pl == lhs &&
+        ps == sep {
+        q_ord += 1
+      }
+    }
+  }
+  let rstart = out_off(if range_start.val < 0 { 0 } else { range_start.val })
+  let rend = out_off(if range_end.val > olen { olen } else { range_end.val })
+  let ilen = target.text.length()
+  if ilen == 0 || rend.val - rstart.val < ilen {
+    return hit_off
+  }
+  let out_occs : Array[LexIdentOcc] = []
+  collect_lex_idents(
+    st.out_text.clamped_view(start=rstart.val, end=rend.val).to_owned(),
+    rstart.val,
+    out_occs,
+  )
+  let mut best : ByteOff[Out]? = None
+  if target.qual is Some(_) {
+    best = pick_ordinal_or_closest(
+      filter_occ_offsets(out_occs, target.text, target.qual, false),
+      hit_off.val,
+      Some(q_ord),
+    )
+  }
+  if best is None && target.is_dot && rend.val - rstart.val >= ilen + 1 {
+    best = pick_ordinal_or_closest(
+      filter_occ_offsets(out_occs, target.text, None, true),
+      hit_off.val,
+      Some(d_ord),
+    )
+  }
+  if best is None {
+    best = pick_ordinal_or_closest(
+      filter_occ_offsets(out_occs, target.text, None, false),
+      hit_off.val,
+      Some(p_ord),
+    )
+  }
+  match best {
+    Some(m) => {
+      let intra = src_off.val - target.off
+      out_off(m.val + (if intra >= ilen { ilen - 1 } else { intra }))
+    }
+    None => hit_off
+  }
+}
+
+///|
+/// O(log K) top-level enclosing item lookup via `GreenNode::child_at_offset`.
+fn enclosing_top_item_info(
+  db : LspDb,
+  st : DocState,
+  src_off : ByteOff[Src],
+) -> (Int32, Int32, Bool)? {
+  let root = db.cst_of(st.uri).root
+  let green = root.green()
+  let total = green.text_len().to_int()
+  if total == 0 {
+    return None
+  }
+  let off = if src_off.val < 0 { 0 } else if src_off.val > total {
+    total
+  } else {
+    src_off.val
+  }
+  fn probe(at : Int32) -> (Int32, Int32, Bool)? {
+    guard at >= 0 && at < total else { return None }
+    guard green.child_at_offset(@coppice.TextSize::from_int(at)) is Some(
+      (idx, gc)
+    ) &&
+      gc.as_node() is Some(_) else { return None }
+    guard root.child_at(idx) is Some(el) && el.as_node() is Some(child) else {
+      return None
+    }
+    let tr = child.text_range()
+    let (s, e) = (tr.start().to_int(), tr.end().to_int())
+    if src_off.val >= s && src_off.val <= e {
+      Some((s, e, is_erased_item_node(child)))
+    } else { None }
+  }
+  if off < total && probe(off) is Some(info) {
+    return Some(info)
+  }
+  if off > 0 {
+    return probe(off - 1)
+  }
+  None
+}
+
+///|
+fn projected_src_window(
+  st : DocState,
+  src_off : ByteOff[Src],
+  out_range : @lower.TextRange,
+) -> (Int32, Int32) {
+  let mut best : @lower.TextRange? = None
+  for seg in st.segment_map.segments_at_source(src_off.val, src_file=st.path) {
+    if seg.kind is @lower.SegmentKind::Projected {
+      if seg.out_range == out_range {
+        return (seg.src_range.start, seg.src_range.end)
+      }
+      best = match best {
+        None => Some(seg.src_range)
+        Some(prev) =>
+          if seg.src_range.length() < prev.length() {
+            Some(seg.src_range)
+          } else {
+            Some(prev)
+          }
+      }
+    }
+  }
+  match best {
+    Some(r) => (r.start, r.end)
+    None => (0, st.text.length())
+  }
+}
+
+///|
+fn lsp_method_cap_bit(method_name : String) -> UInt32 {
+  match method_name {
+    "textDocument/completion" | "textDocument/signatureHelp" =>
+      @lower.CAP_COMPLETE
+    "textDocument/hover" | "textDocument/inlayHint" => @lower.CAP_HOVER
+    "textDocument/definition"
+    | "textDocument/declaration"
+    | "textDocument/typeDefinition"
+    | "textDocument/implementation"
+    | "textDocument/references"
+    | "textDocument/documentHighlight"
+    | "textDocument/prepareRename"
+    | "textDocument/rename"
+    | "textDocument/prepareCallHierarchy"
+    | "textDocument/prepareTypeHierarchy"
+    | "textDocument/linkedEditingRange" => @lower.CAP_NAVIGATE
+    "textDocument/semanticTokens/full"
+    | "textDocument/semanticTokens/range"
+    | "textDocument/semanticTokens/full/delta" => @lower.CAP_SEMANTIC
+    "textDocument/selectionRange"
+    | "textDocument/codeLens"
+    | "textDocument/documentLink" => @lower.CAP_NAVIGATE
+    "textDocument/codeAction" => @lower.CAP_VERIFY
+    _ => @lower.CAP_VERIFY
+  }
+}
+
+///|
+/// Finds the tightest output segment strictly containing `out_pos`
+/// (`seg.out_range.start <= out_pos < seg.out_range.end`) in O(log N) via
+/// `SegmentMap::to_source_strict`.
+fn find_tightest_strict_out_hit(
+  seg_map : @lower.SegmentMap,
+  out_pos : Int32,
+) -> @lower.SegmentHit? {
+  seg_map.to_source_strict(out_pos)
+}
+
+///|
+fn out_completion_dest_allowed(
+  st : DocState,
+  out_pos : Int32,
+  cap_bit : UInt32,
+) -> Bool {
+  let olen = st.out_text.length()
+  if out_pos < 0 || out_pos > olen {
+    return false
+  }
+  if out_pos < olen {
+    if find_tightest_strict_out_hit(st.segment_map, out_pos) is Some(hit) {
+      return hit.caps.has(cap_bit) && !(hit.kind is Synthesized(..))
+    }
+  } else if out_pos > 0 {
+    if st.segment_map.to_source(out_pos - 1) is Some(dst) {
+      return dst.caps.has(cap_bit) && !(dst.kind is Synthesized(..))
+    }
+  }
+  true
+}
+
+///|
+fn snap_via_nearest_projected_segment(
+  src_off : ByteOff[Src],
+  cap_bit : UInt32,
+) using (db : LspDb, st : DocState) -> Pos[Out, Zero]? {
+  if st.segment_map.is_empty() ||
+    st.out_text.is_empty() ||
+    st.segment_map.has_synthesized_origin_at(src_off.val, src_file=st.path) {
+    return None
+  }
+  guard enclosing_top_item_info(db, st, src_off) is Some(
+    (item_s, _, false)
+  ) else {
+    return None
+  }
+  match st.segment_map.nearest_projected_before(
+    item_s,
+    src_off.val,
+    src_file=st.path,
+  ) {
+    Some(seg) if seg.caps.has(cap_bit) => {
+      if src_off.val > seg.src_range.end {
+        return None
+      }
+      let os = out_off(seg.out_range.start)
+      let snapped = snap_projected_ident_in_range(
+        src_off,
+        seg.src_range.start,
+        seg.src_range.end,
+        os,
+        os,
+        out_off(seg.out_range.end),
+      )
+      Some(coppice_offset_to_pos(st.out_coppice_index, snapped))
+    }
+    _ => None
+  }
+}
+
+///|
+fn map_src_pos_to_out_for_cap(
+  pos : Pos[Src, Zero],
+  cap_bit : UInt32,
+  is_completion : Bool,
+) using (db : LspDb, st : DocState) -> Pos[Out, Zero]? {
+  let src_byte : ByteOff[Src] = coppice_pos_to_offset(st.src_coppice_index, pos)
+  let parsed = db.cst_of(st.uri)
+  // Layer 1 (Primary Forward Gate): Live CST `VirtualTextMap` blocks opaque macro
+  // bodies, `InPrefixTrivia`, `InMacroHead`, and `Const*` splices even when
+  // `st.segment_map` is stale mid-`didChange`, while allowing live `Exact`
+  // `MacroSpanMapping` sub-spans strictly inside `MacroCallNode` bodies.
+  if is_opaque_macro_cursor_for_upstream(parsed, src_byte.val, cap_bit) &&
+    !has_exact_macro_span_mapping_at(st, parsed, src_byte.val, cap_bit) {
+    return None
+  }
+  if enclosing_top_item_info(db, st, src_byte) is Some((_, _, true)) {
+    return None
+  }
+  if !st.segment_map.is_empty() {
+    let raw_direct = st.segment_map.to_output(src_byte.val, src_file=st.path)
+    // Tightest-enclosing invariant: if the tightest segment explicitly lacks
+    // `cap_bit` (e.g. `VERIFY_ONLY` opaque macro or hole stub), return `None`
+    // immediately — NEVER fall back to a coarser enclosing segment or lookbehind.
+    if raw_direct is Some(rh) && !rh.caps.has(cap_bit) {
+      return None
+    }
+    if is_completion && src_byte.val > 0 && src_byte.val <= st.text.length() {
+      let prev_cu = st.text.code_unit_at(src_byte.val - 1)
+      let cur_is_ident = src_byte.val < st.text.length() &&
+        is_ident_cu(st.text.code_unit_at(src_byte.val))
+      if (prev_cu == 0x2e || is_ident_cu(prev_cu)) && !cur_is_ident {
+        if raw_direct is Some(h) &&
+          h.offset == h.range.end &&
+          h.range.length() > 0 {
+          return Some(
+            coppice_offset_to_pos(st.out_coppice_index, out_off(h.offset)),
+          )
+        }
+        // Lookbehind MUST ALSO pass both the live CST gate and `to_output_for_cap`!
+        if (!is_opaque_macro_cursor_for_upstream(
+            parsed,
+            src_byte.val - 1,
+            cap_bit,
+          ) ||
+          has_exact_macro_span_mapping_at(
+            st,
+            parsed,
+            src_byte.val - 1,
+            cap_bit,
+          )) &&
+          st.segment_map.to_output_for_cap(
+            src_byte.val - 1,
+            cap_bit,
+            src_file=st.path,
+          ) is Some(lh) {
+          if lh.kind is Exact {
+            let next_off = lh.offset + 1
+            if next_off <= lh.range.end &&
+              next_off <= st.out_text.length() &&
+              lh.caps.has(cap_bit) &&
+              out_completion_dest_allowed(st, next_off, cap_bit) {
+              return Some(
+                coppice_offset_to_pos(st.out_coppice_index, out_off(next_off)),
+              )
+            }
+          }
+          if lh.kind is Projected {
+            if prev_cu == 0x2e &&
+              lh.range.end > lh.range.start &&
+              lh.range.end <= st.out_text.length() &&
+              st.out_text.code_unit_at(lh.range.end - 1) == 0x2e &&
+              lh.caps.has(cap_bit) &&
+              out_completion_dest_allowed(st, lh.range.end, cap_bit) {
+              return Some(
+                coppice_offset_to_pos(
+                  st.out_coppice_index,
+                  out_off(lh.range.end),
+                ),
+              )
+            }
+            if is_ident_cu(prev_cu) {
+              let prev_src = src_off(src_byte.val - 1)
+              let (ws, we) = projected_src_window(st, prev_src, lh.range)
+              let snapped = snap_projected_ident_in_range(
+                prev_src,
+                ws,
+                we,
+                out_off(lh.offset),
+                out_off(lh.range.start),
+                out_off(lh.range.end),
+              )
+              let next_off = if snapped.val < lh.range.end {
+                snapped.val + 1
+              } else {
+                snapped.val
+              }
+              if next_off <= lh.range.end &&
+                next_off <= st.out_text.length() &&
+                lh.caps.has(cap_bit) &&
+                out_completion_dest_allowed(st, next_off, cap_bit) {
+                return Some(
+                  coppice_offset_to_pos(
+                    st.out_coppice_index,
+                    out_off(next_off),
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+    if raw_direct is Some(hit) {
+      let hit_out : ByteOff[Out] = out_off(hit.offset)
+      let at_end = hit.offset == hit.range.end &&
+        hit.range.length() > 0 &&
+        (src_byte.val >= st.text.length() ||
+          !is_ident_cu(st.text.code_unit_at(src_byte.val)))
+      let mapped = if hit.kind is Projected && !at_end {
+        let (ws, we) = projected_src_window(st, src_byte, hit.range)
+        snap_projected_ident_in_range(
+          src_byte,
+          ws,
+          we,
+          hit_out,
+          out_off(hit.range.start),
+          out_off(hit.range.end),
+        )
+      } else {
+        hit_out
+      }
+      return Some(coppice_offset_to_pos(st.out_coppice_index, mapped))
+    }
+  }
+  snap_via_nearest_projected_segment(src_byte, cap_bit)
+}
+
+///|
+fn map_src_range_to_out(
+  range : SpanRange[Src, Zero],
+  cap_bit~ : UInt32 = @lower.CAP_VERIFY,
+) using (db : LspDb, st : DocState) -> SpanRange[Out, Zero]? {
+  match (
+    map_src_pos_to_out_for_cap(range.start, cap_bit, false),
+    map_src_pos_to_out_for_cap(range.end, cap_bit, false),
+  ) {
+    (Some(s), Some(e)) => {
+      let src_empty = range.start.line == range.end.line &&
+        range.start.col == range.end.col
+      let out_lt = s.line < e.line || (s.line == e.line && s.col < e.col)
+      let out_eq = s.line == e.line && s.col == e.col
+      if out_lt || (src_empty && out_eq) {
+        Some(SpanRange::new(s, e))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn segment_kind_tag(kind : @lower.SegmentKind) -> (Int32, @lower.TextRange?) {
+  match kind {
+    Exact => (0, None)
+    Projected => (1, None)
+    Synthesized(origin~) => (2, Some(origin))
+  }
+}
+
+///|
+fn map_out_pos_to_src_classified_for_cap(
+  out_uri : String,
+  line0 : Int32,
+  col0 : Int32,
+  cap_bit : UInt32,
+) using (db : LspDb) -> MappedPos {
+  guard resolve_out_mapping(out_uri) is Some(mapping) &&
+    mapping.segment_map is Some(seg) else {
+    return UnmappedPos
+  }
+  guard out_pos_to_lower_off(mapping, out_pos_zero(line0, col0)) is Some(
+    off
+  ) else {
+    return UnmappedPos
+  }
+  match seg.to_source_for_cap(off, cap_bit) {
+    Some(hit) => {
+      let (tag, origin_opt) = segment_kind_tag(hit.kind)
+      if tag == 0 {
+        match lower_off_to_src_pos(mapping, hit.offset) {
+          Some(p) => ExactPos(mapping.gmbt_uri, p)
+          None => UnmappedPos
+        }
+      } else if tag == 1 {
+        match lower_off_to_src_pos(mapping, hit.offset) {
+          Some(p) => ProjectedPos(mapping.gmbt_uri, p)
+          None => UnmappedPos
+        }
+      } else {
+        match origin_opt {
+          Some(origin) =>
+            if origin.length() > 0 {
+              match lower_off_to_src_pos(mapping, origin.start) {
+                Some(p) => SynthesizedPos(mapping.gmbt_uri, p)
+                None => UnmappedPos
+              }
+            } else {
+              UnmappedPos
+            }
+          None => UnmappedPos
+        }
+      }
+    }
+    None => UnmappedPos
+  }
+}
+
+///|
+/// Delegates range capability validation to `@lower.SegmentMap::map_out_range_to_source_for_cap`,
+/// which checks both endpoints, every overlapping segment transition in
+/// O(depth * log N), and `walk_exact_chain`.
+fn map_out_range_to_source_for_cap_strict(
+  seg : @lower.SegmentMap,
+  out_tr : @lower.TextRange,
+  cap_bit : UInt32,
+) -> (String, @lower.TextRange, @lower.SegmentKind, @lower.SegmentCaps)? {
+  seg.map_out_range_to_source_for_cap(out_tr, cap_bit)
+}
+
+///|
+/// Classifies an internal UTF-16 `_gmbt_*.mbt` output range into `Exact`,
+/// `Projected`, `Synthesized`, or `Unmapped` gated by `cap_bit`
+/// (zero silent raw-`Out` fallback).
+fn map_out_range_classified_for_cap(
+  out_uri : String,
+  range_json : Json,
+  cap_bit : UInt32,
+) using (db : LspDb) -> MappedSpan {
+  guard range_from_lsp_json(range_json) is Some(out_r) else { return Unmapped }
+  if out_r.start == out_r.end {
+    return match map_out_pos_to_src_classified_for_cap(
+      out_uri,
+      out_r.start.line,
+      out_r.start.col,
+      cap_bit,
+    ) {
+      ExactPos(u, p) => Exact(u, SpanRange::new(p, p))
+      ProjectedPos(u, p) => Projected(u, SpanRange::new(p, p))
+      SynthesizedPos(u, p) => Synthesized(u, SpanRange::new(p, p))
+      UnmappedPos => Unmapped
+    }
+  }
+  guard resolve_out_mapping(out_uri) is Some(mapping) &&
+    mapping.segment_map is Some(seg) else {
+    return Unmapped
+  }
+  guard (
+    out_pos_to_lower_off(mapping, out_r.start),
+    out_pos_to_lower_off(mapping, out_r.end),
+  ) is (Some(s), Some(e)) else { return Unmapped }
+  let out_tr = @lower.TextRange::new(s, if e < s { s } else { e })
+  match map_out_range_to_source_for_cap_strict(seg, out_tr, cap_bit) {
+    Some((_, src_tr, sk, _)) => {
+      let (tag, origin_opt) = segment_kind_tag(sk)
+      if tag == 0 {
+        match lower_tr_to_src_range(mapping, src_tr) {
+          Some(sr) => Exact(mapping.gmbt_uri, sr)
+          None => Unmapped
+        }
+      } else if tag == 1 {
+        match lower_tr_to_src_range(mapping, src_tr) {
+          Some(sr) => Projected(mapping.gmbt_uri, sr)
+          None => Unmapped
+        }
+      } else {
+        let eff = match origin_opt {
+          Some(origin) => if origin.length() > 0 { origin } else { src_tr }
+          None => src_tr
+        }
+        if eff.length() == 0 {
+          Unmapped
+        } else {
+          match lower_tr_to_src_range(mapping, eff) {
+            Some(sr) => Synthesized(mapping.gmbt_uri, sr)
+            None => Unmapped
+          }
+        }
+      }
+    }
+    None => Unmapped
+  }
+}
+
+///|
+/// Mutating-Edits Iron Law: requires BOTH `SegmentKind::Exact` AND `cap_bit`.
+fn map_out_range_exact_for_cap(
+  out_uri : String,
+  range_json : Json,
+  cap_bit : UInt32,
+) using (db : LspDb) -> (String, SpanRange[Src, Zero])? {
+  match map_out_range_classified_for_cap(out_uri, range_json, cap_bit) {
+    Exact(uri, r) => Some((uri, r))
+    _ => None
+  }
+}
+
+///|
+fn map_out_range_exact(out_uri : String, range_json : Json) using (
+  db : LspDb,
+) -> (String, SpanRange[Src, Zero])? {
+  map_out_range_exact_for_cap(out_uri, range_json, @lower.CAP_NAVIGATE)
+}
+
+///|
+fn collect_emitted_uris_into(
+  payload : Json,
+  seen : Map[String, Bool],
+  out : Array[String],
+) -> Unit {
+  fn record(u : String) -> Unit {
+    if is_emitted_mbt_uri(u) && !seen.contains(u) {
+      seen[u] = true
+      out.push(u)
+    }
+  }
+  match payload {
+    Object(obj) =>
+      for k, v in obj {
+        record(k)
+        collect_emitted_uris_into(v, seen, out)
+      }
+    Array(items) => {
+      for it in items {
+        collect_emitted_uris_into(it, seen, out)
+      }
+    }
+    String(s) => record(s)
+    _ => ()
+  }
+}
+
+///|
+/// Recursively collects deduplicated emitted `_gmbt_*.mbt` URIs from any LSP JSON payload.
+pub fn collect_emitted_uris(payload : Json) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let out : Array[String] = []
+  collect_emitted_uris_into(payload, seen, out)
+  out
+}

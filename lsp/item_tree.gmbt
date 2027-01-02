@@ -1,0 +1,610 @@
+///|
+/// Lossless CST -> `ItemTree` & `PkgSkeleton` extraction for Cambium early cutoff.
+///
+/// Design invariants:
+/// - Block-`impl` method bodies (`impl Trait for T { fn m() { ... } }`) and
+///   single-method `impl ... with fn m() { ... }` bodies are stripped from
+///   `ItemSignature` so method-body edits hit early cutoff on `PkgSkeleton`.
+/// - `DocComment` tokens are hashed separately into `ItemTree.doc_hash` so
+///   doc-comment edits invalidate hover/docs without invalidating sibling files.
+/// - `test` blocks and positional item indices are excluded from
+///   `PkgSkeleton.file_signatures` so inserting a `test` never invalidates
+///   sibling files, while package-visible items (including `priv` and macro-
+///   attributed items) and `#graft.monomorph` bodies remain tracked.
+/// - Bodies store collision-resistant double-hash + stripped-length digests
+///   instead of duplicating full `body_text` strings.
+
+///|
+/// Trivia-stripped signature record for a single top-level item in a `.gmbt` file
+/// (position-independent: no ordinal `index` field).
+#derive(Eq)
+priv struct ItemSignature {
+  kind : @cst.GKind
+  name : String
+  signature : String
+}
+
+///|
+/// Compact collision-resistant digest of a function/test/impl body without
+/// retaining duplicate full body strings in memory.
+#derive(Eq)
+priv struct ItemBodyDigest {
+  name : String
+  hash1 : UInt64
+  hash2 : UInt64
+  length : Int32
+}
+
+///|
+/// Trivia-stripped item tree memoized by `cambium` so whitespace and regular
+/// comment edits hit early cutoff while doc-comment edits invalidate docs/hover.
+#derive(Eq)
+priv struct ItemTree {
+  signatures : Array[ItemSignature]
+  pkg_signatures : Array[ItemSignature]
+  bodies : Array[ItemBodyDigest]
+  doc_hash : UInt64
+}
+
+///|
+/// Package-level skeleton depending ONLY on non-private/non-test item signatures,
+/// exact package config, dependency `.mbti` digest, and exact macro plugin fingerprint.
+#derive(Eq)
+priv struct PkgSkeleton {
+  pkg_dir : String
+  config_text : String
+  config_hash : UInt64
+  dep_hash : UInt64
+  dep_hash2 : UInt64
+  dep_len : Int32
+  macro_fp : String
+  macro_hash : UInt64
+  file_signatures : Array[(String, Array[ItemSignature])]
+}
+
+///|
+priv struct BodyHashAcc {
+  h1 : UInt64
+  h2 : UInt64
+  len : Int32
+}
+
+///|
+const FNV_OFFSET_1 : UInt64 = 14695981039346656037UL
+
+///|
+const FNV_PRIME_1 : UInt64 = 1099511628211UL
+
+///|
+const FNV_OFFSET_2 : UInt64 = 10995116282111469598UL
+
+///|
+const FNV_PRIME_2 : UInt64 = 11400714819323198485UL
+
+///|
+fn mix_fnv1a_str(init : UInt64, s : String) -> UInt64 {
+  let mut h = init
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int().to_uint64()
+    h = (h ^ (cu & 0xffUL)) * FNV_PRIME_1
+    h = (h ^ ((cu >> 8) & 0xffUL)) * FNV_PRIME_1
+  }
+  h
+}
+
+///|
+fn mix_hash_str(
+  state : BodyHashAcc,
+  s : String,
+  with_sep : Bool,
+) -> BodyHashAcc {
+  let h1_0 = if with_sep { (state.h1 ^ 0x1fUL) * FNV_PRIME_1 } else { state.h1 }
+  let mut h2 = if with_sep {
+    (state.h2 ^ 0x9e3779b97f4a7c15UL) * FNV_PRIME_2
+  } else {
+    state.h2
+  }
+  let h1 = mix_fnv1a_str(h1_0, s)
+  for i in 0..<s.length() {
+    let cu = s.code_unit_at(i).to_int().to_uint64()
+    h2 = (h2 ^ cu) * FNV_PRIME_2
+  }
+  { h1, h2, len: state.len + s.length(), }
+}
+
+///|
+fn double_hash_str(s : String) -> #(h1 : UInt64, h2 : UInt64, len : Int32) {
+  let acc = mix_hash_str(
+    { h1: FNV_OFFSET_1, h2: FNV_OFFSET_2, len: 0, },
+    s,
+    false,
+  )
+  #(h1 = acc.h1, h2 = acc.h2, len = acc.len)
+}
+
+///|
+fn is_stripped_trivia(kind : @cst.GKind) -> Bool {
+  kind.is_trivia() || kind == DocComment || kind == BlockSep
+}
+
+///|
+fn push_sig_token(buf : StringBuilder, text : String) -> Unit {
+  if !buf.is_empty() {
+    buf.write_char(' ')
+  }
+  buf.write_string(text)
+}
+
+///|
+priv struct DocHashAcc {
+  mut h : UInt64
+  mut saw_doc : Bool
+}
+
+///|
+fn DocHashAcc::new() -> DocHashAcc {
+  { h: FNV_OFFSET_1, saw_doc: false, }
+}
+
+///|
+fn DocHashAcc::mix(self : DocHashAcc, text : String) -> Unit {
+  self.saw_doc = true
+  self.h = mix_fnv1a_str((self.h ^ 0x1dUL) * FNV_PRIME_1, text)
+}
+
+///|
+fn DocHashAcc::finish(self : DocHashAcc) -> UInt64 {
+  if self.saw_doc { self.h } else { 0UL }
+}
+
+///|
+fn append_stripped_tokens(
+  node : @coppice.SyntaxNode,
+  buf : StringBuilder,
+  spaced~ : Bool = true,
+  doc_acc? : DocHashAcc,
+) -> Unit {
+  for el in node.descendants_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == DocComment && doc_acc is Some(acc) {
+        acc.mix(tok.text())
+      } else if !is_stripped_trivia(tk) {
+        if spaced {
+          push_sig_token(buf, tok.text())
+        } else {
+          buf.write_string(tok.text())
+        }
+      }
+    }
+  }
+}
+
+///|
+fn hash_stripped_node(
+  node : @coppice.SyntaxNode,
+  init : BodyHashAcc,
+  doc_acc : DocHashAcc,
+) -> BodyHashAcc {
+  let mut st = init
+  for el in node.descendants_with_tokens() {
+    if el is Token(tok) {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk == DocComment {
+        doc_acc.mix(tok.text())
+      } else if !is_stripped_trivia(tk) {
+        st = mix_hash_str(st, tok.text(), true)
+      }
+    }
+  }
+  st
+}
+
+///|
+fn compact_node_text(node : @coppice.SyntaxNode) -> String {
+  let buf = StringBuilder()
+  append_stripped_tokens(node, buf, spaced=false)
+  buf.to_string()
+}
+
+///|
+fn is_type_node_kind(k : @cst.GKind) -> Bool {
+  match k {
+    NamedType
+    | TupleType
+    | NamedTupleType
+    | FnType
+    | OptionType
+    | TraitObjType
+    | AssocProjType
+    | ConstArgType
+    | LabelType
+    | ConstLitType
+    | SpliceType
+    | ParenType => true
+    _ => false
+  }
+}
+
+///|
+fn extract_impl_or_extend_name(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  index : Int32,
+) -> String {
+  let mut first_ty = ""
+  let mut second_ty = ""
+  let mut saw_sep = false
+  let mut saw_with = false
+  let mut method_name = ""
+  for child in node.children_with_tokens() {
+    match child {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if is_stripped_trivia(tk) {
+          continue
+        }
+        if kind == ImplItem && tk == KwFor {
+          saw_sep = true
+        } else if tk == KwWith {
+          if kind == ExtendItem {
+            saw_sep = true
+          } else {
+            saw_with = true
+          }
+        } else if saw_with &&
+          method_name.is_empty() &&
+          (tk == Ident || tk == UpperIdent) {
+          method_name = tok.text()
+        }
+      }
+      Node(sub) =>
+        if is_type_node_kind(@cst.GKind::from_raw(sub.kind())) {
+          let txt = compact_node_text(sub)
+          if !saw_sep && first_ty.is_empty() {
+            first_ty = txt
+          } else if saw_sep && second_ty.is_empty() {
+            second_ty = txt
+          }
+        }
+    }
+  }
+  if kind == ExtendItem {
+    if !first_ty.is_empty() && !second_ty.is_empty() {
+      "extend \{first_ty} with \{second_ty}"
+    } else if !first_ty.is_empty() {
+      "extend \{first_ty}"
+    } else {
+      "\{kind}#\{index}"
+    }
+  } else if !first_ty.is_empty() && !second_ty.is_empty() {
+    if !method_name.is_empty() {
+      "impl \{first_ty} for \{second_ty}::\{method_name}"
+    } else {
+      "impl \{first_ty} for \{second_ty}"
+    }
+  } else if !first_ty.is_empty() {
+    "impl \{first_ty}"
+  } else {
+    "\{kind}#\{index}"
+  }
+}
+
+///|
+fn extract_fn_item_name(node : @coppice.SyntaxNode, index : Int32) -> String {
+  let mut saw_fn = false
+  let mut in_pkg = false
+  let pkg_buf = StringBuilder()
+  let mut owner = ""
+  let mut saw_cc = false
+  for child in node.children_with_tokens() {
+    match child {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if is_stripped_trivia(tk) {
+          continue
+        }
+        if !saw_fn {
+          if tk == KwFn {
+            saw_fn = true
+          }
+          continue
+        }
+        if tk == At {
+          in_pkg = true
+          pkg_buf.write_char('@')
+          continue
+        }
+        if in_pkg {
+          if tk == Dot {
+            pkg_buf.write_char('.')
+            in_pkg = false
+          } else {
+            pkg_buf.write_string(tok.text())
+          }
+          continue
+        }
+        if tk == ColonColon {
+          saw_cc = true
+          continue
+        }
+        if tk == Ident || tk == UpperIdent {
+          if saw_cc && !owner.is_empty() {
+            return "\{pkg_buf.to_string()}\{owner}::\{tok.text()}"
+          }
+          if tk == UpperIdent {
+            owner = tok.text()
+            continue
+          }
+          return "\{pkg_buf.to_string()}\{tok.text()}"
+        }
+        if tk == LParen || tk == LBrace || tk == Eq {
+          if !owner.is_empty() {
+            return "\{pkg_buf.to_string()}\{owner}"
+          }
+          break
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList ||
+          sk == BracketGroup ||
+          sk == Attr ||
+          sk == Visibility {
+          continue
+        }
+        if saw_fn && (sk == ParamList || sk == BlockExpr || sk == ReturnType) {
+          if !owner.is_empty() {
+            return "\{pkg_buf.to_string()}\{owner}"
+          }
+          break
+        }
+      }
+    }
+  }
+  "FnItem#\{index}"
+}
+
+///|
+fn extract_item_name(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  index : Int32,
+) -> String {
+  if kind == ImplItem || kind == ExtendItem {
+    return extract_impl_or_extend_name(node, kind, index)
+  }
+  if kind == FnItem {
+    return extract_fn_item_name(node, index)
+  }
+  let mut saw_kw = false
+  for child in node.children_with_tokens() {
+    match child {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if is_stripped_trivia(tk) {
+          continue
+        }
+        if !saw_kw {
+          if tk.is_keyword() && tk != KwPub && tk != KwPriv && tk != KwAsync {
+            saw_kw = true
+          }
+          continue
+        }
+        if kind == TestItem {
+          if tk == StringLit || tk == InterpStringLit {
+            return tok.text()
+          }
+          continue
+        }
+        if tk == Ident || tk == UpperIdent {
+          return tok.text()
+        }
+        if tk == LParen || tk == LBrace || tk == Eq {
+          break
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList ||
+          sk == BracketGroup ||
+          sk == Attr ||
+          sk == Visibility {
+          continue
+        }
+        if saw_kw && (sk == ParamList || sk == BlockExpr || sk == ReturnType) {
+          break
+        }
+      }
+    }
+  }
+  "\{kind}#\{index}"
+}
+
+///|
+fn is_item_exported_to_pkg(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+) -> Bool {
+  ignore(node)
+  kind != TestItem
+}
+
+///|
+/// Returns true when edits to a `FnItem`'s `BlockExpr` can affect sibling files
+/// (e.g. `#graft.monomorph` templates inlined at call sites or `#@pkg.*`
+/// macro-elaborated functions).
+fn fn_item_body_affects_pkg(node : @coppice.SyntaxNode) -> Bool {
+  for child in node.children() {
+    if @cst.attr_view(child) is Some(av) && av.is_graft_attr {
+      if av.pkg_alias != "graft" || av.attr_name == "monomorph" {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn split_item_signature_and_bodies(
+  node : @coppice.SyntaxNode,
+  is_impl : Bool,
+  sig_buf : StringBuilder,
+  body_state : BodyHashAcc,
+  doc_acc : DocHashAcc,
+) -> BodyHashAcc {
+  let mut st = body_state
+  for sub_el in node.children_with_tokens() {
+    match sub_el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DocComment {
+          doc_acc.mix(tok.text())
+        } else if !is_stripped_trivia(tk) {
+          push_sig_token(sig_buf, tok.text())
+        }
+      }
+      Node(sub_node) => {
+        let sk = @cst.GKind::from_raw(sub_node.kind())
+        if sk == BlockExpr {
+          st = hash_stripped_node(sub_node, st, doc_acc)
+        } else if is_impl && sk == FnItem {
+          if fn_item_body_affects_pkg(sub_node) {
+            append_stripped_tokens(sub_node, sig_buf, doc_acc~)
+          } else {
+            // Strip every nested method's BlockExpr body from block-`impl` signature.
+            st = mix_hash_str(st, "\u{0000}", true)
+            st = split_item_signature_and_bodies(
+              sub_node,
+              false,
+              sig_buf,
+              st,
+              doc_acc,
+            )
+          }
+        } else {
+          append_stripped_tokens(sub_node, sig_buf, doc_acc~)
+        }
+      }
+    }
+  }
+  st
+}
+
+///|
+fn extract_item_tree(parsed : @cst.CstParseResult) -> ItemTree {
+  let signatures : Array[ItemSignature] = []
+  let pkg_signatures : Array[ItemSignature] = []
+  let bodies : Array[ItemBodyDigest] = []
+  let mut idx : Int32 = 0
+  let stray = StringBuilder()
+  let doc_acc = DocHashAcc::new()
+  for child in parsed.root.children_with_tokens() {
+    match child {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == DocComment {
+          doc_acc.mix(tok.text())
+        } else if !is_stripped_trivia(tk) {
+          push_sig_token(stray, tok.text())
+        }
+      }
+      Node(node) => {
+        let kind = @cst.GKind::from_raw(node.kind())
+        let name = extract_item_name(node, kind, idx)
+        let sig_buf = StringBuilder()
+        let empty_body : BodyHashAcc = {
+          h1: FNV_OFFSET_1,
+          h2: FNV_OFFSET_2,
+          len: 0,
+        }
+        let body_st = match kind {
+          FnItem =>
+            if fn_item_body_affects_pkg(node) {
+              append_stripped_tokens(node, sig_buf, doc_acc~)
+              empty_body
+            } else {
+              split_item_signature_and_bodies(
+                node,
+                false,
+                sig_buf,
+                empty_body,
+                doc_acc,
+              )
+            }
+          TestItem =>
+            split_item_signature_and_bodies(
+              node,
+              false,
+              sig_buf,
+              empty_body,
+              doc_acc,
+            )
+          ImplItem =>
+            if fn_item_body_affects_pkg(node) {
+              append_stripped_tokens(node, sig_buf, doc_acc~)
+              empty_body
+            } else {
+              split_item_signature_and_bodies(
+                node,
+                true,
+                sig_buf,
+                empty_body,
+                doc_acc,
+              )
+            }
+          _ => {
+            append_stripped_tokens(node, sig_buf, doc_acc~)
+            empty_body
+          }
+        }
+        let item_sig : ItemSignature = {
+          kind,
+          name,
+          signature: sig_buf.to_string(),
+        }
+        signatures.push(item_sig)
+        if is_item_exported_to_pkg(node, kind) {
+          pkg_signatures.push(item_sig)
+        }
+        bodies.push(
+          { name, hash1: body_st.h1, hash2: body_st.h2, length: body_st.len, },
+        )
+        idx += 1
+      }
+    }
+  }
+  let stray_text = stray.to_string()
+  if !stray_text.is_empty() {
+    let stray_sig : ItemSignature = {
+      kind: ErrorItem,
+      name: "<stray>",
+      signature: stray_text,
+    }
+    signatures.push(stray_sig)
+    pkg_signatures.push(stray_sig)
+  }
+  { signatures, pkg_signatures, bodies, doc_hash: doc_acc.finish(), }
+}
+
+///|
+fn build_pkg_skeleton(
+  pkg_dir : String,
+  cfg : String,
+  dep : String,
+  macro_fp : String,
+  file_signatures : Array[(String, Array[ItemSignature])],
+) -> PkgSkeleton {
+  let #(h1~, h2~, len~) = double_hash_str(dep)
+  {
+    pkg_dir,
+    config_text: cfg,
+    config_hash: mix_fnv1a_str(FNV_OFFSET_1, cfg),
+    dep_hash: h1,
+    dep_hash2: h2,
+    dep_len: len,
+    macro_fp,
+    macro_hash: mix_fnv1a_str(FNV_OFFSET_1, macro_fp),
+    file_signatures,
+  }
+}
