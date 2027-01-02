@@ -1,0 +1,561 @@
+///|
+/// Graft-native `.gmbt` request intercepts (formatting, CST navigation,
+/// semanticTokens range/delta, documentHighlight, native rename/def, inspect).
+
+///|
+#@graft_macros.enum_meta
+priv enum InspectKind {
+  ViewGeneratedMbt
+  ViewSyntaxTree
+  InspectCambium
+}
+
+///|
+fn inspect_kind_for_method(name : String) -> InspectKind? {
+  match name {
+    "graft/viewGeneratedMbt" | "graft.viewGeneratedMbt" => {
+      let k : InspectKind = .ViewGeneratedMbt
+      Some(k)
+    }
+    "graft/viewSyntaxTree" | "graft.viewSyntaxTree" => {
+      let k : InspectKind = .ViewSyntaxTree
+      Some(k)
+    }
+    "graft/inspectCambium" | "graft.inspectCambium" => {
+      let k : InspectKind = .InspectCambium
+      Some(k)
+    }
+    _ => None
+  }
+}
+
+///|
+fn graft_native_initialize_result(encoding : @lsp.PositionEncoding) -> Json {
+  @lsp.graft_native_initialize_result(
+    encoding~,
+    server_version=graft_cli_version,
+  )
+}
+
+///|
+async fn handle_graft_inspect_request(kind : InspectKind, params : Json) using (
+  session : LspSession,
+) -> Json noraise {
+  let uri = extract_inspect_uri(params).unwrap_or("")
+  let obj : Map[String, Json] = match params {
+    Object(m) => m
+    _ => Map([])
+  }
+  match kind {
+    ViewGeneratedMbt => {
+      if !uri.is_empty() && @lsp.is_gmbt_uri(uri) {
+        flush_if_dirty(uri)
+      }
+      let scope = match obj.get("scope") {
+        Some(String(s)) if !s.is_empty() => s
+        _ => "auto"
+      }
+      let style_str : String? = match obj.get("style") {
+        Some(String(s)) if !s.is_empty() => Some(s)
+        _ => None
+      }
+      let req_style_opt : @emit.EmitStyle? = match style_str {
+        Some(s) => @emit.EmitStyle::parse(s)
+        None => None
+      }
+      let position = extract_pos_field(obj)
+      let range : (Int32, Int32, Int32, Int32)? = match extract_range_field(
+        obj,
+      ) {
+        Some(r) => Some((r.sl, r.sc, r.el, r.ec))
+        None => None
+      }
+      let need_alt : @emit.EmitStyle? = match req_style_opt {
+        Some(req_style) if !uri.is_empty() && @lsp.is_gmbt_uri(uri) => {
+          session.state_mu.acquire()
+          let missing = session.db.get_styled_output(uri, req_style) is None
+          session.state_mu.release()
+          if missing {
+            Some(req_style)
+          } else {
+            None
+          }
+        }
+        _ => None
+      }
+      if need_alt is Some(req_style) {
+        compile_alt_style_for_lsp(uri, req_style)
+      }
+      session.state_mu.acquire()
+      let res = @lsp.handle_view_generated_mbt(
+        session.db,
+        uri,
+        scope~,
+        position?,
+        range?,
+        style?=style_str,
+      )
+      session.state_mu.release()
+      res
+    }
+    ViewSyntaxTree => {
+      let range : (Int32, Int32, Int32, Int32)? = match extract_range_field(
+        obj,
+      ) {
+        Some(r) => Some((r.sl, r.sc, r.el, r.ec))
+        None => None
+      }
+      session.state_mu.acquire()
+      let res = @lsp.handle_view_syntax_tree(session.db, uri, range?)
+      session.state_mu.release()
+      res
+    }
+    InspectCambium => {
+      session.state_mu.acquire()
+      let res = @lsp.handle_inspect_cambium(session.db, uri)
+      session.state_mu.release()
+      res
+    }
+  }
+}
+
+///|
+/// Handles Graft-native `.gmbt` requests (CST syntax features, formatting,
+/// semanticTokens range/delta, documentHighlight, native rename/def, inspect).
+/// Returns `true` when the request was fully handled locally.
+async fn try_handle_native_gmbt_request(
+  method_name : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  if inspect_kind_for_method(method_name) is Some(kind) {
+    let res = handle_graft_inspect_request(kind, params)
+    ignore(send_client_req_ok(id_key_opt, id_j, res))
+    return true
+  }
+  if method_name == "workspace/executeCommand" &&
+    params is Object(pobj) &&
+    pobj.get("command") is Some(String(cmd_name)) &&
+    inspect_kind_for_method(cmd_name) is Some(kind) {
+    let cmd_params : Json = match pobj.get("arguments") {
+      Some(Array(args)) if !args.is_empty() =>
+        match args[0] {
+          Object(_) => args[0]
+          String(u) => Json::object({ "uri": Json::string(u) })
+          _ => Json::object(Map([]))
+        }
+      _ => Json::object(Map([]))
+    }
+    let res = handle_graft_inspect_request(kind, cmd_params)
+    ignore(send_client_req_ok(id_key_opt, id_j, res))
+    return true
+  }
+  guard extract_doc_uri(params) is Some(uri) && @lsp.is_gmbt_uri(uri) else {
+    return false
+  }
+  match method_name {
+    "textDocument/onTypeFormatting" | "textDocument/willSaveWaitUntil" => {
+      ignore(send_client_req_ok(id_key_opt, id_j, Json::array([])))
+      true
+    }
+    "textDocument/formatting" => {
+      let tab_size = extract_tab_size(params)
+      session.state_mu.acquire()
+      let edits = @lsp.handle_formatting(session.db, uri, tab_size?)
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, edits))
+      true
+    }
+    "textDocument/rangeFormatting" => {
+      let tab_size = extract_tab_size(params)
+      match params {
+        Object(pobj) =>
+          match extract_range_field(pobj) {
+            Some(r) => {
+              session.state_mu.acquire()
+              let edits = @lsp.handle_range_formatting(
+                session.db,
+                uri,
+                r.sl,
+                r.sc,
+                r.el,
+                r.ec,
+                tab_size?,
+              )
+              session.state_mu.release()
+              ignore(send_client_req_ok(id_key_opt, id_j, edits))
+            }
+            None =>
+              ignore(
+                send_client_req_err(
+                  id_key_opt,
+                  id_j,
+                  -32602,
+                  "missing range parameter",
+                ),
+              )
+          }
+        _ =>
+          ignore(
+            send_client_req_err(
+              id_key_opt,
+              id_j,
+              -32602,
+              "invalid rangeFormatting params",
+            ),
+          )
+      }
+      true
+    }
+    "textDocument/selectionRange" => {
+      let positions = extract_positions_field(params)
+      session.state_mu.acquire()
+      let ranges = @lsp.handle_selection_range(session.db, uri, positions)
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, ranges))
+      true
+    }
+    "textDocument/documentSymbol" => {
+      session.state_mu.acquire()
+      let syms = @lsp.handle_document_symbol(session.db, uri)
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, syms))
+      true
+    }
+    "textDocument/foldingRange" => {
+      session.state_mu.acquire()
+      let folds = @lsp.handle_folding_range(session.db, uri)
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, folds))
+      true
+    }
+    "textDocument/semanticTokens/range" => {
+      flush_if_dirty(uri)
+      let lr : (Int32, Int32)? = if params is Object(pobj) &&
+        extract_range_field(pobj) is Some(r) {
+        Some((r.sl, r.el))
+      } else {
+        None
+      }
+      refresh_macro_ide_semantic_tokens(uri, line_range=lr)
+      session.state_mu.acquire()
+      let needs_upstream = match session.db.get_by_uri(uri) {
+        Some(st) =>
+          session.upstream is Some(_) &&
+          session.is_moon_opened(uri) &&
+          !st.has_upstream_semantic_tokens()
+        None => false
+      }
+      if needs_upstream {
+        session.state_mu.release()
+        return false
+      }
+      let toks = if session.db.get_by_uri(uri) is Some(_) {
+        @lsp.handle_native_semantic_tokens(session.db, uri, line_range?=lr)
+      } else {
+        Json::object({ "data": Json::array([]) })
+      }
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, toks))
+      true
+    }
+    "textDocument/semanticTokens/full/delta" => {
+      flush_if_dirty(uri)
+      refresh_macro_ide_semantic_tokens(uri)
+      let prev_id = match params {
+        Object(pobj) =>
+          match pobj.get("previousResultId") {
+            Some(String(s)) => s
+            _ => ""
+          }
+        _ => ""
+      }
+      session.state_mu.acquire()
+      let needs_upstream = match session.db.get_by_uri(uri) {
+        Some(st) =>
+          session.upstream is Some(_) &&
+          session.is_moon_opened(uri) &&
+          !st.has_upstream_semantic_tokens()
+        None => false
+      }
+      if needs_upstream {
+        session.state_mu.release()
+        return false
+      }
+      let res = @lsp.handle_semantic_tokens_delta(session.db, uri, prev_id)
+      session.state_mu.release()
+      ignore(send_client_req_ok(id_key_opt, id_j, res))
+      true
+    }
+    "textDocument/documentHighlight" => {
+      flush_if_dirty(uri)
+      let res = if params is Object(pobj) &&
+        extract_pos_field(pobj) is Some((ln, ch)) {
+        session.state_mu.acquire()
+        let hls = @lsp.handle_document_highlight(session.db, uri, ln, ch)
+        session.state_mu.release()
+        hls
+      } else {
+        Json::array([])
+      }
+      ignore(send_client_req_ok(id_key_opt, id_j, res))
+      true
+    }
+    "textDocument/completion" =>
+      try_handle_macro_ide_completion(uri, id_j, id_key_opt, params)
+    "textDocument/hover" =>
+      try_handle_macro_ide_hover(uri, id_j, id_key_opt, params)
+    "textDocument/codeAction" =>
+      try_handle_macro_ide_code_action(uri, id_j, id_key_opt, params)
+    "textDocument/definition" => {
+      if try_handle_macro_ide_definition(uri, id_j, id_key_opt, params) {
+        return true
+      }
+      if params is Object(pobj) && extract_pos_field(pobj) is Some((ln, ch)) {
+        flush_if_dirty(uri)
+        session.state_mu.acquire()
+        let native_loc = @lsp.handle_native_definition(
+          session.db,
+          uri,
+          ln,
+          ch,
+          priority_only=true,
+        )
+        session.state_mu.release()
+        if native_loc is Some(loc) {
+          ignore(send_client_req_ok(id_key_opt, id_j, loc))
+          return true
+        }
+      }
+      false
+    }
+    "textDocument/prepareRename" => {
+      if params is Object(pobj) && extract_pos_field(pobj) is Some((ln, ch)) {
+        flush_if_dirty(uri)
+        session.state_mu.acquire()
+        let native_prep = @lsp.handle_native_prepare_rename(
+          session.db,
+          uri,
+          ln,
+          ch,
+        )
+        session.state_mu.release()
+        if native_prep is Some(prep) {
+          ignore(send_client_req_ok(id_key_opt, id_j, prep))
+          return true
+        }
+      }
+      false
+    }
+    "textDocument/rename" => {
+      if params is Object(pobj) &&
+        extract_pos_field(pobj) is Some((ln, ch)) &&
+        pobj.get("newName") is Some(String(new_name)) {
+        flush_if_dirty(uri)
+        session.state_mu.acquire()
+        let native_edit = @lsp.handle_native_rename(
+          session.db,
+          uri,
+          ln,
+          ch,
+          new_name,
+        )
+        session.state_mu.release()
+        if native_edit is Some(edit) {
+          ignore(send_client_req_ok(id_key_opt, id_j, edit))
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+/// Zero-flicker fallback for `.gmbt` documents not yet opened in `moon lsp`.
+async fn try_handle_unopened_gmbt_fallback(
+  method_name : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  if method_name != "textDocument/semanticTokens/full" &&
+    method_name != "textDocument/hover" {
+    return false
+  }
+  guard extract_doc_uri(params) is Some(uri) && @lsp.is_gmbt_uri(uri) else {
+    return false
+  }
+  if method_name == "textDocument/semanticTokens/full" {
+    refresh_macro_ide_semantic_tokens(uri)
+  }
+  session.state_mu.acquire()
+  let native_res : Json? = match session.db.get_by_uri(uri) {
+    Some(_) if !session.is_moon_opened(uri) =>
+      if method_name == "textDocument/semanticTokens/full" {
+        Some(@lsp.handle_native_semantic_tokens(session.db, uri))
+      } else if params is Object(pobj) &&
+        extract_pos_field(pobj) is Some((ln, ch)) {
+        Some(@lsp.handle_native_hover(session.db, uri, ln, ch))
+      } else {
+        Some(Json::null())
+      }
+    _ => None
+  }
+  session.state_mu.release()
+  match native_res {
+    Some(res) => {
+      ignore(send_client_req_ok(id_key_opt, id_j, res))
+      true
+    }
+    None => false
+  }
+}
+
+///|
+/// Fallback handling when upstream `moon lsp` is unavailable or crashed:
+/// serves Graft-native diagnostics, hover, definition, same-document references,
+/// semantic tokens, and honest empty/null responses instead of `-32603`.
+async fn handle_offline_upstream_request(
+  method_name : String,
+  id_j : Json,
+  id_key_opt : String?,
+  params : Json,
+) using (session : LspSession) -> Unit noraise {
+  guard extract_doc_uri(params) is Some(uri) && @lsp.is_gmbt_uri(uri) else {
+    ignore(
+      send_client_req_err(
+        id_key_opt,
+        id_j,
+        -32603,
+        "Upstream moon lsp is unavailable",
+      ),
+    )
+    return
+  }
+  if method_name == "textDocument/semanticTokens/full" {
+    refresh_macro_ide_semantic_tokens(uri)
+  }
+  session.state_mu.acquire()
+  let res : Json? = match method_name {
+    "textDocument/hover" =>
+      if params is Object(pobj) && extract_pos_field(pobj) is Some((ln, ch)) {
+        Some(@lsp.handle_native_hover(session.db, uri, ln, ch))
+      } else {
+        Some(Json::null())
+      }
+    "textDocument/definition" =>
+      if params is Object(pobj) && extract_pos_field(pobj) is Some((ln, ch)) {
+        Some(
+          @lsp.handle_native_definition(
+            session.db,
+            uri,
+            ln,
+            ch,
+            priority_only=false,
+          ).unwrap_or(Json::array([])),
+        )
+      } else {
+        Some(Json::array([]))
+      }
+    "textDocument/references" =>
+      if params is Object(pobj) && extract_pos_field(pobj) is Some((ln, ch)) {
+        let hls = @lsp.handle_document_highlight(session.db, uri, ln, ch)
+        let locs : Array[Json] = []
+        if hls is Array(items) {
+          for it in items {
+            if it is Object(obj) && obj.get("range") is Some(rng) {
+              locs.push(
+                Json::object({ "uri": Json::string(uri), "range": rng }),
+              )
+            }
+          }
+        }
+        Some(Json::array(locs))
+      } else {
+        Some(Json::array([]))
+      }
+    "textDocument/semanticTokens/full" =>
+      Some(@lsp.handle_native_semantic_tokens(session.db, uri))
+    "textDocument/completion" =>
+      match @lsp.rewrite_client_request(session.db, method_name, params) {
+        ShortCircuit(v) => Some(v)
+        Forward(_, meta) =>
+          Some(
+            @lsp.rewrite_server_response(
+              session.db,
+              method_name,
+              meta,
+              Json::array([]),
+            ),
+          )
+      }
+    "textDocument/codeAction" =>
+      match @lsp.rewrite_client_request(session.db, method_name, params) {
+        ShortCircuit(v) => Some(v)
+        Forward(_, meta) =>
+          Some(
+            @lsp.rewrite_server_response(
+              session.db,
+              method_name,
+              meta,
+              Json::array([]),
+            ),
+          )
+      }
+    "textDocument/signatureHelp" =>
+      match @lsp.rewrite_client_request(session.db, method_name, params) {
+        ShortCircuit(v) => Some(v)
+        Forward(_, meta) =>
+          Some(
+            @lsp.rewrite_server_response(
+              session.db,
+              method_name,
+              meta,
+              Json::null(),
+            ),
+          )
+      }
+    "textDocument/inlayHint" =>
+      match @lsp.rewrite_client_request(session.db, method_name, params) {
+        ShortCircuit(v) => Some(v)
+        Forward(_, meta) =>
+          Some(
+            @lsp.rewrite_server_response(
+              session.db,
+              method_name,
+              meta,
+              Json::array([]),
+            ),
+          )
+      }
+    "textDocument/diagnostic" => {
+      let diags = @lsp.dedup_lsp_diagnostics(
+        uri,
+        session.db.merged_diagnostics(uri),
+      )
+      Some(
+        Json::object(
+          { "kind": Json::string("full"), "items": Json::array(diags) },
+        ),
+      )
+    }
+    "textDocument/prepareRename" | "textDocument/rename" => Some(Json::null())
+    _ => None
+  }
+  session.state_mu.release()
+  match res {
+    Some(payload) => ignore(send_client_req_ok(id_key_opt, id_j, payload))
+    None =>
+      ignore(
+        send_client_req_err(
+          id_key_opt,
+          id_j,
+          -32603,
+          "Upstream moon lsp is unavailable",
+        ),
+      )
+  }
+}

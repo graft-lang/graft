@@ -1,0 +1,1004 @@
+///|
+/// Whitebox tests covering CLI performance & incremental build features:
+/// - `--timings` & `-j`/`--jobs` global flag parsing + `format_timings_report`
+/// - `wb_tests` compilation with `body_filter` (private types/fns/consts/macros)
+/// - `collect_info=false` in batch sync & targeted/transitive `dep_fp_cache` eviction
+/// - Intra-package `.fidx` secondary file cache (body edit, macro edit, `gmbti` preservation)
+/// - Worker summary codec, `graftx` dispatch, & deterministic multi-package wave sync
+
+///|
+test "perf: --timings, -j/--jobs, --max-match-ty-steps parsing, FFI clock/cpu, and version 0.2.2" {
+  assert_eq(graft_cli_version, "0.2.2")
+  assert_true(cli_cpu_count() >= 1)
+  let t0 = cli_monotonic_ns()
+  let t1 = cli_monotonic_ns()
+  assert_true(t0 > 0L)
+  assert_true(t1 >= t0)
+
+  let saved_timings = cli_timings.val
+  let saved_jobs = cli_jobs.val
+  let saved_steps = cli_max_match_ty_steps.val
+  defer {
+    cli_timings.val = saved_timings
+    cli_jobs.val = saved_jobs
+    cli_max_match_ty_steps.val = saved_steps
+  }
+
+  cli_timings.val = false
+  cli_jobs.val = 0
+  cli_max_match_ty_steps.val = None
+
+  let rest1 = extract_global_flags([
+    "--timings", "-j", "2", "--max-match-ty-steps", "4096", "gen", ".",
+  ])
+  assert_eq(rest1, ["gen", "."])
+  assert_true(cli_timings.val)
+  assert_eq(cli_jobs.val, 2)
+  assert_eq(cli_max_match_ty_steps.val, Some(4096))
+
+  let rest2 = extract_global_flags(["--jobs", "1", "check"])
+  assert_eq(rest2, ["check"])
+  assert_eq(cli_jobs.val, 1)
+
+  let rest3 = extract_global_flags(["--jobs=3", "build"])
+  assert_eq(rest3, ["build"])
+  assert_eq(cli_jobs.val, 3)
+
+  let rest4 = extract_global_flags(["-j4", "gen"])
+  assert_eq(rest4, ["gen"])
+  assert_eq(cli_jobs.val, 4)
+
+  let mut bad_zero = false
+  ignore(
+    extract_global_flags(["--jobs", "0", "gen"]) catch {
+      DriverError::Usage(msg) => {
+        bad_zero = msg.contains("invalid --jobs")
+        []
+      }
+      _ => []
+    },
+  )
+  assert_true(bad_zero)
+
+  let mut bad_alpha = false
+  ignore(
+    extract_global_flags(["-j", "abc", "gen"]) catch {
+      DriverError::Usage(msg) => {
+        bad_alpha = msg.contains("invalid -j")
+        []
+      }
+      _ => []
+    },
+  )
+  assert_true(bad_alpha)
+
+  // Verify `make_cli_command()` registers `--timings` and `--jobs` (`-j`).
+  let help = make_cli_command().render_help(
+    theme=@cli.Theme::default(enabled=false),
+    term_width=100,
+  )
+  assert_true(help.contains("--timings"))
+  assert_true(help.contains("--jobs"))
+  assert_eq(graft_cli_version, "0.2.2")
+}
+
+///|
+test "perf: timings report formatting, worker summary codec, and targeted dep_fp_cache eviction" {
+  let te = PkgTimingEntry::empty("acme/app")
+  te.total_ns = 12500000L
+  te.io_ns = 1000000L
+  te.cache_ns = 500000L
+  te.dep_load_ns = 1500000L
+  te.elab.parse_ns = 1200000L
+  te.elab.decl_macro_ns = 300000L
+  te.elab.decl_elab_ns = 1000000L
+  te.elab.body_elab_ns = 2500000L
+  te.elab.audit_ns = 400000L
+  te.lower.setup_ns = 500000L
+  te.lower.tuple_lower_ns = 800000L
+  te.lower.simplify_ns = 600000L
+  te.lower.owned_infer_ns = 300000L
+  te.lower.doc_emit_ns = 900000L
+  te.lower.validate_ns = 400000L
+  te.lower.smap_ns = 200000L
+  te.lower.gmbti_ns = 100000L
+  te.compat_ns = 200000L
+  te.write_ns = 300000L
+  te.gmbt_files = 3
+  te.gmbt_lines = 120
+  te.emitted_files = 3
+  te.emitted_lines = 135
+  te.cached_files = 1
+
+  let rendered = format_timings_report([te], wall_ns=13000000L)
+  assert_true(rendered.contains("=== graft timings (ms) ==="))
+  assert_true(rendered.contains("acme/app"))
+  assert_true(rendered.contains("fidx"))
+  assert_true(rendered.contains("3f/120L -> 3f/135L (1 cached)"))
+  assert_true(rendered.contains("elab :"))
+  assert_true(rendered.contains("lower:"))
+  assert_true(rendered.contains("wall : 13.0ms"))
+
+  // Worker summary line roundtrip with timing payload.
+  let encoded = serialize_worker_sync_summary(1, 0, 2, timing=te)
+  let parsed = parse_worker_sync_summary(encoded)
+  assert_true(parsed is Some(_))
+  if parsed is Some(s) {
+    assert_eq(s.pkg_count, 1)
+    assert_eq(s.cache_hits, 0)
+    assert_eq(s.wrote_count, 2)
+    assert_true(s.timing is Some(_))
+    if s.timing is Some(pt) {
+      assert_eq(pt.pkg_label, "acme/app")
+      assert_eq(pt.total_ns, 12500000L)
+      assert_eq(pt.elab.body_elab_ns, 2500000L)
+      assert_eq(pt.lower.doc_emit_ns, 900000L)
+      assert_eq(pt.cached_files, 1)
+    }
+  }
+
+  // Targeted `dep_fp_cache` eviction removes ONLY `abs_dir + "::*"`.
+  let dfpc : Map[String, String] = Map([
+    ("/ws/pkg_a::native::/ws", "fp_a1"),
+    ("/ws/pkg_a::js::/ws", "fp_a2"),
+    ("/ws/pkg_b::native::/ws", "fp_b1"),
+    ("/ws/pkg_a_extra::native::/ws", "fp_a_extra"),
+  ])
+  invalidate_dep_fp_cache_for_dir(Some(dfpc), "/ws/pkg_a")
+  assert_false(dfpc.contains("/ws/pkg_a::native::/ws"))
+  assert_false(dfpc.contains("/ws/pkg_a::js::/ws"))
+  assert_true(dfpc.contains("/ws/pkg_b::native::/ws"))
+  assert_true(dfpc.contains("/ws/pkg_a_extra::native::/ws"))
+}
+
+///|
+async test "perf: wb_tests compilation with body_filter accesses private fns/types/consts/macros and skips InfoTree" {
+  prewarm_core_builtin_for_incr_tests()
+  let root = @fs.tmpdir(prefix="graft_perf_wb_")
+  defer {
+    @fs.remove(root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let cache_dir = join_path(root, "cache")
+  let mod_dir = join_path(root, "mod")
+  let mac_dir = join_path(mod_dir, "mac")
+  let app_dir = join_path(mod_dir, "app")
+  @fs.mkdir(mac_dir, recursive=true, allow_existing=true)
+  @fs.mkdir(app_dir, recursive=true, allow_existing=true)
+
+  @fs.write_text(
+    join_path(mod_dir, "moon.mod"),
+    "name = \"acme/wb_perf\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(mac_dir, "graft.pkg"),
+    "macro = true\n",
+    create_mode=CreateOrTruncate,
+  )
+  let mac_src =
+    #|pub(all) enum QuoteNode { Tokens(String) }
+    #|pub(all) struct Quote { nodes : Array[QuoteNode] }
+    #|pub(all) enum TermOut { Quoted(quote~ : Quote, ty~ : Unit?, detail~ : String, embedded_language~ : String?) }
+    #|
+    #|#graft.term_elab("magic")
+    #|pub fn expand_magic(_ctx, _site) {
+    #|  Quoted(quote={ nodes: [Tokens("7")], }, ty=None, detail="magic", embedded_language=None)
+    #|}
+    #|
+  @fs.write_text(
+    join_path(mac_dir, "mac.mbt"),
+    mac_src,
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(app_dir, "moon.pkg"),
+    "\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(app_dir, "graft.pkg"),
+    "uses {\n  \"acme/wb_perf/mac\" @mac,\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let lib_src =
+    #|const PRIV_BASE : Int = 10
+    #|
+    #|priv struct SecretBox {
+    #|  v : Int
+    #|}
+    #|
+    #|fn priv_compute(b : SecretBox) -> Int {
+    #|  b.v + PRIV_BASE + @mac.magic!()
+    #|}
+    #|
+    #|pub fn public_entry(x : Int) -> Int {
+    #|  priv_compute({ v: x })
+    #|}
+    #|
+  @fs.write_text(
+    join_path(app_dir, "lib.gmbt"),
+    lib_src,
+    create_mode=CreateOrTruncate,
+  )
+  let wb_src =
+    #|test "wbtest accesses private struct, const, fn, and macro" {
+    #|  let b : SecretBox = { v: PRIV_BASE }
+    #|  assert_eq(priv_compute(b), 27)
+    #|  assert_eq(@mac.magic!(), 7)
+    #|}
+    #|
+  @fs.write_text(
+    join_path(app_dir, "lib_wbtest.gmbt"),
+    wb_src,
+    create_mode=CreateOrTruncate,
+  )
+
+  let (out_opt, rep) = sync_pkg_dir_unified(
+    app_dir,
+    cache_dir~,
+    quiet=true,
+    load_segment_maps=false,
+    collect_info=false,
+    collect_timings=true,
+  )
+  assert_eq(rep.pkg_count, 1)
+  assert_eq(rep.timings.length(), 1)
+  assert_true(rep.timings[0].total_ns > 0L)
+  assert_true(rep.timings[0].elab_total_ns() > 0L)
+  assert_true(rep.timings[0].lower_total_ns() > 0L)
+  // H7: batch `collect_info=false` skipped InfoTree recording.
+  assert_true(out_opt is Some(_))
+  if out_opt is Some(mo) {
+    assert_eq(mo.elab.info_entries().length(), 0)
+  }
+  let wb_out = @fs.read_text(join_path(app_dir, "_gmbt_lib_wbtest.mbt"))
+  assert_true(wb_out.contains("priv_compute(b)"))
+  assert_true(wb_out.contains("7"))
+}
+
+///|
+async test "perf: P4 intra-package .fidx file cache reuses unchanged sibling on body edit and invalidates on sig edit" {
+  prewarm_core_builtin_for_incr_tests()
+  let root = @fs.tmpdir(prefix="graft_perf_fidx_")
+  defer {
+    @fs.remove(root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let cache_dir = join_path(root, "cache")
+  let pkg_dir = join_path(root, "pkg")
+  @fs.mkdir(pkg_dir, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(pkg_dir, "moon.mod"),
+    "name = \"acme/fidx_demo\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(pkg_dir, "moon.pkg"),
+    "\n",
+    create_mode=CreateOrTruncate,
+  )
+  let a_path = join_path(pkg_dir, "a.gmbt")
+  let b_path = join_path(pkg_dir, "b.gmbt")
+  @fs.write_text(
+    a_path,
+    "pub fn helper(x : Int) -> Int {\n  x + 1\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    b_path,
+    "pub fn caller(x : Int) -> Int {\n  helper(x) * 2\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  // 1. Cold build populates both `.incr` and `.fidx`.
+  let (_, r1) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r1.cache_hits, 0)
+  assert_eq(r1.timings.length(), 1)
+  assert_eq(r1.timings[0].cached_files, 0)
+  let b_out_path = join_path(pkg_dir, "_gmbt_b.mbt")
+  let b_out_before = @fs.read_text(b_out_path)
+  assert_true(b_out_before.contains("helper(x) * 2"))
+
+  // 2. Edit ONLY the body of `helper` in `a.gmbt`: `pkg_sig_fp` stays identical,
+  //    so `b.gmbt` hits `.fidx` (`cached_files == 1`) while `a.gmbt` regenerates.
+  @fs.write_text(
+    a_path,
+    "pub fn helper(x : Int) -> Int {\n  x + 99\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r2) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r2.cache_hits, 0)
+  assert_eq(r2.timings.length(), 1)
+  assert_eq(r2.timings[0].cached_files, 1)
+  let a_out_after = @fs.read_text(join_path(pkg_dir, "_gmbt_a.mbt"))
+  assert_true(a_out_after.contains("x + 99"))
+  assert_eq(@fs.read_text(b_out_path), b_out_before)
+
+  // 3. Re-running with no changes now hits the full `.incr` package cache!
+  let (_, r3) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r3.cache_hits, 1)
+
+  // 4. Edit the SIGNATURE of `helper` in `a.gmbt` (+ matching call in `b.gmbt`):
+  //    `pkg_sig_fp` changes -> `.fidx` misses completely (`cached_files == 0`)
+  //    and the full package regenerates!
+  @fs.write_text(
+    a_path,
+    "pub fn helper(x : Int, y : Int) -> Int {\n  x + y\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    b_path,
+    "pub fn caller(x : Int) -> Int {\n  helper(x, 3) * 2\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r4) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r4.cache_hits, 0)
+  assert_eq(r4.timings.length(), 1)
+  assert_eq(r4.timings[0].cached_files, 0)
+  assert_true(@fs.read_text(b_out_path).contains("helper(x, 3)"))
+}
+
+///|
+async test "perf: deterministic multi-package wave sync under jobs=1 and jobs=2" {
+  prewarm_core_builtin_for_incr_tests()
+  let ws = @fs.tmpdir(prefix="graft_perf_waves_")
+  defer {
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let p_a = join_path(ws, "pkg_a")
+  let p_b = join_path(ws, "pkg_b")
+  let p_c = join_path(ws, "pkg_c")
+  @fs.mkdir(p_a, recursive=true, allow_existing=true)
+  @fs.mkdir(p_b, recursive=true, allow_existing=true)
+  @fs.mkdir(p_c, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(ws, "moon.mod"),
+    "name = \"acme/waves\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(join_path(p_a, "moon.pkg"), "\n", create_mode=CreateOrTruncate)
+  @fs.write_text(join_path(p_b, "moon.pkg"), "\n", create_mode=CreateOrTruncate)
+  @fs.write_text(
+    join_path(p_c, "moon.pkg"),
+    "import {\n  \"acme/waves/pkg_a\",\n  \"acme/waves/pkg_b\",\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(p_a, "a.gmbt"),
+    "pub fn val_a() -> Int { 10 }\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(p_b, "b.gmbt"),
+    "pub fn val_b() -> Int { 20 }\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(p_c, "c.gmbt"),
+    "pub fn total() -> Int { @pkg_a.val_a() + @pkg_b.val_b() }\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  let rep1 = sync_workspace_unified(
+    ws,
+    include_tests=false,
+    load_segment_maps=false,
+    jobs=1,
+    emit_timings=false,
+  )
+  assert_eq(rep1.pkg_count, 3)
+  assert_eq(rep1.cache_hits, 0)
+
+  let rep2 = sync_workspace_unified(
+    ws,
+    include_tests=false,
+    load_segment_maps=false,
+    jobs=2,
+    emit_timings=false,
+  )
+  assert_eq(rep2.pkg_count, 3)
+  assert_eq(rep2.cache_hits, 3)
+  assert_true(
+    @fs.read_text(join_path(p_c, "_gmbt_c.mbt")).contains("@pkg_a.val_a()"),
+  )
+}
+
+///|
+test "regression: F 1.2 .fidx CST eligibility rejects implicit monomorphs, HKT traits, ItemMacroItem, and special TestItem" {
+  // Implicitly-monomorphized FnItems
+  let (_, ok_where) = extract_file_sig_skeleton(
+    "pub fn[T] f(x : T) -> T where T : Show { x }\n",
+  )
+  assert_false(ok_where)
+  let (_, ok_tuple_bound) = extract_file_sig_skeleton(
+    "pub fn[T : Tuple] f(x : T) -> T { x }\n",
+  )
+  assert_false(ok_tuple_bound)
+  let (_, ok_named_tuple_bound) = extract_file_sig_skeleton(
+    "pub fn[R : NamedTuple] f(x : R) -> R { x }\n",
+  )
+  assert_false(ok_named_tuple_bound)
+  let (_, ok_label_bound) = extract_file_sig_skeleton(
+    "pub fn[K : Label] f() -> Int { 1 }\n",
+  )
+  assert_false(ok_label_bound)
+  let (_, ok_const_param) = extract_file_sig_skeleton(
+    "pub fn[const N : Int32] f() -> Int { 1 }\n",
+  )
+  assert_false(ok_const_param)
+  let (_, ok_hkt_fn) = extract_file_sig_skeleton(
+    "pub fn[F[_], A] f(x : F[A]) -> F[A] { x }\n",
+  )
+  assert_false(ok_hkt_fn)
+  let (_, ok_intrinsic) = extract_file_sig_skeleton(
+    "#graft.intrinsic(\"foo\")\npub fn f(x : Int) -> Int { x }\n",
+  )
+  assert_false(ok_intrinsic)
+  let (_, ok_phantom) = extract_file_sig_skeleton(
+    "#graft.phantom(T)\npub struct Marker[T] { v : Int }\n",
+  )
+  assert_false(ok_phantom)
+  let (_, ok_splice) = extract_file_sig_skeleton(
+    "pub fn[T] f(x : (Int, ..T)) -> Int { 1 }\n",
+  )
+  assert_false(ok_splice)
+  let (_, ok_assoc_proj) = extract_file_sig_skeleton(
+    "pub fn[T] f(x : T::Item) -> Int { 1 }\n",
+  )
+  assert_false(ok_assoc_proj)
+  let (_, ok_match_ty) = extract_file_sig_skeleton(
+    "pub fn[T] f(x : match T { Int => String; _ => Int }) -> Int { 1 }\n",
+  )
+  assert_false(ok_match_ty)
+
+  // HKT trait via WhereClause
+  let (_, ok_hkt_trait) = extract_file_sig_skeleton(
+    "pub trait Functor where Self[_] {\n  map[A, B](Self[A], (A) -> B) -> Self[B]\n}\n",
+  )
+  assert_false(ok_hkt_trait)
+
+  // ItemMacroItem
+  let (_, ok_item_macro) = extract_file_sig_skeleton(
+    "@mac.gen_items! {\n  foo\n}\n",
+  )
+  assert_false(ok_item_macro)
+
+  // TestItem with #inline match
+  let (_, ok_inline_test) = extract_file_sig_skeleton(
+    "test \"t\" {\n  let _ = #inline match 1 { _ => 2 }\n}\n",
+  )
+  assert_false(ok_inline_test)
+
+  // Ordinary FnItem with using(...) and string literals mentioning "#@" / "#inline" stays eligible
+  let (_, ok_plain) = extract_file_sig_skeleton(
+    "pub fn render(x : Int) using (ctx : Int) -> String {\n  let _ = \"#@\"\n  let _ = \"#inline\"\n  \"\\{x + ctx}\"\n}\n",
+  )
+  assert_true(ok_plain)
+}
+
+///|
+async test "regression: F 1.1 skip_main_compile preserves pkg.generated.gmbti and bb_tests and invalidates on gmbti drift" {
+  prewarm_core_builtin_for_incr_tests()
+  let root = @fs.tmpdir(prefix="graft_reg_f11_")
+  defer {
+    @fs.remove(root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let cache_dir = join_path(root, "cache")
+  let pkg_dir = join_path(root, "pkg")
+  @fs.mkdir(pkg_dir, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(pkg_dir, "moon.mod"),
+    "name = \"acme/f11_gmbti\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(pkg_dir, "moon.pkg"),
+    "\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(pkg_dir, "a.gmbt"),
+    "pub fn add_ctx(x : Int) using (base : Int) -> Int {\n  x + base\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(pkg_dir, "b.gmbt"),
+    "pub fn helper() -> Int { 1 }\n",
+    create_mode=CreateOrTruncate,
+  )
+  let bb_path = join_path(pkg_dir, "a_test.gmbt")
+  @fs.write_text(
+    bb_path,
+    "test \"bb1\" {\n  given base : Int = 10\n  assert_eq(@f11_gmbti.add_ctx(5), 15)\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  // 1. Cold build writes pkg.generated.gmbti (for `using` signature) and `.fidx`.
+  let (_, r1) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r1.cache_hits, 0)
+  let gmbti_path = join_path(pkg_dir, "pkg.generated.gmbti")
+  assert_true(@fs.exists(gmbti_path))
+  let gmbti_before = @fs.read_text(gmbti_path)
+  assert_true(gmbti_before.contains("add_ctx"))
+
+  // 2. Edit ONLY `a_test.gmbt`: triggers `skip_main_compile = true` (`cached_files == 2`).
+  //    `pkg.generated.gmbti` MUST remain intact and `a_test.gmbt` MUST resolve `add_ctx`'s `using` sig!
+  @fs.write_text(
+    bb_path,
+    "test \"bb2\" {\n  given base : Int = 20\n  assert_eq(@f11_gmbti.add_ctx(5), 25)\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r2) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r2.cache_hits, 0)
+  assert_eq(r2.timings.length(), 1)
+  assert_eq(r2.timings[0].cached_files, 2)
+  assert_true(@fs.exists(gmbti_path))
+  assert_eq(@fs.read_text(gmbti_path), gmbti_before)
+  assert_true(
+    @fs.read_text(join_path(pkg_dir, "_gmbt_a_test.mbt")).contains("add_ctx(5, base)"),
+  )
+
+  // 3. Delete `pkg.generated.gmbti` and edit `a_test.gmbt` again: `.fidx` MUST detect
+  //    missing `pkg.generated.gmbti`, fall back to full `Main` compile (`cached_files == 0`),
+  //    and regenerate `pkg.generated.gmbti`!
+  @fs.remove(gmbti_path)
+  @fs.write_text(
+    bb_path,
+    "test \"bb3\" {\n  given base : Int = 30\n  assert_eq(@f11_gmbti.add_ctx(5), 35)\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r3) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r3.timings.length(), 1)
+  assert_eq(r3.timings[0].cached_files, 0)
+  assert_true(@fs.exists(gmbti_path))
+  assert_eq(@fs.read_text(gmbti_path), gmbti_before)
+}
+
+///|
+async test "regression: F 1.3 .fidx fires on macro-using packages and invalidates when macro plugin changes" {
+  prewarm_core_builtin_for_incr_tests()
+  let root = @fs.tmpdir(prefix="graft_reg_f13_")
+  defer {
+    @fs.remove(root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let cache_dir = join_path(root, "cache")
+  let mod_dir = join_path(root, "mod")
+  let mac_dir = join_path(mod_dir, "mac")
+  let app_dir = join_path(mod_dir, "app")
+  @fs.mkdir(mac_dir, recursive=true, allow_existing=true)
+  @fs.mkdir(app_dir, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(mod_dir, "moon.mod"),
+    "name = \"acme/f13_mac\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(mac_dir, "graft.pkg"),
+    "macro = true\n",
+    create_mode=CreateOrTruncate,
+  )
+  let mac_mbt = join_path(mac_dir, "mac.mbt")
+  let mac_v1 =
+    #|pub(all) enum QuoteNode { Tokens(String) }
+    #|pub(all) struct Quote { nodes : Array[QuoteNode] }
+    #|pub(all) enum TermOut { Quoted(quote~ : Quote, ty~ : Unit?, detail~ : String, embedded_language~ : String?) }
+    #|
+    #|#graft.term_elab("num")
+    #|pub fn expand_num(_ctx, _site) {
+    #|  Quoted(quote={ nodes: [Tokens("11")], }, ty=None, detail="num", embedded_language=None)
+    #|}
+    #|
+  @fs.write_text(
+    mac_mbt,
+    mac_v1,
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(join_path(app_dir, "moon.pkg"), "\n", create_mode=CreateOrTruncate)
+  @fs.write_text(
+    join_path(app_dir, "graft.pkg"),
+    "uses {\n  \"acme/f13_mac/mac\" @mac,\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let a_path = join_path(app_dir, "a.gmbt")
+  let b_path = join_path(app_dir, "b.gmbt")
+  @fs.write_text(
+    a_path,
+    "pub fn fa() -> Int {\n  @mac.num!()\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    b_path,
+    "pub fn fb() -> Int {\n  fa() + 1\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  let (_, r1) = sync_pkg_dir_unified(
+    app_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r1.timings[0].cached_files, 0)
+  assert_true(@fs.read_text(join_path(app_dir, "_gmbt_a.mbt")).contains("11"))
+
+  // Body edit in `b.gmbt`: `a.gmbt` (which uses `@mac.num!()`) is reused via `.fidx`!
+  @fs.write_text(
+    b_path,
+    "pub fn fb() -> Int {\n  fa() + 2\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r2) = sync_pkg_dir_unified(
+    app_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r2.timings[0].cached_files, 1)
+
+  // Macro plugin edit (`11` -> `22`): MUST invalidate `.fidx` AND `.incr`!
+  let mac_v2 =
+    #|pub(all) enum QuoteNode { Tokens(String) }
+    #|pub(all) struct Quote { nodes : Array[QuoteNode] }
+    #|pub(all) enum TermOut { Quoted(quote~ : Quote, ty~ : Unit?, detail~ : String, embedded_language~ : String?) }
+    #|
+    #|#graft.term_elab("num")
+    #|pub fn expand_num(_ctx, _site) {
+    #|  Quoted(quote={ nodes: [Tokens("22")], }, ty=None, detail="num", embedded_language=None)
+    #|}
+    #|
+  @fs.write_text(
+    mac_mbt,
+    mac_v2,
+    create_mode=CreateOrTruncate,
+  )
+  let (_, r3) = sync_pkg_dir_unified(
+    app_dir,
+    cache_dir~,
+    quiet=true,
+    include_tests=false,
+    load_segment_maps=false,
+    collect_timings=true,
+  )
+  assert_eq(r3.cache_hits, 0)
+  assert_eq(r3.timings[0].cached_files, 0)
+  assert_true(@fs.read_text(join_path(app_dir, "_gmbt_a.mbt")).contains("22"))
+}
+
+///|
+async test "regression: F 2.1 already_emitted_specs prevents duplicate generic _gmbt_* specs in WhiteboxTest" {
+  prewarm_core_builtin_for_incr_tests()
+  let root = @fs.tmpdir(prefix="graft_reg_f21_")
+  defer {
+    @fs.remove(root, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let cache_dir = join_path(root, "cache")
+  let pkg_dir = join_path(root, "pkg")
+  @fs.mkdir(pkg_dir, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(pkg_dir, "moon.mod"),
+    "name = \"acme/f21_specs\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(join_path(pkg_dir, "moon.pkg"), "\n", create_mode=CreateOrTruncate)
+  @fs.write_text(
+    join_path(pkg_dir, "graft.pkg"),
+    "mbt_compat = \"off\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  let f21_lib_src =
+    #|#graft.monomorph
+    #|fn[T : Tuple, U] tag_pair(t : T, u : U) -> U {
+    #|  let _ = t
+    #|  if false {
+    #|    return u
+    #|  }
+    #|  u
+    #|}
+    #|
+    #|fn[U] main_caller(u : U) -> U {
+    #|  tag_pair((1, 2), u)
+    #|}
+    #|
+    #|pub fn entry() -> Int {
+    #|  main_caller(42)
+    #|}
+    #|
+  @fs.write_text(
+    join_path(pkg_dir, "lib.gmbt"),
+    f21_lib_src,
+    create_mode=CreateOrTruncate,
+  )
+  let f21_wb_src =
+    #|test "wb calls same monomorph specialization as main" {
+    #|  assert_eq(tag_pair((3, 4), 99), 99)
+    #|}
+    #|
+  @fs.write_text(
+    join_path(pkg_dir, "lib_wbtest.gmbt"),
+    f21_wb_src,
+    create_mode=CreateOrTruncate,
+  )
+
+  let (out_opt, _) = sync_pkg_dir_unified(
+    pkg_dir,
+    cache_dir~,
+    quiet=true,
+    load_segment_maps=false,
+  )
+  assert_true(out_opt is Some(_))
+  if out_opt is Some(mo) {
+    assert_false(mo.lowered.emitted_specs.is_empty())
+    let main_code = @fs.read_text(join_path(pkg_dir, "_gmbt_lib.mbt"))
+    let wb_code = @fs.read_text(join_path(pkg_dir, "_gmbt_lib_wbtest.mbt"))
+    for spec_name in mo.lowered.emitted_specs {
+      assert_true(main_code.contains(spec_name))
+      assert_false(wb_code.contains("fn " + spec_name))
+      assert_false(wb_code.contains("fn[U] " + spec_name))
+    }
+  }
+}
+
+///|
+test "regression: F 3.2, F 3.3, F 5.1, and C1 Bug 7 (graftx worker dispatch, CRLF summary, run -j, non-BMP emoji)" {
+  // F 3.2: graftx MUST NOT prepend "run" to "__worker-sync"
+  let worker_tail = resolve_cli_dispatch_tail(
+    true,
+    ["__worker-sync", "--target", "native", "--", "/tmp/pkg"],
+  )
+  assert_eq(
+    worker_tail,
+    ["__worker-sync", "--target", "native", "--", "/tmp/pkg"],
+  )
+  let run_tail = resolve_cli_dispatch_tail(true, ["script.gmbt", "-j", "2"])
+  assert_eq(run_tail, ["run", "script.gmbt", "-j", "2"])
+
+  // F 3.3: CRLF worker summary parses cleanly after strip_trailing_cr
+  let raw_summary = serialize_worker_sync_summary(1, 1, 2) + "\r"
+  let parsed = parse_worker_sync_summary(strip_trailing_cr(raw_summary))
+  assert_true(parsed is Some(_))
+  if parsed is Some(s) {
+    assert_eq(s.pkg_count, 1)
+    assert_eq(s.cache_hits, 1)
+    assert_eq(s.wrote_count, 2)
+  }
+
+  // F 5.1: `-j 2` after positional script in `graft run` or `graftx` is NOT stripped
+  let saved_jobs = cli_jobs.val
+  let saved_timings = cli_timings.val
+  defer {
+    cli_jobs.val = saved_jobs
+    cli_timings.val = saved_timings
+  }
+  cli_jobs.val = 0
+  cli_timings.val = false
+  let kept1 = extract_global_flags([
+    "run", "script.gmbt", "-j", "2", "--timings",
+  ])
+  assert_eq(kept1, ["run", "script.gmbt", "-j", "2", "--timings"])
+  assert_eq(cli_jobs.val, 0)
+  assert_false(cli_timings.val)
+
+  let kept2 = extract_global_flags(
+    ["script.gmbt", "-j", "2"],
+    is_graftx=true,
+  )
+  assert_eq(kept2, ["script.gmbt", "-j", "2"])
+  assert_eq(cli_jobs.val, 0)
+
+  let kept3 = extract_global_flags([
+    "-j", "3", "run", "script.gmbt", "-j", "9",
+  ])
+  assert_eq(kept3, ["run", "script.gmbt", "-j", "9"])
+  assert_eq(cli_jobs.val, 3)
+
+  // C1 Bug 7: non-BMP emoji survives collapse_inline_spaces and sanitize_moonc_summary
+  assert_eq(
+    collapse_inline_spaces("  hello   🚀   world\t\t🔥  "),
+    "hello 🚀 world 🔥",
+  )
+  assert_eq(
+    sanitize_moonc_summary("type mismatch 🚀 on __t0 🔥"),
+    "type mismatch 🚀 on <temp> 🔥",
+  )
+}
+
+///|
+async test "regression: F 4.1 transitive .gmbt -> pure-.mbt -> .gmbt waves and transitive dep_fp_cache eviction" {
+  let ws = @fs.tmpdir(prefix="graft_reg_f41_")
+  defer {
+    @fs.remove(ws, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+  let p_a = join_path(ws, "pkg_a")
+  let p_mid = join_path(ws, "pkg_mid")
+  let p_c = join_path(ws, "pkg_c")
+  @fs.mkdir(p_a, recursive=true, allow_existing=true)
+  @fs.mkdir(p_mid, recursive=true, allow_existing=true)
+  @fs.mkdir(p_c, recursive=true, allow_existing=true)
+  @fs.write_text(
+    join_path(ws, "moon.mod"),
+    "name = \"acme/f41_chain\"\nversion = \"0.1.0\"\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(join_path(p_a, "moon.pkg"), "\n", create_mode=CreateOrTruncate)
+  @fs.write_text(
+    join_path(p_a, "a.gmbt"),
+    "pub fn base() -> Int { 1 }\n",
+    create_mode=CreateOrTruncate,
+  )
+  // Pure `.mbt` bridge package importing `pkg_a`
+  @fs.write_text(
+    join_path(p_mid, "moon.pkg"),
+    "import {\n  \"acme/f41_chain/pkg_a\",\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(p_mid, "mid.mbt"),
+    "pub fn mid() -> Int { @pkg_a.base() + 1 }\n",
+    create_mode=CreateOrTruncate,
+  )
+  // Downstream `.gmbt` package importing only `pkg_mid`
+  @fs.write_text(
+    join_path(p_c, "moon.pkg"),
+    "import {\n  \"acme/f41_chain/pkg_mid\",\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    join_path(p_c, "c.gmbt"),
+    "pub fn top() -> Int { @pkg_mid.mid() + 1 }\n",
+    create_mode=CreateOrTruncate,
+  )
+
+  let levels = topo_levels_gmbt_packages([p_a, p_c])
+  assert_eq(levels.length(), 2)
+  assert_eq(levels[0].length(), 1)
+  assert_eq(levels[1].length(), 1)
+  assert_true(levels[0][0].has_suffix("pkg_a"))
+  assert_true(levels[1][0].has_suffix("pkg_c"))
+
+  // Transitive `dep_fp_cache` eviction through reverse edges `pkg_a -> pkg_mid -> pkg_c`
+  let dfpc : Map[String, String] = Map([
+    ("/ws/pkg_a::native::/ws", "fp_a"),
+    ("/ws/pkg_mid::native::/ws", "fp_mid"),
+    ("/ws/pkg_c::native::/ws", "fp_c"),
+    ("/ws/pkg_other::native::/ws", "fp_other"),
+  ])
+  let parents : Map[String, Array[String]] = Map([
+    ("/ws/pkg_a", ["/ws/pkg_mid"]),
+    ("/ws/pkg_mid", ["/ws/pkg_c"]),
+  ])
+  invalidate_dep_fp_cache_for_dir(
+    Some(dfpc),
+    "/ws/pkg_a",
+    dep_fp_parents=parents,
+  )
+  assert_false(dfpc.contains("/ws/pkg_a::native::/ws"))
+  assert_false(dfpc.contains("/ws/pkg_mid::native::/ws"))
+  assert_false(dfpc.contains("/ws/pkg_c::native::/ws"))
+  assert_true(dfpc.contains("/ws/pkg_other::native::/ws"))
+}
+
+///|
+test "regression: C1 Bug 4 apply_early_cutoff_resync does not resurrect moon_diags when last_compile_emitted is false" {
+  let db = @lsp.LspDb::new()
+  let uri = "file:///ws/c1_bug4.gmbt"
+  let out_uri = "file:///ws/_gmbt_c1_bug4.mbt"
+  let src = "pub fn f() -> Int {\n  bad_id\n}\n"
+  let out = "pub fn f() -> Int {\n  bad_id\n}\n"
+  ignore(db.set_document(uri, src, version=1))
+  let seg = @lower.SegmentMap::new(
+    [
+      @lower.SegmentEntry::new(
+        src_file="/ws/c1_bug4.gmbt",
+        src_range=@lower.TextRange::new(0, src.length()),
+        out_range=@lower.TextRange::new(0, out.length()),
+        kind=.Exact,
+        caps=@lower.SegmentCaps::full(),
+      ),
+    ],
+  )
+  db.update_analysis(uri, seg, [], [], out_text=out)
+  let raw_diag_params = Json::object(
+    {
+      "uri": Json::string(out_uri),
+      "diagnostics": Json::array(
+        [
+          Json::object(
+            {
+              "range": Json::object(
+                {
+                  "start": Json::object(
+                    { "line": Json::number(1.0), "character": Json::number(2.0) },
+                  ),
+                  "end": Json::object(
+                    { "line": Json::number(1.0), "character": Json::number(8.0) },
+                  ),
+                },
+              ),
+              "severity": Json::number(1.0),
+              "message": Json::string("Unbound identifier bad_id"),
+            },
+          ),
+        ],
+      ),
+    },
+  )
+  assert_true(@lsp.rewrite_publish_diagnostics(db, raw_diag_params) is Some(_))
+  assert_eq(db.merged_diagnostics(uri).length(), 1)
+
+  let meta = DocSyncMeta::new()
+  meta.moon_opened = true
+  meta.last_sent_code = out
+  meta.last_compiled_text = src
+  meta.last_compiled_green = Some(db.cst_of(uri).root.green())
+  meta.last_upstream_diag_params = Some(raw_diag_params)
+  meta.last_compile_emitted = false
+
+  let st2 = db.set_document(uri, "// comment\n" + src, version=2)
+  st2.set_dirty(false)
+  apply_early_cutoff_resync(db, uri, "/ws", meta, [])
+  assert_eq(db.merged_diagnostics(uri).length(), 0)
+}
+

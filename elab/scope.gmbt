@@ -1,0 +1,1017 @@
+///|
+/// Lexical scope category enforcing block-local `given` rules and hygienic binder tracking.
+#derive(Eq, Debug)
+pub(all) enum ScopeKind {
+  Module
+  Function
+  Block
+  MatchArm
+}
+
+///|
+pub extend ScopeKind with Eq::{equal, not_equal}
+
+///|
+pub extend ScopeKind with Debug::{to_repr}
+
+///|
+/// Active enclosing function/loop control-flow typing context.
+priv struct FunctionCtx {
+  err_ty : @sema.ErrTy
+  is_async : Bool
+  is_nocancel : Bool
+}
+
+///|
+/// Single binding record stored in the persistent lexical environment chain.
+priv struct LocalBinding {
+  name : String
+  id : LocalId
+  ty : @sema.Ty
+  mutable : Bool
+  block : BlockId
+  scope_kind : ScopeKind
+  is_given : Bool
+  scope_set : MacroScopeSetId
+  span : @syn.Span
+}
+
+///|
+/// Returns the binding's source name, falling back to `id.hint()` for anonymous bindings.
+fn LocalBinding::display_name(self : LocalBinding) -> String {
+  if self.name.is_empty() {
+    self.id.hint()
+  } else {
+    self.name
+  }
+}
+
+///|
+/// Persistent immutable lexical environment chain.
+///
+/// Sequential `let` bindings inside the same block share the same `BlockId`, so same-block
+/// `given` ambiguity detection works faithfully while nested blocks (`{ ... }`, `if`, `match`)
+/// allocate a fresh `BlockId` and shadow outer `given` witnesses.
+/// Because the chain is immutable, scope snapshots for postponed tasks and transactional
+/// rollbacks are O(1) pointer copies.
+#@graft_macros.enum_meta
+priv enum LocalEnv {
+  Empty
+  Bind(LocalBinding, LocalEnv)
+}
+
+///|
+/// O(1) immutable snapshot of the active lexical environment, block frame, scope kind, level,
+/// and branch-local `inline match` refinement facts.
+priv struct ScopeSnapshot {
+  env : LocalEnv
+  scope_id : ScopeId
+  block : BlockId
+  kind : ScopeKind
+  level : Int32
+  call_scope_set : MacroScopeSetId
+  local_eq : Array[(SkolemId, @sema.Ty)]?
+  local_ty_eq : Array[(@sema.Ty, @sema.Ty)]?
+  local_apart : Array[(@sema.Ty, @sema.MatchTyPat)]?
+  local_bounds : Array[(@sema.Ty, @sema.TraitId)]?
+  local_all : Array[@sema.AllConstraint]?
+  untouchable_level : Int32
+}
+
+///|
+/// Complete replay context captured by `ConstraintEntry` and `ElabCheckpoint` so
+/// postponed elaborations execute with the exact lexical, control-flow, type-parameter,
+/// macro-hygiene, and refinement state active at postponement time.
+priv struct ReplayContext {
+  scope_snap : ScopeSnapshot
+  fn_stack : Array[FunctionCtx]
+  try_depth : Int32
+  active_effect_barriers : Int32
+  cur_err_ty : @sema.Ty?
+  cur_ret_ty : @sema.Ty?
+  span_override : @syn.Span?
+  type_param_scopes : Array[Array[String]]
+  hkt_param_scopes : Array[Array[String]]
+  const_param_scopes : Array[Map[String, @sema.ErasedTypeParamKind]]
+  shadowed_pat_skolems : Array[Map[String, @sema.Ty]]
+  local_where_bounds : Array[CoreWhereBound]
+  quote_scope_by_offset : Map[Int32, Int32]
+  quote_call_scope : MacroScopeSetId
+}
+
+///|
+fn BodyElabCtx::snapshot_scopes(self : BodyElabCtx) -> ScopeSnapshot {
+  {
+    env: self.local_env,
+    scope_id: self.cur_scope_id,
+    block: self.cur_block,
+    kind: self.cur_scope_kind,
+    level: self.cur_level,
+    call_scope_set: self.cur_macro_scope,
+    local_eq: if self.local_eq.is_empty() {
+      None
+    } else {
+      Some(self.local_eq.copy())
+    },
+    local_ty_eq: if self.local_ty_eq.is_empty() {
+      None
+    } else {
+      Some(self.local_ty_eq.copy())
+    },
+    local_apart: if self.local_apart.is_empty() {
+      None
+    } else {
+      Some(self.local_apart.copy())
+    },
+    local_bounds: if self.local_bounds.is_empty() {
+      None
+    } else {
+      Some(self.local_bounds.copy())
+    },
+    local_all: if self.local_all.is_empty() {
+      None
+    } else {
+      Some(self.local_all.copy())
+    },
+    untouchable_level: self.untouchable_level,
+  }
+}
+
+///|
+fn BodyElabCtx::restore_scopes(
+  self : BodyElabCtx,
+  snap : ScopeSnapshot,
+) -> Unit {
+  self.local_env = snap.env
+  self.cur_scope_id = snap.scope_id
+  self.cur_block = snap.block
+  self.cur_scope_kind = snap.kind
+  self.cur_level = snap.level
+  self.cur_macro_scope = snap.call_scope_set
+  match snap.local_eq {
+    None => if !self.local_eq.is_empty() { self.local_eq.clear() }
+    Some(arr) => {
+      self.local_eq.clear()
+      for x in arr {
+        self.local_eq.push(x)
+      }
+    }
+  }
+  match snap.local_ty_eq {
+    None => if !self.local_ty_eq.is_empty() { self.local_ty_eq.clear() }
+    Some(arr) => {
+      self.local_ty_eq.clear()
+      for x in arr {
+        self.local_ty_eq.push(x)
+      }
+    }
+  }
+  match snap.local_apart {
+    None => if !self.local_apart.is_empty() { self.local_apart.clear() }
+    Some(arr) => {
+      self.local_apart.clear()
+      for x in arr {
+        self.local_apart.push(x)
+      }
+    }
+  }
+  match snap.local_bounds {
+    None => if !self.local_bounds.is_empty() { self.local_bounds.clear() }
+    Some(arr) => {
+      self.local_bounds.clear()
+      for x in arr {
+        self.local_bounds.push(x)
+      }
+    }
+  }
+  match snap.local_all {
+    None => if !self.local_all.is_empty() { self.local_all.clear() }
+    Some(arr) => {
+      self.local_all.clear()
+      for x in arr {
+        self.local_all.push(x)
+      }
+    }
+  }
+  self.untouchable_level = snap.untouchable_level
+}
+
+///|
+fn BodyElabCtx::snapshot_replay_ctx(self : BodyElabCtx) -> ReplayContext {
+  let qmap : Map[Int32, Int32] = Map([])
+  for k, v in self.quote_scope_by_offset {
+    qmap[k] = v
+  }
+  {
+    scope_snap: self.snapshot_scopes(),
+    fn_stack: self.fn_stack.copy(),
+    try_depth: self.try_depth,
+    active_effect_barriers: self.active_effect_barriers,
+    cur_err_ty: self.cur_err_ty,
+    cur_ret_ty: self.cur_ret_ty,
+    span_override: self.span_override,
+    type_param_scopes: self.type_param_scopes.map(fn(a) { a.copy() }),
+    hkt_param_scopes: self.hkt_param_scopes.map(fn(a) { a.copy() }),
+    const_param_scopes: self.const_param_scopes.map(fn(m) { m.copy() }),
+    shadowed_pat_skolems: self.shadowed_pat_skolems.map(fn(m) { m.copy() }),
+    local_where_bounds: self.local_where_bounds.copy(),
+    quote_scope_by_offset: qmap,
+    quote_call_scope: self.quote_call_scope,
+  }
+}
+
+///|
+fn BodyElabCtx::restore_replay_ctx(
+  self : BodyElabCtx,
+  rc : ReplayContext,
+) -> Unit {
+  self.restore_scopes(rc.scope_snap)
+  self.fn_stack.clear()
+  for f in rc.fn_stack {
+    self.fn_stack.push(f)
+  }
+  self.try_depth = rc.try_depth
+  self.active_effect_barriers = rc.active_effect_barriers
+  self.cur_err_ty = rc.cur_err_ty
+  self.cur_ret_ty = rc.cur_ret_ty
+  self.span_override = rc.span_override
+  self.type_param_scopes.clear()
+  for a in rc.type_param_scopes {
+    self.type_param_scopes.push(a.copy())
+  }
+  self.hkt_param_scopes.clear()
+  for a in rc.hkt_param_scopes {
+    self.hkt_param_scopes.push(a.copy())
+  }
+  self.const_param_scopes.clear()
+  for m in rc.const_param_scopes {
+    self.const_param_scopes.push(m.copy())
+  }
+  self.shadowed_pat_skolems.clear()
+  for m in rc.shadowed_pat_skolems {
+    self.shadowed_pat_skolems.push(m.copy())
+  }
+  self.local_where_bounds.clear()
+  for wb in rc.local_where_bounds {
+    self.local_where_bounds.push(wb)
+  }
+  let qmap : Map[Int32, Int32] = Map([])
+  for k, v in rc.quote_scope_by_offset {
+    qmap[k] = v
+  }
+  self.quote_scope_by_offset = qmap
+  self.quote_call_scope = rc.quote_call_scope
+}
+
+///|
+/// Candidate record for unified sets-of-scopes maximal-subset hygiene resolution.
+priv struct HygieneCand[T] {
+  value : T
+  scope_set : MacroScopeSetId
+  frame_depth : Int32
+}
+
+///|
+/// Outcome of unified maximal-subset hygiene resolution over `M_bind ⊆ M_call`.
+#@graft_macros.enum_meta
+priv enum HygieneResolve[T] {
+  NoneFound
+  Unique(T)
+  Ambiguous(Array[T])
+}
+
+///|
+fn[T] retain_maximal_hygiene_cands(eligible : Array[HygieneCand[T]]) using (
+  table : @sema.MacroScopeTable,
+) -> Array[HygieneCand[T]] {
+  let maximal : Array[HygieneCand[T]] = []
+  for c in eligible {
+    let mut dominated = false
+    for other in eligible {
+      if c.scope_set != other.scope_set &&
+        table.is_subset(c.scope_set, other.scope_set) {
+        dominated = true
+        break
+      }
+    }
+    if !dominated {
+      maximal.push(c)
+    }
+  }
+  maximal
+}
+
+///|
+/// Single shared maximal-subset sets-of-scopes resolver enforcing `M_bind ⊆ M_call`,
+/// subset-lattice maximality, innermost lexical frame tie-breaking, and `same_block_shadow`.
+fn[T] resolve_flatt_hygiene(
+  table : @sema.MacroScopeTable,
+  call_scope_set : MacroScopeSetId,
+  cands : Array[HygieneCand[T]],
+  same_block_shadow~ : Bool,
+) -> HygieneResolve[T] {
+  given scope_table : @sema.MacroScopeTable = table
+  let eligible : Array[HygieneCand[T]] = []
+  for c in cands {
+    if table.is_subset(c.scope_set, call_scope_set) {
+      eligible.push(c)
+    }
+  }
+  if eligible.is_empty() {
+    return HygieneResolve::NoneFound
+  }
+  let maximal = retain_maximal_hygiene_cands(eligible)
+  let top_scope = maximal[0].scope_set
+  for m in maximal {
+    if m.scope_set != top_scope {
+      return HygieneResolve::Ambiguous(maximal.map(fn(x) { x.value }))
+    }
+  }
+  let mut max_depth = maximal[0].frame_depth
+  for m in maximal {
+    if m.frame_depth > max_depth {
+      max_depth = m.frame_depth
+    }
+  }
+  let innermost = maximal.filter(fn(m) { m.frame_depth == max_depth })
+  if innermost.length() == 1 || same_block_shadow {
+    HygieneResolve::Unique(innermost[0].value)
+  } else {
+    HygieneResolve::Ambiguous(innermost.map(fn(x) { x.value }))
+  }
+}
+
+///|
+fn refine_ty_or_zonk(ty : @sema.Ty, span : @syn.Span) using (
+  ctx : BodyElabCtx,
+) -> @sema.Ty {
+  ctx.refine_ty(ty, span~) catch {
+    _ => ctx.meta_ctx.zonk(ty)
+  }
+}
+
+///|
+fn commit_given_witness(
+  binding : LocalBinding,
+  target : @sema.Ty,
+  span : @syn.Span,
+) using (ctx : BodyElabCtx) -> CoreExpr raise ElabError {
+  let cand_ty = refine_ty_or_zonk(binding.ty, span)
+  let cur_rt = refine_ty_or_zonk(target, span)
+  ctx.unify(cur_rt, cand_ty, span~)
+  let final_ty = ctx.meta_ctx.zonk(cur_rt)
+  ctx.record_info(span, .ImplicitInject(binding.display_name(), final_ty))
+  CoreExpr::Local(binding.id, ty=final_ty, span~)
+}
+
+///|
+/// Returns the active lexical `BlockId`.
+pub fn BodyElabCtx::current_block(self : BodyElabCtx) -> BlockId {
+  self.cur_block
+}
+
+///|
+/// Returns the active quantification / skolem scope level.
+pub fn BodyElabCtx::current_level(self : BodyElabCtx) -> Int32 {
+  self.cur_level
+}
+
+///|
+/// Returns the active call-site `MacroScopeSetId`.
+pub fn BodyElabCtx::current_macro_scope(self : BodyElabCtx) -> MacroScopeSetId {
+  self.cur_macro_scope
+}
+
+///|
+/// Returns the macro scope interner table for this elaboration context.
+pub fn BodyElabCtx::macro_scopes(self : BodyElabCtx) -> @sema.MacroScopeTable {
+  self.macro_scopes
+}
+
+///|
+fn BodyElabCtx::restore_macro_scope(
+  self : BodyElabCtx,
+  prev : MacroScopeSetId,
+) -> Unit {
+  self.cur_macro_scope = prev
+}
+
+///|
+fn BodyElabCtx::restore_level(self : BodyElabCtx, prev : Int32) -> Unit {
+  self.cur_level = prev
+}
+
+///|
+/// Executes `f` under a specific call-site `MacroScopeSetId`.
+pub fn[T] BodyElabCtx::with_macro_scope(
+  self : BodyElabCtx,
+  scope_set : MacroScopeSetId,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  let prev = self.cur_macro_scope
+  self.cur_macro_scope = scope_set
+  defer self.restore_macro_scope(prev)
+  f()
+}
+
+///|
+/// Executes `f` at an incremented quantification / skolem level (`cur_level + 1`).
+pub fn[T] BodyElabCtx::with_level(
+  self : BodyElabCtx,
+  f : (Int32) -> T raise ElabError,
+) -> T raise ElabError {
+  let prev = self.cur_level
+  let next = prev + 1
+  self.cur_level = next
+  defer self.restore_level(prev)
+  f(next)
+}
+
+///|
+/// Allocates a fresh hygienic `LocalId` carrying the exact `ScopeId` of the active frame.
+pub fn BodyElabCtx::fresh_local(self : BodyElabCtx, hint : String) -> LocalId {
+  let id = self.next_local.val
+  self.next_local.val += 1
+  LocalId::synthetic(id~, hint~, scope=self.cur_scope_id)
+}
+
+///|
+/// Pushes a new lexical block frame (fresh `ScopeId` and `BlockId`).
+pub fn BodyElabCtx::push_scope(
+  self : BodyElabCtx,
+  kind~ : ScopeKind = Block,
+) -> Unit {
+  self.scope_stack.push(self.snapshot_scopes())
+  let sid = ScopeId::from_raw(self.next_scope.val)
+  self.next_scope.val += 1
+  let bid = @sema.BlockId::from_raw(self.next_block.val)
+  self.next_block.val += 1
+  self.cur_scope_id = sid
+  self.cur_block = bid
+  self.cur_scope_kind = kind
+}
+
+///|
+/// Pops the innermost lexical block frame, restoring the enclosing persistent `LocalEnv`.
+pub fn BodyElabCtx::pop_scope(self : BodyElabCtx) -> Unit {
+  if self.scope_stack.pop() is Some(prev) {
+    self.restore_scopes(prev)
+  }
+}
+
+///|
+/// Executes `f` inside a fresh lexical scope frame, guaranteeing pop even when `f` raises.
+pub fn[T] BodyElabCtx::with_scope(
+  self : BodyElabCtx,
+  kind~ : ScopeKind = Block,
+  f : () -> T raise ElabError,
+) -> T raise ElabError {
+  self.push_scope(kind~)
+  defer self.pop_scope()
+  f()
+}
+
+///|
+/// Returns whether `ty` has a rigid head permitted in `using` / `given` declarations.
+fn is_rigid_using_head(ty : @sema.Ty) -> Bool {
+  match ty {
+    Prim(_)
+    | Named(..)
+    | Option(_)
+    | Arrow(..)
+    | TraitObj(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | Tuple(_)
+    | NamedTuple(_) => true
+    FnFromTuple(args~, ..) => args is Tuple(_)
+    Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | TupleSpine(_)
+    | RowSpine(_)
+    | AssocProj(..)
+    | MatchTypeApp(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | CompileError(_)
+    | Error => false
+  }
+}
+
+///|
+/// Enforces the `using`/`given` rigid-head wall.
+fn validate_using_rigid_head(
+  name~ : String,
+  ty : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit raise ElabError {
+  if !is_rigid_using_head(ty) {
+    raise UsingNonRigidHead(name~, ty~, span~)
+  }
+}
+
+///|
+/// Validates a `using` parameter type in this elaboration context (zonking metas first).
+pub fn BodyElabCtx::validate_using_param(
+  self : BodyElabCtx,
+  name~ : String,
+  ty : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit raise ElabError {
+  validate_using_rigid_head(name~, self.meta_ctx.zonk(ty), span~)
+}
+
+///|
+/// Binds a local variable in the active `BlockId` of the persistent `LocalEnv`.
+pub fn BodyElabCtx::bind_local(
+  self : BodyElabCtx,
+  name : String,
+  ty : @sema.Ty,
+  mutable~ : Bool = false,
+  is_given~ : Bool = false,
+  scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> LocalId {
+  let id = self.fresh_local(name)
+  self.bind_existing_local(name, id, ty, mutable~, is_given~, scope_set~, span~)
+  id
+}
+
+///|
+/// Binds a local variable with strict module-scope `given` rejection and rigid-head checking.
+pub fn BodyElabCtx::bind_local_checked(
+  self : BodyElabCtx,
+  name : String,
+  ty : @sema.Ty,
+  mutable~ : Bool = false,
+  is_given~ : Bool = false,
+  scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> LocalId raise ElabError {
+  if is_given && self.cur_scope_kind is Module {
+    raise TopLevelGiven(span~)
+  }
+  if is_given {
+    given cur_ctx : BodyElabCtx = self
+    let zty = refine_ty_or_zonk(ty, span)
+    if self.meta_ctx.is_outermost_meta(zty) is Some(mid) {
+      let cond : WakeCond =.WaitAll([mid])
+      self.postpone(
+        cond~,
+        span~,
+        reason=@graft_macros.fmt_str!(
+          "validating rigid head on `given` binding '{:s}' after type settles",
+          name,
+        ),
+        fn(c) raise ElabError {
+          given task_ctx : BodyElabCtx = c
+          let solved = refine_ty_or_zonk(ty, span)
+          if c.meta_ctx.is_outermost_meta(solved) is Some(next_mid) {
+            return PostponeOutcome::Retry(WakeCond::WaitAll([next_mid]))
+          }
+          if !(solved is Error) {
+            validate_using_rigid_head(name~, solved, span~)
+          }
+          PostponeOutcome::Done
+        },
+      )
+    } else if !(zty is Error) {
+      validate_using_rigid_head(name~, zty, span~)
+    }
+  }
+  self.bind_local(name, ty, mutable~, is_given~, scope_set~, span~)
+}
+
+///|
+/// Binds a pre-allocated `LocalId` into the active `LocalEnv` (used by `Or`-pattern
+/// canonicalization and alpha-safe `PreElabLocal`/`PreElabPat` round-tripping).
+fn BodyElabCtx::bind_existing_local(
+  self : BodyElabCtx,
+  name : String,
+  id : LocalId,
+  ty : @sema.Ty,
+  mutable~ : Bool = false,
+  is_given~ : Bool = false,
+  scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Unit {
+  let binding : LocalBinding = {
+    name,
+    id,
+    ty,
+    mutable,
+    block: self.cur_block,
+    scope_kind: self.cur_scope_kind,
+    is_given,
+    scope_set,
+    span,
+  }
+  if self.open_depth > 0 {
+    self.local_registry_trail.push((id.id(), self.local_registry.get(id.id())))
+  }
+  self.local_registry[id.id()] = binding
+  self.local_env =.Bind(binding, self.local_env)
+}
+
+///|
+/// Resolves a `PreElabLocal` slot index to its original `LocalId` and re-binds it
+/// in the active lexical frame while preserving both `orig_binding.name` (keeping
+/// anonymous synthetic `using` params anonymous) and `orig_binding.scope_set` under Flatt hygiene.
+fn BodyElabCtx::bind_pre_elab_local_slot(
+  self : BodyElabCtx,
+  slot : Int32,
+  ty : @sema.Ty,
+  mutable~ : Bool = false,
+  is_given~ : Bool = false,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> LocalId? {
+  if slot < 0 || slot >= self.quote_local_slots.length() {
+    return None
+  }
+  let orig_lid = self.quote_local_slots[slot]
+  let (orig_name, orig_scope) = match self.local_registry.get(orig_lid.id()) {
+    Some(orig_b) => (orig_b.name, orig_b.scope_set)
+    None => (orig_lid.hint(), self.cur_macro_scope)
+  }
+  self.bind_existing_local(
+    orig_name,
+    orig_lid,
+    ty,
+    mutable~,
+    is_given~,
+    scope_set=orig_scope,
+    span~,
+  )
+  Some(orig_lid)
+}
+
+///|
+/// Returns whether `id` corresponds to a mutable local binding in active scopes.
+fn BodyElabCtx::is_local_mutable(self : BodyElabCtx, id : LocalId) -> Bool {
+  match self.local_registry.get(id.id()) {
+    Some(b) => b.mutable
+    None => false
+  }
+}
+
+///|
+fn BodyElabCtx::lookup_local_hygienic(
+  self : BodyElabCtx,
+  name : String,
+  call_scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+) -> HygieneResolve[LocalBinding] {
+  if name.is_empty() {
+    return HygieneResolve::NoneFound
+  }
+  if call_scope_set == @sema.MacroScopeSetId::empty() {
+    let mut cur = self.local_env
+    while cur is Bind(b, parent) {
+      if b.name == name && b.scope_set == call_scope_set {
+        return HygieneResolve::Unique(b)
+      }
+      cur = parent
+    }
+    return HygieneResolve::NoneFound
+  }
+  let cands : Array[HygieneCand[LocalBinding]] = []
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if !b.name.is_empty() && b.name == name {
+      cands.push(
+        { value: b, scope_set: b.scope_set, frame_depth: b.block.raw(), },
+      )
+    }
+    cur = parent
+  }
+  resolve_flatt_hygiene(
+    self.macro_scopes,
+    call_scope_set,
+    cands,
+    same_block_shadow=true,
+  )
+}
+
+///|
+/// Hygienically resolves local `name` via unified maximal-subset sets-of-scopes resolution.
+fn BodyElabCtx::lookup_local(self : BodyElabCtx, name : String) -> (
+  LocalId,
+  @sema.Ty,
+)? {
+  match self.lookup_local_hygienic(name) {
+    Unique(b) => Some((b.id, b.ty))
+    NoneFound | Ambiguous(_) => None
+  }
+}
+
+///|
+/// Checked hygienic lookup raising `Custom` when incomparable macro marks make `name` ambiguous.
+fn BodyElabCtx::lookup_local_checked(
+  self : BodyElabCtx,
+  name : String,
+  span : @syn.Span,
+) -> LocalBinding? raise ElabError {
+  match self.lookup_local_hygienic(name) {
+    Unique(b) => Some(b)
+    NoneFound => None
+    Ambiguous(_) =>
+      raise Custom(
+        message=@graft_macros.fmt_str!(
+          "ambiguous hygienic reference to `{:s}` across incomparable macro scopes",
+          name,
+        ),
+        span~,
+      )
+  }
+}
+
+///|
+/// Collects all bindings introduced in `target_block` in declaration order.
+fn collect_bindings_in_block(
+  env : LocalEnv,
+  target_block : BlockId,
+) -> Array[LocalBinding] {
+  let rev : Array[LocalBinding] = []
+  let mut cur = env
+  while cur is Bind(b, parent) {
+    if b.block == target_block {
+      rev.push(b)
+    } else {
+      break
+    }
+    cur = parent
+  }
+  let out : Array[LocalBinding] = []
+  let mut i = rev.length() - 1
+  while i >= 0 {
+    out.push(rev[i])
+    i -= 1
+  }
+  out
+}
+
+///|
+/// Result of querying a `given` witness for `TermCtx::lookup_given` (HostOp 24).
+priv enum GivenStatus {
+  Found(LocalBinding)
+  NotFound
+  Ambiguous(Array[LocalBinding])
+  Stuck(Array[MetaId])
+}
+
+///|
+/// Probes a block-local `given` witness matching `target_ty` against the frozen
+/// metavariable snapshot without mutating metavariables, propagating definitive
+/// unification failures (`OccursCheck`, `CompileErrorTy`) instead of swallowing them.
+fn BodyElabCtx::probe_given_status_checked(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+  call_scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> GivenStatus raise ElabError {
+  given cur_ctx : BodyElabCtx = self
+  let ztarget = refine_ty_or_zonk(target_ty, span)
+  if self.meta_ctx.is_outermost_meta(ztarget) is Some(mid) {
+    return Stuck([mid])
+  }
+  if ztarget is Error {
+    return NotFound
+  }
+  if !is_rigid_using_head(ztarget) {
+    let metas = self.meta_ctx.collect_unsolved_metas(ztarget)
+    if !metas.is_empty() {
+      return Stuck(metas)
+    }
+    return NotFound
+  }
+  let cands : Array[HygieneCand[LocalBinding]] = []
+  let stuck_metas : Array[MetaId] = []
+  let mut cur = self.local_env
+  while cur is Bind(b, parent) {
+    if b.scope_kind is Module || b.block == @sema.BlockId::module_block() {
+      break
+    }
+    if b.is_given && self.macro_scopes.is_subset(b.scope_set, call_scope_set) {
+      let cand_ty = refine_ty_or_zonk(b.ty, span)
+      let matched = if cand_ty == ztarget {
+        true
+      } else {
+        let entry_depth = self.meta_ctx.open_depth()
+        ignore(self.meta_ctx.checkpoint())
+        defer self.meta_ctx.rollback_to_depth(entry_depth)
+        match (self.unify_status(ztarget, cand_ty) catch {
+          OccursCheck(meta_id~, ty~) =>
+            raise ElabError::OccursCheck(meta_id~, ty~, span~)
+          CompileErrorTy(message~) =>
+            raise ElabError::CompileErrorDiag(message~, span~)
+          _ => .Stuck(metas=[], reasons=[])
+        }) {
+          Solved => true
+          Stuck(metas~, ..) => {
+            for m in metas {
+              if !stuck_metas.contains(m) {
+                stuck_metas.push(m)
+              }
+            }
+            false
+          }
+        }
+      }
+      if matched {
+        cands.push(
+          { value: b, scope_set: b.scope_set, frame_depth: b.block.raw(), },
+        )
+      }
+    }
+    cur = parent
+  }
+  match resolve_flatt_hygiene(
+    self.macro_scopes,
+    call_scope_set,
+    cands,
+    same_block_shadow=false,
+  ) {
+    Unique(chosen) => Found(chosen)
+    Ambiguous(amb) => {
+      let ordered : Array[LocalBinding] = []
+      let mut i = amb.length() - 1
+      while i >= 0 {
+        ordered.push(amb[i])
+        i -= 1
+      }
+      Ambiguous(ordered)
+    }
+    NoneFound =>
+      if !stuck_metas.is_empty() {
+        Stuck(stuck_metas)
+      } else {
+        NotFound
+      }
+  }
+}
+
+///|
+/// Non-raising wrapper of `probe_given_status_checked` for `TermCtx::lookup_given` (HostOp 24).
+fn BodyElabCtx::probe_given_status(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+  call_scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> GivenStatus {
+  self.probe_given_status_checked(target_ty, call_scope_set~, span~) catch {
+    _ => NotFound
+  }
+}
+
+///|
+fn BodyElabCtx::postpone_given_witness(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+  call_scope_set : MacroScopeSetId,
+  blockers : Array[MetaId],
+  span : @syn.Span,
+) -> CoreExpr {
+  let (hid, hexpr) = self.fresh_hole(target_ty, span~)
+  self.postpone(
+    cond=WaitAny(blockers),
+    span~,
+    reason="resolve implicit given/using witness",
+    fn(c) raise ElabError {
+      given cur_ctx : BodyElabCtx = c
+      let ztarget = refine_ty_or_zonk(target_ty, span)
+      match c.probe_given_status_checked(ztarget, call_scope_set~, span~) {
+        Found(chosen) => {
+          let witness = commit_given_witness(chosen, ztarget, span)
+          c.fill_hole(hid, witness)
+          Done
+        }
+        Stuck(next_blockers) if !next_blockers.is_empty() =>
+          Retry(WaitAny(next_blockers))
+        Ambiguous(bindings) => {
+          c.record_ambiguous_implicit_diag(ztarget, bindings, span)
+          let names = bindings.map(fn(b) { b.display_name() })
+          raise AmbiguousImplicit(ty=ztarget, candidates=names, span~)
+        }
+        NotFound | Stuck(_) =>
+          if !(ztarget is Error) &&
+            c.meta_ctx.is_outermost_meta(ztarget) is None &&
+            !is_rigid_using_head(ztarget) {
+            raise UsingNonRigidHead(name="using", ty=ztarget, span~)
+          } else {
+            let err : ElabError =.MissingImplicit(ty=ztarget, span~)
+            c.record_error_diagnostic(err)
+            raise err
+          }
+      }
+    },
+  )
+  hexpr
+}
+
+///|
+/// Resolves a block-local `given` witness matching `target_ty` under the rigid-head gate
+/// and maximal-subset sets-of-scopes hygiene (`M_bind ⊆ M_call`).
+pub fn BodyElabCtx::lookup_given(
+  self : BodyElabCtx,
+  target_ty : @sema.Ty,
+  call_scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> CoreExpr raise ElabError {
+  given cur_ctx : BodyElabCtx = self
+  let ztarget = refine_ty_or_zonk(target_ty, span)
+  if self.meta_ctx.is_outermost_meta(ztarget) is Some(_) || ztarget is Error {
+    raise MissingImplicit(ty=ztarget, span~)
+  }
+  match self.probe_given_status_checked(ztarget, call_scope_set~, span~) {
+    Found(chosen) => commit_given_witness(chosen, ztarget, span)
+    Stuck(blockers) if !blockers.is_empty() =>
+      self.postpone_given_witness(ztarget, call_scope_set, blockers, span)
+    Ambiguous(bindings) => {
+      self.record_ambiguous_implicit_diag(ztarget, bindings, span)
+      let names = bindings.map(fn(b) { b.display_name() })
+      raise AmbiguousImplicit(ty=ztarget, candidates=names, span~)
+    }
+    NotFound | Stuck(_) =>
+      if !is_rigid_using_head(ztarget) {
+        raise UsingNonRigidHead(name="using", ty=ztarget, span~)
+      } else {
+        let err : ElabError =.MissingImplicit(ty=ztarget, span~)
+        self.record_error_diagnostic(err)
+        raise err
+      }
+  }
+}
+
+///|
+priv enum UsingSlotChoice {
+  Immediate(LocalBinding, @sema.Ty)
+  Deferred(@sema.Ty, Array[MetaId])
+}
+
+///|
+/// Multi-parameter `using` atomic snapshot probing (order-independent resolution),
+/// postponing slots that are `Stuck` on unsolved metavariables.
+fn BodyElabCtx::resolve_using_params(
+  self : BodyElabCtx,
+  target_tys : Array[@sema.Ty],
+  call_scope_set~ : MacroScopeSetId = self.cur_macro_scope,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Array[CoreExpr] raise ElabError {
+  if target_tys.is_empty() {
+    return []
+  }
+  given cur_ctx : BodyElabCtx = self
+  let refined_targets : Array[@sema.Ty] = []
+  for t in target_tys {
+    refined_targets.push(refine_ty_or_zonk(t, span))
+  }
+  let choices : Array[UsingSlotChoice] = []
+  for target in refined_targets {
+    if target is Error {
+      let err : ElabError =.MissingImplicit(ty=target, span~)
+      self.record_error_diagnostic(err)
+      raise err
+    }
+    match self.probe_given_status_checked(target, call_scope_set~, span~) {
+      Found(binding) => choices.push(Immediate(binding, target))
+      Stuck(blockers) if !blockers.is_empty() =>
+        choices.push(Deferred(target, blockers))
+      Ambiguous(bindings) => {
+        self.record_ambiguous_implicit_diag(target, bindings, span)
+        let names = bindings.map(fn(b) { b.display_name() })
+        raise AmbiguousImplicit(ty=target, candidates=names, span~)
+      }
+      NotFound | Stuck(_) =>
+        if self.meta_ctx.is_outermost_meta(target) is None &&
+          !is_rigid_using_head(target) {
+          raise UsingNonRigidHead(name="using", ty=target, span~)
+        } else {
+          let err : ElabError =.MissingImplicit(ty=target, span~)
+          self.record_error_diagnostic(err)
+          raise err
+        }
+    }
+  }
+  let entry_depth = self.open_depth
+  let cp = self.checkpoint()
+  errdefer self.rollback_to_depth(entry_depth)
+  let witnesses : Array[CoreExpr] = []
+  for item in choices {
+    match item {
+      Immediate(binding, target) =>
+        witnesses.push(commit_given_witness(binding, target, span))
+      Deferred(target, blockers) =>
+        witnesses.push(
+          self.postpone_given_witness(target, call_scope_set, blockers, span),
+        )
+    }
+  }
+  self.commit(cp)
+  witnesses
+}

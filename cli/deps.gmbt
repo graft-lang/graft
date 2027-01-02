@@ -1,0 +1,1606 @@
+///|
+/// Automatic dependency discovery across `moon.pkg`, `moon.mod`, `moon.work`,
+/// `graft.pkg`, and `.mooncakes/`.
+priv struct PkgDeps {
+  pkg_name : String
+  mod_dir : String?
+  work_dir : String?
+  member_dirs : Map[String, String]
+  member_mod_dirs : Map[String, String]
+  imports : Array[@sema.PkgImport]
+  deps_mbti : Array[@syn.MbtiFile]
+  deps_mbti_raw : Map[String, String]
+  deps_gmbti : Array[@iface.GmbtiFile]
+  gmbti_errors : Array[(String, String)]
+}
+
+///|
+/// Ambient module/workspace root search context threaded via `using`/`given`.
+priv struct DepSearchCtx {
+  mod_dir : String?
+  work_dir : String?
+  member_dirs : Map[String, String]
+}
+
+///|
+fn last_segment(path : String) -> String {
+  let mut last : Int32 = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 0x2f {
+      last = i
+    }
+  }
+  if last < 0 {
+    path
+  } else {
+    path.clamped_view(start=last + 1, end=path.length()).to_owned()
+  }
+}
+
+///|
+fn strip_mod_prefix(pkg_path : String, mod_name : String) -> String? {
+  if pkg_path == mod_name {
+    return Some("")
+  }
+  let prefix = @graft_macros.fmt_str!("{:s}/", mod_name)
+  if pkg_path.has_prefix(prefix) {
+    Some(
+      pkg_path.clamped_view(
+        start=prefix.length(),
+        end=pkg_path.length(),
+      ).to_owned(),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+fn relative_subpath(root : String, child : String) -> String {
+  if child == root {
+    return ""
+  }
+  let prefix = if root.has_suffix("/") { root } else { "\{root}/" }
+  if child.has_prefix(prefix) {
+    child.clamped_view(start=prefix.length(), end=child.length()).to_owned()
+  } else {
+    ""
+  }
+}
+
+///|
+/// Like `relative_subpath`, but returns `None` when `child` is not equal to or
+/// strictly inside `root` (preventing callers from collapsing unrelated paths to `""`).
+fn relative_subpath_opt(root : String, child : String) -> String? {
+  if child == root {
+    return Some("")
+  }
+  let prefix = if root.has_suffix("/") { root } else { "\{root}/" }
+  if child.has_prefix(prefix) {
+    Some(
+      child.clamped_view(start=prefix.length(), end=child.length()).to_owned(),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+fn lex_non_trivia(src : String) -> Array[(@cst.GKind, String)] {
+  let raw = @cst.lex_cst(src)
+  let out : Array[(@cst.GKind, String)] = []
+  for tok in raw {
+    if !tok.0.is_trivia() && !tok.0.is_comment() {
+      out.push(tok)
+    }
+  }
+  out
+}
+
+///|
+fn hex_digit_val(cu : Int32) -> Int32 {
+  if cu >= 0x30 && cu <= 0x39 {
+    cu - 0x30
+  } else if cu >= 0x61 && cu <= 0x66 {
+    cu - 0x61 + 10
+  } else if cu >= 0x41 && cu <= 0x46 { cu - 0x41 + 10 } else { -1 }
+}
+
+///|
+fn tok_is(tok : (@cst.GKind, String), kind : @cst.GKind) -> Bool {
+  tok.0 == kind
+}
+
+///|
+fn parse_moon_mod_name(src : String) -> String? {
+  @manifest.parse_moon_mod_name(src)
+}
+
+///|
+fn parse_moon_mod_source(src : String) -> String {
+  @manifest.parse_moon_mod_source(src)
+}
+
+///|
+/// Returns the effective package root directory for a module, honoring `moon.mod`'s
+/// optional `source = "..."` field (defaulting to `mod_dir` when absent or `"."`).
+fn mod_source_root(mod_dir : String, mod_src : String) -> String {
+  let src_sub = parse_moon_mod_source(mod_src)
+  if src_sub.is_empty() || src_sub == "." {
+    mod_dir
+  } else {
+    join_path(mod_dir, src_sub)
+  }
+}
+
+///|
+fn parse_moon_work_members(src : String) -> Array[String] {
+  @manifest.parse_moon_work_members(src)
+}
+
+///|
+priv struct CachedMbti {
+  raw : String
+  file : @syn.MbtiFile
+}
+
+///|
+let mbti_file_cache : Map[String, CachedMbti] = Map([])
+
+///|
+let mbti_cache_mu : @async.Mutex = @async.Mutex::Mutex()
+
+///|
+let mbti_cache_epoch : Ref[Int64] = { val: 0L, }
+
+///|
+let core_builtin_cache : Ref[(@syn.MbtiFile, String)?] = { val: None, }
+
+///|
+let core_builtin_checked : Ref[Bool] = { val: false, }
+
+///|
+let core_builtin_cache_mu : @async.Mutex = @async.Mutex::Mutex()
+
+///|
+/// Explicitly invalidates cached `.mbti` entries (for a single path or all cached paths when empty),
+/// advancing the monotonic epoch under `mbti_cache_mu` so in-flight reads cannot write back stale entries.
+/// Preserves the immutable MoonBit toolchain `core/builtin` cache.
+async fn invalidate_mbti_cache(path~ : String = "") -> Unit noraise {
+  let canon = if path.is_empty() {
+    ""
+  } else {
+    @fs.realpath(path) catch {
+      _ => path
+    }
+  }
+  mbti_cache_mu.acquire()
+  mbti_cache_epoch.val += 1L
+  if path.is_empty() {
+    mbti_file_cache.clear()
+  } else {
+    mbti_file_cache.remove(path)
+    if !canon.is_empty() && canon != path {
+      mbti_file_cache.remove(canon)
+    }
+  }
+  mbti_cache_mu.release()
+}
+
+///|
+fn resolve_moon_core_dir() -> String? {
+  match @env.get_env_var("MOON_HOME") {
+    Some(mh) if !mh.is_empty() => return Some(join_path(mh, "lib/core"))
+    _ => ()
+  }
+  match @env.get_env_var("HOME") {
+    Some(h) if !h.is_empty() => return Some(join_path(h, ".moon/lib/core"))
+    _ => ()
+  }
+  None
+}
+
+///|
+/// Loads and caches an `.mbti` file, returning `(parsed, raw_text)` directly so
+/// concurrent probes never race on a global package-name map. Validates on-disk
+/// existence and raw content under `mbti_cache_mu` with a monotonic epoch fence.
+async fn load_mbti_cached(path : String) -> (@syn.MbtiFile, String)? noraise {
+  let key = @fs.realpath(path) catch {
+    _ => path
+  }
+  mbti_cache_mu.acquire()
+  let start_epoch = mbti_cache_epoch.val
+  mbti_cache_mu.release()
+  let exists = @fs.exists(path) catch {
+    _ => false
+  }
+  if !exists {
+    mbti_cache_mu.acquire()
+    mbti_file_cache.remove(key)
+    if key != path {
+      mbti_file_cache.remove(path)
+    }
+    mbti_cache_mu.release()
+    return None
+  }
+  let src = @fs.read_text(path) catch {
+    _ => return None
+  }
+  mbti_cache_mu.acquire()
+  let hit = match mbti_file_cache.get(key) {
+    Some(cached) if cached.raw == src => Some((cached.file, cached.raw))
+    _ => None
+  }
+  mbti_cache_mu.release()
+  if hit is Some(pair) {
+    return Some(pair)
+  }
+  let parsed = @syn.parse_mbti(src, path~) catch {
+    _ => return None
+  }
+  mbti_cache_mu.acquire()
+  if mbti_cache_epoch.val == start_epoch {
+    mbti_file_cache[key] = { raw: src, file: parsed, }
+  }
+  mbti_cache_mu.release()
+  Some((parsed, src))
+}
+
+///|
+async fn load_core_builtin_mbti() -> (@syn.MbtiFile, String)? noraise {
+  core_builtin_cache_mu.acquire()
+  if core_builtin_checked.val {
+    let cached = core_builtin_cache.val
+    core_builtin_cache_mu.release()
+    return cached
+  }
+  core_builtin_cache_mu.release()
+  let loaded = match resolve_moon_core_dir() {
+    Some(cdir) => {
+      let p = join_path(cdir, "builtin/pkg.generated.mbti")
+      load_mbti_cached(p)
+    }
+    None => None
+  }
+  if loaded is Some(_) {
+    core_builtin_cache_mu.acquire()
+    core_builtin_cache.val = loaded
+    core_builtin_checked.val = true
+    core_builtin_cache_mu.release()
+  }
+  loaded
+}
+
+///|
+fn push_unique_import(
+  bucket : Array[@sema.PkgImport],
+  imp : @sema.PkgImport,
+) -> Unit {
+  let dup = bucket.any(
+    fn(existing) {
+      existing.package_name == imp.package_name && existing.alias_ == imp.alias_
+    },
+  )
+  if !dup {
+    bucket.push(imp)
+  }
+}
+
+///|
+fn manifest_imports_to_sema(
+  imps : Array[@manifest.MoonPkgImport],
+) -> Array[@sema.PkgImport] {
+  imps.map(fn(imp) { { alias_: imp.alias_, package_name: imp.package_name, } })
+}
+
+///|
+/// Parses `import { ... } [for "<scope>"]` blocks from `moon.pkg` matching `target_scope`
+/// (`""` for main, `"test"` for blackbox tests, `"wbtest"` for whitebox tests).
+/// Supports all MoonBit import alias forms: `"pkg" @alias`, `"pkg" as alias`, and `"pkg" as @alias`.
+fn parse_moon_pkg_imports_for_scope(
+  src : String,
+  target_scope : String,
+  active_target~ : String = "",
+) -> (
+  Array[@sema.PkgImport],
+  Array[@sema.PkgImport],
+) {
+  let (user_imps, core_imps) = @manifest.parse_moon_pkg_imports_for_scope(
+    src,
+    target_scope,
+    active_target~,
+  )
+  (manifest_imports_to_sema(user_imps), manifest_imports_to_sema(core_imps))
+}
+
+///|
+fn is_relative_pkg_ref(path : String) -> Bool {
+  path == "." ||
+  path == ".." ||
+  path.has_prefix("./") ||
+  path.has_prefix("../")
+}
+
+///|
+fn extract_graft_pkg_uses_for_scope(
+  mf : @manifest.PkgManifest,
+  target_scope : String,
+) -> (Array[@sema.PkgImport], Array[@sema.PkgImport]) {
+  let buckets : #(
+    user : Array[@sema.PkgImport],
+    core : Array[@sema.PkgImport],
+  ) = #(user = [], core = [])
+  let target : String? = if target_scope.is_empty() {
+    None
+  } else {
+    Some(target_scope)
+  }
+  let scoped_uses = mf.uses_for(target?)
+  if mf.is_macro {
+    let mut has_elab_binding = false
+    for u in scoped_uses {
+      if u.alias_ == "elab" ||
+        canonical_builtin_std_pkg_name(u.package_name) == "graft-lang/std/elab" {
+        has_elab_binding = true
+        break
+      }
+    }
+    if !has_elab_binding && target_scope == "wbtest" {
+      for u in mf.uses_for() {
+        if u.alias_ == "elab" {
+          has_elab_binding = true
+          break
+        }
+      }
+    }
+    if !has_elab_binding {
+      push_unique_import(buckets.user, {
+        alias_: "elab",
+        package_name: "graft-lang/std/elab",
+      })
+    }
+  }
+  for u in scoped_uses {
+    let imp : @sema.PkgImport = {
+      alias_: u.alias_,
+      package_name: canonical_builtin_std_pkg_name(u.package_name),
+    }
+    let bucket = if imp.package_name.has_prefix("moonbitlang/core/") {
+      buckets.core
+    } else {
+      buckets.user
+    }
+    push_unique_import(bucket, imp)
+  }
+  (buckets.user, buckets.core)
+}
+
+///|
+/// Filters out macro-plugin targets from unified `graft.pkg` `uses { ... }`
+/// before loading `.mbti`/`.gmbti` library signatures.
+async fn filter_non_macro_uses_imports(
+  imps : Array[@sema.PkgImport],
+  mod_dir : String?,
+  work_dir : String?,
+  member_dirs : Map[String, String],
+) -> Array[@sema.PkgImport] noraise {
+  let out : Array[@sema.PkgImport] = []
+  for imp in imps {
+    if is_relative_pkg_ref(imp.package_name) {
+      continue
+    }
+    if resolve_pkg_dir(imp.package_name, mod_dir, work_dir, member_dirs)
+      is Some(dep_dir) &&
+      is_macro_kind_pkg_dir(dep_dir) {
+      continue
+    }
+    out.push(imp)
+  }
+  out
+}
+
+///|
+/// Parses compile-time-only `uses { ... } [for "<scope>"]` blocks from `graft.pkg`
+/// natively via `@manifest.parse_pkg_manifest`.
+fn parse_graft_pkg_uses_for_scope(src : String, target_scope : String) -> (
+  Array[@sema.PkgImport],
+  Array[@sema.PkgImport],
+) {
+  let mf = @manifest.parse_pkg_manifest(src, path="graft.pkg") catch {
+    _ => return ([], [])
+  }
+  extract_graft_pkg_uses_for_scope(mf, target_scope)
+}
+
+///|
+fn parse_moon_pkg_imports_all(
+  src : String,
+  active_target~ : String = "",
+) -> (
+  Array[@sema.PkgImport],
+  Array[@sema.PkgImport],
+) {
+  parse_moon_pkg_imports_for_scope(src, "", active_target~)
+}
+
+///|
+fn parse_moon_pkg_imports(
+  src : String,
+  active_target~ : String = "",
+) -> Array[@sema.PkgImport] {
+  parse_moon_pkg_imports_all(src, active_target~).0
+}
+
+///|
+/// Parses `options(targets: { "<file>": [ "<target>", ... ] })` from `moon.pkg`.
+fn parse_moon_pkg_targets(src : String) -> Map[String, Array[String]] {
+  @manifest.parse_moon_pkg_targets(src)
+}
+
+///|
+fn implicit_target_matches(filename : String, active_target : String) -> Bool {
+  let stem = if filename.has_suffix(".gmbt") {
+    filename.clamped_view(start=0, end=filename.length() - 5).to_owned()
+  } else if filename.has_suffix(".mbt") {
+    filename.clamped_view(start=0, end=filename.length() - 4).to_owned()
+  } else {
+    filename
+  }
+  if stem.has_suffix(".js") {
+    return active_target == "js"
+  }
+  if stem.has_suffix(".wasm-gc") {
+    return active_target == "wasm-gc"
+  }
+  if stem.has_suffix(".wasm") {
+    return active_target == "wasm"
+  }
+  if stem.has_suffix(".native") {
+    return active_target == "native"
+  }
+  if stem.has_suffix(".llvm") {
+    return active_target == "llvm"
+  }
+  true
+}
+
+///|
+/// Returns `true` when `filename` is enabled for `active_target` under `targets_map`.
+fn file_matches_target(
+  filename : String,
+  targets_map : Map[String, Array[String]],
+  active_target : String,
+) -> Bool {
+  if targets_map.is_empty() {
+    return implicit_target_matches(filename, active_target)
+  }
+  let rules_opt = match targets_map.get(filename) {
+    Some(r) => Some(r)
+    None =>
+      if filename.has_suffix(".gmbt") {
+        let emitted_name = @manifest.gmbt_output_path(filename)
+        match targets_map.get(emitted_name) {
+          Some(r) => Some(r)
+          None => {
+            let mbt_name = filename.clamped_view(
+              start=0,
+              end=filename.length() - 5,
+            ).to_owned() +
+              ".mbt"
+            targets_map.get(mbt_name)
+          }
+        }
+      } else {
+        None
+      }
+  }
+  guard rules_opt is Some(rules) else {
+    return implicit_target_matches(filename, active_target)
+  }
+  if rules.is_empty() {
+    return false
+  }
+  if rules[0] == "not" {
+    for i in 1..<rules.length() {
+      if rules[i] == active_target {
+        return false
+      }
+    }
+    return true
+  }
+  rules.contains("all") || rules.contains(active_target)
+}
+
+///|
+async fn find_ancestor_with(
+  start_dir : String,
+  marker : String,
+) -> String? noraise {
+  let mut cur = @fs.realpath(start_dir) catch {
+    _ => start_dir
+  }
+  while true {
+    let candidate = join_path(cur, marker)
+    let found = @fs.exists(candidate) catch {
+      _ => false
+    }
+    if found {
+      return Some(cur)
+    }
+    let next = parent_dir(cur)
+    if next == cur {
+      break
+    }
+    cur = next
+  }
+  None
+}
+
+///|
+let moon_tree_pkg_cache : Map[String, Map[String, String]] = Map([])
+
+///|
+let moon_tree_cache_mu : @async.Mutex = @async.Mutex::Mutex()
+
+///|
+let moon_tree_cache_epoch : Ref[Int64] = { val: 0L, }
+
+///|
+async fn invalidate_moon_tree_cache(root~ : String = "") -> Unit noraise {
+  let abs_root = if root.is_empty() {
+    ""
+  } else {
+    @fs.realpath(root) catch {
+      _ => root
+    }
+  }
+  moon_tree_cache_mu.acquire()
+  moon_tree_cache_epoch.val += 1L
+  if root.is_empty() {
+    moon_tree_pkg_cache.clear()
+  } else {
+    moon_tree_pkg_cache.remove(root)
+    if !abs_root.is_empty() && abs_root != root {
+      moon_tree_pkg_cache.remove(abs_root)
+    }
+  }
+  moon_tree_cache_mu.release()
+}
+
+///|
+/// Encodes a MoonBit module name into its `.mooncakes/` directory relative path:
+/// `owner/mod` -> `owner/mod`, multi-slash `owner/a/b` -> `owner/a+b`.
+fn encode_mooncakes_mod_path(mod_name : String) -> String {
+  let parts : Array[String] = []
+  for seg in mod_name.split("/") {
+    parts.push(seg.to_owned())
+  }
+  if parts.length() <= 2 {
+    mod_name
+  } else {
+    let rest : Array[String] = []
+    for i in 1..<parts.length() {
+      rest.push(parts[i])
+    }
+    @graft_macros.fmt_str!("{:s}/{:s}", parts[0], rest.join("+"))
+  }
+}
+
+///|
+/// Parses `moon tree --package --json` output into `(full_pkg_path -> resolved_pkg_dir)`
+/// entries, supporting `"source": {"kind": "local", "path": "..."}`, future global-cache
+/// registry paths (`source.path`), and `.mooncakes/<owner>/<a+b>` multi-slash modules.
+async fn parse_moon_tree_package_json(
+  raw_json : String,
+  root_dir : String,
+) -> Map[String, String] noraise {
+  let out : Map[String, String] = Map([])
+  let parsed : Json = @json.parse(raw_json) catch {
+    _ => return out
+  }
+  guard parsed is Object(top) else { return out }
+  guard top.get("nodes") is Some(Array(nodes)) else { return out }
+  let mod_sroot_cache : Map[String, String] = Map([])
+  for node in nodes {
+    guard node is Object(obj) else { continue }
+    guard obj.get("module") is Some(String(mod_name)) && !mod_name.is_empty() else {
+      continue
+    }
+    let rel = match obj.get("rel") {
+      Some(String(r)) => r
+      _ => ""
+    }
+    let full_pkg = if rel.is_empty() {
+      mod_name
+    } else {
+      @graft_macros.fmt_str!("{:s}/{:s}", mod_name, rel)
+    }
+    let explicit_path : String? = match obj.get("source") {
+      Some(Object(src_obj)) =>
+        match src_obj.get("path") {
+          Some(String(p)) if !p.is_empty() => Some(p)
+          _ => None
+        }
+      _ => None
+    }
+    let mod_root = match explicit_path {
+      Some(p) => if p.has_prefix("/") { p } else { join_path(root_dir, p) }
+      None =>
+        join_path(
+          root_dir,
+          @graft_macros.fmt_str!(
+            ".mooncakes/{:s}",
+            encode_mooncakes_mod_path(mod_name),
+          ),
+        )
+    }
+    let sroot = match mod_sroot_cache.get(mod_root) {
+      Some(sr) => sr
+      None => {
+        let msrc = @fs.read_text(join_path(mod_root, "moon.mod")) catch {
+          _ => ""
+        }
+        let sr = if msrc.is_empty() {
+          mod_root
+        } else {
+          mod_source_root(mod_root, msrc)
+        }
+        mod_sroot_cache[mod_root] = sr
+        sr
+      }
+    }
+    let cand = if rel.is_empty() { sroot } else { join_path(sroot, rel) }
+    out[full_pkg] = cand
+  }
+  out
+}
+
+///|
+async fn load_moon_tree_pkg_map(
+  root_dir : String,
+) -> Map[String, String] noraise {
+  let abs_root = @fs.realpath(root_dir) catch {
+    _ => root_dir
+  }
+  moon_tree_cache_mu.acquire()
+  let start_epoch = moon_tree_cache_epoch.val
+  let cached = moon_tree_pkg_cache.get(abs_root)
+  moon_tree_cache_mu.release()
+  if cached is Some(m) {
+    return m
+  }
+  // Only invoke `moon tree --package --json` when this root actually declares
+  // external dependencies (`moon.work` or non-empty `moon.mod` deps), and pass
+  // an isolated temporary `--target-dir` so `moon tree` never pollutes `root/_build`
+  // or contends on `_build` locks held by a live `moon lsp` process.
+  let has_work = @fs.exists(join_path(abs_root, "moon.work")) catch {
+    _ => false
+  }
+  let has_ext_deps = if has_work {
+    true
+  } else {
+    let msrc = @fs.read_text(join_path(abs_root, "moon.mod")) catch {
+      _ => ""
+    }
+    !msrc.is_empty() && !parse_moon_mod_deps(msrc).is_empty()
+  }
+  let (pkg_map, should_cache) : (Map[String, String], Bool) = if !has_ext_deps {
+    (Map([]), true)
+  } else {
+    let tmp_tdir_opt : String? = Some(
+      @fs.tmpdir(prefix="graft_moon_tree_"),
+    ) catch {
+      _ => None
+    }
+    defer {
+      if tmp_tdir_opt is Some(td) {
+        @fs.remove(td, recursive=true, allow_missing=true) catch {
+          _ => ()
+        }
+      }
+    }
+    let argv : Array[String] = ["tree", "--package", "--json"]
+    if tmp_tdir_opt is Some(td) {
+      argv.push("--target-dir")
+      argv.push(td)
+    }
+    let res_opt = Some(
+      @process.run(
+        "moon",
+        argv,
+        cwd=abs_root,
+        stdin=Empty,
+        stdout=Collect,
+        stderr=Collect,
+        accepted_exit_code=_ => true,
+      ),
+    ) catch {
+      _ => None
+    }
+    match res_opt {
+      Some(proc_res) if proc_res.exit_code == 0 => {
+        let stdout_txt = proc_res.stdout_text() catch {
+          _ => ""
+        }
+        if stdout_txt.is_empty() {
+          (Map([]), true)
+        } else {
+          (parse_moon_tree_package_json(stdout_txt, abs_root), true)
+        }
+      }
+      _ => (Map([]), false)
+    }
+  }
+  if should_cache {
+    moon_tree_cache_mu.acquire()
+    if moon_tree_cache_epoch.val == start_epoch {
+      moon_tree_pkg_cache[abs_root] = pkg_map
+    }
+    moon_tree_cache_mu.release()
+  }
+  pkg_map
+}
+
+///|
+async fn resolve_moon_tree_pkg_dir(
+  root : String,
+  pkg_path : String,
+) -> String? noraise {
+  let pkg_map = load_moon_tree_pkg_map(root)
+  if pkg_map.get(pkg_path) is Some(cand) && is_dir(cand) {
+    return Some(cand)
+  }
+  None
+}
+
+///|
+fn split_mooncakes_mod_sub(pkg_path : String) -> (String, String)? {
+  let mut slash_count : Int32 = 0
+  for i in 0..<pkg_path.length() {
+    if pkg_path.code_unit_at(i) == 0x2f {
+      slash_count += 1
+      if slash_count == 2 {
+        let mod_part = pkg_path.clamped_view(start=0, end=i).to_owned()
+        let sub_part = pkg_path.clamped_view(
+          start=i + 1,
+          end=pkg_path.length(),
+        ).to_owned()
+        return Some((mod_part, sub_part))
+      }
+    }
+  }
+  None
+}
+
+///|
+async fn resolve_mooncakes_pkg_dir(
+  root : String,
+  pkg_path : String,
+) -> String? noraise {
+  let direct = join_path(
+    root,
+    @graft_macros.fmt_str!(".mooncakes/{:s}", pkg_path),
+  )
+  if is_dir(direct) {
+    return Some(direct)
+  }
+  if split_mooncakes_mod_sub(pkg_path) is Some((mod_part, sub_part)) {
+    let mod_root = join_path(
+      root,
+      @graft_macros.fmt_str!(".mooncakes/{:s}", mod_part),
+    )
+    if is_dir(mod_root) {
+      let msrc = @fs.read_text(join_path(mod_root, "moon.mod")) catch {
+        _ => ""
+      }
+      if !msrc.is_empty() {
+        let sroot = mod_source_root(mod_root, msrc)
+        let cand = if sub_part.is_empty() {
+          sroot
+        } else {
+          join_path(sroot, sub_part)
+        }
+        if is_dir(cand) {
+          return Some(cand)
+        }
+      }
+    }
+  }
+  // Multi-slash module fallback (`user/a/b/sub` -> `.mooncakes/user/a+b/...`).
+  let segs : Array[String] = []
+  for seg in pkg_path.split("/") {
+    segs.push(seg.to_owned())
+  }
+  if segs.length() >= 3 {
+    let owner = segs[0]
+    let mut split_k = segs.length()
+    while split_k >= 3 {
+      let mod_tail : Array[String] = []
+      for i in 1..<split_k {
+        mod_tail.push(segs[i])
+      }
+      let mod_root = join_path(
+        root,
+        @graft_macros.fmt_str!(".mooncakes/{:s}/{:s}", owner, mod_tail.join("+")),
+      )
+      if is_dir(mod_root) {
+        let msrc = @fs.read_text(join_path(mod_root, "moon.mod")) catch {
+          _ => ""
+        }
+        let sroot = if msrc.is_empty() {
+          mod_root
+        } else {
+          mod_source_root(mod_root, msrc)
+        }
+        let sub_parts : Array[String] = []
+        for i in split_k..<segs.length() {
+          sub_parts.push(segs[i])
+        }
+        let cand = if sub_parts.is_empty() {
+          sroot
+        } else {
+          join_path(sroot, sub_parts.join("/"))
+        }
+        if is_dir(cand) {
+          return Some(cand)
+        }
+      }
+      split_k -= 1
+    }
+  }
+  None
+}
+
+///|
+fn mooncakes_owner_root_from_path(path : String) -> String? {
+  let needle = "/.mooncakes/"
+  let n = path.length()
+  let m = needle.length()
+  if n < m {
+    return None
+  }
+  for i in 0..=(n - m) {
+    let mut matched = true
+    for j in 0..<m {
+      if path.code_unit_at(i + j) != needle.code_unit_at(j) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      if i == 0 {
+        return None
+      }
+      return Some(path.clamped_view(start=0, end=i).to_owned())
+    }
+  }
+  None
+}
+
+///|
+async fn resolve_pkg_dir_in(pkg_path : String) using (
+  search : DepSearchCtx,
+) -> String? noraise {
+  for mod_name, mdir in search.member_dirs {
+    if strip_mod_prefix(pkg_path, mod_name) is Some(sub) {
+      let cand : String = if sub.is_empty() {
+        mdir
+      } else {
+        join_path(mdir, sub)
+      }
+      if is_dir(cand) {
+        return Some(cand)
+      }
+    }
+  }
+  if search.mod_dir is Some(md) {
+    let msrc = @fs.read_text(join_path(md, "moon.mod")) catch {
+      _ => ""
+    }
+    if parse_moon_mod_name(msrc) is Some(mname) &&
+      strip_mod_prefix(pkg_path, mname) is Some(sub) {
+      let sroot = mod_source_root(md, msrc)
+      let cand = if sub.is_empty() { sroot } else { join_path(sroot, sub) }
+      if is_dir(cand) {
+        return Some(cand)
+      }
+    }
+  }
+  if resolve_builtin_std_pkg_dir(pkg_path) is Some(cand) {
+    return Some(cand)
+  }
+  if search.work_dir is Some(wd) {
+    if resolve_mooncakes_pkg_dir(wd, pkg_path) is Some(cand) {
+      return Some(cand)
+    }
+    if resolve_moon_tree_pkg_dir(wd, pkg_path) is Some(cand) {
+      return Some(cand)
+    }
+  }
+  if search.mod_dir is Some(md) {
+    if resolve_mooncakes_pkg_dir(md, pkg_path) is Some(cand) {
+      return Some(cand)
+    }
+    if resolve_moon_tree_pkg_dir(md, pkg_path) is Some(cand) {
+      return Some(cand)
+    }
+    if mooncakes_owner_root_from_path(md) is Some(owner) {
+      if resolve_mooncakes_pkg_dir(owner, pkg_path) is Some(cand) {
+        return Some(cand)
+      }
+    }
+  }
+  None
+}
+
+///|
+async fn load_dep_mbti_for_target(
+  dep_dir : String,
+  pkg_path : String,
+  mod_dir : String?,
+  work_dir : String?,
+  active_target : String,
+) -> (@syn.MbtiFile, String)? noraise {
+  let direct = join_path(dep_dir, "pkg.generated.mbti")
+  if load_mbti_cached(direct) is Some(pair) {
+    return Some(pair)
+  }
+  let dep_mod_dir = find_ancestor_with(dep_dir, "moon.mod")
+  let seg = last_segment(pkg_path)
+  let roots : Array[String] = []
+  for opt_r in [dep_mod_dir, mod_dir, work_dir] {
+    if opt_r is Some(r) && !roots.contains(r) {
+      roots.push(r)
+    }
+  }
+  let candidates : Array[String] = []
+  for r in roots {
+    for rel in [
+      "_build/\{active_target}/debug/check/\{pkg_path}/\{seg}.mbti",
+      "_build/\{active_target}/debug/build/\{pkg_path}/\{seg}.mbti",
+      "_build/\{active_target}/release/build/\{pkg_path}/\{seg}.mbti",
+    ] {
+      candidates.push(join_path(r, rel))
+    }
+  }
+  let probed = map_bounded_ordered_noraise(
+    candidates,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(cand) noraise { load_mbti_cached(cand) },
+  )
+  for pair_opt in probed {
+    if pair_opt is Some(pair) {
+      return Some(pair)
+    }
+  }
+  None
+}
+
+///|
+async fn resolve_pkg_dir(
+  pkg_path : String,
+  mod_dir : String?,
+  work_dir : String?,
+  member_dirs : Map[String, String],
+) -> String? noraise {
+  given search : DepSearchCtx = { mod_dir, work_dir, member_dirs, }
+  resolve_pkg_dir_in(pkg_path)
+}
+
+///|
+async fn append_resolved_imports_in(
+  user_imps : Array[@sema.PkgImport],
+  core_imps : Array[@sema.PkgImport],
+  own_pkg_name : String,
+  imports : Array[@sema.PkgImport],
+  deps_mbti : Array[@syn.MbtiFile],
+  deps_mbti_raw : Map[String, String],
+  seen_mbti_pkgs : Map[String, Bool],
+  deps_gmbti : Array[@iface.GmbtiFile],
+  gmbti_errors~ : Array[(String, String)] = [],
+  allow_own_mbti~ : Bool = false,
+  active_target~ : String = "native",
+) using (search : DepSearchCtx) -> Unit noraise {
+  for cimp in core_imps {
+    push_unique_import(imports, cimp)
+  }
+  let core_loaded : Array[(@syn.MbtiFile, String)?] = match
+    resolve_moon_core_dir() {
+    Some(cdir) if !core_imps.is_empty() =>
+      map_bounded_ordered_noraise(
+        core_imps,
+        WORKSPACE_IO_CONCURRENCY,
+        async fn(cimp) noraise {
+          let sub = cimp.package_name.clamped_view(
+            start="moonbitlang/core/".length(),
+          ).to_owned()
+          let mbti_path = join_path(
+            cdir,
+            @graft_macros.fmt_str!("{:s}/pkg.generated.mbti", sub),
+          )
+          load_mbti_cached(mbti_path)
+        },
+      )
+    _ => []
+  }
+  for cm_opt in core_loaded {
+    if cm_opt is Some((cm, raw)) && !seen_mbti_pkgs.contains(cm.package_name) {
+      seen_mbti_pkgs[cm.package_name] = true
+      deps_mbti.push(cm)
+      deps_mbti_raw[cm.package_name] = raw
+    }
+  }
+  let search_ctx = search
+  let user_loaded = map_bounded_ordered_noraise(
+    user_imps,
+    WORKSPACE_IO_CONCURRENCY,
+    async fn(imp) noraise {
+      given search : DepSearchCtx = search_ctx
+      guard resolve_pkg_dir_in(imp.package_name) is Some(dep_dir) else {
+        return #(
+          mbti = (None : (@syn.MbtiFile, String)?),
+          gmbti = (None : @iface.GmbtiFile?),
+          gmbti_err = (None : (String, String)?),
+        )
+      }
+      let mut mbti_opt : (@syn.MbtiFile, String)? = None
+      let mut gmbti_opt : @iface.GmbtiFile? = None
+      let mut gmbti_err_opt : (String, String)? = None
+      @async.with_task_group(
+        group => {
+          group.spawn_bg(
+            () => {
+              mbti_opt = load_dep_mbti_for_target(
+                dep_dir,
+                imp.package_name,
+                search.mod_dir,
+                search.work_dir,
+                active_target,
+              )
+            },
+          )
+          group.spawn_bg(
+            () => {
+              let gmbti_path = join_path(dep_dir, "pkg.generated.gmbti")
+              let has_gmbti = @fs.exists(gmbti_path) catch {
+                _ => false
+              }
+              if has_gmbti {
+                let gsrc = @fs.read_text(gmbti_path) catch {
+                  e => {
+                    gmbti_err_opt = Some(
+                      (gmbti_path, "failed to read file: \{e}"),
+                    )
+                    ""
+                  }
+                }
+                if gmbti_err_opt is None {
+                  try {
+                    let gf = @iface.parse_gmbti(gsrc, path=gmbti_path)
+                    if !gmbti_path.contains(".mooncakes/") &&
+                      gf.content_hash != 0UL &&
+                      !gf.verify_hash() {
+                      gmbti_err_opt = Some(
+                        (
+                          gmbti_path,
+                          "content_hash mismatch in '\{gmbti_path}' (stale or corrupted .gmbti; regenerate with `graft gen`)",
+                        ),
+                      )
+                    } else if !gf.is_empty() {
+                      gmbti_opt = Some(gf)
+                    }
+                  } catch {
+                    e => gmbti_err_opt = Some((gmbti_path, e.to_string()))
+                  }
+                }
+              }
+            },
+          )
+        },
+      ) catch {
+        _ => ()
+      }
+      #(mbti = mbti_opt, gmbti = gmbti_opt, gmbti_err = gmbti_err_opt)
+    },
+  )
+  for i in 0..<user_imps.length() {
+    let imp = user_imps[i]
+    push_unique_import(imports, imp)
+    let loaded = user_loaded[i]
+    if loaded.mbti is Some((mbti_file, raw)) {
+      if (allow_own_mbti || mbti_file.package_name != own_pkg_name) &&
+        !seen_mbti_pkgs.contains(mbti_file.package_name) {
+        seen_mbti_pkgs[mbti_file.package_name] = true
+        deps_mbti.push(mbti_file)
+        deps_mbti_raw[mbti_file.package_name] = raw
+      }
+    }
+    if loaded.gmbti is Some(gf) {
+      let dup_g = !gf.pkg.is_empty() &&
+        deps_gmbti.any(fn(existing) { existing.pkg == gf.pkg })
+      if !dup_g {
+        deps_gmbti.push(gf)
+      }
+    }
+    if loaded.gmbti_err is Some(err_pair) {
+      gmbti_errors.push(err_pair)
+    }
+  }
+}
+
+///|
+/// Preloaded per-package `moon.pkg` / `graft.pkg` contents (and parsed `PkgManifest`)
+/// shared across `discover_pkg_deps`, `augment_deps_for_test_scope`, and incremental
+/// fingerprinting so each package reads its config files from disk only once.
+priv struct PreloadedPkgConfig {
+  moon_pkg_src : String?
+  graft_pkg_src : String?
+  pkg_mf : @manifest.PkgManifest?
+}
+
+///|
+/// Augments `pkg_deps` with `for "test"` or `for "wbtest"` imports and (for blackbox tests)
+/// the package's own `pkg.generated.mbti` and implicit `@<pkg>` self-import.
+async fn augment_deps_for_test_scope(
+  pkg_dir : String,
+  pkg_deps : PkgDeps,
+  scope : String,
+  extra_gmbti? : @iface.GmbtiFile,
+  active_target~ : String = "native",
+  preloaded_cfg? : PreloadedPkgConfig,
+  deps_mbti_raw_out? : Map[String, String],
+) -> (
+  Array[@sema.PkgImport],
+  Array[@syn.MbtiFile],
+  Array[@iface.GmbtiFile],
+) noraise {
+  given search : DepSearchCtx = {
+    mod_dir: pkg_deps.mod_dir,
+    work_dir: pkg_deps.work_dir,
+    member_dirs: pkg_deps.member_dirs,
+  }
+  let imports = pkg_deps.imports.copy()
+  let deps_mbti = pkg_deps.deps_mbti.copy()
+  let deps_mbti_raw : Map[String, String] = match deps_mbti_raw_out {
+    Some(m) => m
+    None => Map([])
+  }
+  for k, v in pkg_deps.deps_mbti_raw {
+    if !deps_mbti_raw.contains(k) {
+      deps_mbti_raw[k] = v
+    }
+  }
+  let deps_gmbti = pkg_deps.deps_gmbti.copy()
+  let seen_mbti : Map[String, Bool] = Map([])
+  for m in deps_mbti {
+    seen_mbti[m.package_name] = true
+  }
+  let need_disk_own_gmbti = scope == "test" &&
+    !(extra_gmbti is Some(gf) && !gf.is_empty())
+  let need_own_mbti = scope == "test" && !pkg_deps.pkg_name.is_empty()
+  let mut disk_own_gmbti : @iface.GmbtiFile? = None
+  let mut own_mbti_opt : (@syn.MbtiFile, String)? = None
+  let mut moon_pkg_src : String? = match preloaded_cfg {
+    Some(cfg) => cfg.moon_pkg_src
+    None => None
+  }
+  let mut graft_pkg_src : String? = match preloaded_cfg {
+    Some(cfg) => cfg.graft_pkg_src
+    None => None
+  }
+  let preloaded_pkg_mf : @manifest.PkgManifest? = match preloaded_cfg {
+    Some(cfg) => cfg.pkg_mf
+    None => None
+  }
+  let need_disk_cfg = preloaded_cfg is None
+  if need_disk_own_gmbti || need_own_mbti || need_disk_cfg {
+    @async.with_task_group(
+      group => {
+        if need_disk_own_gmbti {
+          group.spawn_bg(
+            () => {
+              let gp = join_path(pkg_dir, "pkg.generated.gmbti")
+              if (@fs.exists(gp) catch {
+                _ => false
+              }) {
+                let gsrc = @fs.read_text(gp) catch {
+                  e => {
+                    pkg_deps.gmbti_errors.push(
+                      (gp, "failed to read file: \{e}"),
+                    )
+                    ""
+                  }
+                }
+                if !gsrc.is_empty() {
+                  try {
+                    let gf = @iface.parse_gmbti(gsrc, path=gp)
+                    if gf.content_hash != 0UL && !gf.verify_hash() {
+                      pkg_deps.gmbti_errors.push(
+                        (
+                          gp,
+                          "content_hash mismatch in '\{gp}' (stale or corrupted .gmbti; regenerate with `graft gen`)",
+                        ),
+                      )
+                    } else if !gf.is_empty() {
+                      disk_own_gmbti = Some(gf)
+                    }
+                  } catch {
+                    e => pkg_deps.gmbti_errors.push((gp, e.to_string()))
+                  }
+                }
+              }
+            },
+          )
+        }
+        if need_own_mbti {
+          group.spawn_bg(
+            () => {
+              own_mbti_opt = load_dep_mbti_for_target(
+                pkg_dir,
+                pkg_deps.pkg_name,
+                pkg_deps.mod_dir,
+                pkg_deps.work_dir,
+                active_target,
+              )
+            },
+          )
+        }
+        if need_disk_cfg {
+          group.spawn_bg(
+            () => {
+              let moon_pkg_path = join_path(pkg_dir, "moon.pkg")
+              if (@fs.exists(moon_pkg_path) catch {
+                _ => false
+              }) {
+                moon_pkg_src = Some(
+                  @fs.read_text(moon_pkg_path) catch {
+                    _ => ""
+                  },
+                )
+              }
+            },
+          )
+          group.spawn_bg(
+            () => {
+              let graft_pkg_path = join_path(pkg_dir, "graft.pkg")
+              if (@fs.exists(graft_pkg_path) catch {
+                _ => false
+              }) {
+                graft_pkg_src = Some(
+                  @fs.read_text(graft_pkg_path) catch {
+                    _ => ""
+                  },
+                )
+              }
+            },
+          )
+        }
+      },
+    ) catch {
+      _ => ()
+    }
+  }
+  if scope == "test" {
+    if extra_gmbti is Some(gf) && !gf.is_empty() {
+      deps_gmbti.push(gf)
+    } else if disk_own_gmbti is Some(gf) {
+      let dup_g = !gf.pkg.is_empty() &&
+        deps_gmbti.any(fn(existing) { existing.pkg == gf.pkg })
+      if !dup_g {
+        deps_gmbti.push(gf)
+      }
+    }
+  }
+  if need_own_mbti {
+    let self_imp : @sema.PkgImport = {
+      alias_: last_segment(pkg_deps.pkg_name),
+      package_name: pkg_deps.pkg_name,
+    }
+    push_unique_import(imports, self_imp)
+    if own_mbti_opt is Some((own_mbti, own_raw)) &&
+      !seen_mbti.contains(own_mbti.package_name) {
+      seen_mbti[own_mbti.package_name] = true
+      deps_mbti.push(own_mbti)
+      deps_mbti_raw[own_mbti.package_name] = own_raw
+    }
+  }
+  if moon_pkg_src is Some(psrc) {
+    let (u_imps, c_imps) = parse_moon_pkg_imports_for_scope(
+      psrc,
+      scope,
+      active_target~,
+    )
+    append_resolved_imports_in(
+      u_imps,
+      c_imps,
+      pkg_deps.pkg_name,
+      imports,
+      deps_mbti,
+      deps_mbti_raw,
+      seen_mbti,
+      deps_gmbti,
+      gmbti_errors=pkg_deps.gmbti_errors,
+      allow_own_mbti=scope == "test",
+      active_target~,
+    )
+  }
+  let (gu_imps, gc_imps) = match preloaded_pkg_mf {
+    Some(mf) => extract_graft_pkg_uses_for_scope(mf, scope)
+    None =>
+      match graft_pkg_src {
+        Some(gsrc) => parse_graft_pkg_uses_for_scope(gsrc, scope)
+        None => ([], [])
+      }
+  }
+  let gu_lib_imps = filter_non_macro_uses_imports(
+    gu_imps,
+    pkg_deps.mod_dir,
+    pkg_deps.work_dir,
+    pkg_deps.member_dirs,
+  )
+  if !gu_lib_imps.is_empty() || !gc_imps.is_empty() {
+    append_resolved_imports_in(
+      gu_lib_imps,
+      gc_imps,
+      pkg_deps.pkg_name,
+      imports,
+      deps_mbti,
+      deps_mbti_raw,
+      seen_mbti,
+      deps_gmbti,
+      gmbti_errors=pkg_deps.gmbti_errors,
+      allow_own_mbti=scope == "test",
+      active_target~,
+    )
+  }
+  (imports, deps_mbti, deps_gmbti)
+}
+
+///|
+async fn discover_pkg_deps(
+  pkg_dir : String,
+  pkg_override : String,
+  active_target~ : String = "native",
+  preloaded_cfg? : PreloadedPkgConfig,
+  fallback_work_dir? : String,
+  fallback_member_dirs? : Map[String, String],
+  fallback_member_mod_dirs? : Map[String, String],
+) -> PkgDeps noraise {
+  let abs_pkg = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  let mut mod_dir : String? = None
+  let mut work_dir : String? = None
+  let mut core_builtin_opt : (@syn.MbtiFile, String)? = None
+  let mut moon_pkg_src : String? = match preloaded_cfg {
+    Some(cfg) => cfg.moon_pkg_src
+    None => None
+  }
+  let mut graft_pkg_src : String? = match preloaded_cfg {
+    Some(cfg) => cfg.graft_pkg_src
+    None => None
+  }
+  let preloaded_pkg_mf : @manifest.PkgManifest? = match preloaded_cfg {
+    Some(cfg) => cfg.pkg_mf
+    None => None
+  }
+  let need_disk_cfg = preloaded_cfg is None
+  @async.with_task_group(
+    group => {
+      group.spawn_bg(
+        () => { mod_dir = find_ancestor_with(abs_pkg, "moon.mod") },
+      )
+      group.spawn_bg(
+        () => { work_dir = find_ancestor_with(abs_pkg, "moon.work") },
+      )
+      group.spawn_bg(() => { core_builtin_opt = load_core_builtin_mbti() })
+      if need_disk_cfg {
+        group.spawn_bg(
+          () => {
+            let moon_pkg_path = join_path(abs_pkg, "moon.pkg")
+            if (@fs.exists(moon_pkg_path) catch {
+              _ => false
+            }) {
+              moon_pkg_src = Some(
+                @fs.read_text(moon_pkg_path) catch {
+                  _ => ""
+                },
+              )
+            }
+          },
+        )
+        group.spawn_bg(
+          () => {
+            let graft_pkg_path = join_path(abs_pkg, "graft.pkg")
+            if (@fs.exists(graft_pkg_path) catch {
+              _ => false
+            }) {
+              graft_pkg_src = Some(
+                @fs.read_text(graft_pkg_path) catch {
+                  _ => ""
+                },
+              )
+            }
+          },
+        )
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+  if work_dir is None {
+    work_dir = fallback_work_dir
+  }
+  let member_dirs : Map[String, String] = Map([])
+  let member_mod_dirs : Map[String, String] = Map([])
+  let mut own_mod_name = ""
+  let mut own_source_root = ""
+  let mut own_mod_src = ""
+  let mut work_src = ""
+  @async.with_task_group(
+    group => {
+      if mod_dir is Some(md) {
+        group.spawn_bg(
+          () => {
+            own_mod_src = @fs.read_text(join_path(md, "moon.mod")) catch {
+              _ => ""
+            }
+          },
+        )
+      }
+      if work_dir is Some(wd) {
+        group.spawn_bg(
+          () => {
+            work_src = @fs.read_text(join_path(wd, "moon.work")) catch {
+              _ => ""
+            }
+          },
+        )
+      }
+    },
+  ) catch {
+    _ => ()
+  }
+  if mod_dir is Some(md) && parse_moon_mod_name(own_mod_src) is Some(mname) {
+    own_mod_name = mname
+    let sroot = mod_source_root(md, own_mod_src)
+    let abs_sroot = @fs.realpath(sroot) catch {
+      _ => sroot
+    }
+    own_source_root = abs_sroot
+    member_dirs[mname] = abs_sroot
+    member_mod_dirs[mname] = md
+  }
+  if work_dir is Some(wd) && !work_src.is_empty() {
+    let work_members = parse_moon_work_members(work_src)
+    let resolved_members = map_bounded_ordered_noraise(
+      work_members,
+      WORKSPACE_IO_CONCURRENCY,
+      async fn(rel) noraise {
+        let mdir = @fs.realpath(join_path(wd, rel)) catch {
+          _ => join_path(wd, rel)
+        }
+        let msrc = @fs.read_text(join_path(mdir, "moon.mod")) catch {
+          _ => ""
+        }
+        match parse_moon_mod_name(msrc) {
+          Some(mname) => {
+            let sroot = mod_source_root(mdir, msrc)
+            let abs_sroot = @fs.realpath(sroot) catch {
+              _ => sroot
+            }
+            Some(#(mname~, abs_sroot~, mdir~))
+          }
+          None => None
+        }
+      },
+    )
+    for entry_opt in resolved_members {
+      if entry_opt is Some(entry) {
+        member_dirs[entry.mname] = entry.abs_sroot
+        member_mod_dirs[entry.mname] = entry.mdir
+      }
+    }
+  }
+  if fallback_member_dirs is Some(fb_dirs) {
+    for k, v in fb_dirs {
+      if !member_dirs.contains(k) {
+        member_dirs[k] = v
+      }
+    }
+  }
+  if fallback_member_mod_dirs is Some(fb_mods) {
+    for k, v in fb_mods {
+      if !member_mod_dirs.contains(k) {
+        member_mod_dirs[k] = v
+      }
+    }
+  }
+  let pkg_name = if !pkg_override.is_empty() {
+    pkg_override
+  } else if mod_dir is Some(md) && !own_mod_name.is_empty() {
+    let base_root = if !own_source_root.is_empty() &&
+      is_path_within_root(own_source_root, abs_pkg) {
+      own_source_root
+    } else {
+      md
+    }
+    match relative_subpath_opt(base_root, abs_pkg) {
+      Some("") => own_mod_name
+      Some(sub) => @graft_macros.fmt_str!("{:s}/{:s}", own_mod_name, sub)
+      None => ""
+    }
+  } else {
+    ""
+  }
+  given search : DepSearchCtx = { mod_dir, work_dir, member_dirs, }
+  let imports : Array[@sema.PkgImport] = []
+  let deps_mbti : Array[@syn.MbtiFile] = []
+  let deps_mbti_raw : Map[String, String] = Map([])
+  let seen_mbti_pkgs : Map[String, Bool] = Map([])
+  let deps_gmbti : Array[@iface.GmbtiFile] = []
+  let gmbti_errors : Array[(String, String)] = []
+  if core_builtin_opt is Some((core_mbti, core_raw)) {
+    seen_mbti_pkgs[core_mbti.package_name] = true
+    deps_mbti.push(core_mbti)
+    deps_mbti_raw[core_mbti.package_name] = core_raw
+  }
+  if moon_pkg_src is Some(psrc) {
+    let (user_imps, core_imps) = parse_moon_pkg_imports_all(
+      psrc,
+      active_target~,
+    )
+    append_resolved_imports_in(
+      user_imps,
+      core_imps,
+      pkg_name,
+      imports,
+      deps_mbti,
+      deps_mbti_raw,
+      seen_mbti_pkgs,
+      deps_gmbti,
+      gmbti_errors~,
+      active_target~,
+    )
+  }
+  let (g_user_imps, g_core_imps) = match preloaded_pkg_mf {
+    Some(mf) => extract_graft_pkg_uses_for_scope(mf, "")
+    None =>
+      match graft_pkg_src {
+        Some(gsrc) => parse_graft_pkg_uses_for_scope(gsrc, "")
+        None => ([], [])
+      }
+  }
+  let g_lib_imps = filter_non_macro_uses_imports(
+    g_user_imps,
+    mod_dir,
+    work_dir,
+    member_dirs,
+  )
+  if !g_lib_imps.is_empty() || !g_core_imps.is_empty() {
+    append_resolved_imports_in(
+      g_lib_imps,
+      g_core_imps,
+      pkg_name,
+      imports,
+      deps_mbti,
+      deps_mbti_raw,
+      seen_mbti_pkgs,
+      deps_gmbti,
+      gmbti_errors~,
+      active_target~,
+    )
+  }
+  {
+    pkg_name,
+    mod_dir,
+    work_dir,
+    member_dirs,
+    member_mod_dirs,
+    imports,
+    deps_mbti,
+    deps_mbti_raw,
+    deps_gmbti,
+    gmbti_errors,
+  }
+}

@@ -1,0 +1,2386 @@
+///|
+/// Input specification for a single arm of `inline match T { Pat_i => e_i }`.
+/// The `elaborate` callback receives `(ctx, refined_expected, bound_skolems)` inside the
+/// arm's `ElabCheckpoint`-scoped refinement environment.
+pub(all) struct InlineMatchArmInput {
+  pat : @sema.MatchTyPat
+  span : @syn.Span
+  elaborate : (BodyElabCtx, @sema.Ty?, Array[(
+    String,
+    @sema.Ty,
+  )]) -> CoreExpr raise ElabError
+}
+
+///|
+priv struct InlinePatCtx {
+  arm_level : Int32
+  bound_skolems : Array[(String, SkolemId)]
+  bound_skolem_tys : Array[(String, @sema.Ty)]
+  pat_bounds : Array[(@sema.Ty, @sema.TraitId)]
+  span : @syn.Span
+}
+
+///|
+priv struct SkolemFloor {
+  min_level : Int32
+}
+
+///|
+fn instantiate_match_ty_pat(pat : @sema.MatchTyPat) using (
+  ctx : BodyElabCtx,
+  pctx : InlinePatCtx,
+) -> @sema.Ty raise ElabError {
+  match pat {
+    Wildcard => {
+      let sk = ctx.meta_ctx.fresh_skolem("_", level=pctx.arm_level)
+      if sk is Skolem(id~, ..) {
+        ctx.skolem_tys[id] = sk
+        pctx.bound_skolems.push(("_", id))
+      }
+      sk
+    }
+    Var(name~, bound~) => {
+      let sk = ctx.meta_ctx.fresh_skolem(name, level=pctx.arm_level)
+      if sk is Skolem(id~, ..) {
+        ctx.skolem_tys[id] = sk
+        pctx.bound_skolems.push((name, id))
+      }
+      pctx.bound_skolem_tys.push((name, sk))
+      if bound is Some(b) {
+        if @sema.sealed_intrinsic_trait_by_name(b) is Some(st) {
+          pctx.pat_bounds.push((sk, st.trait_id()))
+        }
+      }
+      sk
+    }
+    Prim(p) => .Prim(p)
+    Label(k) => .Label(k)
+    ConstBool(b) => .ConstBool(b)
+    ConstInt(n) => .ConstInt(n)
+    Option(inner) => .Option(instantiate_match_ty_pat(inner))
+    Nominal(def~, args~) => {
+      let out : Array[@sema.Ty] = []
+      for a in args {
+        out.push(instantiate_match_ty_pat(a))
+      }
+      let res : @sema.Ty =.Named(def~, args=out)
+      res
+    }
+    TupleEmpty => .Tuple([])
+    TupleCons(head~, tail~) => {
+      let h_ty = instantiate_match_ty_pat(head)
+      let t_ty = instantiate_match_ty_pat(tail)
+      pctx.pat_bounds.push((t_ty, @sema.SealedIntrinsicTrait::Tuple.trait_id()))
+      @sema.normalize_tuple_spine([Elem(h_ty), Splice(t_ty)])
+    }
+    TupleExact(ps) => {
+      let out : Array[@sema.Ty] = []
+      for p in ps {
+        out.push(instantiate_match_ty_pat(p))
+      }
+      let res : @sema.Ty =.Tuple(out)
+      res
+    }
+    NamedEmpty => .NamedTuple([])
+    NamedCons(key~, val~, rest~) => {
+      let k_ty = instantiate_match_ty_pat(key)
+      let v_ty = instantiate_match_ty_pat(val)
+      let r_ty = instantiate_match_ty_pat(rest)
+      pctx.pat_bounds.push((k_ty, @sema.SealedIntrinsicTrait::Label.trait_id()))
+      pctx.pat_bounds.push(
+        (r_ty, @sema.SealedIntrinsicTrait::NamedTuple.trait_id()),
+      )
+      @sema.normalize_row_spine(
+        [Field(k_ty, v_ty), Splice(r_ty)],
+        span=pctx.span,
+      ) catch {
+        e => raise SemaFailed(e)
+      }
+    }
+    NamedExact(fields) => {
+      let out : Array[(String, @sema.Ty)] = []
+      for f in fields {
+        let v_ty = instantiate_match_ty_pat(f.1)
+        out.push((f.0, v_ty))
+      }
+      @sema.make_named_tuple(out, span=pctx.span) catch {
+        e => raise SemaFailed(e)
+      }
+    }
+  }
+}
+
+///|
+fn find_escaped_skolem(ty : @sema.Ty) using (floor : SkolemFloor) -> String? {
+  match ty {
+    Skolem(name~, level~, ..) =>
+      if level >= floor.min_level { Some(name) } else { None }
+    Option(inner) => find_escaped_skolem(inner)
+    FromStructApp(inner) => find_escaped_skolem(inner)
+    LabelEqApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelLtApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelConcatApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelStripPrefixApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    LabelSplitOnceApp(a, b) =>
+      match find_escaped_skolem(a) {
+        Some(n) => Some(n)
+        None => find_escaped_skolem(b)
+      }
+    Named(args~, ..) => {
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    MatchTypeApp(args~, ..) => {
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    AssocProj(base~, args~, ..) => {
+      if find_escaped_skolem(base) is Some(n) {
+        return Some(n)
+      }
+      for a in args {
+        if find_escaped_skolem(a) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    Tuple(items) => {
+      for it in items {
+        if find_escaped_skolem(it) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        if find_escaped_skolem(f.1) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    TupleSpine(segs) => {
+      for s in segs {
+        match s {
+          Elem(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Splice(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Mapped(r, f) => {
+            if find_escaped_skolem(r) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(f) is Some(n) {
+              return Some(n)
+            }
+          }
+        }
+      }
+      None
+    }
+    RowSpine(segs) => {
+      for s in segs {
+        match s {
+          Field(k, t) => {
+            if find_escaped_skolem(k) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          }
+          Splice(t) =>
+            if find_escaped_skolem(t) is Some(n) {
+              return Some(n)
+            }
+          Mapped(r, f) => {
+            if find_escaped_skolem(r) is Some(n) {
+              return Some(n)
+            }
+            if find_escaped_skolem(f) is Some(n) {
+              return Some(n)
+            }
+          }
+        }
+      }
+      None
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        if find_escaped_skolem(p) is Some(n) {
+          return Some(n)
+        }
+      }
+      for u in using_tys {
+        if find_escaped_skolem(u) is Some(n) {
+          return Some(n)
+        }
+      }
+      if find_escaped_skolem(ret) is Some(n) {
+        return Some(n)
+      }
+      match err {
+        Typed(t) => find_escaped_skolem(t)
+        MaybeError(t) => find_escaped_skolem(t)
+        _ => None
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      if find_escaped_skolem(args) is Some(n) {
+        return Some(n)
+      }
+      if find_escaped_skolem(ret) is Some(n) {
+        return Some(n)
+      }
+      match err {
+        Typed(t) => find_escaped_skolem(t)
+        MaybeError(t) => find_escaped_skolem(t)
+        _ => None
+      }
+    }
+    CompileError(parts) => {
+      for p in parts {
+        if p is Type(t) && find_escaped_skolem(t) is Some(n) {
+          return Some(n)
+        }
+      }
+      None
+    }
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Quant(_)
+    | Meta(_)
+    | Error => None
+  }
+}
+
+///|
+/// Splits all active `All[X, C]` assumptions under current branch-local equalities using
+/// `@sema.elim_all_constraints`, pushing derived element bounds and tail `All` constraints into `self`.
+fn BodyElabCtx::split_local_all_constraints(self : BodyElabCtx) -> Unit {
+  let rewritten : Array[@sema.AllConstraint] = []
+  for ac in self.local_all {
+    let rt = self.refine_ty(ac.target) catch {
+      _ =>
+        apply_local_eq_inner(
+          self.meta_ctx.zonk(ac.target),
+          self.local_eq,
+          self.local_ty_eq,
+          [],
+        )
+    }
+    let next : @sema.AllConstraint = { target: rt, trait_id: ac.trait_id, }
+    if !rewritten.contains(next) {
+      rewritten.push(next)
+    }
+  }
+  let (elem_bounds, tail_all) = @sema.elim_all_constraints(rewritten)
+  for eb in elem_bounds {
+    self.push_local_bound(eb.0, eb.1)
+  }
+  for ta in tail_all {
+    self.push_local_all(ta)
+  }
+}
+
+///|
+fn push_local_ty_eq_decomp(lhs : @sema.Ty, rhs : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> Unit {
+  if lhs is Skolem(id~, ..) {
+    ctx.local_eq.push((id, rhs))
+  } else {
+    ctx.local_ty_eq.push((lhs, rhs))
+  }
+  match (lhs, rhs) {
+    (Tuple(la), Tuple(rb)) if la.length() == rb.length() =>
+      for i in 0..<la.length() {
+        push_local_ty_eq_decomp(la[i], rb[i])
+      }
+    (NamedTuple(la), NamedTuple(rb)) if la.length() == rb.length() =>
+      for i in 0..<la.length() {
+        if la[i].0 == rb[i].0 {
+          push_local_ty_eq_decomp(la[i].1, rb[i].1)
+        }
+      }
+    _ => ()
+  }
+}
+
+
+///|
+/// Elaborates `inline match scrutinee { Pat_i => e_i }` at definition site with strict
+/// branch-local refinement scoping (zero GADTs, untouchable outer metas):
+/// - Validates every `Pat_i` (`E-MATCH-TY-OPEN-TRAIT`, `E-MATCH-TY-NONLINEAR`).
+/// - Scopes ONLY branch-local refinement facts (`local_eq`, `local_ty_eq`, `local_apart`,
+///   `local_bounds`, `local_all`, `cur_level`, `untouchable_level`, `LocalEnv`) per arm —
+///   NEVER rolling back `MetaCtx`/`ConstraintStore`/`deferred_distinct` across committed arm bodies.
+/// - Introduces fresh `level + 1` Skolems for pattern variables in `Pat_i` and marks outer
+///   metas (`level <= outer_level`) untouchable whenever branch refinements are active.
+/// - Records `local_eq`/`local_ty_eq` and `@sema.Ty`-keyed `local_apart` facts, and splits
+///   in-scope `All[R, C]` constraints after full `refine_ty` reduction.
+/// - Drains arm-local constraints before exiting the arm and enforces zero arm-level `Skolem`
+///   escape in `body_ty`, `expected`, and any outer solved metavariables.
+pub fn BodyElabCtx::elab_inline_match(
+  self : BodyElabCtx,
+  scrutinee~ : @sema.Ty,
+  arms~ : Array[InlineMatchArmInput],
+  expected? : @sema.Ty,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> CoreExpr raise ElabError {
+  given cur_ctx : BodyElabCtx = self
+  let zscrut = self.meta_ctx.zonk(scrutinee)
+  let refined_scrut = apply_local_eq_inner(
+    zscrut,
+    self.local_eq,
+    self.local_ty_eq,
+    [],
+  )
+  let scrut_skolem : SkolemId? = match zscrut {
+    Skolem(id~, ..) => {
+      self.skolem_tys[id] = zscrut
+      Some(id)
+    }
+    _ => None
+  }
+  let outer_level = self.cur_level
+  let arm_level = outer_level + 1
+  let outer_meta_count = self.meta_ctx.slots.length()
+  given cur_floor : SkolemFloor = { min_level: arm_level, }
+  let raw_core_arms : Array[CoreInlineArm] = []
+  let prev_pats : Array[@sema.MatchTyPat] = []
+  let arm_synth_tys : Array[@sema.Ty] = []
+
+  for arm in arms {
+    @sema.validate_match_ty_pat(arm.pat, span=arm.span) catch {
+      e => raise SemaFailed(e)
+    }
+    if !(zscrut is Meta(_)) &&
+      !(zscrut is Error) &&
+      @sema.apart(
+        zscrut,
+        arm.pat,
+        local_apart=self.local_apart,
+        local_bounds=self.local_bounds,
+        env=self.sema_env,
+        match_env=self.match_env,
+      ) is Disjoint {
+      continue
+    }
+    let saved = #(
+      local_env = self.local_env,
+      cur_level = self.cur_level,
+      untouchable = self.untouchable_level,
+      local_eq_mark = self.local_eq.length(),
+      local_ty_eq_mark = self.local_ty_eq.length(),
+      local_apart_mark = self.local_apart.length(),
+      local_bounds_mark = self.local_bounds.length(),
+      local_all_mark = self.local_all.length(),
+    )
+    defer {
+      while self.local_eq.length() > saved.local_eq_mark {
+        ignore(self.local_eq.pop())
+      }
+      while self.local_ty_eq.length() > saved.local_ty_eq_mark {
+        ignore(self.local_ty_eq.pop())
+      }
+      while self.local_apart.length() > saved.local_apart_mark {
+        ignore(self.local_apart.pop())
+      }
+      while self.local_bounds.length() > saved.local_bounds_mark {
+        ignore(self.local_bounds.pop())
+      }
+      while self.local_all.length() > saved.local_all_mark {
+        ignore(self.local_all.pop())
+      }
+      self.local_env = saved.local_env
+      self.cur_level = saved.cur_level
+      self.untouchable_level = saved.untouchable
+    }
+
+    self.cur_level = arm_level
+    let bound_skolems : Array[(String, SkolemId)] = []
+    let bound_skolem_tys : Array[(String, @sema.Ty)] = []
+    let pat_bounds : Array[(@sema.Ty, @sema.TraitId)] = []
+    let mut push_eq : @sema.Ty? = None
+    match arm.pat {
+      Wildcard => ()
+      Var(name~, bound~) => {
+        if scrut_skolem is Some(sk_id) {
+          bound_skolems.push((name, sk_id))
+        }
+        bound_skolem_tys.push((name, zscrut))
+        if bound is Some(b) &&
+          @sema.sealed_intrinsic_trait_by_name(b) is Some(st) {
+          pat_bounds.push((zscrut, st.trait_id()))
+        }
+      }
+      _ => {
+        given cur_pctx : InlinePatCtx = {
+          arm_level,
+          bound_skolems,
+          bound_skolem_tys,
+          pat_bounds,
+          span: arm.span,
+        }
+        push_eq = Some(instantiate_match_ty_pat(arm.pat))
+      }
+    }
+    for pb in pat_bounds {
+      self.push_local_bound(pb.0, pb.1)
+      if pb.0 == zscrut && refined_scrut != zscrut {
+        self.push_local_bound(refined_scrut, pb.1)
+      }
+    }
+    match scrut_skolem {
+      Some(sk_id) =>
+        if push_eq is Some(pat_ty) {
+          self.local_eq.push((sk_id, pat_ty))
+          if refined_scrut != zscrut {
+            push_local_ty_eq_decomp(refined_scrut, pat_ty)
+          }
+        }
+      None =>
+        if push_eq is Some(pat_ty) {
+          push_local_ty_eq_decomp(zscrut, pat_ty)
+          if refined_scrut != zscrut {
+            push_local_ty_eq_decomp(refined_scrut, pat_ty)
+          }
+        }
+    }
+    for prev in prev_pats {
+      self.local_apart.push((zscrut, prev))
+      if refined_scrut != zscrut {
+        self.local_apart.push((refined_scrut, prev))
+      }
+    }
+    // When branch-local refinement facts exist, outer-level metas
+    // (`level <= outer_level`) become untouchable inside this arm.
+    let has_branch_refinement = push_eq is Some(_) ||
+      !prev_pats.is_empty() ||
+      !pat_bounds.is_empty()
+    if has_branch_refinement && arm_level > self.untouchable_level {
+      self.untouchable_level = arm_level
+    }
+    self.split_local_all_constraints()
+
+    let arm_start_meta_count = self.meta_ctx.slots.length()
+    let mut refined_exp_err : ElabError? = None
+    let refined_expected : @sema.Ty? = match expected {
+      Some(exp) =>
+        try {
+          Some(self.refine_ty(exp, span=arm.span))
+        } catch {
+          SemaFailed(MatchTyNoBranch(..)) as e => {
+            refined_exp_err = Some(e)
+            None
+          }
+          e => raise e
+        }
+      None => None
+    }
+    let raw_body = (arm.elaborate)(self, refined_expected, bound_skolem_tys)
+    if refined_exp_err is Some(e) &&
+      !(raw_body is TuplePrim(op=CompileError(..), ..)) {
+      raise e
+    }
+    let body_ty = self.refine_ty(raw_body.ty(), span=arm.span)
+    let is_compile_err_arm = raw_body is TuplePrim(op=CompileError(..), ..)
+    match refined_expected {
+      Some(rexp) =>
+        // `@graft.compile_error!(...)` arms diverge at definition site.
+        if !is_compile_err_arm &&
+          !(rexp is CompileError(_)) &&
+          !(rexp is ConstBool(_) && body_ty is Prim(Bool)) &&
+          !(rexp is ConstInt(_) && body_ty is Prim(Int32)) {
+          self.unify(rexp, body_ty, span=arm.span) catch {
+            TypeMismatch(..) as tm => {
+              let zrexp = self.meta_ctx.zonk(rexp)
+              let zbody = self.meta_ctx.zonk(body_ty)
+              if !(!zrexp.contains_meta() &&
+                !zbody.contains_meta() &&
+                tys_compatible_modulo_redex(
+                  self,
+                  zrexp,
+                  zbody,
+                  scrutinee=Some(zscrut),
+                )) {
+                raise tm
+              }
+            }
+            e => raise e
+          }
+        }
+      None => ()
+    }
+    // Drain arm-local ready constraints while branch refinements are still active.
+    // Numeric literal metas (`NumLit`) stay flexible until all arms unify below.
+    let _ = self.drain_ready_postponed()
+    let zonked_body = zonk_expr(
+      raw_body,
+      self.meta_ctx,
+      self.holes,
+      strict_holes=false,
+    )
+    // Verify zero arm-level Skolem escape AFTER `drain_ready_postponed()` across
+    // outer expected type, outer/earlier-arm metavariables, and `arm_synth_tys`.
+    if refined_expected is None && !is_compile_err_arm {
+      let zbody_ty = self.meta_ctx.zonk(body_ty)
+      if find_escaped_skolem(zbody_ty) is Some(sk_name) {
+        raise ScopeEscape(
+          meta_id=@sema.MetaId::from_raw(-1),
+          skolem=sk_name,
+          ty=zbody_ty,
+          span=arm.span,
+        )
+      }
+      arm_synth_tys.push(zbody_ty)
+    }
+    if expected is Some(exp) {
+      let zouter = self.meta_ctx.zonk(exp)
+      if find_escaped_skolem(zouter) is Some(sk_name) {
+        raise ScopeEscape(
+          meta_id=@sema.MetaId::from_raw(-1),
+          skolem=sk_name,
+          ty=zouter,
+          span=arm.span,
+        )
+      }
+    }
+    for i in 0..<arm_start_meta_count {
+      if self.meta_ctx.slots[i] is Solved(sol) {
+        let zsol = self.meta_ctx.zonk(sol)
+        if find_escaped_skolem(zsol) is Some(sk_name) {
+          raise ScopeEscape(
+            meta_id=@sema.MetaId::from_raw(i),
+            skolem=sk_name,
+            ty=zsol,
+            span=arm.span,
+          )
+        }
+      }
+    }
+    for st in arm_synth_tys {
+      let zst = self.meta_ctx.zonk(st)
+      if find_escaped_skolem(zst) is Some(sk_name) {
+        raise ScopeEscape(
+          meta_id=@sema.MetaId::from_raw(-1),
+          skolem=sk_name,
+          ty=zst,
+          span=arm.span,
+        )
+      }
+    }
+    raw_core_arms.push(
+      { pat: arm.pat, bound_skolems, body: zonked_body, span: arm.span, },
+    )
+    prev_pats.push(arm.pat)
+  }
+
+  check_inline_match_exhaustiveness(
+    self,
+    zscrut,
+    arms,
+    raw_core_arms,
+    span,
+  )
+
+  let mut has_branch_dependent_redex = false
+  let unified_ty : @sema.Ty = match expected {
+    Some(exp) => exp
+    None =>
+      if arm_synth_tys.is_empty() {
+        .Prim(Unit)
+      } else {
+        let mut joined = arm_synth_tys[0]
+        for i in 1..<arm_synth_tys.length() {
+          let cur_arm_ty = arm_synth_tys[i]
+          let mut unified_ok = true
+          self.unify(joined, cur_arm_ty, span~) catch {
+            TypeMismatch(..) as tm => {
+              unified_ok = false
+              let zfirst = self.meta_ctx.zonk(joined)
+              let zcur = self.meta_ctx.zonk(cur_arm_ty)
+              match
+                join_tys_modulo_redex(
+                  self,
+                  zfirst,
+                  zcur,
+                  scrutinee=Some(zscrut),
+                ) {
+                Some(j) if !zfirst.contains_meta() && !zcur.contains_meta() => {
+                  // Validate the new arm against EVERY prior arm so 3+ arm
+                  // concrete incompatibilities are never lost behind an abstract join.
+                  for prev_i in 0..<i {
+                    let prev_ty = arm_synth_tys[prev_i]
+                    let zprev = self.meta_ctx.zonk(prev_ty)
+                    let zc2 = self.meta_ctx.zonk(cur_arm_ty)
+                    if !(zprev is Error) && !(zc2 is Error) {
+                      if !zprev.contains_meta() && !zc2.contains_meta() {
+                        if join_tys_modulo_redex(
+                            self,
+                            zprev,
+                            zc2,
+                            scrutinee=Some(zscrut),
+                          )
+                          is None {
+                          raise TypeMismatch(
+                            expected=zprev,
+                            actual=zc2,
+                            span~,
+                          )
+                        }
+                      } else {
+                        self.unify(prev_ty, cur_arm_ty, span~)
+                      }
+                    }
+                  }
+                  if zfirst != zcur &&
+                    (ty_is_top_level_abstract_redex(zfirst) ||
+                      ty_is_top_level_abstract_redex(zcur)) {
+                    has_branch_dependent_redex = true
+                  }
+                  joined = j
+                }
+                _ => raise tm
+              }
+            }
+            e => raise e
+          }
+          if unified_ok {
+            let zfirst = self.meta_ctx.zonk(joined)
+            let zcur = self.meta_ctx.zonk(cur_arm_ty)
+            if zfirst != zcur &&
+              (ty_is_top_level_abstract_redex(zfirst) ||
+                ty_is_top_level_abstract_redex(zcur)) {
+              for prev_i in 0..<i {
+                let prev_ty = arm_synth_tys[prev_i]
+                let zprev = self.meta_ctx.zonk(prev_ty)
+                let zc2 = self.meta_ctx.zonk(cur_arm_ty)
+                if !(zprev is Error) &&
+                  !(zc2 is Error) &&
+                  !zprev.contains_meta() &&
+                  !zc2.contains_meta() &&
+                  join_tys_modulo_redex(
+                    self,
+                    zprev,
+                    zc2,
+                    scrutinee=Some(zscrut),
+                  )
+                  is None {
+                  raise TypeMismatch(expected=zprev, actual=zc2, span~)
+                }
+              }
+              has_branch_dependent_redex = true
+            }
+          }
+        }
+        if has_branch_dependent_redex {
+          for arm_ty in arm_synth_tys {
+            let zarm = self.meta_ctx.zonk(arm_ty)
+            if find_escaped_skolem(zarm) is Some(sk_name) {
+              raise ScopeEscape(
+                meta_id=@sema.MetaId::from_raw(-1),
+                skolem=sk_name,
+                ty=zarm,
+                span~,
+              )
+            }
+          }
+          @sema.Ty::Error
+        } else {
+          joined
+        }
+      }
+  }
+  if self.meta_ctx.default_numeric_metas(min_level=arm_level) > 0 {
+    let _ = self.drain_ready_postponed()
+  }
+  let final_ty = self.meta_ctx.zonk(unified_ty)
+  if find_escaped_skolem(final_ty) is Some(sk_name) {
+    raise ScopeEscape(
+      meta_id=@sema.MetaId::from_raw(-1),
+      skolem=sk_name,
+      ty=final_ty,
+      span~,
+    )
+  }
+  // Demote any still-unsolved arm_level metas surviving `elab_inline_match`
+  // back to `outer_level` so subsequent sibling inline-match blocks treat them
+  // as untouchable (`outer_level < arm_level`).
+  for i in outer_meta_count..<self.meta_ctx.slots.length() {
+    if self.meta_ctx.slots[i] is Unsolved &&
+      i < self.meta_ctx.levels.length() &&
+      self.meta_ctx.levels[i] > outer_level {
+      let cur_lvl = self.meta_ctx.levels[i]
+      self.meta_ctx.trail.push(LevelChanged(@sema.MetaId::from_raw(i), cur_lvl))
+      self.meta_ctx.levels[i] = outer_level
+    }
+  }
+  let core_arms : Array[CoreInlineArm] = []
+  for arm in raw_core_arms {
+    core_arms.push(
+      {
+        ..arm,
+        body: zonk_expr(
+          arm.body,
+          self.meta_ctx,
+          self.holes,
+          strict_holes=false,
+        ),
+      },
+    )
+  }
+  self.record_info(span, TermTy(final_ty))
+  let res : CoreExpr =.InlineMatch(
+    scrutinee=zscrut,
+    arms=core_arms,
+    ty=final_ty,
+    span~,
+  )
+  res
+}
+
+///|
+fn inline_pat_is_irrefutable(pat : @sema.MatchTyPat) -> Bool {
+  match pat {
+    Wildcard | Var(bound=None, ..) => true
+    _ => false
+  }
+}
+
+///|
+fn inline_pat_is_irrefutable_for_sealed(
+  pat : @sema.MatchTyPat,
+  sealed_name : String,
+) -> Bool {
+  match pat {
+    Wildcard | Var(bound=None, ..) => true
+    Var(bound=Some(b), ..) => b == sealed_name
+    _ => false
+  }
+}
+
+///|
+fn inline_pat_is_irrefutable_for_scrutinee(
+  ctx : BodyElabCtx,
+  scrut : @sema.Ty,
+  pat : @sema.MatchTyPat,
+) -> Bool {
+  match pat {
+    Wildcard | Var(bound=None, ..) => true
+    Var(bound=Some(b), ..) =>
+      match @sema.sealed_intrinsic_trait_by_name(b) {
+        Some(st) =>
+          @sema.satisfies_sealed_trait(
+            scrut,
+            st,
+            local_bounds=combined_sealed_bounds_for_ctx(ctx),
+          )
+          is Satisfied
+        None => false
+      }
+    TupleExact(ps) =>
+      match scrut {
+        Tuple(elems) if elems.length() == ps.length() => {
+          let mut all_ok = true
+          for i in 0..<elems.length() {
+            if !inline_pat_is_irrefutable_for_scrutinee(ctx, elems[i], ps[i]) {
+              all_ok = false
+              break
+            }
+          }
+          all_ok
+        }
+        Prim(Unit) if ps.is_empty() => true
+        _ => false
+      }
+    TupleEmpty => scrut is Prim(Unit) || scrut is Tuple([])
+    NamedExact(pfs) =>
+      match scrut {
+        NamedTuple(sfs) if sfs.length() == pfs.length() => {
+          let mut all_ok = true
+          for i in 0..<sfs.length() {
+            if sfs[i].0 != pfs[i].0 ||
+              !inline_pat_is_irrefutable_for_scrutinee(ctx, sfs[i].1, pfs[i].1) {
+              all_ok = false
+              break
+            }
+          }
+          all_ok
+        }
+        _ => false
+      }
+    NamedEmpty => scrut is NamedTuple([])
+    Option(p) =>
+      match scrut {
+        Option(inner) => inline_pat_is_irrefutable_for_scrutinee(ctx, inner, p)
+        Named(def~, args=[inner]) if def.is_builtin("Option") =>
+          inline_pat_is_irrefutable_for_scrutinee(ctx, inner, p)
+        _ => false
+      }
+    Nominal(def=pdef, args=pargs) =>
+      match scrut {
+        Option(inner) if pdef.is_builtin("Option") && pargs.length() == 1 =>
+          inline_pat_is_irrefutable_for_scrutinee(ctx, inner, pargs[0])
+        Named(def=sdef, args=sargs) if @sema.same_type_id(sdef, pdef) &&
+          sargs.length() == pargs.length() => {
+          let mut all_ok = true
+          for i in 0..<sargs.length() {
+            if !inline_pat_is_irrefutable_for_scrutinee(ctx, sargs[i], pargs[i]) {
+              all_ok = false
+              break
+            }
+          }
+          all_ok
+        }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+fn match_type_is_builtin_bool_op(def : @sema.TypeId) -> Bool {
+  (def.pkg.is_empty() || @sema.is_tuple_intrinsic_pkg(def.pkg)) &&
+  (def.name == "TypeEq" ||
+    def.name == "HasKey" ||
+    def.name == "ConstEq" ||
+    def.name == "ConstNe" ||
+    def.name == "ConstLt" ||
+    def.name == "ConstLe" ||
+    def.name == "ConstGt" ||
+    def.name == "ConstGe" ||
+    def.name == "ConstAnd" ||
+    def.name == "ConstOr" ||
+    def.name == "ConstNot" ||
+    def.name == "ConstBoolNot" ||
+    def.name == "ConstBoolAnd" ||
+    def.name == "ConstBoolOr" ||
+    def.name == "ConstBoolEq" ||
+    def.name == "ConstBoolNe" ||
+    def.name == "ConstIntEq" ||
+    def.name == "ConstIntNe" ||
+    def.name == "ConstIntLt" ||
+    def.name == "ConstIntLe" ||
+    def.name == "ConstIntGt" ||
+    def.name == "ConstIntGe")
+}
+
+///|
+fn ty_is_bool_valued_rhs(
+  match_env : @sema.MatchTypeEnv,
+  ty : @sema.Ty,
+  visiting : Array[@sema.TypeId],
+) -> Bool {
+  match ty {
+    ConstBool(_) | LabelEqApp(_, _) | LabelLtApp(_, _) | CompileError(_) => true
+    MatchTypeApp(def~, ..) =>
+      match_type_is_builtin_bool_op(def) ||
+      visiting.contains(def) ||
+      match_type_returns_bool(match_env, def, visiting)
+    _ => false
+  }
+}
+
+///|
+fn match_type_returns_bool(
+  match_env : @sema.MatchTypeEnv,
+  def : @sema.TypeId,
+  visiting : Array[@sema.TypeId],
+) -> Bool {
+  if match_type_is_builtin_bool_op(def) {
+    return true
+  }
+  guard match_env.lookup(def) is Some(decl) else { return false }
+  if decl.arms.is_empty() {
+    return false
+  }
+  visiting.push(def)
+  let ok = decl.arms.all(
+    fn(a) { ty_is_bool_valued_rhs(match_env, a.rhs, visiting) },
+  )
+  ignore(visiting.pop())
+  ok
+}
+
+///|
+fn ty_is_known_bool_scrutinee(ctx : BodyElabCtx, ty : @sema.Ty) -> Bool {
+  match ty {
+    LabelEqApp(_, _) | LabelLtApp(_, _) => true
+    Param(name) => ctx.lookup_const_param_kind(name) == Some(.ConstBool)
+    Skolem(name~, ..) => ctx.lookup_const_param_kind(name) == Some(.ConstBool)
+    MatchTypeApp(def~, ..) => match_type_returns_bool(ctx.match_env, def, [])
+    _ => false
+  }
+}
+
+///|
+fn ty_is_concrete_inline_scrutinee(ty : @sema.Ty) -> Bool {
+  match ty {
+    Prim(_) | Label(_) | ConstBool(_) | ConstInt(_) | TraitObj(_) => true
+    Option(inner) => ty_is_concrete_inline_scrutinee(inner)
+    Tuple(es) => es.all(ty_is_concrete_inline_scrutinee)
+    NamedTuple(fs) => fs.all(fn(f) { ty_is_concrete_inline_scrutinee(f.1) })
+    Named(args~, ..) => args.all(ty_is_concrete_inline_scrutinee)
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.all(ty_is_concrete_inline_scrutinee) &&
+      using_tys.all(ty_is_concrete_inline_scrutinee) &&
+      ty_is_concrete_inline_scrutinee(ret) &&
+      (match err {
+        None | Noraise | DefaultError => true
+        Typed(t) | MaybeError(t) => ty_is_concrete_inline_scrutinee(t)
+      })
+    _ => false
+  }
+}
+
+///|
+fn inline_pats_exhaustive_for_scrutinee(
+  ctx : BodyElabCtx,
+  zscrut : @sema.Ty,
+  pats : Array[@sema.MatchTyPat],
+) -> Bool {
+  if zscrut is Error || zscrut is Meta(_) {
+    return true
+  }
+  if pats.is_empty() {
+    return false
+  }
+  // If any reachable arm is irrefutable for the scrutinee shape/bounds, all cases are covered.
+  if pats.any(fn(p) { inline_pat_is_irrefutable_for_scrutinee(ctx, zscrut, p) }) {
+    return true
+  }
+  // Concrete scrutinee must match at least one reachable arm.
+  if ty_is_concrete_inline_scrutinee(zscrut) {
+    return pats.any(
+      fn(p) {
+        @sema.match_ty_pat(
+          zscrut,
+          p,
+          env=ctx.sema_env,
+          match_env=ctx.match_env,
+        ) is Some(_)
+      },
+    )
+  }
+  // Sealed Tuple-bounded abstract scrutinee (or TupleSpine): require empty + cons coverage.
+  let is_abstract_tuple = (zscrut is Param(_) || zscrut is Skolem(..)) &&
+    @sema.satisfies_sealed_trait(
+      zscrut,
+      .Tuple,
+      local_bounds=combined_sealed_bounds_for_ctx(ctx),
+    ) is Satisfied
+  let is_tuple_spine = zscrut is TupleSpine(_)
+  if is_abstract_tuple || is_tuple_spine {
+    let known_non_empty = match zscrut {
+      TupleSpine(segs) => segs.any(fn(s) { s is Elem(_) })
+      _ =>
+        ctx.local_apart.any(
+          fn(p) {
+            p.0 == zscrut && (p.1 is TupleEmpty || p.1 is TupleExact([]))
+          },
+        )
+    }
+    let covers_empty = known_non_empty ||
+      pats.any(
+        fn(p) {
+          match p {
+            TupleEmpty | TupleExact([]) => true
+            _ => inline_pat_is_irrefutable_for_sealed(p, "Tuple")
+          }
+        },
+      )
+    let covers_cons = pats.any(
+      fn(p) {
+        match p {
+          TupleCons(head~, tail~) =>
+            inline_pat_is_irrefutable(head) &&
+            inline_pat_is_irrefutable_for_sealed(tail, "Tuple")
+          _ => inline_pat_is_irrefutable_for_sealed(p, "Tuple")
+        }
+      },
+    )
+    return covers_empty && covers_cons
+  }
+  // Sealed NamedTuple-bounded abstract scrutinee (or RowSpine): require empty + cons coverage.
+  let is_abstract_row = (zscrut is Param(_) || zscrut is Skolem(..)) &&
+    @sema.satisfies_sealed_trait(
+      zscrut,
+      .NamedTuple,
+      local_bounds=combined_sealed_bounds_for_ctx(ctx),
+    ) is Satisfied
+  let is_row_spine = zscrut is RowSpine(_)
+  if is_abstract_row || is_row_spine {
+    let known_non_empty = match zscrut {
+      RowSpine(segs) => segs.any(fn(s) { s is Field(_, _) })
+      _ =>
+        ctx.local_apart.any(fn(p) { p.0 == zscrut && p.1 is NamedEmpty })
+    }
+    let covers_empty = known_non_empty ||
+      pats.any(
+        fn(p) {
+          match p {
+            NamedEmpty => true
+            _ => inline_pat_is_irrefutable_for_sealed(p, "NamedTuple")
+          }
+        },
+      )
+    let covers_cons = pats.any(
+      fn(p) {
+        match p {
+          NamedCons(key~, val~, rest~) =>
+            inline_pat_is_irrefutable_for_sealed(key, "Label") &&
+            inline_pat_is_irrefutable(val) &&
+            inline_pat_is_irrefutable_for_sealed(rest, "NamedTuple")
+          _ => inline_pat_is_irrefutable_for_sealed(p, "NamedTuple")
+        }
+      },
+    )
+    return covers_empty && covers_cons
+  }
+  // `LabelStripPrefix[K, P]` evaluates strictly to `()` or `(Stripped : Label,)`.
+  if zscrut is LabelStripPrefixApp(_, _) {
+    let covers_empty = ctx.local_apart.any(
+      fn(p) { p.0 == zscrut && (p.1 is TupleEmpty || p.1 is TupleExact([])) },
+    ) ||
+      pats.any(fn(p) { p is TupleEmpty || p is TupleExact([]) })
+    let covers_one = pats.any(
+      fn(p) {
+        match p {
+          TupleExact([inner]) =>
+            inline_pat_is_irrefutable_for_sealed(inner, "Label")
+          TupleCons(head~, tail~) =>
+            inline_pat_is_irrefutable_for_sealed(head, "Label") &&
+            inline_pat_is_irrefutable_for_sealed(tail, "Tuple")
+          _ => inline_pat_is_irrefutable_for_sealed(p, "Tuple")
+        }
+      },
+    )
+    return covers_empty && covers_one
+  }
+  // `LabelSplitOnce[K, Sep]` evaluates strictly to `()` or `(L1 : Label, L2 : Label)`.
+  if zscrut is LabelSplitOnceApp(_, _) {
+    let covers_empty = ctx.local_apart.any(
+      fn(p) { p.0 == zscrut && (p.1 is TupleEmpty || p.1 is TupleExact([])) },
+    ) ||
+      pats.any(fn(p) { p is TupleEmpty || p is TupleExact([]) })
+    let covers_pair = pats.any(
+      fn(p) {
+        match p {
+          TupleExact([p1, p2]) =>
+            inline_pat_is_irrefutable_for_sealed(p1, "Label") &&
+            inline_pat_is_irrefutable_for_sealed(p2, "Label")
+          _ => inline_pat_is_irrefutable_for_sealed(p, "Tuple")
+        }
+      },
+    )
+    return covers_empty && covers_pair
+  }
+  // Option scrutinee with abstract inner type: inner patterns must be exhaustive.
+  let opt_inner : @sema.Ty? = match zscrut {
+    Option(inner) => Some(inner)
+    Named(def~, args=[inner]) if def.is_builtin("Option") => Some(inner)
+    _ => None
+  }
+  if opt_inner is Some(inner) {
+    let inner_pats : Array[@sema.MatchTyPat] = []
+    for p in pats {
+      match p {
+        Option(ip) => inner_pats.push(ip)
+        Nominal(def=d, args=[ip]) if d.is_builtin("Option") =>
+          inner_pats.push(ip)
+        _ => ()
+      }
+    }
+    return inline_pats_exhaustive_for_scrutinee(ctx, inner, inner_pats)
+  }
+  // Finite tuple scrutinee `(T0, T1, ...)` with non-concrete components:
+  // exhaustive if some coordinate `i` is exhaustively covered by arms whose
+  // other coordinates `j != i` are irrefutable for `elems[j]`.
+  if zscrut is Tuple(elems) && !elems.is_empty() {
+    let arity = elems.length()
+    for i in 0..<arity {
+      let projected : Array[@sema.MatchTyPat] = []
+      for p in pats {
+        if p is TupleExact(ps) && ps.length() == arity {
+          let mut others_irref = true
+          for j in 0..<arity {
+            if j != i &&
+              !inline_pat_is_irrefutable_for_scrutinee(ctx, elems[j], ps[j]) {
+              others_irref = false
+              break
+            }
+          }
+          if others_irref {
+            projected.push(ps[i])
+          }
+        }
+      }
+      if inline_pats_exhaustive_for_scrutinee(ctx, elems[i], projected) {
+        return true
+      }
+    }
+    return false
+  }
+  // Known-boolean non-concrete scrutinee: both `true` and `false` must be covered.
+  if ty_is_known_bool_scrutinee(ctx, zscrut) && !(zscrut is ConstBool(_)) {
+    let has_true = ctx.local_apart.any(
+      fn(p) { p.0 == zscrut && p.1 is ConstBool(true) },
+    ) ||
+      pats.any(fn(p) { p is ConstBool(true) })
+    let has_false = ctx.local_apart.any(
+      fn(p) { p.0 == zscrut && p.1 is ConstBool(false) },
+    ) ||
+      pats.any(fn(p) { p is ConstBool(false) })
+    return has_true && has_false
+  }
+  // Any remaining non-concrete scrutinee (unbounded Param, L : Label, Array[T],
+  // MatchTypeApp, AssocProj, etc.) without an irrefutable arm is non-exhaustive.
+  false
+}
+
+///|
+fn check_inline_match_exhaustiveness(
+  ctx : BodyElabCtx,
+  zscrut : @sema.Ty,
+  arms : Array[InlineMatchArmInput],
+  raw_core_arms : Array[CoreInlineArm],
+  span : @syn.Span,
+) -> Unit raise ElabError {
+  if zscrut is Error || zscrut is Meta(_) {
+    return
+  }
+  let inline_def : @sema.TypeId = { pkg: "", name: "#inline match", }
+  let arm_pats = arms.map(fn(a) { a.pat.to_gmbt_source() })
+  let raise_no_branch = fn() -> Unit raise ElabError {
+    raise SemaFailed(
+      MatchTyNoBranch(
+        def=inline_def,
+        origin=UserDeclared,
+        decl_span=span,
+        scrutinee=zscrut,
+        arm_pats~,
+        trace=[],
+        span~,
+      ),
+    )
+  }
+  if arms.is_empty() || raw_core_arms.is_empty() {
+    raise_no_branch()
+  }
+  let pats = raw_core_arms.map(fn(a) { a.pat })
+  if !inline_pats_exhaustive_for_scrutinee(ctx, zscrut, pats) {
+    raise_no_branch()
+  }
+}
+
+///|
+fn ty_is_top_level_abstract_redex(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(..)
+    | AssocProj(..)
+    | FromStructApp(_)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn ty_mentions_ty(haystack : @sema.Ty, needle : @sema.Ty) -> Bool {
+  if haystack == needle {
+    return true
+  }
+  match haystack {
+    Option(inner) | FromStructApp(inner) => ty_mentions_ty(inner, needle)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) =>
+      ty_mentions_ty(a, needle) || ty_mentions_ty(b, needle)
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      args.any(fn(a) { ty_mentions_ty(a, needle) })
+    AssocProj(base~, args~, ..) =>
+      ty_mentions_ty(base, needle) ||
+      args.any(fn(a) { ty_mentions_ty(a, needle) })
+    Tuple(es) => es.any(fn(e) { ty_mentions_ty(e, needle) })
+    NamedTuple(fs) => fs.any(fn(f) { ty_mentions_ty(f.1, needle) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_mentions_ty(t, needle)
+            Mapped(r, f) => ty_mentions_ty(r, needle) || ty_mentions_ty(f, needle)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) => ty_mentions_ty(k, needle) || ty_mentions_ty(v, needle)
+            Splice(t) => ty_mentions_ty(t, needle)
+            Mapped(r, f) => ty_mentions_ty(r, needle) || ty_mentions_ty(f, needle)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(fn(p) { ty_mentions_ty(p, needle) }) ||
+      using_tys.any(fn(u) { ty_mentions_ty(u, needle) }) ||
+      ty_mentions_ty(ret, needle) ||
+      (match err {
+        Typed(t) | MaybeError(t) => ty_mentions_ty(t, needle)
+        _ => false
+      })
+    FnFromTuple(args~, ret~, err~, ..) =>
+      ty_mentions_ty(args, needle) ||
+      ty_mentions_ty(ret, needle) ||
+      (match err {
+        Typed(t) | MaybeError(t) => ty_mentions_ty(t, needle)
+        _ => false
+      })
+    CompileError(parts) =>
+      parts.any(
+        fn(p) {
+          match p {
+            Type(t) => ty_mentions_ty(t, needle)
+            _ => false
+          }
+        },
+      )
+    _ => false
+  }
+}
+
+///|
+fn var_is_refined_or_redex_bound(
+  ctx : BodyElabCtx,
+  v : @sema.Ty,
+  scrutinee : @sema.Ty?,
+) -> Bool {
+  if scrutinee is Some(s) && ty_mentions_ty(s, v) {
+    return true
+  }
+  if v is Skolem(id~, ..) && ctx.local_eq.any(fn(eq) { eq.0 == id }) {
+    return true
+  }
+  ctx.local_ty_eq.any(fn(eq) { eq.0 == v || eq.1 == v })
+}
+
+///|
+fn var_compatible_with_spine(
+  ctx : BodyElabCtx,
+  v : @sema.Ty,
+  scrutinee : @sema.Ty?,
+  sealed_trait : @sema.SealedIntrinsicTrait,
+) -> Bool {
+  var_is_refined_or_redex_bound(ctx, v, scrutinee) &&
+  !(
+    @sema.satisfies_sealed_trait(
+      v,
+      sealed_trait,
+      local_bounds=combined_sealed_bounds_for_ctx(ctx),
+    )
+    is Refuted
+  )
+}
+
+///|
+/// Directional error-type compatibility matching `unify_err_ty`:
+/// only permits modulo-redex deferral when an error type actually involves an
+/// abstract redex (never reversing `(None, MaybeError(_))` or accepting
+/// arbitrary non-error types against `DefaultError`).
+fn err_tys_compatible_modulo_redex(
+  ctx : BodyElabCtx,
+  expected : @sema.ErrTy,
+  actual : @sema.ErrTy,
+  invariant~ : Bool = false,
+  scrutinee~ : @sema.Ty? = None,
+) -> Bool {
+  let uenv : UnifyEnv = {
+    sema_env: Some(ctx.sema_env),
+    match_env: Some(ctx.match_env),
+    from_pkg: ctx.pkg_name,
+    local_apart: ctx.local_apart,
+    local_bounds: ctx.local_bounds,
+    untouchable_level: ctx.untouchable_level,
+  }
+  match (expected, actual) {
+    (None, None)
+    | (None, Noraise)
+    | (Noraise, None)
+    | (Noraise, Noraise)
+    | (DefaultError, DefaultError) => true
+    (Typed(t1), Typed(t2)) | (MaybeError(t1), MaybeError(t2)) =>
+      tys_compatible_modulo_redex(ctx, t1, t2, invariant~, scrutinee~)
+    // Directional: expected `raise? E` accepts `noraise`/`None`, NOT the reverse.
+    (MaybeError(_), None | Noraise) => !invariant
+    // Directional: expected `raise` (`DefaultError`) accepts `raise? E` when `E <: Error` or redex.
+    (DefaultError, MaybeError(tb)) =>
+      !invariant &&
+      (tb is Error ||
+        tb is Meta(_) ||
+        ty_is_top_level_abstract_redex(tb) ||
+        (tb is Named(def~, args=[]) && def.is_builtin("Error")) ||
+        ty_is_declared_error(tb, uenv))
+    // Directional: expected `raise? E` accepts `raise` only when `E` is `Error` or redex.
+    (MaybeError(ta), DefaultError) =>
+      !invariant &&
+      (ta is Error ||
+        ta is Meta(_) ||
+        ty_is_top_level_abstract_redex(ta) ||
+        (ta is Named(def~, args=[]) && def.is_builtin("Error")))
+    // Expected `raise` accepts `raise T` when `T` is `Error`, declared error (`!invariant`), or redex.
+    (DefaultError, Typed(tb)) =>
+      tb is Error ||
+      tb is Meta(_) ||
+      ty_is_top_level_abstract_redex(tb) ||
+      (tb is Named(def~, args=[]) && def.is_builtin("Error")) ||
+      (!invariant && ty_is_declared_error(tb, uenv))
+    // Expected `raise T` accepts `raise` only when `T` is `Error` or redex.
+    (Typed(ta), DefaultError) =>
+      ta is Error ||
+      ta is Meta(_) ||
+      ty_is_top_level_abstract_redex(ta) ||
+      (ta is Named(def~, args=[]) && def.is_builtin("Error"))
+    // Directional: expected `raise? E` accepts `raise T` when `T <: E` (or modulo redex).
+    (MaybeError(ta), Typed(tb)) =>
+      !invariant &&
+      (tys_compatible_modulo_redex(ctx, ta, tb, invariant=false, scrutinee~) ||
+        (ta is Named(def~, args=[]) &&
+          def.is_builtin("Error") &&
+          (tb is Error ||
+            tb is Meta(_) ||
+            ty_is_top_level_abstract_redex(tb) ||
+            ty_is_declared_error(tb, uenv))))
+    // Directional: expected `raise T` accepts `raise? E` when `E <: T` (or modulo redex).
+    (Typed(ta), MaybeError(tb)) =>
+      !invariant &&
+      (tys_compatible_modulo_redex(ctx, ta, tb, invariant=false, scrutinee~) ||
+        (ta is Named(def~, args=[]) &&
+          def.is_builtin("Error") &&
+          (tb is Error ||
+            tb is Meta(_) ||
+            ty_is_top_level_abstract_redex(tb) ||
+            ty_is_declared_error(tb, uenv))))
+    _ => false
+  }
+}
+
+///|
+fn tuple_spines_compatible_modulo_redex(
+  ctx : BodyElabCtx,
+  sa : Array[@sema.TupleSeg],
+  sb : Array[@sema.TupleSeg],
+  invariant~ : Bool = false,
+  scrutinee~ : @sema.Ty? = None,
+) -> Bool {
+  let mut ls = 0
+  let mut le = sa.length()
+  let mut rs = 0
+  let mut re = sb.length()
+  while ls < le && rs < re {
+    match (sa[ls], sb[rs]) {
+      (Elem(a), Elem(b)) => {
+        if !tys_compatible_modulo_redex(ctx, a, b, invariant~, scrutinee~) {
+          return false
+        }
+        ls += 1
+        rs += 1
+      }
+      _ => break
+    }
+  }
+  while ls < le && rs < re {
+    match (sa[le - 1], sb[re - 1]) {
+      (Elem(a), Elem(b)) => {
+        if !tys_compatible_modulo_redex(ctx, a, b, invariant~, scrutinee~) {
+          return false
+        }
+        le -= 1
+        re -= 1
+      }
+      _ => break
+    }
+  }
+  if ls == le && rs == re {
+    return true
+  }
+  let mut l_fixed = 0
+  let mut l_has_var = false
+  for i in ls..<le {
+    if sa[i] is Elem(_) {
+      l_fixed += 1
+    } else {
+      l_has_var = true
+    }
+  }
+  let mut r_fixed = 0
+  let mut r_has_var = false
+  for i in rs..<re {
+    if sb[i] is Elem(_) {
+      r_fixed += 1
+    } else {
+      r_has_var = true
+    }
+  }
+  if !l_has_var && !r_has_var {
+    false
+  } else if !l_has_var && r_has_var {
+    r_fixed <= l_fixed
+  } else if l_has_var && !r_has_var {
+    l_fixed <= r_fixed
+  } else {
+    true
+  }
+}
+
+///|
+fn row_spines_compatible_modulo_redex(
+  ctx : BodyElabCtx,
+  sa : Array[@sema.RowSeg],
+  sb : Array[@sema.RowSeg],
+  invariant~ : Bool = false,
+  scrutinee~ : @sema.Ty? = None,
+) -> Bool {
+  let mut ls = 0
+  let mut le = sa.length()
+  let mut rs = 0
+  let mut re = sb.length()
+  while ls < le && rs < re {
+    match (sa[ls], sb[rs]) {
+      (Field(k1, v1), Field(k2, v2)) => {
+        if !tys_compatible_modulo_redex(ctx, k1, k2, invariant=true, scrutinee~) ||
+          !tys_compatible_modulo_redex(ctx, v1, v2, invariant~, scrutinee~) {
+          return false
+        }
+        ls += 1
+        rs += 1
+      }
+      _ => break
+    }
+  }
+  while ls < le && rs < re {
+    match (sa[le - 1], sb[re - 1]) {
+      (Field(k1, v1), Field(k2, v2)) => {
+        if !tys_compatible_modulo_redex(ctx, k1, k2, invariant=true, scrutinee~) ||
+          !tys_compatible_modulo_redex(ctx, v1, v2, invariant~, scrutinee~) {
+          return false
+        }
+        le -= 1
+        re -= 1
+      }
+      _ => break
+    }
+  }
+  if ls == le && rs == re {
+    return true
+  }
+  let mut l_fixed = 0
+  let mut l_has_var = false
+  for i in ls..<le {
+    if sa[i] is Field(_, _) {
+      l_fixed += 1
+    } else {
+      l_has_var = true
+    }
+  }
+  let mut r_fixed = 0
+  let mut r_has_var = false
+  for i in rs..<re {
+    if sb[i] is Field(_, _) {
+      r_fixed += 1
+    } else {
+      r_has_var = true
+    }
+  }
+  if !l_has_var && !r_has_var {
+    false
+  } else if !l_has_var && r_has_var {
+    r_fixed <= l_fixed
+  } else if l_has_var && !r_has_var {
+    l_fixed <= r_fixed
+  } else {
+    true
+  }
+}
+
+///|
+/// Directional structural compatibility modulo top-level abstract type-level redexes:
+/// returns `true` ONLY when every concrete outer constructor matches directionally
+/// and any mismatch sits directly at an unreduced abstract redex (or a `Param`/`Skolem`
+/// genuinely refined/bound by the scrutinee or in-scope redex equations).
+fn tys_compatible_modulo_redex(
+  ctx : BodyElabCtx,
+  expected : @sema.Ty,
+  actual : @sema.Ty,
+  invariant~ : Bool = false,
+  scrutinee~ : @sema.Ty? = None,
+) -> Bool {
+  if expected == actual ||
+    expected is Error ||
+    actual is Error ||
+    expected is Meta(_) ||
+    actual is Meta(_) {
+    return true
+  }
+  if ty_is_top_level_abstract_redex(expected) ||
+    ty_is_top_level_abstract_redex(actual) {
+    return true
+  }
+  match (expected, actual) {
+    (Prim(Unit), Tuple([])) | (Tuple([]), Prim(Unit)) => true
+    (TupleSpine(sa), Tuple(tb)) =>
+      tuple_spines_compatible_modulo_redex(
+        ctx,
+        sa,
+        tb.map(fn(e) { @sema.TupleSeg::Elem(e) }),
+        invariant~,
+        scrutinee~,
+      )
+    (Tuple(ta), TupleSpine(sb)) =>
+      tuple_spines_compatible_modulo_redex(
+        ctx,
+        ta.map(fn(e) { @sema.TupleSeg::Elem(e) }),
+        sb,
+        invariant~,
+        scrutinee~,
+      )
+    (TupleSpine(sa), Prim(Unit)) =>
+      tuple_spines_compatible_modulo_redex(ctx, sa, [], invariant~, scrutinee~)
+    (Prim(Unit), TupleSpine(sb)) =>
+      tuple_spines_compatible_modulo_redex(ctx, [], sb, invariant~, scrutinee~)
+    (TupleSpine(sa), TupleSpine(sb)) =>
+      tuple_spines_compatible_modulo_redex(ctx, sa, sb, invariant~, scrutinee~)
+    (TupleSpine(_), Param(_) | Skolem(..)) =>
+      var_compatible_with_spine(ctx, actual, scrutinee, .Tuple)
+    (Param(_) | Skolem(..), TupleSpine(_)) =>
+      var_compatible_with_spine(ctx, expected, scrutinee, .Tuple)
+    (RowSpine(sa), NamedTuple(fb)) =>
+      row_spines_compatible_modulo_redex(
+        ctx,
+        sa,
+        fb.map(fn(f) { @sema.RowSeg::Field(Label(f.0), f.1) }),
+        invariant~,
+        scrutinee~,
+      )
+    (NamedTuple(fa), RowSpine(sb)) =>
+      row_spines_compatible_modulo_redex(
+        ctx,
+        fa.map(fn(f) { @sema.RowSeg::Field(Label(f.0), f.1) }),
+        sb,
+        invariant~,
+        scrutinee~,
+      )
+    (RowSpine(sa), RowSpine(sb)) =>
+      row_spines_compatible_modulo_redex(ctx, sa, sb, invariant~, scrutinee~)
+    (RowSpine(_), Param(_) | Skolem(..)) =>
+      var_compatible_with_spine(ctx, actual, scrutinee, .NamedTuple)
+    (Param(_) | Skolem(..), RowSpine(_)) =>
+      var_compatible_with_spine(ctx, expected, scrutinee, .NamedTuple)
+    (
+      FnFromTuple(args=a1, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      FnFromTuple(args=a2, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) =>
+      as1 == as2 &&
+      nc1 == nc2 &&
+      err_tys_compatible_modulo_redex(ctx, e1, e2, invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, a2, a1, invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, r1, r2, invariant~, scrutinee~)
+    (
+      FnFromTuple(args=fa, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) =>
+      u2.is_empty() &&
+      as1 == as2 &&
+      nc1 == nc2 &&
+      err_tys_compatible_modulo_redex(ctx, e1, e2, invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, Tuple(p2), fa, invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, r1, r2, invariant~, scrutinee~)
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      FnFromTuple(args=fb, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) =>
+      u1.is_empty() &&
+      as1 == as2 &&
+      nc1 == nc2 &&
+      err_tys_compatible_modulo_redex(ctx, e1, e2, invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, fb, Tuple(p1), invariant~, scrutinee~) &&
+      tys_compatible_modulo_redex(ctx, r1, r2, invariant~, scrutinee~)
+    (FnFromTuple(..), Param(_) | Skolem(..)) =>
+      var_is_refined_or_redex_bound(ctx, actual, scrutinee)
+    (Param(_) | Skolem(..), FnFromTuple(..)) =>
+      var_is_refined_or_redex_bound(ctx, expected, scrutinee)
+    (Tuple(as_), Tuple(bs)) =>
+      as_.length() == bs.length() &&
+      {
+        let mut ok = true
+        for i in 0..<as_.length() {
+          if !tys_compatible_modulo_redex(
+            ctx,
+            as_[i],
+            bs[i],
+            invariant~,
+            scrutinee~,
+          ) {
+            ok = false
+            break
+          }
+        }
+        ok
+      }
+    (NamedTuple(af), NamedTuple(bf)) =>
+      af.length() == bf.length() &&
+      {
+        let mut ok = true
+        for i in 0..<af.length() {
+          if af[i].0 != bf[i].0 ||
+            !tys_compatible_modulo_redex(
+              ctx,
+              af[i].1,
+              bf[i].1,
+              invariant~,
+              scrutinee~,
+            ) {
+            ok = false
+            break
+          }
+        }
+        ok
+      }
+    (Option(a1), Option(b1)) =>
+      tys_compatible_modulo_redex(ctx, a1, b1, invariant~, scrutinee~)
+    (Option(a1), Named(def=d, args=[b1])) if d.is_builtin("Option") =>
+      tys_compatible_modulo_redex(ctx, a1, b1, invariant~, scrutinee~)
+    (Named(def=d, args=[a1]), Option(b1)) if d.is_builtin("Option") =>
+      tys_compatible_modulo_redex(ctx, a1, b1, invariant~, scrutinee~)
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) =>
+      @sema.same_type_id(d1, d2) &&
+      a1.length() == a2.length() &&
+      {
+        let mut ok = true
+        for i in 0..<a1.length() {
+          if !tys_compatible_modulo_redex(
+            ctx,
+            a1[i],
+            a2[i],
+            invariant=true,
+            scrutinee~,
+          ) {
+            ok = false
+            break
+          }
+        }
+        ok
+      }
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) =>
+      as1 == as2 &&
+      nc1 == nc2 &&
+      err_tys_compatible_modulo_redex(ctx, e1, e2, invariant~, scrutinee~) &&
+      p1.length() == p2.length() &&
+      u1.length() == u2.length() &&
+      tys_compatible_modulo_redex(ctx, r1, r2, invariant~, scrutinee~) &&
+      {
+        let mut ok = true
+        // Params and using_tys are contravariant.
+        for i in 0..<p1.length() {
+          if !tys_compatible_modulo_redex(
+            ctx,
+            p2[i],
+            p1[i],
+            invariant~,
+            scrutinee~,
+          ) {
+            ok = false
+            break
+          }
+        }
+        for i in 0..<u1.length() {
+          if !tys_compatible_modulo_redex(
+            ctx,
+            u2[i],
+            u1[i],
+            invariant~,
+            scrutinee~,
+          ) {
+            ok = false
+            break
+          }
+        }
+        ok
+      }
+    _ => false
+  }
+}
+
+///|
+fn join_err_tys_modulo_redex(
+  ctx : BodyElabCtx,
+  e1 : @sema.ErrTy,
+  e2 : @sema.ErrTy,
+  scrutinee~ : @sema.Ty? = None,
+) -> @sema.ErrTy? {
+  match (e1, e2) {
+    (None, None) => Some(.None)
+    (Noraise, Noraise) => Some(.Noraise)
+    (None, Noraise) | (Noraise, None) => Some(.None)
+    (DefaultError, DefaultError) => Some(.DefaultError)
+    (MaybeError(t1), MaybeError(t2)) =>
+      join_tys_modulo_redex(ctx, t1, t2, scrutinee~).map(
+        fn(j) { @sema.ErrTy::MaybeError(j) },
+      )
+    (Typed(t1), Typed(t2)) =>
+      join_tys_modulo_redex(ctx, t1, t2, scrutinee~).map(
+        fn(j) { @sema.ErrTy::Typed(j) },
+      )
+    (MaybeError(t), None | Noraise) | (None | Noraise, MaybeError(t)) =>
+      Some(.MaybeError(t))
+    (MaybeError(t1), Typed(t2)) | (Typed(t2), MaybeError(t1)) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .MaybeError(t1),
+          .Typed(t2),
+          scrutinee~,
+        ) {
+        match join_tys_modulo_redex(ctx, t1, t2, scrutinee~) {
+          Some(j) => Some(.MaybeError(j))
+          None => Some(.MaybeError(t1))
+        }
+      } else {
+        None
+      }
+    (DefaultError, Typed(t)) | (Typed(t), DefaultError) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .DefaultError,
+          .Typed(t),
+          scrutinee~,
+        ) {
+        Some(.DefaultError)
+      } else {
+        None
+      }
+    (DefaultError, MaybeError(t)) | (MaybeError(t), DefaultError) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .DefaultError,
+          .MaybeError(t),
+          scrutinee~,
+        ) {
+        Some(.DefaultError)
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn meet_err_tys_modulo_redex(
+  ctx : BodyElabCtx,
+  e1 : @sema.ErrTy,
+  e2 : @sema.ErrTy,
+  scrutinee~ : @sema.Ty? = None,
+) -> @sema.ErrTy? {
+  match (e1, e2) {
+    (None, None) => Some(.None)
+    (Noraise, Noraise) => Some(.Noraise)
+    (None, Noraise) | (Noraise, None) => Some(.None)
+    (DefaultError, DefaultError) => Some(.DefaultError)
+    (MaybeError(t1), MaybeError(t2)) =>
+      meet_tys_modulo_redex(ctx, t1, t2, scrutinee~).map(
+        fn(m) { @sema.ErrTy::MaybeError(m) },
+      )
+    (Typed(t1), Typed(t2)) =>
+      meet_tys_modulo_redex(ctx, t1, t2, scrutinee~).map(
+        fn(m) { @sema.ErrTy::Typed(m) },
+      )
+    (MaybeError(_), None) | (None, MaybeError(_)) => Some(.None)
+    (MaybeError(_), Noraise) | (Noraise, MaybeError(_)) => Some(.Noraise)
+    (MaybeError(t1), Typed(t2)) | (Typed(t2), MaybeError(t1)) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .MaybeError(t1),
+          .Typed(t2),
+          scrutinee~,
+        ) {
+        Some(.Typed(t2))
+      } else {
+        None
+      }
+    (DefaultError, Typed(t)) | (Typed(t), DefaultError) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .DefaultError,
+          .Typed(t),
+          scrutinee~,
+        ) {
+        Some(.Typed(t))
+      } else {
+        None
+      }
+    (DefaultError, MaybeError(t)) | (MaybeError(t), DefaultError) =>
+      if err_tys_compatible_modulo_redex(
+          ctx,
+          .DefaultError,
+          .MaybeError(t),
+          scrutinee~,
+        ) {
+        Some(.MaybeError(t))
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Contravariant meet modulo abstract redexes (used for `Arrow` parameter / `using` positions).
+fn meet_tys_modulo_redex(
+  ctx : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  scrutinee~ : @sema.Ty? = None,
+) -> @sema.Ty? {
+  if a == b {
+    return Some(a)
+  }
+  if a is Error {
+    return Some(b)
+  }
+  if b is Error {
+    return Some(a)
+  }
+  if ty_is_top_level_abstract_redex(a) {
+    return Some(a)
+  }
+  if ty_is_top_level_abstract_redex(b) {
+    return Some(b)
+  }
+  match (a, b) {
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) => {
+      if as1 != as2 ||
+        nc1 != nc2 ||
+        p1.length() != p2.length() ||
+        u1.length() != u2.length() {
+        return None
+      }
+      guard meet_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(em) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rm) else {
+        return None
+      }
+      let out_p : Array[@sema.Ty] = []
+      for i in 0..<p1.length() {
+        match join_tys_modulo_redex(ctx, p1[i], p2[i], scrutinee~) {
+          Some(pj) => out_p.push(pj)
+          None => return None
+        }
+      }
+      let out_u : Array[@sema.Ty] = []
+      for i in 0..<u1.length() {
+        match join_tys_modulo_redex(ctx, u1[i], u2[i], scrutinee~) {
+          Some(uj) => out_u.push(uj)
+          None => return None
+        }
+      }
+      Some(
+        .Arrow(
+          params=out_p,
+          using_tys=out_u,
+          ret=rm,
+          err=em,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      FnFromTuple(args=a1, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      FnFromTuple(args=a2, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) => {
+      if as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard meet_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(em) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rm) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, a1, a2, scrutinee~) is Some(aj) else {
+        return None
+      }
+      Some(
+        .FnFromTuple(
+          args=aj,
+          ret=rm,
+          err=em,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      FnFromTuple(args=fa, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) => {
+      if !u2.is_empty() || as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard meet_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(em) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rm) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, fa, Tuple(p2), scrutinee~) is Some(aj) else {
+        return None
+      }
+      Some(
+        .FnFromTuple(
+          args=aj,
+          ret=rm,
+          err=em,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      FnFromTuple(args=fb, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) => {
+      if !u1.is_empty() || as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard meet_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(em) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rm) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, Tuple(p1), fb, scrutinee~) is Some(aj) else {
+        return None
+      }
+      Some(
+        .FnFromTuple(
+          args=aj,
+          ret=rm,
+          err=em,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (Option(a1), Option(b1)) =>
+      meet_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(m) { @sema.Ty::Option(m) },
+      )
+    (Option(a1), Named(def=d, args=[b1])) if d.is_builtin("Option") =>
+      meet_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(m) { @sema.Ty::Option(m) },
+      )
+    (Named(def=d, args=[a1]), Option(b1)) if d.is_builtin("Option") =>
+      meet_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(m) { @sema.Ty::Option(m) },
+      )
+    (Tuple(as_), Tuple(bs)) if as_.length() == bs.length() => {
+      let out : Array[@sema.Ty] = []
+      for i in 0..<as_.length() {
+        match meet_tys_modulo_redex(ctx, as_[i], bs[i], scrutinee~) {
+          Some(m) => out.push(m)
+          None => return None
+        }
+      }
+      Some(.Tuple(out))
+    }
+    (NamedTuple(af), NamedTuple(bf)) if af.length() == bf.length() => {
+      let out : Array[(String, @sema.Ty)] = []
+      for i in 0..<af.length() {
+        if af[i].0 != bf[i].0 {
+          return None
+        }
+        match meet_tys_modulo_redex(ctx, af[i].1, bf[i].1, scrutinee~) {
+          Some(m) => out.push((af[i].0, m))
+          None => return None
+        }
+      }
+      Some(.NamedTuple(out))
+    }
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if @sema.same_type_id(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() => {
+      let out : Array[@sema.Ty] = []
+      for i in 0..<a1.length() {
+        if !tys_compatible_modulo_redex(
+          ctx,
+          a1[i],
+          a2[i],
+          invariant=true,
+          scrutinee~,
+        ) {
+          return None
+        }
+        match meet_tys_modulo_redex(ctx, a1[i], a2[i], scrutinee~) {
+          Some(m) => out.push(m)
+          None => return None
+        }
+      }
+      Some(.Named(def=d1, args=out))
+    }
+    _ => join_tys_modulo_redex(ctx, a, b, scrutinee~)
+  }
+}
+
+///|
+/// Joins two arm types that are structurally compatible modulo abstract redexes,
+/// handling `Arrow`/`FnFromTuple` (contravariant params/using, covariant ret/err)
+/// and `(Option, Named(Option))` while preserving abstract redex / spine representations.
+fn join_tys_modulo_redex(
+  ctx : BodyElabCtx,
+  a : @sema.Ty,
+  b : @sema.Ty,
+  scrutinee~ : @sema.Ty? = None,
+) -> @sema.Ty? {
+  if a == b {
+    return Some(a)
+  }
+  if a is Error {
+    return Some(b)
+  }
+  if b is Error {
+    return Some(a)
+  }
+  if ty_is_top_level_abstract_redex(a) {
+    return Some(a)
+  }
+  if ty_is_top_level_abstract_redex(b) {
+    return Some(b)
+  }
+  match (a, b) {
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) => {
+      if as1 != as2 ||
+        nc1 != nc2 ||
+        p1.length() != p2.length() ||
+        u1.length() != u2.length() {
+        return None
+      }
+      guard join_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(ej) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rj) else {
+        return None
+      }
+      let out_p : Array[@sema.Ty] = []
+      for i in 0..<p1.length() {
+        match meet_tys_modulo_redex(ctx, p1[i], p2[i], scrutinee~) {
+          Some(pm) => out_p.push(pm)
+          None => return None
+        }
+      }
+      let out_u : Array[@sema.Ty] = []
+      for i in 0..<u1.length() {
+        match meet_tys_modulo_redex(ctx, u1[i], u2[i], scrutinee~) {
+          Some(um) => out_u.push(um)
+          None => return None
+        }
+      }
+      return Some(
+        .Arrow(
+          params=out_p,
+          using_tys=out_u,
+          ret=rj,
+          err=ej,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      FnFromTuple(args=a1, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      FnFromTuple(args=a2, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) => {
+      if as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard join_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(ej) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rj) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, a1, a2, scrutinee~) is Some(am) else {
+        return None
+      }
+      return Some(
+        .FnFromTuple(
+          args=am,
+          ret=rj,
+          err=ej,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      FnFromTuple(args=fa, ret=r1, err=e1, is_async=as1, is_nocancel=nc1),
+      Arrow(
+        params=p2,
+        using_tys=u2,
+        ret=r2,
+        err=e2,
+        is_async=as2,
+        is_nocancel=nc2,
+      ),
+    ) => {
+      if !u2.is_empty() || as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard join_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(ej) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rj) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, fa, Tuple(p2), scrutinee~) is Some(am) else {
+        return None
+      }
+      return Some(
+        .FnFromTuple(
+          args=am,
+          ret=rj,
+          err=ej,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (
+      Arrow(
+        params=p1,
+        using_tys=u1,
+        ret=r1,
+        err=e1,
+        is_async=as1,
+        is_nocancel=nc1,
+      ),
+      FnFromTuple(args=fb, ret=r2, err=e2, is_async=as2, is_nocancel=nc2),
+    ) => {
+      if !u1.is_empty() || as1 != as2 || nc1 != nc2 {
+        return None
+      }
+      guard join_err_tys_modulo_redex(ctx, e1, e2, scrutinee~) is Some(ej) else {
+        return None
+      }
+      guard join_tys_modulo_redex(ctx, r1, r2, scrutinee~) is Some(rj) else {
+        return None
+      }
+      guard meet_tys_modulo_redex(ctx, Tuple(p1), fb, scrutinee~) is Some(am) else {
+        return None
+      }
+      return Some(
+        .FnFromTuple(
+          args=am,
+          ret=rj,
+          err=ej,
+          is_async=as1,
+          is_nocancel=nc1,
+        ),
+      )
+    }
+    (Option(a1), Option(b1)) =>
+      return join_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(j) { @sema.Ty::Option(j) },
+      )
+    (Option(a1), Named(def=d, args=[b1])) if d.is_builtin("Option") =>
+      return join_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(j) { @sema.Ty::Option(j) },
+      )
+    (Named(def=d, args=[a1]), Option(b1)) if d.is_builtin("Option") =>
+      return join_tys_modulo_redex(ctx, a1, b1, scrutinee~).map(
+        fn(j) { @sema.Ty::Option(j) },
+      )
+    (Tuple(as_), Tuple(bs)) if as_.length() == bs.length() => {
+      let out : Array[@sema.Ty] = []
+      for i in 0..<as_.length() {
+        match join_tys_modulo_redex(ctx, as_[i], bs[i], scrutinee~) {
+          Some(j) => out.push(j)
+          None => return None
+        }
+      }
+      return Some(.Tuple(out))
+    }
+    (NamedTuple(af), NamedTuple(bf)) if af.length() == bf.length() => {
+      let out : Array[(String, @sema.Ty)] = []
+      for i in 0..<af.length() {
+        if af[i].0 != bf[i].0 {
+          return None
+        }
+        match join_tys_modulo_redex(ctx, af[i].1, bf[i].1, scrutinee~) {
+          Some(j) => out.push((af[i].0, j))
+          None => return None
+        }
+      }
+      return Some(.NamedTuple(out))
+    }
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if @sema.same_type_id(
+      d1,
+      d2,
+    ) &&
+      a1.length() == a2.length() => {
+      let out : Array[@sema.Ty] = []
+      for i in 0..<a1.length() {
+        if !tys_compatible_modulo_redex(
+          ctx,
+          a1[i],
+          a2[i],
+          invariant=true,
+          scrutinee~,
+        ) {
+          return None
+        }
+        match join_tys_modulo_redex(ctx, a1[i], a2[i], scrutinee~) {
+          Some(j) => out.push(j)
+          None => return None
+        }
+      }
+      return Some(.Named(def=d1, args=out))
+    }
+    _ => ()
+  }
+  if !tys_compatible_modulo_redex(ctx, a, b, scrutinee~) &&
+    !tys_compatible_modulo_redex(ctx, b, a, scrutinee~) {
+    return None
+  }
+  match (a, b) {
+    (TupleSpine(_), _) => Some(a)
+    (_, TupleSpine(_)) => Some(b)
+    (RowSpine(_), _) => Some(a)
+    (_, RowSpine(_)) => Some(b)
+    (FnFromTuple(..), _) => Some(a)
+    (_, FnFromTuple(..)) => Some(b)
+    _ => Some(a)
+  }
+}

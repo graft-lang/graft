@@ -1,0 +1,1001 @@
+///|
+/// Span-tracking Wadler-Lindig `@emit.Doc` emission for `CoreDecl`, `CoreExpr`,
+/// `CorePat`, and `@sema.Ty`, shared by both `Pretty` (80-col `moon fmt`-aligned)
+/// and `Compact` `@emit.EmitStyle` modes.
+
+///|
+priv enum EmitMode {
+  Pretty
+  Compact
+  Gmbti
+}
+
+///|
+fn EmitMode::is_compact(self : EmitMode) -> Bool {
+  self is Compact || self is Gmbti
+}
+
+///|
+fn EmitMode::is_gmbti(self : EmitMode) -> Bool {
+  self is Gmbti
+}
+
+///|
+priv struct AliasCtx {
+  current_pkg : String
+  pkg_aliases : Map[String, String]
+  sema_env : @sema.Env?
+  canonical_pkg_paths : Bool
+  gmbti_pkg_aliases : Map[String, String]
+}
+
+///|
+priv struct MarkMeta {
+  span : @syn.Span
+  src_end_line : Int32
+  src_end_col : Int32
+  src_utf16_len : Int32
+  kind : EmitSpanKind
+  expr_chain_steps : Int32
+  trailing_span : @syn.Span
+}
+
+///|
+priv struct DocBuilder {
+  marks : Array[MarkMeta]
+  mut render_error : String?
+  render_errors : Array[(String, String, @syn.Span)]
+  mut_locals : Map[Int32, Bool]
+}
+
+///|
+fn DocBuilder::new() -> DocBuilder {
+  {
+    marks: [],
+    render_error: None,
+    render_errors: [],
+    mut_locals: Map([]),
+  }
+}
+
+///|
+fn DocBuilder::record_mutated_expr(
+  self : DocBuilder,
+  expr : @elab.CoreExpr,
+) -> Unit {
+  collect_mutated_locals(expr, using out = self.mut_locals)
+}
+
+///|
+fn DocBuilder::record_mutated_params(
+  self : DocBuilder,
+  params : Array[@elab.CoreParam],
+) -> Unit {
+  given out : Map[Int32, Bool] = self.mut_locals
+  for p in params {
+    if p.kind is Defaulted(de) {
+      collect_mutated_locals(de)
+    }
+  }
+}
+
+///|
+/// Returns `true` only when `expr` is a pure, immutable syntactic atom that can
+/// safely be duplicated or evaluated after effectful sibling expressions without
+/// aliasing mutable locals or package-level `let mut` globals.
+fn is_immut_simple_atom(expr : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+) -> Bool {
+  match expr {
+    Lit(_, ..) | MethodRef(..) => true
+    Local(id, ..) => !b.mut_locals.contains(id.id())
+    Global(name~, ..) =>
+      is_known_immutable_global(name, using sema_env = env.sema_env)
+    TupleIndex(tuple=inner, ..) => is_immut_simple_atom(inner)
+    NamedTupleField(record=inner, ..) => is_immut_simple_atom(inner)
+    Ascribe(expr=inner, ..) => is_immut_simple_atom(inner)
+    Tuple(elems=[], ..) | NamedTuple(fields=[], ..) => true
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` when `expr` contains an uncaught `Raise(..)` (or call/method call
+/// to a raising function) that requires an explicit `raise` effect clause on an
+/// enclosing `fn(...)` lambda or local `fn`.
+fn expr_has_unhandled_raise(expr : @elab.CoreExpr) using (
+  env : NameEnv,
+) -> Bool {
+  expr_raises_with_mode(expr, .Unhandled(env.sema_env))
+}
+
+///|
+fn type_decl_vis_prefix(vis : @syn.Visibility) -> String {
+  match vis {
+    Private => "priv "
+    Default => ""
+    other => "\{other.to_source()} "
+  }
+}
+
+///|
+fn DocBuilder::record_error(
+  self : DocBuilder,
+  msg : String,
+  span? : @syn.Span,
+  code? : String,
+) -> Unit {
+  let eff_code = code.unwrap_or("G0401")
+  let eff_span = span.unwrap_or(@syn.Span::empty())
+  self.render_errors.push((eff_code, msg, eff_span))
+  if self.render_error is None {
+    self.render_error = Some(msg)
+  }
+}
+
+///|
+fn DocBuilder::mark_exact(
+  self : DocBuilder,
+  span : @syn.Span,
+  code : String,
+  doc : @emit.Doc,
+) -> @emit.Doc {
+  if span.file.is_empty() || span.line <= 0 || code.is_empty() {
+    return doc
+  }
+  let src_sc = if span.col > 0 { span.col } else { 1 }
+  let (end_l, end_c) = advance_line_col(span.line, src_sc, code)
+  let id = self.marks.length()
+  self.marks.push(
+    {
+      span,
+      src_end_line: end_l,
+      src_end_col: end_c,
+      src_utf16_len: code.length(),
+      kind: Exact,
+      expr_chain_steps: -1,
+      trailing_span: @syn.Span::empty(),
+    },
+  )
+  Mark(id, doc)
+}
+
+///|
+fn DocBuilder::mark_stmt(
+  self : DocBuilder,
+  span : @syn.Span,
+  doc : @emit.Doc,
+) -> @emit.Doc {
+  if span.file.is_empty() || span.line <= 0 {
+    return doc
+  }
+  let id = self.marks.length()
+  self.marks.push(
+    {
+      span,
+      src_end_line: 0,
+      src_end_col: 0,
+      src_utf16_len: 0,
+      kind: Projected,
+      expr_chain_steps: -1,
+      trailing_span: @syn.Span::empty(),
+    },
+  )
+  Mark(id, doc)
+}
+
+///|
+fn DocBuilder::mark_expr(
+  self : DocBuilder,
+  span : @syn.Span,
+  chain_steps : Int32,
+  doc : @emit.Doc,
+) -> @emit.Doc {
+  if span.file.is_empty() || span.line <= 0 {
+    return doc
+  }
+  let id = self.marks.length()
+  self.marks.push(
+    {
+      span,
+      src_end_line: 0,
+      src_end_col: 0,
+      src_utf16_len: 0,
+      kind: Projected,
+      expr_chain_steps: if chain_steps < 0 { 0 } else { chain_steps },
+      trailing_span: @syn.Span::empty(),
+    },
+  )
+  Mark(id, doc)
+}
+
+///|
+fn DocBuilder::mark_call_expr(
+  self : DocBuilder,
+  span : @syn.Span,
+  chain_steps : Int32,
+  trailing_span : @syn.Span,
+  doc : @emit.Doc,
+) -> @emit.Doc {
+  if span.file.is_empty() || span.line <= 0 {
+    return doc
+  }
+  let id = self.marks.length()
+  self.marks.push(
+    {
+      span,
+      src_end_line: 0,
+      src_end_col: 0,
+      src_utf16_len: 0,
+      kind: Projected,
+      expr_chain_steps: if chain_steps < 0 { 0 } else { chain_steps },
+      trailing_span,
+    },
+  )
+  Mark(id, doc)
+}
+
+///|
+fn DocBuilder::mark_lambda(
+  self : DocBuilder,
+  span : @syn.Span,
+  doc : @emit.Doc,
+) -> @emit.Doc {
+  if span.file.is_empty() || span.line <= 0 {
+    return doc
+  }
+  let id = self.marks.length()
+  self.marks.push(
+    {
+      span,
+      src_end_line: 0,
+      src_end_col: 0,
+      src_utf16_len: 0,
+      kind: Projected,
+      expr_chain_steps: -2,
+      trailing_span: @syn.Span::empty(),
+    },
+  )
+  Mark(id, doc)
+}
+
+///|
+fn count_postfix_chain_steps(
+  expr : @elab.CoreExpr,
+  root_span : @syn.Span,
+) -> Int32 {
+  if expr.span() != root_span {
+    return 0
+  }
+  match expr {
+    Field(record~, ..)
+    | NamedTupleField(record~, ..)
+    | TupleIndex(tuple=record, ..)
+    | Index(target=record, ..)
+    | Call(callee=record, ..) =>
+      1 + count_postfix_chain_steps(record, root_span)
+    MethodCall(receiver~, ..) =>
+      2 + count_postfix_chain_steps(receiver, root_span)
+    _ => 0
+  }
+}
+
+///|
+priv struct EmittedDeclBlock {
+  doc : @emit.Doc
+  builder : DocBuilder
+  span : @syn.Span
+  kind : EmitSpanKind
+}
+
+///|
+fn collect_or_pat_chain(
+  pat : @elab.CorePat,
+  out : Array[@elab.CorePat],
+) -> Unit {
+  match pat {
+    Or(a, b) => {
+      collect_or_pat_chain(a, out)
+      collect_or_pat_chain(b, out)
+    }
+    _ => out.push(pat)
+  }
+}
+
+///|
+fn emit_dot_receiver_doc(expr : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  if needs_dot_receiver_parens(expr, env) {
+    wrap_parens(emit_expr_doc(expr, 0, false))
+  } else {
+    emit_expr_doc(expr, 12, false)
+  }
+}
+
+///|
+fn emit_pat_doc(pat : @elab.CorePat) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  match pat {
+    Or(_, _) => {
+      let branches : Array[@elab.CorePat] = []
+      collect_or_pat_chain(pat, branches)
+      let parts = branches.map(
+        fn(p) { @emit.Doc::Text(render_pat_checked(Some(b), p)) },
+      )
+      Group(doc_join(parts, doc_concat([.SoftLine, .Text("| ")])))
+    }
+    _ => .Text(render_pat_checked(Some(b), pat))
+  }
+}
+
+///|
+fn format_effect_suffix_env(
+  err : @sema.ErrTy,
+  is_async : Bool,
+  is_nocancel : Bool,
+) using (env : NameEnv) -> String {
+  given actx : AliasCtx = env.alias_ctx()
+  format_effect_suffix_ctx(err, is_async, is_nocancel)
+}
+
+///|
+fn is_prelude_ctor_head(def : @sema.TypeId, name : String) -> Bool {
+  if !def.pkg.is_empty() {
+    return false
+  }
+  (def.name == "Option" && (name == "Some" || name == "None")) ||
+  (def.name == "Result" && (name == "Ok" || name == "Err"))
+}
+
+///|
+fn render_ctor_head(def : @sema.TypeId, name : String) using (
+  env : NameEnv,
+) -> String {
+  if is_prelude_ctor_head(def, name) {
+    name
+  } else if def.name.is_empty() {
+    if !def.pkg.is_empty() && !name.has_prefix("@") {
+      given actx : AliasCtx = env.alias_ctx()
+      "\{qual_pkg_prefix_ctx(def.pkg)}\{name}"
+    } else {
+      name
+    }
+  } else if name.is_empty() {
+    qual_type_env(def)
+  } else {
+    "\{qual_type_env(def)}::\{name}"
+  }
+}
+
+///|
+fn render_pat_env(pat : @elab.CorePat, mode~ : EmitMode =.Pretty) using (
+  env : NameEnv,
+) -> String {
+  given mode : EmitMode = mode
+  render_pat_checked(None, pat)
+}
+
+///|
+fn render_pat_with_builder(pat : @elab.CorePat) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> String {
+  render_pat_checked(Some(b), pat)
+}
+
+///|
+fn render_pat_checked(b : DocBuilder?, pat : @elab.CorePat) using (
+  env : NameEnv,
+  mode : EmitMode,
+) -> String {
+  match pat {
+    Wildcard => "_"
+    Bind(id, ..) => env.bind(id)
+    Lit(l) => render_lit(l)
+    Tuple(items) =>
+      if items.is_empty() {
+        "()"
+      } else if items.length() == 1 {
+        let inner = render_pat_checked(b, items[0])
+        if mode.is_gmbti() {
+          "(\{inner},)"
+        } else {
+          inner
+        }
+      } else {
+        let parts = items.map(fn(p) { render_pat_checked(b, p) })
+        "(\{parts.join(", ")})"
+      }
+    NamedTuple(fields~, has_rest~, expected_labels~) => {
+      if mode.is_gmbti() {
+        let parts : Array[String] = []
+        for pair in fields {
+          let (k, p) = pair
+          let rendered = render_pat_checked(b, p)
+          if p is Bind(id, ..) && !env.was_renamed(id) && rendered == k {
+            parts.push("\{k}~")
+          } else {
+            parts.push("\{k} = \{rendered}")
+          }
+        }
+        if has_rest {
+          parts.push("..")
+        }
+        return "#(\{parts.join(", ")})"
+      }
+      let by_name : Map[String, @elab.CorePat] = Map([])
+      for pair in fields {
+        if by_name.contains(pair.0) {
+          if b is Some(db) {
+            db.record_error(
+              "E-LOWER-NAMED-PAT-DUP: duplicate field '\{pair.0}' in named tuple pattern",
+            )
+          }
+        } else {
+          by_name[pair.0] = pair.1
+        }
+      }
+      let ordered : Array[String] = if !expected_labels.is_empty() {
+        let expected_set : Map[String, Bool] = Map([])
+        for lbl in expected_labels {
+          expected_set[lbl] = true
+        }
+        for pair in fields {
+          if !expected_set.contains(pair.0) {
+            if b is Some(db) {
+              db.record_error(
+                "E-LOWER-NAMED-PAT-UNKNOWN: unknown field '\{pair.0}' in named tuple pattern",
+              )
+            }
+          }
+        }
+        expected_labels.map(
+          fn(lbl) {
+            match by_name.get(lbl) {
+              Some(p) => render_pat_checked(b, p)
+              None => {
+                if !has_rest && b is Some(db) {
+                  db.record_error(
+                    "E-LOWER-NAMED-PAT-MISSING: missing field '\{lbl}' in closed named tuple pattern (add '..' to ignore remaining fields)",
+                  )
+                }
+                "_"
+              }
+            }
+          },
+        )
+      } else if fields.is_empty() {
+        []
+      } else {
+        if b is Some(db) {
+          db.record_error(
+            "E-LOWER-NAMED-PAT-UNRESOLVED: cannot lower named tuple pattern without resolved expected field labels",
+          )
+        }
+        fields.map(fn(pair) { render_pat_checked(b, pair.1) })
+      }
+      if ordered.is_empty() {
+        "()"
+      } else if ordered.length() == 1 {
+        ordered[0]
+      } else {
+        "(\{ordered.join(", ")})"
+      }
+    }
+    Array(prefix~, rest~, suffix~) => {
+      let parts : Array[String] = []
+      for p in prefix {
+        parts.push(render_pat_checked(b, p))
+      }
+      if rest is Some(rid) {
+        if rid.hint().is_empty() || rid.hint() == "_" {
+          parts.push("..")
+        } else {
+          parts.push("..\{env.bind(rid)}")
+        }
+      } else if !suffix.is_empty() {
+        parts.push("..")
+      }
+      for p in suffix {
+        parts.push(render_pat_checked(b, p))
+      }
+      "[\{parts.join(", ")}]"
+    }
+    Range(lhs~, rhs~, inclusive~) => {
+      let op = if inclusive { "..=" } else { "..<" }
+      "\{render_pat_checked(b, lhs)}\{op}\{render_pat_checked(b, rhs)}"
+    }
+    Ctor(def~, name~, args~) => {
+      let head = render_ctor_head(def, name)
+      if args.is_empty() {
+        head
+      } else {
+        let parts = args.map(
+          fn(pair) {
+            let (lbl, p) = pair
+            match lbl {
+              Some("..") => ".."
+              Some(l) => {
+                let base = if l.has_suffix("~") {
+                  l.clamped_view(start=0, end=l.length() - 1).to_owned()
+                } else {
+                  l
+                }
+                let rendered = render_pat_checked(b, p)
+                if p is Bind(id, ..) &&
+                  !env.was_renamed(id) &&
+                  rendered == base {
+                  "\{base}~"
+                } else {
+                  "\{base}=\{rendered}"
+                }
+              }
+              None => render_pat_checked(b, p)
+            }
+          },
+        )
+        "\{head}(\{parts.join(", ")})"
+      }
+    }
+    Record(def=_, fields~, is_closed~) => {
+      let parts : Array[String] = []
+      for pair in fields {
+        let (fname, p) = pair
+        let rendered = render_pat_checked(b, p)
+        if p is Bind(id, ..) && !env.was_renamed(id) && rendered == fname {
+          parts.push(fname)
+        } else {
+          parts.push("\{fname}: \{rendered}")
+        }
+      }
+      if !is_closed {
+        parts.push("..")
+      }
+      if parts.is_empty() {
+        "{}"
+      } else {
+        "{ \{parts.join(", ")} }"
+      }
+    }
+    Or(a, b_pat) =>
+      "\{render_pat_checked(b, a)} | \{render_pat_checked(b, b_pat)}"
+    Alias(pat=inner, binder~, ..) =>
+      "\{render_pat_checked(b, inner)} as \{env.bind(binder)}"
+  }
+}
+
+///|
+/// Returns `true` when `ty` contains an error-polymorphic `raise?` (`MaybeError`),
+/// which MoonBit 1.0 RC3 forbids inside `let` type annotations and anonymous `fn(...)`
+/// lambdas (`E4168`).
+fn ty_contains_maybe_error(ty : @sema.Ty) -> Bool {
+  let norm = normalize_spine_for_lower(ty)
+  match norm {
+    Arrow(err=MaybeError(_), ..) | FnFromTuple(err=MaybeError(_), ..) => true
+    _ => any_ty_children(norm, ty_contains_maybe_error)
+  }
+}
+
+///|
+/// Returns true when a local `let x = val` binding's type annotation `: T` is
+/// redundant because MoonBit infers `T` unambiguously from `val` alone.
+fn can_omit_let_ty(val : @elab.CoreExpr, ty : @sema.Ty) using (
+  env : NameEnv,
+) -> Bool {
+  if ty_contains_maybe_error(ty) {
+    return true
+  }
+  can_omit_let_ty_inner(val, ty)
+}
+
+///|
+fn can_omit_let_ty_inner(val : @elab.CoreExpr, ty : @sema.Ty) using (
+  env : NameEnv,
+) -> Bool {
+  if val is Lambda(body~, ..) &&
+    ty is Arrow(err=None, ..) &&
+    expr_has_unhandled_raise(body) {
+    return true
+  }
+  match val {
+    Lit(Unit, ..) => ty is Prim(Unit)
+    Lit(Bool(_), ..) => ty is Prim(Bool)
+    Lit(Char(_), ..) => ty is Prim(Char)
+    Lit(Byte(_), ..) => ty is Prim(Byte)
+    Lit(String(_), ..) => ty is Prim(String)
+    Lit(Bytes(_), ..) => ty is Prim(Bytes)
+    Lit(Int(_), ..) => ty is Prim(Int32)
+    Lit(Int64(_), ..) => ty is Prim(Int64)
+    Lit(UInt(_), ..) => ty is Prim(UInt32)
+    Lit(UInt64(_), ..) => ty is Prim(UInt64)
+    Lit(Float(_), ..) => ty is Prim(Float)
+    Lit(Double(s), ..) =>
+      ty is Prim(Double) &&
+        (s.contains(".") || s.contains("e") || s.contains("E"))
+    Interp(..) => ty is Prim(String)
+    Local(_, ty=vty, ..) => vty == ty
+    Field(ty=vty, ..) => vty == ty
+    TupleIndex(ty=vty, ..) => vty == ty
+    NamedTupleField(ty=vty, ..) => vty == ty
+    Record(def~, ..) => !def.name.is_empty() && ty is Named(args=[], ..)
+    Ctor(def~, args~, ..) =>
+      !def.name.is_empty() &&
+        def.name != "Option" &&
+        def.name != "Result" &&
+        ty is Named(args=[], ..) &&
+        args.all(fn(a) { !(a.1 is Array(elems=[], ..)) })
+    Call(callee~, ty=vty, ..) => {
+      if vty != ty {
+        return false
+      }
+      let callee_is_known_concrete = match callee {
+        Local(_, ty=Arrow(..) | FnFromTuple(..), ..) => true
+        Global(name~, ..) =>
+          match env.sema_env {
+            Some(senv) => {
+              let fns = senv.lookup_funcs(name, pkg=senv.root_pkg())
+              !fns.is_empty() && fns.all(fn(fd) { fd.type_params.is_empty() })
+            }
+            None => false
+          }
+        _ => false
+      }
+      if !callee_is_known_concrete {
+        return false
+      }
+      match normalize_spine_for_lower(ty) {
+        Prim(
+          Int32
+          | Int64
+          | UInt32
+          | UInt64
+          | Bool
+          | Char
+          | String
+          | Bytes
+          | Byte
+          | Float
+          | Double
+          | Unit,
+        ) => true
+        Named(def~, args=[]) => !def.name.is_empty()
+        _ => false
+      }
+    }
+    MethodCall(receiver~, name=mname, ty=vty, ..) =>
+      vty == ty &&
+        (match mname {
+          "length"
+          | "to_string"
+          | "is_empty"
+          | "to_int"
+          | "to_int64"
+          | "to_uint"
+          | "to_uint64" => true
+          _ =>
+            match env.sema_env {
+              Some(senv) => {
+                let ms = senv.lookup_method(receiver.ty(), mname)
+                !ms.is_empty() &&
+                ms.all(
+                  fn(m) {
+                    match m {
+                      Inherent(decl~, ..) => decl.type_params.is_empty()
+                      TraitMethod(method_~, ..) =>
+                        method_.type_params.is_empty()
+                    }
+                  },
+                ) &&
+                (match normalize_spine_for_lower(ty) {
+                  Prim(
+                    Int32
+                    | Int64
+                    | UInt32
+                    | UInt64
+                    | Bool
+                    | Char
+                    | String
+                    | Bytes
+                    | Byte
+                    | Float
+                    | Double
+                    | Unit,
+                  ) => true
+                  Named(def~, args=[]) => !def.name.is_empty()
+                  _ => false
+                })
+              }
+              None => false
+            }
+        })
+    Try(body~, catch_~, noraise_=None, ..) =>
+      can_omit_let_ty_inner(body, ty) &&
+        catch_.all(fn(a) { can_omit_let_ty_inner(a.body, ty) })
+    Unary(op="!", ..) => ty is Prim(Bool)
+    Unary(op="-", expr=inner, ..) => can_omit_let_ty_inner(inner, ty)
+    IsPat(..) => ty is Prim(Bool)
+    Binary(op~, lhs~, rhs~, ..) =>
+      match op {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => ty is Prim(Bool)
+        "+" | "-" | "*" | "/" | "%" =>
+          can_omit_let_ty_inner(lhs, ty) && can_omit_let_ty_inner(rhs, ty)
+        _ => false
+      }
+    Tuple(elems~, ..) =>
+      if elems.length() == 1 {
+        can_omit_let_ty_inner(elems[0], ty)
+      } else if elems.length() >= 2 {
+        match ty {
+          Tuple(etys) if etys.length() == elems.length() => {
+            for i in 0..<elems.length() {
+              if !can_omit_let_ty_inner(elems[i], etys[i]) {
+                return false
+              }
+            }
+            true
+          }
+          _ => false
+        }
+      } else {
+        ty is Prim(Unit) || ty is Tuple([])
+      }
+    NamedTuple(fields~, ..) =>
+      if fields.length() == 1 {
+        can_omit_let_ty_inner(fields[0].1, ty)
+      } else if fields.length() >= 2 {
+        match ty {
+          NamedTuple(ftys) if ftys.length() == fields.length() => {
+            for i in 0..<fields.length() {
+              if !can_omit_let_ty_inner(fields[i].1, ftys[i].1) {
+                return false
+              }
+            }
+            true
+          }
+          _ => false
+        }
+      } else {
+        ty is Prim(Unit) || ty is NamedTuple([])
+      }
+    Array(elems~, ..) =>
+      if elems.is_empty() {
+        false
+      } else {
+        match ty {
+          Named(def~, args=[elem_ty]) if def.pkg.is_empty() &&
+            def.name == "Array" =>
+            elems.all(fn(e) { can_omit_let_ty_inner(e, elem_ty) })
+          _ => false
+        }
+      }
+    If(then_~, else_=Some(el), ..) =>
+      can_omit_let_ty_inner(then_, ty) && can_omit_let_ty_inner(el, ty)
+    _ => false
+  }
+}
+
+///|
+fn is_stmt_chain_expr(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Let(..)
+    | LetPat(..)
+    | LetFn(..)
+    | Guard(..)
+    | Defer(..)
+    | Seq(..)
+    | Block(..) => true
+    _ => false
+  }
+}
+
+///|
+fn is_concise_lambda_body(expr : @elab.CoreExpr) -> Bool {
+  if is_stmt_chain_expr(expr) {
+    return false
+  }
+  match expr {
+    Record(def~, ..) if def.name.is_empty() => false
+    MapLit(..) | Return(..) | Raise(..) | Break(..) | Continue(..) | Assign(..) =>
+      false
+    _ => true
+  }
+}
+
+///|
+fn is_concise_catch_body(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Call(..)
+    | MethodCall(..)
+    | Local(_, ..)
+    | Field(..)
+    | Index(..)
+    | Slice(..)
+    | Ctor(..)
+    | TupleIndex(..)
+    | NamedTupleField(..) => true
+    _ => false
+  }
+}
+
+///|
+fn is_multiline_arm_body(expr : @elab.CoreExpr) -> Bool {
+  match expr {
+    Match(..) | If(..) | While(..) | For(..) | ForEach(..) | Try(..) => true
+    _ => false
+  }
+}
+
+///|
+fn emit_attrs_doc_pre_filtered(native_attrs : Array[String]) -> @emit.Doc {
+  if native_attrs.is_empty() {
+    return Empty
+  }
+  let parts : Array[@emit.Doc] = []
+  for a in native_attrs {
+    push_doc(parts, .Text(a))
+    push_doc(parts, .HardLine)
+  }
+  doc_concat(parts)
+}
+
+///|
+fn emit_attrs_doc(attrs : Array[String]) -> @emit.Doc {
+  emit_attrs_doc_pre_filtered(
+    coalesce_moonc_warnings(filter_native_attrs(attrs)),
+  )
+}
+
+///|
+fn emit_attrs_doc_with_hidden(
+  attrs : Array[String],
+  force_hidden : Bool,
+) -> @emit.Doc {
+  let native_attrs = coalesce_moonc_warnings(filter_native_attrs(attrs))
+  if force_hidden && !has_doc_hidden_attr(native_attrs) {
+    let out = native_attrs.copy()
+    out.push("#doc(hidden)")
+    return emit_attrs_doc_pre_filtered(out)
+  }
+  emit_attrs_doc_pre_filtered(native_attrs)
+}
+
+///|
+fn emit_param_doc(p : @elab.CoreParam, omit_unknown_ty : Bool) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  let pname = env.bind(p.id)
+  let show_ty = !(omit_unknown_ty && is_omittable_ty_env(p.ty))
+  let head_name = match p.kind {
+    Positional => pname
+    Labelled => "\{pname}~"
+    Optional => "\{pname}?"
+    Defaulted(_) => "\{pname}~"
+  }
+  let parts : Array[@emit.Doc] = [.Text(head_name)]
+  if show_ty {
+    push_doc(parts, .Text(" : "))
+    parts.push(emit_ty_doc(p.ty))
+  }
+  if p.kind is Defaulted(def_expr) {
+    push_doc(parts, .Text(" = "))
+    parts.push(emit_expr_doc(def_expr, 0, false))
+  }
+  doc_concat(parts)
+}
+
+///|
+fn is_bare_option_none(expr : @elab.CoreExpr) -> @sema.Ty? {
+  match expr {
+    Ctor(def~, name="None", args=[], ty~, ..) =>
+      if def.pkg.is_empty() && (def.name.is_empty() || def.name == "Option") {
+        match ty {
+          Option(_) => Some(ty)
+          Named(def=tdef, args=[_]) if tdef.is_builtin("Option") => Some(ty)
+          _ => None
+        }
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+///|
+fn emit_constrained_expr_doc(expr : @elab.CoreExpr, parent_prec : Int32) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  match is_bare_option_none(expr) {
+    Some(ty) if !is_omittable_ty_env(ty) =>
+      .Text("(None : \{render_ty_safe_env(ty)})")
+    _ => emit_expr_doc(expr, parent_prec, false)
+  }
+}
+
+///|
+fn emit_value_expr_doc(expr : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  match expr {
+    If(cond~, then_~, else_=Some(el), ..) if !(el is If(..)) &&
+      !is_stmt_chain_expr(then_) &&
+      !is_multiline_arm_body(then_) &&
+      !is_stmt_chain_expr(el) &&
+      !is_multiline_arm_body(el) => {
+      let cond_doc = if needs_control_head_parens(cond, env) {
+        wrap_parens(emit_expr_doc(cond, 0, false))
+      } else {
+        emit_expr_doc(cond, 0, false)
+      }
+      let then_raw = emit_expr_doc(then_, 0, false)
+      let then_stmt = if then_ is Passthrough(..) {
+        then_raw
+      } else {
+        b.mark_stmt(then_.span(), then_raw)
+      }
+      let el_raw = emit_expr_doc(el, 0, false)
+      let el_stmt = if el is Passthrough(..) {
+        el_raw
+      } else {
+        b.mark_stmt(el.span(), el_raw)
+      }
+      Group(
+        doc_concat(
+          [
+            .Text("if "),
+            cond_doc,
+            .Text(" "),
+            @emit.Doc::block([then_stmt], allow_single_line=true),
+            .Text(" else "),
+            @emit.Doc::block([el_stmt], allow_single_line=true),
+          ],
+        ),
+      )
+    }
+    _ => emit_expr_doc(expr, 0, false)
+  }
+}
+
+///|
+fn emit_record_braces(items : Array[@emit.Doc]) -> @emit.Doc {
+  if items.is_empty() {
+    return Text("{ }")
+  }
+  let sep = doc_concat([.Text(","), .SoftLine])
+  Group(
+    doc_concat(
+      [
+        .Text("{"),
+        .Indent(2, doc_concat([.SoftLine, doc_join(items, sep), .Text(",")])),
+        .SoftLine,
+        .Text("}"),
+      ],
+    ),
+  )
+}
+
+///|
+fn emit_call_arg_expr_doc(expr : @elab.CoreExpr) using (
+  b : DocBuilder,
+  env : NameEnv,
+  mode : EmitMode,
+) -> @emit.Doc {
+  match is_bare_option_none(expr) {
+    Some(ty) if !is_omittable_ty_env(ty) =>
+      .Text("(None : \{render_ty_safe_env(ty)})")
+    _ => emit_value_expr_doc(expr)
+  }
+}

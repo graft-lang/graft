@@ -1,0 +1,1898 @@
+///|
+/// Local variable binding inside a compiling function frame.
+priv struct LocalSlot {
+  name : String
+  reg : Int32
+  is_boxed : Bool
+  ty : String
+}
+
+///|
+/// Active `try` / `defer` scope tracked for unwinding on `return`, `break`, and `continue`.
+#@graft_macros.enum_meta
+priv enum UnwindScope {
+  TryScope(loop_depth~ : Int32, err_reg~ : Int32)
+  DeferScope(
+    cleanup~ : @syntax.Expr,
+    loop_depth~ : Int32,
+    err_reg~ : Int32,
+    locals_snapshot~ : Array[LocalSlot],
+  )
+}
+
+///|
+/// Active loop or labelled block metadata for `break` and `continue` jump patching.
+priv struct LoopCtx {
+  label : String?
+  result_reg : Int32
+  expected_type : String
+  binder_regs : Array[Int32]
+  binder_types : Array[String]
+  cond_pc : Int32
+  continue_arg_pc_is_step : Bool
+  continue_pcs : Array[Int32]
+  continue_step_pcs : Array[Int32]
+  break_pcs : Array[Int32]
+  is_block : Bool
+}
+
+///|
+/// Single-pass per-function register bytecode compiler context.
+priv struct FnCtx {
+  name : String
+  pkg : String
+  owner_type : String
+  params : Array[ParamDesc]
+  param_exprs : Array[@syntax.Parameter]
+  locals : Array[LocalSlot]
+  upvals : Array[#(name : String, desc : UpvalDesc, is_boxed : Bool, ty : String)]
+  loops : Array[LoopCtx]
+  unwind_scopes : Array[UnwindScope]
+  code : Array[Op]
+  spans : Array[@syn.Span]
+  consts : Array[Value]
+  const_str_idx : Map[String, Int32]
+  const_other_idx : Map[UInt64, Array[Int32]]
+  mut next_reg : Int32
+  mut max_reg : Int32
+  macro_entries : Array[(MacroEntryKind, String)]
+  mut cur_span : @syn.Span
+  imports : Map[String, String]
+  ret_type_name : String
+  self_rec_reg : Int32
+}
+
+///|
+fn FnCtx::new(
+  name : String,
+  pkg : String,
+  owner_type : String,
+  param_exprs : Array[@syntax.Parameter],
+  macro_entries : Array[(MacroEntryKind, String)],
+  imports : Map[String, String],
+  span : @syn.Span,
+  ret_type_name~ : String = "",
+  self_rec_reg~ : Int32 = -1,
+) -> FnCtx {
+  let params : Array[ParamDesc] = []
+  for p in param_exprs {
+    match p {
+      DiscardPositional(..) =>
+        params.push(
+          {
+            name: "_",
+            is_labelled: false,
+            has_default: false,
+            is_question_opt: false,
+          },
+        )
+      Positional(binder~, ..) =>
+        params.push(
+          {
+            name: binder.name,
+            is_labelled: false,
+            has_default: false,
+            is_question_opt: false,
+          },
+        )
+      Labelled(binder~, ..) =>
+        params.push(
+          {
+            name: binder.name,
+            is_labelled: true,
+            has_default: false,
+            is_question_opt: false,
+          },
+        )
+      Optional(binder~, ..) =>
+        params.push(
+          {
+            name: binder.name,
+            is_labelled: true,
+            has_default: true,
+            is_question_opt: false,
+          },
+        )
+      QuestionOptional(binder~, ..) =>
+        params.push(
+          {
+            name: binder.name,
+            is_labelled: true,
+            has_default: true,
+            is_question_opt: true,
+          },
+        )
+    }
+  }
+  {
+    name,
+    pkg,
+    owner_type,
+    params,
+    param_exprs,
+    locals: [],
+    upvals: [],
+    loops: [],
+    unwind_scopes: [],
+    code: [],
+    spans: [],
+    consts: [],
+    const_str_idx: Map([]),
+    const_other_idx: Map([]),
+    next_reg: 0,
+    max_reg: 0,
+    macro_entries,
+    cur_span: span,
+    imports,
+    ret_type_name,
+    self_rec_reg,
+  }
+}
+
+///|
+fn FnCtx::alloc_reg(self : FnCtx) -> Int32 {
+  let r = self.next_reg
+  self.next_reg += 1
+  if self.next_reg > self.max_reg {
+    self.max_reg = self.next_reg
+  }
+  r
+}
+
+///|
+fn FnCtx::alloc_block(self : FnCtx, count : Int32) -> Int32 {
+  let start = self.next_reg
+  self.next_reg += count
+  if self.next_reg > self.max_reg {
+    self.max_reg = self.next_reg
+  }
+  start
+}
+
+///|
+/// Computes the lowest register index strictly above all currently live parameters,
+/// local variables, active loop registers, and active `try`/`defer` handler registers.
+fn FnCtx::min_live_reg(self : FnCtx) -> Int32 {
+  let mut floor = self.params.length()
+  for slot in self.locals {
+    if slot.reg + 1 > floor {
+      floor = slot.reg + 1
+    }
+  }
+  for lc in self.loops {
+    if lc.result_reg + 1 > floor {
+      floor = lc.result_reg + 1
+    }
+    for br in lc.binder_regs {
+      if br + 1 > floor {
+        floor = br + 1
+      }
+    }
+  }
+  for sc in self.unwind_scopes {
+    match sc {
+      TryScope(err_reg~, ..) => if err_reg + 1 > floor { floor = err_reg + 1 }
+      DeferScope(err_reg~, locals_snapshot~, ..) => {
+        if err_reg + 1 > floor {
+          floor = err_reg + 1
+        }
+        for slot in locals_snapshot {
+          if slot.reg + 1 > floor {
+            floor = slot.reg + 1
+          }
+        }
+      }
+    }
+  }
+  floor
+}
+
+///|
+/// Recycles temporary registers allocated after `mark` while preserving every live
+/// parameter, local, loop, and unwind-scope register.
+fn FnCtx::restore_reg(self : FnCtx, mark : Int32) -> Unit {
+  let floor = self.min_live_reg()
+  let target = if mark > floor { mark } else { floor }
+  if target < self.next_reg {
+    self.next_reg = target
+  }
+}
+
+///|
+fn FnCtx::emit(self : FnCtx, op : Op) -> Int32 {
+  let pc = self.code.length()
+  self.code.push(op)
+  self.spans.push(self.cur_span)
+  pc
+}
+
+///|
+fn const_exact_equal(a : Value, b : Value) -> Bool {
+  match (a, b) {
+    (Double(x), Double(y)) =>
+      x.reinterpret_as_uint64() == y.reinterpret_as_uint64()
+    (Float(x), Float(y)) =>
+      x.reinterpret_as_uint() == y.reinterpret_as_uint()
+    _ => a.equals(b)
+  }
+}
+
+///|
+fn const_exact_hash(v : Value) -> UInt64 {
+  match v {
+    Double(d) => vm_hash_mix(0xcbf29ce484222325UL, d.reinterpret_as_uint64())
+    Float(f) =>
+      vm_hash_mix(0x517cc1b727220a95UL, f.reinterpret_as_uint().to_uint64())
+    _ => value_hash(v)
+  }
+}
+
+///|
+fn FnCtx::add_const(self : FnCtx, v : Value) -> Int32 {
+  match v {
+    Str(s) => {
+      if self.const_str_idx.get(s) is Some(idx) {
+        return idx
+      }
+      let idx = self.consts.length()
+      self.consts.push(v)
+      self.const_str_idx[s] = idx
+      idx
+    }
+    _ => {
+      let h = const_exact_hash(v)
+      match self.const_other_idx.get(h) {
+        Some(bucket) => {
+          for idx in bucket {
+            if const_exact_equal(self.consts[idx], v) {
+              return idx
+            }
+          }
+          let idx = self.consts.length()
+          self.consts.push(v)
+          bucket.push(idx)
+          idx
+        }
+        None => {
+          let idx = self.consts.length()
+          self.consts.push(v)
+          self.const_other_idx[h] = [idx]
+          idx
+        }
+      }
+    }
+  }
+}
+
+///|
+fn FnCtx::patch_jump(self : FnCtx, pc : Int32, target : Int32) -> Unit {
+  match self.code[pc] {
+    Jump(..) => self.code[pc] = Jump(target~)
+    JumpIfFalse(cond~, ..) => self.code[pc] = JumpIfFalse(cond~, target~)
+    JumpIfTrue(cond~, ..) => self.code[pc] = JumpIfTrue(cond~, target~)
+    JumpIfNotMissing(src~, ..) =>
+      self.code[pc] = JumpIfNotMissing(src~, target~)
+    TryPush(err_reg~, ..) =>
+      self.code[pc] = TryPush(handler_pc=target, err_reg~)
+    _ => ()
+  }
+}
+
+///|
+fn FnCtx::push_local(
+  self : FnCtx,
+  name : String,
+  reg : Int32,
+  ty~ : String = "",
+) -> Unit {
+  self.locals.push({ name, reg, is_boxed: false, ty, })
+}
+
+///|
+fn FnCtx::push_boxed_local(
+  self : FnCtx,
+  name : String,
+  reg : Int32,
+  ty~ : String = "",
+) -> Unit {
+  self.locals.push({ name, reg, is_boxed: true, ty, })
+}
+
+///|
+fn FnCtx::find_local_slot(self : FnCtx, name : String) -> LocalSlot? {
+  let mut i = self.locals.length() - 1
+  while i >= 0 {
+    if self.locals[i].name == name {
+      return Some(self.locals[i])
+    }
+    i -= 1
+  }
+  None
+}
+
+///|
+fn FnCtx::find_upval_slot(self : FnCtx, name : String) -> #(
+  idx : Int32,
+  is_boxed : Bool,
+  ty : String,
+)? {
+  for i, entry in self.upvals {
+    if entry.name == name {
+      return Some(#(idx = i, is_boxed = entry.is_boxed, ty = entry.ty))
+    }
+  }
+  None
+}
+
+///|
+fn FnCtx::finish(self : FnCtx) -> CompiledFn {
+  {
+    name: self.name,
+    pkg: self.pkg,
+    owner_type: self.owner_type,
+    params: self.params,
+    upval_descs: self.upvals.map(
+      fn(
+        p : #(name : String, desc : UpvalDesc, is_boxed : Bool, ty : String),
+      ) {
+        p.desc
+      },
+    ),
+    code: self.code,
+    spans: self.spans,
+    consts: self.consts,
+    frame_size: self.max_reg,
+    macro_entries: self.macro_entries,
+  }
+}
+
+///|
+priv struct CompilerState {
+  funcs : Array[CompiledFn]
+  fn_by_name : Map[String, Int32]
+  fn_param_types : Map[Int32, Array[String]]
+  fn_ret_types : Map[Int32, String]
+  method_by_name : Map[String, Map[String, Int32]]
+  bare_method_collisions : Map[String, Bool]
+  method_candidates : Map[String, Array[(String, Int32)]]
+  ctor_owner : Map[String, String]
+  pkg_ctor_collisions : Map[String, Bool]
+  bare_ctor_collisions : Map[String, Bool]
+  ctor_owners_all : Map[String, Array[String]]
+  enum_ctors : Map[String, Map[String, Bool]]
+  init_fns : Array[Int32]
+  decl_elabs : Map[String, Int32]
+  body_elabs : Map[String, Int32]
+  term_elabs : Map[String, Int32]
+  ide_elabs : Map[String, Int32]
+  macro_helpers : Map[String, Bool]
+  using_value_aliases : Map[String, Map[String, (String, String)]]
+  using_type_aliases : Map[String, Map[String, (String, String)]]
+  ctx_stack : Array[FnCtx]
+  known_globals : Map[String, Bool]
+  global_types : Map[String, String]
+  type_field_names : Map[String, Array[String]]
+  struct_field_types : Map[String, Map[String, String]]
+  pkg_structs : Map[String, Array[#(name : String, fields : Array[String])]]
+}
+
+///|
+fn CompilerState::new() -> CompilerState {
+  {
+    funcs: [],
+    fn_by_name: Map([]),
+    fn_param_types: Map([]),
+    fn_ret_types: Map([]),
+    method_by_name: Map([]),
+    bare_method_collisions: Map([]),
+    method_candidates: Map([]),
+    ctor_owner: Map([]),
+    pkg_ctor_collisions: Map([]),
+    bare_ctor_collisions: Map([]),
+    ctor_owners_all: Map([]),
+    enum_ctors: Map([]),
+    init_fns: [],
+    decl_elabs: Map([]),
+    body_elabs: Map([]),
+    term_elabs: Map([]),
+    ide_elabs: Map([]),
+    macro_helpers: Map([]),
+    using_value_aliases: Map([]),
+    using_type_aliases: Map([]),
+    ctx_stack: [],
+    known_globals: Map([]),
+    global_types: Map([]),
+    type_field_names: Map([]),
+    struct_field_types: Map([]),
+    pkg_structs: Map([]),
+  }
+}
+
+///|
+fn CompilerState::enum_owns_ctor(
+  self : CompilerState,
+  owner_key : String,
+  ctor_name : String,
+) -> Bool {
+  match self.enum_ctors.get(owner_key) {
+    Some(ctors) => ctors.contains(ctor_name)
+    None => false
+  }
+}
+
+///|
+fn CompilerState::register_ctor_owner(
+  self : CompilerState,
+  pkg : String,
+  owner_bare : String,
+  ctor_name : String,
+) -> Unit {
+  let qual_owner = qualified_type_key(pkg, owner_bare)
+  match self.enum_ctors.get(qual_owner) {
+    Some(ctors) => ctors[ctor_name] = true
+    None => self.enum_ctors[qual_owner] = Map([(ctor_name, true)])
+  }
+  if !pkg.is_empty() {
+    let pkg_key = @graft_macros.fmt_str!("{:s}::{:s}", pkg, ctor_name)
+    if !self.pkg_ctor_collisions.contains(pkg_key) {
+      match self.ctor_owner.get(pkg_key) {
+        Some(prev_owner) =>
+          if prev_owner != qual_owner {
+            self.ctor_owner.remove(pkg_key)
+            self.pkg_ctor_collisions[pkg_key] = true
+          } else {
+            self.ctor_owner[pkg_key] = qual_owner
+          }
+        None => self.ctor_owner[pkg_key] = qual_owner
+      }
+    }
+  }
+  if !self.bare_ctor_collisions.contains(ctor_name) {
+    match self.ctor_owner.get(ctor_name) {
+      Some(prev_owner) =>
+        if prev_owner != qual_owner {
+          self.ctor_owner.remove(ctor_name)
+          self.bare_ctor_collisions[ctor_name] = true
+        } else {
+          self.ctor_owner[ctor_name] = qual_owner
+        }
+      None => self.ctor_owner[ctor_name] = qual_owner
+    }
+  }
+  match self.ctor_owners_all.get(ctor_name) {
+    Some(arr) => if !arr.contains(qual_owner) { arr.push(qual_owner) }
+    None => self.ctor_owners_all[ctor_name] = [qual_owner]
+  }
+}
+
+///|
+fn qualified_type_key(pkg : String, bare : String) -> String {
+  if pkg.is_empty() {
+    bare
+  } else {
+    @graft_macros.fmt_str!("{:s}::{:s}", pkg, bare)
+  }
+}
+
+///|
+fn resolve_explicit_enum_type_key(tn : @syntax.TypeName) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> String {
+  let #(pkg = pkg_al, name = bare) = longident_to_parts(tn.name)
+  match pkg_al {
+    Some(al) => {
+      let real_pkg = ctx.imports.get(al).unwrap_or(al)
+      qualified_type_key(real_pkg, bare)
+    }
+    None => {
+      if state.using_type_aliases.get(ctx.pkg) is Some(aliases) &&
+        aliases.get(bare) is Some((tpkg, tname)) {
+        let aliased = qualified_type_key(tpkg, tname)
+        if state.enum_ctors.contains(aliased) {
+          return aliased
+        }
+      }
+      let local_q = qualified_type_key(ctx.pkg, bare)
+      if state.enum_ctors.contains(local_q) {
+        return local_q
+      }
+      if bare == "Option" || bare == "Result" {
+        return bare
+      }
+      local_q
+    }
+  }
+}
+
+///|
+fn resolve_ctor_type_key(
+  constr : @syntax.Constructor,
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> String {
+  let cname = constr.name.name
+  match constr.extra_info {
+    TypeName(tn) | TypeNameWithConstrPackage(type_name=tn, ..) =>
+      resolve_explicit_enum_type_key(tn)
+    Package(p) => {
+      let real_pkg = ctx.imports.get(p).unwrap_or(p)
+      if !expected_type.is_empty() &&
+        state.enum_owns_ctor(expected_type, cname) &&
+        (real_pkg.is_empty() ||
+          expected_type.has_prefix(@graft_macros.fmt_str!("{:s}::", real_pkg))) {
+        return expected_type
+      }
+      let pkg_key = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, cname)
+      if state.ctor_owner.get(pkg_key) is Some(owner) {
+        return owner
+      }
+      let direct_ts = qualified_type_key(real_pkg, cname)
+      if state.enum_owns_ctor(direct_ts, cname) {
+        return direct_ts
+      }
+      ""
+    }
+    NoExtraInfo => {
+      if !expected_type.is_empty() {
+        if state.enum_owns_ctor(expected_type, cname) {
+          return expected_type
+        }
+        if expected_type == "Option" && (cname == "Some" || cname == "None") {
+          return "Option"
+        }
+        if expected_type == "Result" && (cname == "Ok" || cname == "Err") {
+          return "Result"
+        }
+        if !expected_type.contains("::") {
+          if state.using_type_aliases.get(ctx.pkg) is Some(aliases) &&
+            aliases.get(expected_type) is Some((tpkg, tname)) {
+            let aq = qualified_type_key(tpkg, tname)
+            if state.enum_owns_ctor(aq, cname) {
+              return aq
+            }
+          }
+          if !ctx.pkg.is_empty() {
+            let q = qualified_type_key(ctx.pkg, expected_type)
+            if state.enum_owns_ctor(q, cname) {
+              return q
+            }
+          }
+        }
+      }
+      if !ctx.pkg.is_empty() {
+        let pkg_key = @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, cname)
+        if state.ctor_owner.get(pkg_key) is Some(owner) {
+          return owner
+        }
+        if state.pkg_ctor_collisions.contains(pkg_key) {
+          return ""
+        }
+      }
+      if state.ctor_owner.get(cname) is Some(owner) {
+        return owner
+      }
+      if cname == "Some" || cname == "None" {
+        return "Option"
+      }
+      if cname == "Ok" || cname == "Err" {
+        return "Result"
+      }
+      ""
+    }
+  }
+}
+
+///|
+fn resolve_ctor_pat_type_key(constr : @syntax.Constructor) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> String {
+  let cname = constr.name.name
+  match constr.extra_info {
+    TypeName(tn) | TypeNameWithConstrPackage(type_name=tn, ..) =>
+      resolve_explicit_enum_type_key(tn)
+    Package(p) => {
+      let real_pkg = ctx.imports.get(p).unwrap_or(p)
+      let pkg_key = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, cname)
+      state.ctor_owner.get(pkg_key).unwrap_or("")
+    }
+    NoExtraInfo => {
+      if cname == "Some" || cname == "None" || cname == "Ok" || cname == "Err" {
+        return ""
+      }
+      if !ctx.pkg.is_empty() {
+        let pkg_key = @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, cname)
+        if state.ctor_owner.get(pkg_key) is Some(owner) {
+          return owner
+        }
+        if state.pkg_ctor_collisions.contains(pkg_key) {
+          return ""
+        }
+      }
+      state.ctor_owner.get(cname).unwrap_or("")
+    }
+  }
+}
+
+///|
+fn CompilerState::register_method(
+  self : CompilerState,
+  owner_pkg : String,
+  owner_bare : String,
+  method_name : String,
+  fid : Int32,
+  track_candidate~ : Bool,
+) -> Unit {
+  let qual_owner = qualified_type_key(owner_pkg, owner_bare)
+  if !owner_pkg.is_empty() {
+    insert_method_table(self.method_by_name, qual_owner, method_name, fid)
+    let bare_key = @graft_macros.fmt_str!("{:s}::{:s}", owner_bare, method_name)
+    if !self.bare_method_collisions.contains(bare_key) {
+      match lookup_method_table(self.method_by_name, owner_bare, method_name) {
+        Some(prev_fid) =>
+          if self.funcs[prev_fid].owner_type != qual_owner {
+            remove_method_table(self.method_by_name, owner_bare, method_name)
+            self.bare_method_collisions[bare_key] = true
+          } else {
+            insert_method_table(
+              self.method_by_name,
+              owner_bare,
+              method_name,
+              fid,
+            )
+          }
+        None =>
+          insert_method_table(
+            self.method_by_name,
+            owner_bare,
+            method_name,
+            fid,
+          )
+      }
+    }
+  } else {
+    insert_method_table(self.method_by_name, owner_bare, method_name, fid)
+  }
+  if track_candidate {
+    match self.method_candidates.get(method_name) {
+      Some(arr) => arr.push((qual_owner, fid))
+      None => self.method_candidates[method_name] = [(qual_owner, fid)]
+    }
+  }
+}
+
+///|
+fn fields_match_exact(
+  expected : Array[String],
+  actual : Array[String],
+) -> Bool {
+  if expected.length() != actual.length() {
+    return false
+  }
+  for f in expected {
+    if !actual.contains(f) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_builtin_primitive_type(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int32"
+    | "Int64"
+    | "Int16"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "UInt16"
+    | "Byte"
+    | "Double"
+    | "Float"
+    | "Bool"
+    | "Char"
+    | "String"
+    | "Bytes"
+    | "Unit"
+    | "Option"
+    | "Result" => true
+    _ => false
+  }
+}
+
+///|
+fn is_numeric_type_name(name : String) -> Bool {
+  match name {
+    "Int"
+    | "Int32"
+    | "Int64"
+    | "Int16"
+    | "UInt"
+    | "UInt32"
+    | "UInt64"
+    | "UInt16"
+    | "Byte"
+    | "Double"
+    | "Float" => true
+    _ => false
+  }
+}
+
+///|
+fn CompilerState::resolve_syntax_type_name(
+  self : CompilerState,
+  ty : @syntax.Type,
+  pkg : String,
+  imports : Map[String, String],
+) -> String {
+  match ty {
+    Option(..) => "Option"
+    Name(constr_id~, ..) =>
+      match constr_id.id {
+        Dot(pkg=al, id~) => {
+          let real_pkg = imports.get(al).unwrap_or(al)
+          qualified_type_key(real_pkg, id)
+        }
+        Ident(name~) => {
+          if !pkg.is_empty() {
+            let qual = @graft_macros.fmt_str!("{:s}::{:s}", pkg, name)
+            if self.type_field_names.contains(qual) ||
+              self.enum_ctors.contains(qual) {
+              return qual
+            }
+          }
+          if self.using_type_aliases.get(pkg) is Some(aliases) &&
+            aliases.get(name) is Some((tpkg, tname)) {
+            return qualified_type_key(tpkg, tname)
+          }
+          if is_builtin_primitive_type(name) {
+            return name
+          }
+          if self.type_field_names.contains(name) ||
+            self.enum_ctors.contains(name) {
+            name
+          } else if !pkg.is_empty() {
+            qualified_type_key(pkg, name)
+          } else {
+            name
+          }
+        }
+      }
+    _ => ""
+  }
+}
+
+///|
+fn qualify_record_type(
+  type_name : @syntax.TypeName?,
+  field_names : Array[String],
+  expected_type~ : String = "",
+) using (state : CompilerState, ctx : FnCtx) -> String {
+  match type_name {
+    Some(tn) =>
+      match tn.name {
+        Dot(pkg=al, id~) => {
+          let real_pkg = ctx.imports.get(al).unwrap_or(al)
+          qualified_type_key(real_pkg, id)
+        }
+        Ident(name~) => {
+          if !ctx.pkg.is_empty() {
+            let qual = @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, name)
+            if state.type_field_names.contains(qual) {
+              return qual
+            }
+          }
+          name
+        }
+      }
+    None => {
+      if !expected_type.is_empty() {
+        if state.type_field_names.get(expected_type) is Some(sfields) &&
+          fields_match_exact(sfields, field_names) {
+          return expected_type
+        }
+        if !ctx.pkg.is_empty() && !expected_type.contains("::") {
+          let qual = @graft_macros.fmt_str!(
+            "{:s}::{:s}",
+            ctx.pkg,
+            expected_type,
+          )
+          if state.type_field_names.get(qual) is Some(sfields) &&
+            fields_match_exact(sfields, field_names) {
+            return qual
+          }
+        }
+      }
+      if state.pkg_structs.get(ctx.pkg) is Some(structs) {
+        let typed_structs : Array[#(
+          name : String,
+          fields : Array[String],
+        )] = structs
+        let mut matched : String? = None
+        let mut count : Int32 = 0
+        for sinfo in typed_structs {
+          let #(name = sname, fields = sfields) = sinfo
+          if fields_match_exact(sfields, field_names) {
+            matched = Some(qualified_type_key(ctx.pkg, sname))
+            count += 1
+          }
+        }
+        if count == 1 && matched is Some(m) {
+          return m
+        }
+      }
+      ""
+    }
+  }
+}
+
+///|
+priv struct DotApplyReceiver {
+  mut recv : @syntax.Expr?
+}
+
+///|
+impl @syntax.IterVisitor for DotApplyReceiver with fn visit_Expr_DotApply(
+  env,
+  self~,
+  method_name~,
+  args~,
+  return_self~,
+  loc~,
+) {
+  ignore(method_name)
+  ignore(args)
+  ignore(return_self)
+  ignore(loc)
+  env.recv = Some(self)
+}
+
+///|
+fn dot_apply_receiver(expr : @syntax.Expr) -> @syntax.Expr {
+  let extractor : DotApplyReceiver = { recv: None, }
+  @syntax.IterVisitor::visit_Expr(extractor, expr)
+  extractor.recv.unwrap()
+}
+
+///|
+fn span_of(loc : @basic.Location) -> @syn.Span {
+  let sc = loc.start.cnum - loc.start.bol + 1
+  let ec = loc.end.cnum - loc.end.bol + 1
+  @syn.Span::new(
+    loc.start.fname,
+    if loc.start.lnum < 0 { 0 } else { loc.start.lnum },
+    if sc < 1 { 1 } else { sc },
+    end_line=if loc.end.lnum > 0 { loc.end.lnum } else { 0 },
+    end_col=if ec < 1 { 0 } else { ec },
+  )
+}
+
+///|
+fn longident_to_parts(lid : @syntax.LongIdent) -> #(
+  pkg : String?,
+  name : String,
+) {
+  match lid {
+    Ident(name~) => #(pkg = None, name~)
+    Dot(pkg~, id~) => #(pkg = Some(pkg), name = id)
+  }
+}
+
+///|
+fn resolve_pkg_fn(pkg_alias : String?, name : String) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> Int32? {
+  match pkg_alias {
+    Some(al) => {
+      let real_pkg = ctx.imports.get(al).unwrap_or(al)
+      match state.fn_by_name.get(
+        @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, name),
+      ) {
+        Some(id) => Some(id)
+        None =>
+          state.fn_by_name.get(@graft_macros.fmt_str!("@{:s}.{:s}", al, name))
+      }
+    }
+    None => {
+      let direct = if !ctx.pkg.is_empty() {
+        state.fn_by_name.get(
+          @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, name),
+        )
+      } else {
+        state.fn_by_name.get(name)
+      }
+      if direct is Some(id) {
+        return Some(id)
+      }
+      if state.using_value_aliases.get(ctx.pkg) is Some(aliases) &&
+        aliases.get(name) is Some((target_pkg, target_name)) {
+        if target_pkg.is_empty() {
+          return state.fn_by_name.get(target_name)
+        } else {
+          return state.fn_by_name.get(
+            @graft_macros.fmt_str!("{:s}::{:s}", target_pkg, target_name),
+          )
+        }
+      }
+      None
+    }
+  }
+}
+
+///|
+fn resolve_method_fn(
+  pkg_alias : String?,
+  owner : String,
+  method_name : String,
+) using (state : CompilerState, ctx : FnCtx) -> Int32? {
+  let owners : Array[String] = []
+  match pkg_alias {
+    Some(al) => {
+      let real_pkg = ctx.imports.get(al).unwrap_or(al)
+      owners.push(@graft_macros.fmt_str!("{:s}::{:s}", real_pkg, owner))
+      owners.push(@graft_macros.fmt_str!("@{:s}.{:s}", al, owner))
+    }
+    None => {
+      if !ctx.pkg.is_empty() {
+        owners.push(@graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, owner))
+      } else {
+        owners.push(owner)
+      }
+      if state.using_type_aliases.get(ctx.pkg) is Some(taliases) &&
+        taliases.get(owner) is Some((target_pkg, target_type)) {
+        if !target_pkg.is_empty() {
+          owners.push(
+            @graft_macros.fmt_str!("{:s}::{:s}", target_pkg, target_type),
+          )
+        }
+        owners.push(target_type)
+      }
+    }
+  }
+  for o in owners {
+    if lookup_method_table(state.method_by_name, o, method_name) is Some(id) {
+      return Some(id)
+    }
+  }
+  None
+}
+
+///|
+/// Resolves a variable in the current function or captures it from enclosing scopes as an upvalue.
+/// Returns `#(idx~, is_boxed~, ty~)?`.
+fn resolve_upval_in_stack(stack_idx : Int32, name : String) using (
+  state : CompilerState,
+) -> #(idx : Int32, is_boxed : Bool, ty : String)? {
+  let ctx = state.ctx_stack[stack_idx]
+  if ctx.find_upval_slot(name) is Some(slot) {
+    return Some(slot)
+  }
+  if stack_idx <= 0 {
+    return None
+  }
+  let parent = state.ctx_stack[stack_idx - 1]
+  match parent.find_local_slot(name) {
+    Some(pslot) => {
+      let idx = ctx.upvals.length()
+      let desc : UpvalDesc = if !pslot.is_boxed &&
+        ctx.self_rec_reg >= 0 &&
+        pslot.reg == ctx.self_rec_reg {
+        { src:.SelfRec, src_idx: 0, }
+      } else {
+        { src:.Local, src_idx: pslot.reg, }
+      }
+      ctx.upvals.push(#(name~, desc~, is_boxed = pslot.is_boxed, ty = pslot.ty))
+      Some(#(idx~, is_boxed = pslot.is_boxed, ty = pslot.ty))
+    }
+    None =>
+      match resolve_upval_in_stack(stack_idx - 1, name) {
+        Some(pentry) => {
+          let #(idx = pui, is_boxed~, ty~) = pentry
+          let idx = ctx.upvals.length()
+          let desc : UpvalDesc = { src:.Upval, src_idx: pui, }
+          ctx.upvals.push(#(name~, desc~, is_boxed~, ty~))
+          Some(#(idx~, is_boxed~, ty~))
+        }
+        None => None
+      }
+  }
+}
+
+///|
+fn safe_unicode_scalar(val : Int32) -> Char {
+  if val < 0 || val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+    '\u{FFFD}'
+  } else {
+    val.unsafe_to_char()
+  }
+}
+
+///|
+fn strip_int_literal(raw : String) -> String {
+  let cleaned = StringBuilder()
+  let mut end = raw.length()
+  // Strip optional trailing type suffixes (L, l, U, u, UL, ul).
+  while end > 0 {
+    let cu = raw.code_unit_at(end - 1).to_int()
+    if cu == 0x4c || cu == 0x6c || cu == 0x55 || cu == 0x75 {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  for i in 0..<end {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu != 0x5f {
+      cleaned.write_char(safe_unicode_scalar(cu))
+    }
+  }
+  cleaned.to_string()
+}
+
+///|
+fn parse_uint64_literal(
+  raw : String,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> UInt64 raise VmError {
+  let s = strip_int_literal(raw)
+  if s.has_prefix("0x") || s.has_prefix("0X") {
+    if s.length() <= 2 {
+      raise CompileError(
+        message=@graft_macros.fmt_str!("invalid hex integer literal '{:s}'", raw),
+        span~,
+      )
+    }
+    let mut acc : UInt64 = 0UL
+    for i in 2..<s.length() {
+      let c = s.code_unit_at(i).to_int()
+      let d : UInt64 = if c >= 0x30 && c <= 0x39 {
+        (c - 0x30).to_uint64()
+      } else if c >= 0x61 && c <= 0x66 {
+        (c - 0x61 + 10).to_uint64()
+      } else if c >= 0x41 && c <= 0x46 {
+        (c - 0x41 + 10).to_uint64()
+      } else {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "invalid hex integer literal '{:s}'",
+            raw,
+          ),
+          span~,
+        )
+      }
+      if acc > 0x0FFF_FFFF_FFFF_FFFFUL {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "integer literal '{:s}' overflows 64 bits",
+            raw,
+          ),
+          span~,
+        )
+      }
+      acc = (acc << 4) | d
+    }
+    acc
+  } else if s.has_prefix("0b") || s.has_prefix("0B") {
+    if s.length() <= 2 {
+      raise CompileError(
+        message=@graft_macros.fmt_str!(
+          "invalid binary integer literal '{:s}'",
+          raw,
+        ),
+        span~,
+      )
+    }
+    let mut acc : UInt64 = 0UL
+    for i in 2..<s.length() {
+      let c = s.code_unit_at(i).to_int()
+      let bit : UInt64 = if c == 0x30 {
+        0UL
+      } else if c == 0x31 {
+        1UL
+      } else {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "invalid binary integer literal '{:s}'",
+            raw,
+          ),
+          span~,
+        )
+      }
+      if (acc >> 63) != 0UL {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "integer literal '{:s}' overflows 64 bits",
+            raw,
+          ),
+          span~,
+        )
+      }
+      acc = (acc << 1) | bit
+    }
+    acc
+  } else if s.has_prefix("0o") || s.has_prefix("0O") {
+    if s.length() <= 2 {
+      raise CompileError(
+        message=@graft_macros.fmt_str!(
+          "invalid octal integer literal '{:s}'",
+          raw,
+        ),
+        span~,
+      )
+    }
+    let mut acc : UInt64 = 0UL
+    for i in 2..<s.length() {
+      let c = s.code_unit_at(i).to_int()
+      if c < 0x30 || c > 0x37 {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "invalid octal integer literal '{:s}'",
+            raw,
+          ),
+          span~,
+        )
+      }
+      if (acc >> 61) != 0UL {
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "integer literal '{:s}' overflows 64 bits",
+            raw,
+          ),
+          span~,
+        )
+      }
+      acc = (acc << 3) | (c - 0x30).to_uint64()
+    }
+    acc
+  } else {
+    @string.parse_uint64(s) catch {
+      _ =>
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "unsigned integer literal '{:s}' overflows UInt64 or is invalid",
+            raw,
+          ),
+          span~,
+        )
+    }
+  }
+}
+
+///|
+fn parse_int64_literal(
+  raw : String,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Int64 raise VmError {
+  let full = strip_int_literal(raw)
+  let #(neg~, s~) = if full.has_prefix("-") {
+    #(neg = true, s = full.clamped_view(start=1).to_owned())
+  } else {
+    #(neg = false, s = full)
+  }
+  if s.has_prefix("0x") ||
+    s.has_prefix("0X") ||
+    s.has_prefix("0b") ||
+    s.has_prefix("0B") ||
+    s.has_prefix("0o") ||
+    s.has_prefix("0O") {
+    let u = parse_uint64_literal(s, span~).reinterpret_as_int64()
+    if neg { -u } else { u }
+  } else {
+    @string.parse_int64(full) catch {
+      _ =>
+        raise CompileError(
+          message=@graft_macros.fmt_str!(
+            "integer literal '{:s}' overflows Int64 or is invalid",
+            raw,
+          ),
+          span~,
+        )
+    }
+  }
+}
+
+///|
+fn parse_double_literal(raw : String) -> Double {
+  let cleaned = StringBuilder()
+  for i in 0..<raw.length() {
+    let cu = raw.code_unit_at(i).to_int()
+    if cu != 0x5f {
+      cleaned.write_char(safe_unicode_scalar(cu))
+    }
+  }
+  @string.parse_double(cleaned.to_string()) catch {
+    _ => 0.0
+  }
+}
+
+///|
+fn hex_digit_val(h : Int32) -> Int32 {
+  if h >= 0x30 && h <= 0x39 {
+    h - 0x30
+  } else if h >= 0x61 && h <= 0x66 {
+    h - 0x61 + 10
+  } else if h >= 0x41 && h <= 0x46 { h - 0x41 + 10 } else { 0 }
+}
+
+///|
+fn decode_escape_at(s : String, i : Int32) -> #(ch : Char, next : Int32) {
+  let len = s.length()
+  if i >= len {
+    return #(ch = '\\', next = i)
+  }
+  let cu = s.code_unit_at(i).to_int()
+  match cu {
+    0x62 => #(ch = '\u0008', next = i + 1)
+    0x6e => #(ch = '\n', next = i + 1)
+    0x72 => #(ch = '\r', next = i + 1)
+    0x74 => #(ch = '\t', next = i + 1)
+    0x5c => #(ch = '\\', next = i + 1)
+    0x27 => #(ch = '\'', next = i + 1)
+    0x22 => #(ch = '"', next = i + 1)
+    0x30 => #(ch = '\u0000', next = i + 1)
+    0x78 =>
+    // \xNN
+    if i + 2 < len {
+      let mut val : Int32 = 0
+      for j in (i + 1)..<(i + 3) {
+        val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+      }
+      #(ch = safe_unicode_scalar(val), next = i + 3)
+    } else {
+      #(ch = 'x', next = i + 1)
+    }
+    0x75 =>
+      if i + 1 < len && s.code_unit_at(i + 1).to_int() == 0x7b {
+        // \u{...}
+        let mut j = i + 2
+        let mut val : Int32 = 0
+        while j < len && s.code_unit_at(j).to_int() != 0x7d {
+          val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+          j += 1
+        }
+        if j < len {
+          j += 1
+        }
+        #(ch = safe_unicode_scalar(val), next = j)
+      } else if i + 4 < len {
+        // \uNNNN
+        let mut val : Int32 = 0
+        for j in (i + 1)..<(i + 5) {
+          val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+        }
+        #(ch = safe_unicode_scalar(val), next = i + 5)
+      } else {
+        #(ch = 'u', next = i + 1)
+      }
+    _ => #(ch = safe_unicode_scalar(cu), next = i + 1)
+  }
+}
+
+///|
+fn unescape_str(s : String) -> String {
+  let len = s.length()
+  let mut has_bs = false
+  for i in 0..<len {
+    if s.code_unit_at(i).to_int() == 0x5c {
+      has_bs = true
+      break
+    }
+  }
+  if !has_bs {
+    return s
+  }
+  let buf = StringBuilder()
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5c && i + 1 < len {
+      let #(ch~, next~) = decode_escape_at(s, i + 1)
+      buf.write_char(ch)
+      i = next
+    } else {
+      let #(ch~, step~) = decode_utf16_scalar_at(s, i)
+      buf.write_char(ch)
+      i += step
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn decode_char_literal(s : String) -> Char {
+  let u = unescape_str(s)
+  if u.is_empty() {
+    '\u0000'
+  } else {
+    decode_utf16_scalar_at(u, 0).ch
+  }
+}
+
+///|
+fn extract_macro_entries_and_helpers(
+  attrs : @list.List[@attribute.Attribute],
+) -> #(entries : Array[(MacroEntryKind, String)], helpers : Array[String]) {
+  let out : Array[(MacroEntryKind, String)] = []
+  let helpers : Array[String] = []
+  let push_unique = fn(kind : MacroEntryKind, name : String) {
+    if name.is_empty() {
+      return
+    }
+    for existing in out {
+      if existing.0 == kind && existing.1 == name {
+        return
+      }
+    }
+    out.push((kind, name))
+  }
+  let push_helpers_list = fn(hs : Array[String]) {
+    for h in hs {
+      if !h.is_empty() && !helpers.contains(h) {
+        helpers.push(h)
+      }
+    }
+  }
+  for attr in attrs {
+    let dir_opt = @attr.parse_elab_directive(attr.raw.trim()) catch { _ => None }
+    if dir_opt is Some(dir) {
+      let mkind : MacroEntryKind? = match dir.kind {
+        "decl_elab" => Some(DeclElab)
+        "body_elab" => Some(BodyElab)
+        "term_elab" => Some(TermElab)
+        "ide_elab" => Some(IdeElab)
+        _ => None
+      }
+      if mkind is Some(k) {
+        push_unique(k, dir.name)
+        push_helpers_list(dir.helpers)
+        continue
+      }
+    }
+    if attr.parsed is Some(Apply(id, props)) {
+      if id.qual is Some("graft") {
+        let mkind : MacroEntryKind? = match id.name {
+          "decl_elab" => Some(DeclElab)
+          "body_elab" => Some(BodyElab)
+          "term_elab" => Some(TermElab)
+          "ide_elab" => Some(IdeElab)
+          _ => None
+        }
+        if mkind is Some(k) {
+          for prop in props {
+            if prop is @attribute.Prop::Expr(String(name)) {
+              push_unique(k, name)
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  #(entries = out, helpers~)
+}
+
+///|
+fn push_utf8_scalar(out : Array[Byte], cp : Int32) -> Unit {
+  if cp < 0x80 {
+    out.push(cp.to_byte())
+  } else if cp < 0x800 {
+    out.push((0xC0 | (cp >> 6)).to_byte())
+    out.push((0x80 | (cp & 0x3F)).to_byte())
+  } else if cp < 0x10000 {
+    out.push((0xE0 | (cp >> 12)).to_byte())
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    out.push((0x80 | (cp & 0x3F)).to_byte())
+  } else {
+    out.push((0xF0 | (cp >> 18)).to_byte())
+    out.push((0x80 | ((cp >> 12) & 0x3F)).to_byte())
+    out.push((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+    out.push((0x80 | (cp & 0x3F)).to_byte())
+  }
+}
+
+///|
+fn is_oct_digit_cu(cu : Int32) -> Bool {
+  cu >= 0x30 && cu <= 0x37
+}
+
+///|
+fn decode_bytes_escape_at(
+  s : String,
+  i : Int32,
+  out : Array[Byte],
+) -> Int32 {
+  let len = s.length()
+  if i >= len {
+    return i
+  }
+  let cu = s.code_unit_at(i).to_int()
+  match cu {
+    0x6e => {
+      out.push(b'\x0a')
+      i + 1
+    }
+    0x72 => {
+      out.push(b'\x0d')
+      i + 1
+    }
+    0x74 => {
+      out.push(b'\x09')
+      i + 1
+    }
+    0x62 => {
+      out.push(b'\x08')
+      i + 1
+    }
+    0x30 => {
+      out.push(b'\x00')
+      i + 1
+    }
+    0x5c => {
+      out.push(b'\x5c')
+      i + 1
+    }
+    0x22 => {
+      out.push(b'\x22')
+      i + 1
+    }
+    0x27 => {
+      out.push(b'\x27')
+      i + 1
+    }
+    0x78 =>
+      if i + 2 < len {
+        let mut val : Int32 = 0
+        for j in (i + 1)..<(i + 3) {
+          val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+        }
+        out.push((val & 0xff).to_byte())
+        i + 3
+      } else {
+        out.push(b'x')
+        i + 1
+      }
+    0x6f =>
+      if i + 3 < len &&
+        is_oct_digit_cu(s.code_unit_at(i + 1).to_int()) &&
+        is_oct_digit_cu(s.code_unit_at(i + 2).to_int()) &&
+        is_oct_digit_cu(s.code_unit_at(i + 3).to_int()) {
+        let val = ((s.code_unit_at(i + 1).to_int() - 0x30) << 6) |
+          ((s.code_unit_at(i + 2).to_int() - 0x30) << 3) |
+          (s.code_unit_at(i + 3).to_int() - 0x30)
+        out.push((val & 0xff).to_byte())
+        i + 4
+      } else {
+        out.push(b'o')
+        i + 1
+      }
+    0x75 =>
+      if i + 1 < len && s.code_unit_at(i + 1).to_int() == 0x7b {
+        let mut j = i + 2
+        let mut val : Int32 = 0
+        while j < len && s.code_unit_at(j).to_int() != 0x7d {
+          val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+          j += 1
+        }
+        if j < len {
+          j += 1
+        }
+        push_utf8_scalar(out, safe_unicode_scalar(val).to_int())
+        j
+      } else if i + 4 < len {
+        let mut val : Int32 = 0
+        for j in (i + 1)..<(i + 5) {
+          val = (val << 4) | hex_digit_val(s.code_unit_at(j).to_int())
+        }
+        push_utf8_scalar(out, safe_unicode_scalar(val).to_int())
+        i + 5
+      } else {
+        out.push(b'u')
+        i + 1
+      }
+    _ => {
+      let #(ch~, step~) = decode_utf16_scalar_at(s, i)
+      push_utf8_scalar(out, ch.to_int())
+      i + step
+    }
+  }
+}
+
+///|
+fn unescape_bytes_val(s : String) -> Bytes {
+  let len = s.length()
+  let out : Array[Byte] = []
+  let mut i : Int32 = 0
+  while i < len {
+    let cu = s.code_unit_at(i).to_int()
+    if cu == 0x5c && i + 1 < len {
+      i = decode_bytes_escape_at(s, i + 1, out)
+    } else if cu < 0x80 {
+      out.push(cu.to_byte())
+      i += 1
+    } else {
+      let #(ch~, step~) = decode_utf16_scalar_at(s, i)
+      push_utf8_scalar(out, ch.to_int())
+      i += step
+    }
+  }
+  Bytes::from_array(out)
+}
+
+///|
+fn decode_byte_literal(s : String) -> Byte {
+  let bs = unescape_bytes_val(s)
+  if bs.length() == 0 {
+    b'\x00'
+  } else {
+    bs[0]
+  }
+}
+
+///|
+fn parse_float_literal(raw : String) -> Float {
+  let mut end = raw.length()
+  while end > 0 {
+    let cu = raw.code_unit_at(end - 1).to_int()
+    if cu == 0x46 || cu == 0x66 {
+      end -= 1
+    } else {
+      break
+    }
+  }
+  let stripped = raw.clamped_view(start=0, end~).to_owned()
+  Float::from_double(parse_double_literal(stripped))
+}
+
+///|
+fn constant_to_value(
+  c : @syntax.Constant,
+  span~ : @syn.Span = @syn.Span::empty(),
+  expected_type~ : String = "",
+) -> Value raise VmError {
+  match c {
+    Bool(b) => .Bool(b)
+    Int(s) =>
+      match expected_type {
+        "Int64" => .Int64(parse_int64_literal(s, span~))
+        "UInt" | "UInt32" => .UInt32(parse_uint64_literal(s, span~).to_uint())
+        "UInt64" => .UInt64(parse_uint64_literal(s, span~))
+        "Byte" =>
+          .Byte((parse_int64_literal(s, span~).to_int() & 0xff).to_byte())
+        "Int16" => .Int16(mask_int16(parse_int64_literal(s, span~).to_int()))
+        "UInt16" =>
+          .UInt16(mask_uint16(parse_uint64_literal(s, span~).to_int()))
+        "Double" => .Double(parse_int64_literal(s, span~).to_double())
+        "Float" =>
+          .Float(Float::from_double(parse_int64_literal(s, span~).to_double()))
+        _ => .Int32(parse_int64_literal(s, span~).to_int())
+      }
+    Int64(s) => .Int64(parse_int64_literal(s, span~))
+    UInt(s) => .UInt32(parse_uint64_literal(s, span~).to_uint())
+    UInt64(s) => .UInt64(parse_uint64_literal(s, span~))
+    Byte(s) => .Byte(decode_byte_literal(s))
+    Float(s) => .Float(parse_float_literal(s))
+    Double(s) =>
+      if expected_type == "Float" {
+        .Float(Float::from_double(parse_double_literal(s)))
+      } else {
+        .Double(parse_double_literal(s))
+      }
+    Char(s) => .Char(decode_char_literal(s))
+    String(s) => .Str(unescape_str(s))
+    Bytes(s) => .Bytes(unescape_bytes_val(s))
+    BigInt(_) =>
+      raise CompileError(
+        message="BigInt literals are not supported in the Graft macro VM",
+        span~,
+      )
+    Regex(s) | BytesRegex(s) => .Str(s)
+  }
+}
+
+///|
+/// Folds unary `-` applied directly to a numeric literal so `-9223372036854775808L`,
+/// `-2147483648`, and typed negative literals (`let x : Int64 = -1`) compile cleanly.
+fn negated_constant_to_value(
+  c : @syntax.Constant,
+  span~ : @syn.Span = @syn.Span::empty(),
+  expected_type~ : String = "",
+) -> Value? raise VmError {
+  match c {
+    Int(s) => {
+      let neg_s = if s.has_prefix("-") { s } else { "-" + s }
+      let v : Value = match expected_type {
+        "Int64" => .Int64(parse_int64_literal(neg_s, span~))
+        "Int16" =>
+          .Int16(mask_int16(parse_int64_literal(neg_s, span~).to_int()))
+        "Double" => .Double(-parse_int64_literal(s, span~).to_double())
+        "Float" =>
+          .Float(Float::from_double(-parse_int64_literal(s, span~).to_double()))
+        "UInt" | "UInt32" =>
+          .UInt32(0U - parse_uint64_literal(s, span~).to_uint())
+        "UInt64" => .UInt64(0UL - parse_uint64_literal(s, span~))
+        "UInt16" =>
+          .UInt16(mask_uint16(0 - parse_uint64_literal(s, span~).to_int()))
+        "Byte" =>
+          .Byte(((0 - parse_int64_literal(s, span~).to_int()) & 0xff).to_byte())
+        _ => .Int32(parse_int64_literal(neg_s, span~).to_int())
+      }
+      Some(v)
+    }
+    Int64(s) => {
+      let neg_s = if s.has_prefix("-") { s } else { "-" + s }
+      Some(.Int64(parse_int64_literal(neg_s, span~)))
+    }
+    Double(s) =>
+      if expected_type == "Float" {
+        Some(.Float(Float::from_double(-parse_double_literal(s))))
+      } else {
+        Some(.Double(-parse_double_literal(s)))
+      }
+    Float(s) => Some(.Float(-parse_float_literal(s)))
+    _ => None
+  }
+}
+
+///|
+/// Emits an uncatchable `__fn:abort(msg)` trap (cannot be intercepted by guest `try`/`catch`).
+fn emit_abort(msg : String) using (ctx : FnCtx) -> Unit {
+  let tag_r = ctx.alloc_reg()
+  let msg_r = ctx.alloc_reg()
+  let dst_r = ctx.alloc_reg()
+  ignore(ctx.emit(LoadConst(dst=tag_r, idx=ctx.add_const(Str("abort")))))
+  ignore(ctx.emit(LoadConst(dst=msg_r, idx=ctx.add_const(Str(msg)))))
+  ignore(
+    ctx.emit(
+      CallMethod(
+        dst=dst_r,
+        recv=tag_r,
+        name="__fn:abort",
+        arg_start=msg_r,
+        arg_count=1,
+      ),
+    ),
+  )
+}
+
+///|
+fn extract_param_type_names(
+  params : Array[@syntax.Parameter],
+  pkg : String,
+  imports : Map[String, String],
+) using (state : CompilerState) -> Array[String] {
+  let out : Array[String] = []
+  for p in params {
+    let ty_opt : @syntax.Type? = match p {
+      DiscardPositional(ty~, ..)
+      | Positional(ty~, ..)
+      | Labelled(ty~, ..)
+      | Optional(ty~, ..)
+      | QuestionOptional(ty~, ..) => ty
+    }
+    let tname = match ty_opt {
+      Some(t) => state.resolve_syntax_type_name(t, pkg, imports)
+      None => ""
+    }
+    out.push(tname)
+  }
+  out
+}
+
+///|
+fn infer_expr_type(expr : @syntax.Expr) using (
+  state : CompilerState,
+  ctx : FnCtx,
+) -> String {
+  match expr {
+    Constant(c~, ..) =>
+      match c {
+        Int64(_) => "Int64"
+        UInt(_) => "UInt"
+        UInt64(_) => "UInt64"
+        Byte(_) => "Byte"
+        Float(_) => "Float"
+        Double(_) => "Double"
+        Char(_) => "Char"
+        Bool(_) => "Bool"
+        String(_) => "String"
+        Bytes(_) => "Bytes"
+        _ => ""
+      }
+    Constraint(ty~, ..) =>
+      state.resolve_syntax_type_name(ty, ctx.pkg, ctx.imports)
+    Group(expr=inner, ..) => infer_expr_type(inner)
+    Unary(op~, expr=inner, ..) => {
+      let op_name = longident_to_parts(op.name).name
+      if op_name == "!" { "Bool" } else { infer_expr_type(inner) }
+    }
+    Ident(id~, ..) =>
+      match id.name {
+        Ident(name~) => {
+          if ctx.find_local_slot(name) is Some(slot) && !slot.ty.is_empty() {
+            return slot.ty
+          }
+          if ctx.find_upval_slot(name) is Some(up) && !up.ty.is_empty() {
+            return up.ty
+          }
+          let mut si = state.ctx_stack.length() - 2
+          while si >= 0 {
+            let parent = state.ctx_stack[si]
+            if parent.find_local_slot(name) is Some(pslot) {
+              if !pslot.ty.is_empty() {
+                return pslot.ty
+              }
+              break
+            }
+            if parent.find_upval_slot(name) is Some(pup) {
+              if !pup.ty.is_empty() {
+                return pup.ty
+              }
+              break
+            }
+            si -= 1
+          }
+          let local_g = if !ctx.pkg.is_empty() {
+            @graft_macros.fmt_str!("{:s}::{:s}", ctx.pkg, name)
+          } else {
+            name
+          }
+          if state.global_types.get(local_g) is Some(gt) {
+            return gt
+          }
+          if state.using_value_aliases.get(ctx.pkg) is Some(aliases) &&
+            aliases.get(name) is Some((tpkg, tname)) {
+            let ag = if tpkg.is_empty() {
+              tname
+            } else {
+              @graft_macros.fmt_str!("{:s}::{:s}", tpkg, tname)
+            }
+            return state.global_types.get(ag).unwrap_or("")
+          }
+          ""
+        }
+        Dot(pkg=al, id=name) => {
+          let real_pkg = ctx.imports.get(al).unwrap_or(al)
+          let gname = @graft_macros.fmt_str!("{:s}::{:s}", real_pkg, name)
+          state.global_types.get(gname).unwrap_or("")
+        }
+      }
+    Infix(op~, lhs~, rhs~, ..) =>
+      match longident_to_parts(op.name).name {
+        "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" => "Bool"
+        _ => {
+          let lt = infer_expr_type(lhs)
+          if !lt.is_empty() {
+            lt
+          } else {
+            infer_expr_type(rhs)
+          }
+        }
+      }
+    DotApply(method_name~, ..) =>
+      match method_name.name {
+        "to_int64" | "reinterpret_as_int64" => "Int64"
+        "to_uint" | "reinterpret_as_uint" => "UInt"
+        "to_uint64" | "reinterpret_as_uint64" => "UInt64"
+        "to_int16" => "Int16"
+        "to_uint16" => "UInt16"
+        "to_byte" => "Byte"
+        "to_float" | "reinterpret_as_float" => "Float"
+        "to_double" | "reinterpret_as_double" => "Double"
+        "to_int" | "reinterpret_as_int" => "Int"
+        _ => ""
+      }
+    Apply(func=Method(type_name~, method_name~, ..), ..) => {
+      let #(pkg = pkg_al, name = tname) = longident_to_parts(type_name.name)
+      match resolve_method_fn(pkg_al, tname, method_name.name) {
+        Some(fid) => state.fn_ret_types.get(fid).unwrap_or("")
+        None =>
+          if is_numeric_type_name(tname) {
+            match method_name.name {
+              "from_int"
+              | "from_double"
+              | "from_uint"
+              | "from_int64"
+              | "default"
+              | "min_value"
+              | "max_value"
+              | "abs"
+              | "min"
+              | "max" => tname
+              _ => ""
+            }
+          } else {
+            ""
+          }
+      }
+    }
+    Apply(func=Ident(id~, ..), ..) => {
+      let #(pkg = pkg_al, name~) = longident_to_parts(id.name)
+      match resolve_pkg_fn(pkg_al, name) {
+        Some(fid) => state.fn_ret_types.get(fid).unwrap_or("")
+        None => ""
+      }
+    }
+    Record(type_name~, fields~, ..) => {
+      let names = fields.to_array().map(fn(fd) { fd.label.name })
+      qualify_record_type(type_name, names)
+    }
+    RecordUpdate(record~, ..) => infer_expr_type(record)
+    Field(record~, accessor=Label(lbl), ..) => {
+      let rty = infer_expr_type(record)
+      if rty.is_empty() {
+        ""
+      } else {
+        match state.struct_field_types.get(rty) {
+          Some(ftm) => ftm.get(lbl.name).unwrap_or("")
+          None => ""
+        }
+      }
+    }
+    _ => ""
+  }
+}
+
+///|
+fn binop_of_str(op : String) -> BinOp? {
+  let bop : BinOp = match op {
+    "+" => .Add
+    "-" => .Sub
+    "*" => .Mul
+    "/" => .Div
+    "%" => .Mod
+    "==" => .Eq
+    "!=" => .Ne
+    "<" => .Lt
+    "<=" => .Le
+    ">" => .Gt
+    ">=" => .Ge
+    "&" => .BitAnd
+    "|" => .BitOr
+    "^" => .BitXor
+    "<<" => .Shl
+    ">>" => .Shr
+    _ => return None
+  }
+  Some(bop)
+}
+
+///|
+fn augmented_op_of_str(op : String) -> BinOp? {
+  let bop : BinOp = match op {
+    "+" | "+=" => .Add
+    "-" | "-=" => .Sub
+    "*" | "*=" => .Mul
+    "/" | "/=" => .Div
+    "%" | "%=" => .Mod
+    "&" | "&=" => .BitAnd
+    "|" | "|=" => .BitOr
+    "^" | "^=" => .BitXor
+    "<<" | "<<=" => .Shl
+    ">>" | ">>=" => .Shr
+    _ => return None
+  }
+  Some(bop)
+}

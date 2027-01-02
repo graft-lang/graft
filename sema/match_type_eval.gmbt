@@ -1,0 +1,2911 @@
+///|
+const MAX_TRE_TRACE_FRAMES : Int32 = 32
+
+///|
+const MAX_GROWTH_FRAMES_PER_DEF : Int32 = 64
+
+///|
+priv struct EvalCtx {
+  sema_env : Env?
+  from_pkg : String
+  local_apart : Array[(Ty, MatchTyPat)]
+  local_bounds : Array[(Ty, TraitId)]
+  local_ty_eq : Array[(Ty, Ty)]
+  steps : Ref[Int32]
+  max_steps : Int32
+  use_global_memo : Bool
+  active_frames : Array[MatchTypeTraceFrame]
+  active_exact : Map[MemoKey, Int32]
+  active_by_def : Map[TypeId, Array[ActiveDefFrame]]
+  growth_seq : Ref[Int32]
+  last_active_def : Ref[TypeId?]
+  same_def_run_start : Ref[Int32]
+  last_non_embedded_seq : Ref[Int32]
+  active_all_goals : Array[AllConstraint]
+  last_trace : Ref[Array[MatchTypeTraceFrame]]
+  use_fast_paths : Bool
+  collect_trace : Bool
+  seen_in_eval : Map[MemoKey, Int32]
+  next_call_seq : Ref[Int32]
+  touched_sema_env : Ref[Bool]
+  min_discount_seq : Ref[Int32]
+  span : @syn.Span
+}
+
+///|
+fn rewrite_scrutinee_local_eq(ty : Ty, eqs : Array[(Ty, Ty)]) -> Ty {
+  if eqs.is_empty() {
+    return ty
+  }
+  let mut cur = ty
+  let mut visited : Array[Ty]? = None
+  while true {
+    let mut found : Ty? = None
+    let mut i = eqs.length() - 1
+    while i >= 0 {
+      if eqs[i].0 == cur {
+        found = Some(eqs[i].1)
+        break
+      }
+      i -= 1
+    }
+    match found {
+      Some(next) if next != cur => {
+        let vis = match visited {
+          Some(v) => {
+            if v.contains(next) {
+              break
+            }
+            v
+          }
+          None => {
+            let v : Array[Ty] = [cur]
+            visited = Some(v)
+            v
+          }
+        }
+        vis.push(next)
+        cur = next
+      }
+      _ => break
+    }
+  }
+  cur
+}
+
+///|
+fn eval_err_ty(err : ErrTy) using (m : MatchTypeEnv, ctx : EvalCtx) -> #(
+  err : ErrTy,
+  compile_err : Ty?,
+) raise SemaError {
+  match err {
+    Typed(t) => {
+      let et = eval_inner(t)
+      if et is CompileError(_) {
+        #(err = err, compile_err = Some(et))
+      } else if et == t {
+        #(err = err, compile_err = None)
+      } else {
+        #(err = Typed(et), compile_err = None)
+      }
+    }
+    MaybeError(t) => {
+      let et = eval_inner(t)
+      if et is CompileError(_) {
+        #(err = err, compile_err = Some(et))
+      } else if et == t {
+        #(err = err, compile_err = None)
+      } else {
+        #(err = MaybeError(et), compile_err = None)
+      }
+    }
+    other => #(err = other, compile_err = None)
+  }
+}
+
+///|
+fn apply_evaluated_mapper_eval(em : Ty, elem : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  if em is CompileError(_) {
+    return em
+  }
+  match em {
+    Param(name) if name != "_" =>
+      return MatchTypeApp(def={ pkg: "", name: "Apply", }, args=[em, elem])
+    Skolem(..) | Meta(_) =>
+      return MatchTypeApp(def={ pkg: "", name: "Apply", }, args=[em, elem])
+    _ => ()
+  }
+  let applied : Ty = match em {
+    Named(def~, args=[]) if m.decls.contains(def) =>
+      MatchTypeApp(def~, args=[elem])
+    Named(def~, args=[Param("_")]) if m.decls.contains(def) =>
+      MatchTypeApp(def~, args=[elem])
+    _ => apply_type_fun(em, elem)
+  }
+  eval_inner(applied)
+}
+
+///|
+fn apply_mapper_eval(mapper : Ty, elem : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  let em = eval_mapper_upfront(mapper)
+  apply_evaluated_mapper_eval(em, elem)
+}
+
+///|
+/// Expands transparent type aliases at the head of `ty` (up to bounded depth)
+/// and evaluates the resulting type; used only in structural/scrutinee positions
+/// so plain type aliases in ordinary function/struct signatures are preserved.
+fn eval_expand_alias(ty : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  let mut cur = eval_inner(ty)
+  if cur is Named(def~, ..) && !is_known_builtin_non_alias_nominal(def) {
+    ctx.touched_sema_env.val = true
+  }
+  guard ctx.sema_env is Some(env) else { return cur }
+  if env.aliases.is_empty() && env.gmbt_aliases.is_empty() {
+    return cur
+  }
+  let seen : Array[Ty] = []
+  for _ in 0..<16 {
+    match cur {
+      Named(def~, args~) => {
+        if seen.contains(cur) {
+          break
+        }
+        if env.expand_alias_app(def, args) is Some(expanded) &&
+          expanded != cur {
+          ctx.touched_sema_env.val = true
+          seen.push(cur)
+          cur = eval_inner(expanded)
+          continue
+        }
+        break
+      }
+      _ => break
+    }
+  }
+  cur
+}
+
+///|
+/// Walks already-evaluated children of structural containers (`Option`, `Tuple`,
+/// `NamedTuple`) and only re-evaluates subterms whose head is a transparent alias
+/// that actually expands, preserving structural sharing when nothing changes.
+fn expand_scrutinee_children_evaled(
+  ty : Ty,
+  env : Env,
+  depth : Int32,
+) using (m : MatchTypeEnv, ctx : EvalCtx) -> Ty raise SemaError {
+  if ty is CompileError(_) || depth >= 16 {
+    return ty
+  }
+  match ty {
+    Named(def~, args~) => {
+      if !is_known_builtin_non_alias_nominal(def) {
+        ctx.touched_sema_env.val = true
+      }
+      if env.expand_alias_app(def, args) is Some(expanded) && expanded != ty {
+        ctx.touched_sema_env.val = true
+        eval_expand_scrutinee_alias(expanded, depth=depth + 1)
+      } else {
+        ty
+      }
+    }
+    Option(inner) => {
+      let ei = expand_scrutinee_children_evaled(inner, env, depth + 1)
+      if ei is CompileError(_) {
+        ei
+      } else if ei == inner {
+        ty
+      } else {
+        .Option(ei)
+      }
+    }
+    Tuple(items) => {
+      let mut out : Array[Ty]? = None
+      for i, it in items {
+        let ei = expand_scrutinee_children_evaled(it, env, depth + 1)
+        if ei is CompileError(_) {
+          return ei
+        }
+        match out {
+          Some(arr) => arr.push(ei)
+          None =>
+            if ei != it {
+              let arr : Array[Ty] = Array(capacity=items.length())
+              for j in 0..<i {
+                arr.push(items[j])
+              }
+              arr.push(ei)
+              out = Some(arr)
+            }
+        }
+      }
+      match out {
+        Some(arr) => Tuple(arr)
+        None => ty
+      }
+    }
+    NamedTuple(fields) => {
+      let mut out : Array[(String, Ty)]? = None
+      for i, f in fields {
+        let ef = expand_scrutinee_children_evaled(f.1, env, depth + 1)
+        if ef is CompileError(_) {
+          return ef
+        }
+        match out {
+          Some(arr) => arr.push((f.0, ef))
+          None =>
+            if ef != f.1 {
+              let arr : Array[(String, Ty)] = Array(
+                capacity=fields.length(),
+              )
+              for j in 0..<i {
+                arr.push(fields[j])
+              }
+              arr.push((f.0, ef))
+              out = Some(arr)
+            }
+        }
+      }
+      match out {
+        Some(arr) => NamedTuple(arr)
+        None => ty
+      }
+    }
+    _ => ty
+  }
+}
+
+///|
+/// Unwraps scrutinee transparent type aliases (at the head and inside structural
+/// containers `Option`/`Tuple`/`NamedTuple`) so aliases wrapping `MatchTypeApp`
+/// or `CompileError` reduce/propagate cleanly instead of stalling arm matching.
+fn eval_expand_scrutinee_alias(ty : Ty, depth~ : Int32 = 0) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  let cur = eval_expand_alias(ty)
+  if cur is CompileError(_) || depth >= 16 {
+    return cur
+  }
+  guard ctx.sema_env is Some(env) else { return cur }
+  if env.aliases.is_empty() && env.gmbt_aliases.is_empty() {
+    return cur
+  }
+  expand_scrutinee_children_evaled(cur, env, depth)
+}
+
+///|
+fn canonicalize_err_ty_for_type_eq(
+  err : ErrTy,
+  expanding : Array[TypeId],
+) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> #(err : ErrTy, compile_err : Ty?) raise SemaError {
+  match err {
+    None | Noraise => #(err = None, compile_err = None)
+    DefaultError => #(err = DefaultError, compile_err = None)
+    Typed(e) => {
+      let ee = canonicalize_for_type_eq(e, expanding)
+      if ee is CompileError(_) {
+        #(err~, compile_err = Some(ee))
+      } else if ee is Named(def~, args=[]) && def.is_builtin("Error") {
+        #(err = DefaultError, compile_err = None)
+      } else {
+        #(err = Typed(ee), compile_err = None)
+      }
+    }
+    MaybeError(e) => {
+      let ee = canonicalize_for_type_eq(e, expanding)
+      if ee is CompileError(_) {
+        #(err~, compile_err = Some(ee))
+      } else {
+        #(err = MaybeError(ee), compile_err = None)
+      }
+    }
+  }
+}
+
+///|
+/// Deeply expands transparent type aliases, reduces Match Types, and normalizes
+/// builtin primitive/`Option`/`TypeId`/`TraitId` forms for sound `TypeEq[A, B]`.
+/// Tracks `expanding` across recursion and deducts `ctx.steps` to guard against
+/// structural cyclic aliases (e.g. `type Rec = Option[Rec]`).
+fn canonicalize_for_type_eq(
+  ty : Ty,
+  expanding : Array[TypeId],
+) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  if ctx.steps.val >= ctx.max_steps {
+    raise MatchTyBudget(
+      def={ pkg: "", name: "TypeEq", },
+      steps=ctx.steps.val,
+      origin=.UserDeclared,
+      decl_span=@syn.Span::empty(),
+      trace=ctx.active_frames.copy(),
+      span=ctx.span,
+    )
+  }
+  ctx.steps.val += 1
+  let cur = eval_inner(ty)
+  match cur {
+    CompileError(_)
+    | Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error => cur
+    TraitObj(def~) => .TraitObj(def=canonicalize_trait_id(def))
+    Option(inner) => {
+      let e = canonicalize_for_type_eq(inner, expanding)
+      if e is CompileError(_) { e } else { .Option(e) }
+    }
+    Named(def~, args~) => {
+      // Mark env dependency unconditionally (even when `ctx.sema_env` is `None`)
+      // so `TypeEq` results computed without an env never poison `m.global_memo`.
+      ctx.touched_sema_env.val = true
+      // Canonicalize type arguments first so nested non-cyclic alias uses
+      // like `Pair[Pair[Int]]` expand cleanly before guarding `def` itself.
+      let out : Array[Ty] = []
+      for a in args {
+        let ea = canonicalize_for_type_eq(a, expanding)
+        if ea is CompileError(_) {
+          return ea
+        }
+        out.push(ea)
+      }
+      if !expanding.contains(def) &&
+        ctx.sema_env is Some(env) &&
+        env.expand_alias_app(def, out) is Some(expanded) &&
+        expanded != Named(def~, args=out) {
+        let next_expanding = expanding.copy()
+        next_expanding.push(def)
+        return canonicalize_for_type_eq(expanded, next_expanding)
+      }
+      let shadowed = match ctx.sema_env {
+        Some(env) =>
+          env.aliases.contains(def) ||
+          env.gmbt_aliases.contains(def) ||
+          env.suppressed_aliases.contains(def)
+        None => false
+      }
+      if !shadowed &&
+        out.is_empty() &&
+        is_builtin_pkg(def.pkg) &&
+        PrimTy::from_name(def.name) is Some(p) {
+        return Prim(p)
+      }
+      if !shadowed && def.is_builtin("Option") && out.length() == 1 {
+        return .Option(out[0])
+      }
+      Named(def=canonicalize_type_id(def), args=out)
+    }
+    Tuple(elems) => {
+      if elems.is_empty() {
+        return Prim(Unit)
+      }
+      let out : Array[Ty] = []
+      for el in elems {
+        let ee = canonicalize_for_type_eq(el, expanding)
+        if ee is CompileError(_) {
+          return ee
+        }
+        out.push(ee)
+      }
+      Tuple(out)
+    }
+    NamedTuple(fields) => {
+      let out : Array[(String, Ty)] = []
+      for f in fields {
+        let ef = canonicalize_for_type_eq(f.1, expanding)
+        if ef is CompileError(_) {
+          return ef
+        }
+        out.push((f.0, ef))
+      }
+      NamedTuple(out)
+    }
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let ep : Array[Ty] = []
+      for p in params {
+        let ev = canonicalize_for_type_eq(p, expanding)
+        if ev is CompileError(_) {
+          return ev
+        }
+        ep.push(ev)
+      }
+      let eu : Array[Ty] = []
+      for u in using_tys {
+        let ev = canonicalize_for_type_eq(u, expanding)
+        if ev is CompileError(_) {
+          return ev
+        }
+        eu.push(ev)
+      }
+      let er = canonicalize_for_type_eq(ret, expanding)
+      if er is CompileError(_) {
+        return er
+      }
+      let #(err = eerr, compile_err~) = canonicalize_err_ty_for_type_eq(
+        err,
+        expanding,
+      )
+      if compile_err is Some(ce) {
+        return ce
+      }
+      Arrow(
+        params=ep,
+        using_tys=eu,
+        ret=er,
+        err=eerr,
+        is_async~,
+        is_nocancel~,
+      )
+    }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) => {
+      let ea = canonicalize_for_type_eq(args, expanding)
+      if ea is CompileError(_) {
+        return ea
+      }
+      let er = canonicalize_for_type_eq(ret, expanding)
+      if er is CompileError(_) {
+        return er
+      }
+      let #(err = eerr, compile_err~) = canonicalize_err_ty_for_type_eq(
+        err,
+        expanding,
+      )
+      if compile_err is Some(ce) {
+        return ce
+      }
+      match ea {
+        Tuple(ps) =>
+          Arrow(
+            params=ps,
+            using_tys=[],
+            ret=er,
+            err=eerr,
+            is_async~,
+            is_nocancel~,
+          )
+        Prim(Unit) =>
+          Arrow(
+            params=[],
+            using_tys=[],
+            ret=er,
+            err=eerr,
+            is_async~,
+            is_nocancel~,
+          )
+        _ => FnFromTuple(args=ea, ret=er, err=eerr, is_async~, is_nocancel~)
+      }
+    }
+    _ => cur
+  }
+}
+
+///|
+fn err_ty_is_ground_canonical(
+  err : ErrTy,
+  env : Env?,
+  m : MatchTypeEnv,
+) -> Bool {
+  match err {
+    None | DefaultError | Noraise => true
+    Typed(e) | MaybeError(e) => ty_is_ground_canonical(e, env, m)
+  }
+}
+
+///|
+fn is_known_builtin_non_alias_nominal(def : TypeId) -> Bool {
+  is_builtin_pkg(def.pkg) &&
+  PrimTy::from_name(def.name) is None &&
+  builtin_prelude_type_arity(def.name) is Some(_)
+}
+
+///|
+fn ty_contains_non_builtin_named(ty : Ty) -> Bool {
+  match ty {
+    Named(def~, args~) =>
+      !is_known_builtin_non_alias_nominal(def) ||
+        args.any(ty_contains_non_builtin_named)
+    Option(inner) | FromStructApp(inner) => ty_contains_non_builtin_named(inner)
+    Tuple(items) => items.any(ty_contains_non_builtin_named)
+    NamedTuple(fields) =>
+      fields.any(fn(f) { ty_contains_non_builtin_named(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_contains_non_builtin_named(t)
+            Mapped(r, f) =>
+              ty_contains_non_builtin_named(r) ||
+                ty_contains_non_builtin_named(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(s) {
+          match s {
+            Field(k, v) =>
+              ty_contains_non_builtin_named(k) ||
+                ty_contains_non_builtin_named(v)
+            Splice(t) => ty_contains_non_builtin_named(t)
+            Mapped(r, f) =>
+              ty_contains_non_builtin_named(r) ||
+                ty_contains_non_builtin_named(f)
+          }
+        },
+      )
+    MatchTypeApp(args~, ..) => args.any(ty_contains_non_builtin_named)
+    AssocProj(base~, args~, ..) =>
+      ty_contains_non_builtin_named(base) ||
+        args.any(ty_contains_non_builtin_named)
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_contains_non_builtin_named(t)
+        _ => false
+      }
+      params.any(ty_contains_non_builtin_named) ||
+        using_tys.any(ty_contains_non_builtin_named) ||
+        ty_contains_non_builtin_named(ret) ||
+        err_has
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      let err_has = match err {
+        Typed(t) | MaybeError(t) => ty_contains_non_builtin_named(t)
+        _ => false
+      }
+      ty_contains_non_builtin_named(args) ||
+        ty_contains_non_builtin_named(ret) ||
+        err_has
+    }
+    _ => false
+  }
+}
+
+///|
+/// Returns `true` iff `ty` is a fully ground canonical type containing no
+/// `Param`/`Skolem`/`Quant`/`Meta`/`Error` or unreduced type-level redexes.
+fn ty_is_ground_canonical(ty : Ty, env : Env?, m : MatchTypeEnv) -> Bool {
+  match ty {
+    Prim(_) | Label(_) | ConstBool(_) | ConstInt(_) | TraitObj(_) => true
+    Option(inner) => ty_is_ground_canonical(inner, env, m)
+    Tuple(elems) =>
+      elems.all(fn(e) { ty_is_ground_canonical(e, env, m) })
+    NamedTuple(fields) =>
+      fields.all(fn(f) { ty_is_ground_canonical(f.1, env, m) })
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.all(fn(p) { ty_is_ground_canonical(p, env, m) }) &&
+      using_tys.all(fn(u) { ty_is_ground_canonical(u, env, m) }) &&
+      ty_is_ground_canonical(ret, env, m) &&
+      err_ty_is_ground_canonical(err, env, m)
+    Named(def~, args~) => {
+      match env {
+        Some(e) =>
+          if e.aliases.contains(def) ||
+            e.gmbt_aliases.contains(def) ||
+            e.suppressed_aliases.contains(def) ||
+            e.nominal_arity(def) != Some(args.length()) {
+            return false
+          }
+        None =>
+          if !is_known_builtin_non_alias_nominal(def) ||
+            builtin_prelude_type_arity(def.name) != Some(args.length()) {
+            return false
+          }
+      }
+      if m.lookup(def) is Some(_) {
+        return false
+      }
+      if is_intrinsic_type_op_id(def) {
+        return false
+      }
+      args.all(fn(a) { ty_is_ground_canonical(a, env, m) })
+    }
+    _ => false
+  }
+}
+
+///|
+fn eval_mapper_upfront(mapper : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  if find_nested_compile_error(mapper) is Some(parts) {
+    return CompileError(parts)
+  }
+  if count_hkt_holes(mapper) == 0 {
+    match mapper {
+      MatchTypeApp(args=[], ..) | Named(args=[], ..) => mapper
+      _ => eval_inner(mapper)
+    }
+  } else {
+    match mapper {
+      Option(inner) => {
+        let ei = eval_mapper_upfront(inner)
+        if ei is CompileError(_) { ei } else { .Option(ei) }
+      }
+      Named(def~, args~) => {
+        let out : Array[Ty] = []
+        for a in args {
+          let ea = eval_mapper_upfront(a)
+          if ea is CompileError(_) {
+            return ea
+          }
+          out.push(ea)
+        }
+        Named(def~, args=out)
+      }
+      Tuple(items) => {
+        let out : Array[Ty] = []
+        for it in items {
+          let ei = eval_mapper_upfront(it)
+          if ei is CompileError(_) {
+            return ei
+          }
+          out.push(ei)
+        }
+        Tuple(out)
+      }
+      NamedTuple(fields) => {
+        let out : Array[(String, Ty)] = []
+        for f in fields {
+          let ev = eval_mapper_upfront(f.1)
+          if ev is CompileError(_) {
+            return ev
+          }
+          out.push((f.0, ev))
+        }
+        make_named_tuple(out, span=ctx.span)
+      }
+      _ => mapper
+    }
+  }
+}
+
+///|
+fn eval_fast_map(target : Ty, mapper : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty? raise SemaError {
+  let target = eval_expand_alias(target)
+  if target is CompileError(_) {
+    return Some(target)
+  }
+  let is_fast_shape = match target {
+    Prim(Unit) | Tuple(_) | NamedTuple(_) | TupleSpine(_) | RowSpine(_) => true
+    _ =>
+      is_tuple_like_for_fast_path(target, ctx.local_bounds) ||
+      is_row_like_for_fast_path(target, ctx.local_bounds)
+  }
+  if !is_fast_shape {
+    return None
+  }
+  if find_nested_compile_error(mapper) is Some(parts) {
+    return Some(CompileError(parts))
+  }
+  match target {
+    Prim(Unit) => Some(Tuple([]))
+    Tuple(elems) =>
+      if elems.is_empty() {
+        Some(Tuple([]))
+      } else {
+        let mapper = eval_mapper_upfront(mapper)
+        if mapper is CompileError(_) {
+          return Some(mapper)
+        }
+        let out : Array[Ty] = Array(capacity=elems.length())
+        for e in elems {
+          let mapped = apply_evaluated_mapper_eval(mapper, e)
+          if mapped is CompileError(_) {
+            return Some(mapped)
+          }
+          out.push(mapped)
+        }
+        Some(Tuple(out))
+      }
+    NamedTuple(fields) =>
+      if fields.is_empty() {
+        Some(NamedTuple([]))
+      } else {
+        let mapper = eval_mapper_upfront(mapper)
+        if mapper is CompileError(_) {
+          return Some(mapper)
+        }
+        let out : Array[(String, Ty)] = Array(capacity=fields.length())
+        for f in fields {
+          let mapped = apply_evaluated_mapper_eval(mapper, f.1)
+          if mapped is CompileError(_) {
+            return Some(mapped)
+          }
+          out.push((f.0, mapped))
+        }
+        Some(make_named_tuple(out, span=ctx.span))
+      }
+    TupleSpine(segs) => {
+      let mut mapper_opt : Ty? = None
+      let out : Array[TupleSeg] = Array(capacity=segs.length())
+      for s in segs {
+        match s {
+          Elem(e) => {
+            let em = match mapper_opt {
+              Some(cached) => cached
+              None => {
+                let evaled = eval_mapper_upfront(mapper)
+                if evaled is CompileError(_) {
+                  return Some(evaled)
+                }
+                mapper_opt = Some(evaled)
+                evaled
+              }
+            }
+            let mapped = apply_evaluated_mapper_eval(em, e)
+            if mapped is CompileError(_) {
+              return Some(mapped)
+            }
+            out.push(Elem(mapped))
+          }
+          Splice(r) => out.push(Mapped(r, mapper_opt.unwrap_or(mapper)))
+          Mapped(r, g) =>
+            out.push(
+              Mapped(TupleSpine([Mapped(r, g)]), mapper_opt.unwrap_or(mapper)),
+            )
+        }
+      }
+      Some(normalize_tuple_spine(out))
+    }
+    RowSpine(segs) => {
+      let mut mapper_opt : Ty? = None
+      let out : Array[RowSeg] = Array(capacity=segs.length())
+      for s in segs {
+        match s {
+          Field(k, v) => {
+            let em = match mapper_opt {
+              Some(cached) => cached
+              None => {
+                let evaled = eval_mapper_upfront(mapper)
+                if evaled is CompileError(_) {
+                  return Some(evaled)
+                }
+                mapper_opt = Some(evaled)
+                evaled
+              }
+            }
+            let mapped = apply_evaluated_mapper_eval(em, v)
+            if mapped is CompileError(_) {
+              return Some(mapped)
+            }
+            out.push(Field(k, mapped))
+          }
+          Splice(r) => out.push(Mapped(r, mapper_opt.unwrap_or(mapper)))
+          Mapped(r, g) =>
+            out.push(
+              Mapped(RowSpine([Mapped(r, g)]), mapper_opt.unwrap_or(mapper)),
+            )
+        }
+      }
+      Some(normalize_row_spine(out, span=ctx.span))
+    }
+    _ =>
+      if is_tuple_like_for_fast_path(target, ctx.local_bounds) {
+        Some(TupleSpine([Mapped(target, mapper)]))
+      } else if is_row_like_for_fast_path(target, ctx.local_bounds) {
+        Some(RowSpine([Mapped(target, mapper)]))
+      } else {
+        None
+      }
+  }
+}
+
+///|
+fn match_assoc_impl_self(
+  pat : Ty,
+  actual : Ty,
+  rule_tps : Array[String],
+  subst : Map[String, Ty],
+) -> Bool {
+  match_ty(pat, actual, rule_tps, subst)
+}
+
+///|
+fn find_unambiguous_assoc_pkg(
+  rules : Array[AssocTypeImplRule],
+  trait_name : String,
+) -> String? {
+  let mut found : String? = None
+  for rule in rules {
+    let rtid = rule.trait_id
+    if rtid.name != trait_name {
+      continue
+    }
+    match found {
+      None => found = Some(rtid.pkg)
+      Some(prev) => if prev != rtid.pkg { return None }
+    }
+  }
+  found
+}
+
+///|
+fn assoc_rule_matches_trait(
+  rtid : TraitId,
+  qtid : TraitId,
+  current_pkg : String,
+  unambiguous_pkg : String?,
+) -> Bool {
+  if rtid.name != qtid.name {
+    return false
+  }
+  if rtid.pkg == qtid.pkg {
+    return true
+  }
+  // An explicitly qualified non-builtin trait query must never wildcard-match
+  // rules with an empty or unrelated package.
+  if !qtid.pkg.is_empty() {
+    return false
+  }
+  // Unqualified local trait projection (`qtid.pkg == ""`):
+  // prefer same-package match when a package context is active; otherwise allow
+  // only when all registered rules for `qtid.name` agree on a single package.
+  if !current_pkg.is_empty() {
+    return rtid.pkg == current_pkg
+  }
+  match unambiguous_pkg {
+    Some(p) => rtid.pkg == p
+    None => false
+  }
+}
+
+///|
+fn check_assoc_param_bound(
+  inst_ty : Ty,
+  req_trait : TraitId,
+  sema_env : Env?,
+  local_bounds : Array[(Ty, TraitId)],
+  touched_sema_env : Ref[Bool],
+) -> Bool {
+  for lb in local_bounds {
+    if same_ty_canonical(lb.0, inst_ty) {
+      match sema_env {
+        Some(env) =>
+          if env.trait_entails(lb.1, req_trait) {
+            return true
+          }
+        None => if same_trait_id(lb.1, req_trait) { return true }
+      }
+    }
+  }
+  if sealed_intrinsic_trait(req_trait) is Some(st) {
+    return satisfies_sealed_trait(inst_ty, st, local_bounds~) is Satisfied
+  }
+  match sema_env {
+    Some(env) => {
+      touched_sema_env.val = true
+      env.search_instance(req_trait, inst_ty, local_bounds~) is Unique(_)
+    }
+    None => {
+      touched_sema_env.val = true
+      false
+    }
+  }
+}
+
+///|
+fn assoc_rule_constraints_satisfied(
+  rule : AssocTypeImplRule,
+  subst : Map[String, Ty],
+) using (m : MatchTypeEnv, ctx : EvalCtx) -> Bool raise SemaError {
+  for pb in rule.param_bounds {
+    guard subst.get(pb.0) is Some(inst_ty) else { return false }
+    if !check_assoc_param_bound(
+      inst_ty,
+      pb.1,
+      ctx.sema_env,
+      ctx.local_bounds,
+      ctx.touched_sema_env,
+    ) {
+      return false
+    }
+  }
+  for ac in rule.where_all {
+    let target_params : Array[String] = []
+    ac.target.collect_params(
+      target_params,
+      env?=ctx.sema_env,
+      known_params=rule.type_params,
+    )
+    for tp in target_params {
+      if !subst.contains(tp) {
+        return false
+      }
+    }
+    let inst_target = ac.target.subst(subst, env?=ctx.sema_env)
+    match ctx.sema_env {
+      Some(env) => {
+        ctx.touched_sema_env.val = true
+        if ctx.steps.val >= ctx.max_steps {
+          raise MatchTyBudget(
+            def={ pkg: rule.trait_id.pkg, name: rule.trait_id.name, },
+            steps=ctx.steps.val,
+            origin=.UserDeclared,
+            decl_span=@syn.Span::empty(),
+            trace=ctx.active_frames.copy(),
+            span=ctx.span,
+          )
+        }
+        ctx.steps.val += 1
+        if !(env.solve_all_constraint_shared(
+          inst_target,
+          ac.trait_id,
+          local_bounds=ctx.local_bounds,
+          match_env=m,
+          shared_steps=ctx.steps,
+          max_steps=ctx.max_steps,
+          visited=ctx.active_all_goals,
+        ) is Proved(_)) {
+          if ctx.steps.val >= ctx.max_steps {
+            raise MatchTyBudget(
+              def={ pkg: rule.trait_id.pkg, name: rule.trait_id.name, },
+              steps=ctx.steps.val,
+              origin=.UserDeclared,
+              decl_span=@syn.Span::empty(),
+              trace=ctx.active_frames.copy(),
+              span=ctx.span,
+            )
+          }
+          return false
+        }
+      }
+      None => {
+        ctx.touched_sema_env.val = true
+        return false
+      }
+    }
+  }
+  // If `param_bounds` wasn't supplied explicitly, also enforce any trait constraints
+  // declared on the corresponding `ImplRule` in `sema_env`, matching `self_ty` up
+  // to alpha-equivalence so renamed type parameters cannot bypass trait bounds.
+  // Under negative coherence, multiple blanket impls (e.g. `impl[T : Tuple] Tr for T`
+  // and `impl[R : NamedTuple] Tr for R`) share alpha-equivalent `self_ty`, so try all
+  // alpha-equivalent `ImplRule`s and accept if any satisfies all its constraints.
+  if rule.param_bounds.is_empty() && ctx.sema_env is Some(env) {
+    let key = rule.trait_id
+    if env.impls_by_trait.get(key) is Some(irs) {
+      let rule_self_exp = expand_transparent_aliases(rule.self_ty, env~)
+      let mut matched_any_ir = false
+      let mut any_ir_ok = false
+      for ir in irs {
+        let ir_self_exp = expand_transparent_aliases(ir.self_ty, env~)
+        let ir_param_names = ir.type_params.map(fn(tp) { tp.name })
+        let ir_to_rule : Map[String, Ty] = Map([])
+        let rule_to_ir : Map[String, Ty] = Map([])
+        if match_ty(ir_self_exp, rule_self_exp, ir_param_names, ir_to_rule) &&
+          match_ty(rule_self_exp, ir_self_exp, rule.type_params, rule_to_ir) {
+          matched_any_ir = true
+          let has_constraints = ir.type_params.any(
+            fn(tp) { !tp.constraints.is_empty() },
+          )
+          let mut ir_ok = true
+          if has_constraints {
+            ctx.touched_sema_env.val = true
+            for tp in ir.type_params {
+              if tp.constraints.is_empty() {
+                continue
+              }
+              guard ir_to_rule.get(tp.name) is Some(mapped_ty) else {
+                ir_ok = false
+                break
+              }
+              let mapped_params : Array[String] = []
+              mapped_ty.collect_params(
+                mapped_params,
+                env?=ctx.sema_env,
+                known_params=rule.type_params,
+              )
+              let mut all_bound = true
+              for mp in mapped_params {
+                if !subst.contains(mp) {
+                  all_bound = false
+                  break
+                }
+              }
+              if !all_bound {
+                ir_ok = false
+                break
+              }
+              let inst_ty = mapped_ty.subst(subst, env?=ctx.sema_env)
+              for c in tp.constraints {
+                let req_tid = env.resolve_trait(c, pkg=ir.pkg)
+                if !check_assoc_param_bound(
+                  inst_ty,
+                  req_tid,
+                  ctx.sema_env,
+                  ctx.local_bounds,
+                  ctx.touched_sema_env,
+                ) {
+                  ir_ok = false
+                  break
+                }
+              }
+              if !ir_ok {
+                break
+              }
+            }
+          }
+          if ir_ok {
+            any_ir_ok = true
+            break
+          }
+        }
+      }
+      if matched_any_ir && !any_ir_ok {
+        return false
+      }
+    }
+  }
+  true
+}
+
+///|
+fn reduce_assoc_proj_with_rules(
+  rules : Array[AssocTypeImplRule],
+  ebase : Ty,
+  trait_id : TypeId?,
+  assoc : String,
+  eargs : Array[Ty],
+  current_pkg~ : String = "",
+) using (m : MatchTypeEnv, ctx : EvalCtx) -> Ty? raise SemaError {
+  let canon_qtid : TraitId? = trait_id.map(
+    fn(tid) { canonicalize_trait_id({ pkg: tid.pkg, name: tid.name, }) },
+  )
+  let unambiguous_pkg : String? = match canon_qtid {
+    Some(qtid) =>
+      if qtid.pkg.is_empty() && current_pkg.is_empty() {
+        find_unambiguous_assoc_pkg(m.assoc_rules, qtid.name)
+      } else {
+        None
+      }
+    None => None
+  }
+  let match_ebase = expand_transparent_aliases(ebase, env?=ctx.sema_env)
+  let matches : Array[Ty] = []
+  for rule in rules {
+    let trait_ok = match canon_qtid {
+      Some(qtid) =>
+        assoc_rule_matches_trait(
+          rule.trait_id,
+          qtid,
+          current_pkg,
+          unambiguous_pkg,
+        )
+      None => true
+    }
+    if !trait_ok {
+      continue
+    }
+    let subst : Map[String, Ty] = Map([])
+    let rule_self = expand_transparent_aliases(rule.self_ty, env?=ctx.sema_env)
+    if match_assoc_impl_self(rule_self, match_ebase, rule.type_params, subst) {
+      let mut all_tps_bound = true
+      for tp in rule.type_params {
+        if !subst.contains(tp) {
+          all_tps_bound = false
+          break
+        }
+      }
+      if !all_tps_bound {
+        continue
+      }
+      if !subst.contains("Self") {
+        subst["Self"] = ebase
+      }
+      if !assoc_rule_constraints_satisfied(rule, subst) {
+        continue
+      }
+      for ad in rule.assoc_defs {
+        if ad.0 == assoc {
+          let gat_params = rule.assoc_params.get(assoc).unwrap_or([])
+          if gat_params.length() != eargs.length() {
+            continue
+          }
+          let full_subst = subst.copy()
+          for i, gp in gat_params {
+            full_subst[gp] = eargs[i]
+          }
+          let resolved = ad.1.subst(full_subst, env?=ctx.sema_env)
+          if !matches.contains(resolved) {
+            matches.push(resolved)
+          }
+        }
+      }
+    }
+  }
+  if matches.length() == 1 {
+    Some(matches[0])
+  } else if matches.length() > 1 {
+    Some(
+      CompileError(
+        [
+          Text("ambiguous associated type projection '"),
+          Text(
+            AssocProj(base=ebase, trait_id~, assoc~, args=eargs).to_string(),
+          ),
+          Text("'"),
+        ],
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+fn eval_inner(ty : Ty) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  match ty {
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error => ty
+    Option(inner) => {
+      let ev = eval_inner(inner)
+      if ev is CompileError(_) {
+        ev
+      } else if ev == inner {
+        ty
+      } else {
+        .Option(ev)
+      }
+    }
+    Named(def~, args~) =>
+      if (m.decls.get(def) is Some(decl) &&
+          args.length() == decl.type_params.length()) ||
+        (is_tuple_intrinsic_pkg(def.pkg) &&
+          def.name == "TypeEq" &&
+          args.length() == 2) {
+        eval_match_app(def, args)
+      } else {
+        let mut out : Array[Ty]? = None
+        for i, a in args {
+          let ev = eval_inner(a)
+          if ev is CompileError(_) {
+            return ev
+          }
+          match out {
+            Some(arr) => arr.push(ev)
+            None =>
+              if ev != a {
+                let arr : Array[Ty] = Array(capacity=args.length())
+                for j in 0..<i {
+                  arr.push(args[j])
+                }
+                arr.push(ev)
+                out = Some(arr)
+              }
+          }
+        }
+        match out {
+          Some(arr) => Named(def~, args=arr)
+          None => ty
+        }
+      }
+    AssocProj(base~, trait_id~, assoc~, args~) => {
+      let ebase = eval_inner(base)
+      if ebase is CompileError(_) {
+        return ebase
+      }
+      let mut out_opt : Array[Ty]? = None
+      for i, a in args {
+        let ev = eval_inner(a)
+        if ev is CompileError(_) {
+          return ev
+        }
+        match out_opt {
+          Some(arr) => arr.push(ev)
+          None =>
+            if ev != a {
+              let arr : Array[Ty] = Array(capacity=args.length())
+              for j in 0..<i {
+                arr.push(args[j])
+              }
+              arr.push(ev)
+              out_opt = Some(arr)
+            }
+        }
+      }
+      let eargs = out_opt.unwrap_or(args)
+      let rebuilt : Ty = if ebase == base && out_opt is None {
+        ty
+      } else {
+        .AssocProj(base=ebase, trait_id~, assoc~, args=eargs)
+      }
+      if !ctx.local_ty_eq.is_empty() {
+        let rewritten = rewrite_scrutinee_local_eq(rebuilt, ctx.local_ty_eq)
+        if rewritten != rebuilt {
+          return eval_inner(rewritten)
+        }
+      }
+      ctx.touched_sema_env.val = true
+      let match_base = eval_expand_alias(ebase)
+      if match_base is CompileError(_) {
+        return match_base
+      }
+      if m.assoc_rules_by_name.get(assoc) is Some(rules) {
+        let current_pkg = match ctx.sema_env {
+          Some(e) => e.root_pkg()
+          None => ""
+        }
+        if reduce_assoc_proj_with_rules(
+          rules,
+          match_base,
+          trait_id,
+          assoc,
+          eargs,
+          current_pkg~,
+        ) is Some(resolved) {
+          if resolved is CompileError(_) {
+            return resolved
+          }
+          if ctx.steps.val >= ctx.max_steps {
+            raise MatchTyBudget(
+              def=trait_id.unwrap_or({ pkg: "", name: assoc, }),
+              steps=ctx.steps.val,
+              origin=.UserDeclared,
+              decl_span=@syn.Span::empty(),
+              trace=ctx.active_frames.copy(),
+              span=ctx.span,
+            )
+          }
+          ctx.steps.val += 1
+          return eval_inner(resolved)
+        }
+      }
+      rebuilt
+    }
+    Tuple(items) => {
+      let mut out : Array[Ty]? = None
+      for i, it in items {
+        let ev = eval_inner(it)
+        if ev is CompileError(_) {
+          return ev
+        }
+        match out {
+          Some(arr) => arr.push(ev)
+          None =>
+            if ev != it {
+              let arr : Array[Ty] = Array(capacity=items.length())
+              for j in 0..<i {
+                arr.push(items[j])
+              }
+              arr.push(ev)
+              out = Some(arr)
+            }
+        }
+      }
+      match out {
+        Some(arr) => Tuple(arr)
+        None => ty
+      }
+    }
+    NamedTuple(fields) => {
+      let mut out : Array[(String, Ty)]? = None
+      for i, f in fields {
+        let ev = eval_inner(f.1)
+        if ev is CompileError(_) {
+          return ev
+        }
+        match out {
+          Some(arr) => arr.push((f.0, ev))
+          None =>
+            if ev != f.1 {
+              let arr : Array[(String, Ty)] = Array(
+                capacity=fields.length(),
+              )
+              for j in 0..<i {
+                arr.push(fields[j])
+              }
+              arr.push((f.0, ev))
+              out = Some(arr)
+            }
+        }
+      }
+      match out {
+        Some(arr) => make_named_tuple(arr, span=ctx.span)
+        None =>
+          if fields.length() <= 1 {
+            ty
+          } else {
+            make_named_tuple(fields, span=ctx.span)
+          }
+      }
+    }
+    TupleSpine(segs) => {
+      let out : Array[TupleSeg] = []
+      for s in segs {
+        match s {
+          Elem(t) => {
+            let ev = eval_inner(t)
+            if ev is CompileError(_) {
+              return ev
+            }
+            out.push(Elem(ev))
+          }
+          Splice(t) => {
+            let ev = eval_expand_alias(t)
+            if ev is CompileError(_) {
+              return ev
+            }
+            out.push(Splice(ev))
+          }
+          Mapped(r, f) => {
+            let ev_r = eval_inner(r)
+            if ev_r is CompileError(_) {
+              return ev_r
+            }
+            if ctx.use_fast_paths {
+              match eval_fast_map(ev_r, f) {
+                Some(CompileError(_) as ce) => return ce
+                Some(mapped_ty) => out.push(Splice(mapped_ty))
+                None => out.push(Mapped(ev_r, f))
+              }
+            } else {
+              out.push(Mapped(ev_r, f))
+            }
+          }
+        }
+      }
+      normalize_tuple_spine(out)
+    }
+    RowSpine(segs) => {
+      let out : Array[RowSeg] = []
+      for s in segs {
+        match s {
+          Field(k, t) => {
+            let ek = eval_expand_alias(k)
+            if ek is CompileError(_) {
+              return ek
+            }
+            let ev = eval_inner(t)
+            if ev is CompileError(_) {
+              return ev
+            }
+            out.push(Field(ek, ev))
+          }
+          Splice(t) => {
+            let ev = eval_expand_alias(t)
+            if ev is CompileError(_) {
+              return ev
+            }
+            out.push(Splice(ev))
+          }
+          Mapped(r, f) => {
+            let ev_r = eval_inner(r)
+            if ev_r is CompileError(_) {
+              return ev_r
+            }
+            if ctx.use_fast_paths {
+              match eval_fast_map(ev_r, f) {
+                Some(CompileError(_) as ce) => return ce
+                Some(mapped_ty) => out.push(Splice(mapped_ty))
+                None => out.push(Mapped(ev_r, f))
+              }
+            } else {
+              out.push(Mapped(ev_r, f))
+            }
+          }
+        }
+      }
+      normalize_row_spine(out, span=ctx.span)
+    }
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+      let mut ep_opt : Array[Ty]? = None
+      for i, p in params {
+        let ev = eval_inner(p)
+        if ev is CompileError(_) {
+          return ev
+        }
+        match ep_opt {
+          Some(arr) => arr.push(ev)
+          None =>
+            if ev != p {
+              let arr : Array[Ty] = Array(capacity=params.length())
+              for j in 0..<i {
+                arr.push(params[j])
+              }
+              arr.push(ev)
+              ep_opt = Some(arr)
+            }
+        }
+      }
+      let mut eu_opt : Array[Ty]? = None
+      for i, u in using_tys {
+        let ev = eval_inner(u)
+        if ev is CompileError(_) {
+          return ev
+        }
+        match eu_opt {
+          Some(arr) => arr.push(ev)
+          None =>
+            if ev != u {
+              let arr : Array[Ty] = Array(capacity=using_tys.length())
+              for j in 0..<i {
+                arr.push(using_tys[j])
+              }
+              arr.push(ev)
+              eu_opt = Some(arr)
+            }
+        }
+      }
+      let eret = eval_inner(ret)
+      if eret is CompileError(_) {
+        return eret
+      }
+      let #(err = eerr, compile_err~) = eval_err_ty(err)
+      if compile_err is Some(ce) {
+        return ce
+      }
+      if ep_opt is None && eu_opt is None && eret == ret && eerr == err {
+        ty
+      } else {
+        Arrow(
+          params=ep_opt.unwrap_or(params),
+          using_tys=eu_opt.unwrap_or(using_tys),
+          ret=eret,
+          err=eerr,
+          is_async~,
+          is_nocancel~,
+        )
+      }
+    }
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) => {
+      let ea = eval_expand_alias(args)
+      if ea is CompileError(_) {
+        return ea
+      }
+      match ea {
+        NamedTuple(_) | RowSpine(_) =>
+          raise FnArgsNotTuple(ty=ea, span=ctx.span)
+        Prim(Unit) => ()
+        _ =>
+          if satisfies_sealed_trait_in_env(
+            ea,
+            Tuple,
+            ctx.sema_env,
+            Some(m),
+            ctx.local_bounds,
+          ) is Refuted {
+            raise FnArgsNotTuple(ty=ea, span=ctx.span)
+          }
+      }
+      let eret = eval_inner(ret)
+      if eret is CompileError(_) {
+        return eret
+      }
+      let #(err = eerr, compile_err~) = eval_err_ty(err)
+      if compile_err is Some(ce) {
+        return ce
+      }
+      FnFromTuple(args=ea, ret=eret, err=eerr, is_async~, is_nocancel~)
+    }
+    LabelEqApp(a, b) => {
+      let ea = eval_expand_alias(a)
+      if ea is CompileError(_) {
+        return ea
+      }
+      let eb = eval_expand_alias(b)
+      if eb is CompileError(_) {
+        return eb
+      }
+      eval_label_eq(
+        ea,
+        eb,
+        local_bounds=ctx.local_bounds,
+        env?=ctx.sema_env,
+        match_env=m,
+      )
+    }
+    LabelLtApp(a, b) => {
+      let ea = eval_expand_alias(a)
+      if ea is CompileError(_) {
+        return ea
+      }
+      let eb = eval_expand_alias(b)
+      if eb is CompileError(_) {
+        return eb
+      }
+      eval_label_lt(
+        ea,
+        eb,
+        local_bounds=ctx.local_bounds,
+        env?=ctx.sema_env,
+        match_env=m,
+      )
+    }
+    LabelConcatApp(a, b) => {
+      let ea = eval_expand_alias(a)
+      if ea is CompileError(_) {
+        return ea
+      }
+      let eb = eval_expand_alias(b)
+      if eb is CompileError(_) {
+        return eb
+      }
+      eval_label_concat(
+        ea,
+        eb,
+        local_bounds=ctx.local_bounds,
+        env?=ctx.sema_env,
+        match_env=m,
+      )
+    }
+    LabelStripPrefixApp(s, p) => {
+      let es = eval_expand_alias(s)
+      if es is CompileError(_) {
+        return es
+      }
+      let ep = eval_expand_alias(p)
+      if ep is CompileError(_) {
+        return ep
+      }
+      eval_label_strip_prefix(
+        es,
+        ep,
+        local_bounds=ctx.local_bounds,
+        env?=ctx.sema_env,
+        match_env=m,
+      )
+    }
+    LabelSplitOnceApp(s, d) => {
+      let es = eval_expand_alias(s)
+      if es is CompileError(_) {
+        return es
+      }
+      let ed = eval_expand_alias(d)
+      if ed is CompileError(_) {
+        return ed
+      }
+      eval_label_split_once(
+        es,
+        ed,
+        local_bounds=ctx.local_bounds,
+        env?=ctx.sema_env,
+        match_env=m,
+      )
+    }
+    FromStructApp(inner) => {
+      ctx.touched_sema_env.val = true
+      let ei = eval_expand_alias(inner)
+      if ei is CompileError(_) {
+        return ei
+      }
+      match ctx.sema_env {
+        Some(env) =>
+          env.resolve_from_struct(ei, from_pkg=ctx.from_pkg, span=ctx.span)
+        None => .FromStructApp(ei)
+      }
+    }
+    CompileError(parts) => {
+      if ctx.last_trace.val.is_empty() && !ctx.active_frames.is_empty() {
+        ctx.last_trace.val = ctx.active_frames.copy()
+      }
+      let mut out : Array[CompileErrorPart]? = None
+      for i, p in parts {
+        match p {
+          Text(_) | Label(_) =>
+            if out is Some(arr) {
+              arr.push(p)
+            }
+          Type(t) => {
+            let et = eval_inner(t)
+            match out {
+              Some(arr) => arr.push(Type(et))
+              None =>
+                if et != t {
+                  let arr : Array[CompileErrorPart] = Array(
+                    capacity=parts.length(),
+                  )
+                  for j in 0..<i {
+                    arr.push(parts[j])
+                  }
+                  arr.push(Type(et))
+                  out = Some(arr)
+                }
+            }
+          }
+        }
+      }
+      match out {
+        Some(arr) => CompileError(arr)
+        None => ty
+      }
+    }
+    MatchTypeApp(def~, args~) => eval_match_app(def, args)
+  }
+}
+
+///|
+fn find_nested_compile_error(ty : Ty) -> Array[CompileErrorPart]? {
+  match ty {
+    CompileError(parts) => Some(parts)
+    Option(inner) => find_nested_compile_error(inner)
+    FromStructApp(inner) => find_nested_compile_error(inner)
+    LabelEqApp(a, b) =>
+      match find_nested_compile_error(a) {
+        Some(p) => Some(p)
+        None => find_nested_compile_error(b)
+      }
+    LabelLtApp(a, b) =>
+      match find_nested_compile_error(a) {
+        Some(p) => Some(p)
+        None => find_nested_compile_error(b)
+      }
+    LabelConcatApp(a, b) =>
+      match find_nested_compile_error(a) {
+        Some(p) => Some(p)
+        None => find_nested_compile_error(b)
+      }
+    LabelStripPrefixApp(a, b) =>
+      match find_nested_compile_error(a) {
+        Some(p) => Some(p)
+        None => find_nested_compile_error(b)
+      }
+    LabelSplitOnceApp(a, b) =>
+      match find_nested_compile_error(a) {
+        Some(p) => Some(p)
+        None => find_nested_compile_error(b)
+      }
+    Named(args~, ..) => {
+      for a in args {
+        if find_nested_compile_error(a) is Some(p) {
+          return Some(p)
+        }
+      }
+      None
+    }
+    MatchTypeApp(args~, ..) => {
+      for a in args {
+        if find_nested_compile_error(a) is Some(p) {
+          return Some(p)
+        }
+      }
+      None
+    }
+    AssocProj(base~, args~, ..) => {
+      if find_nested_compile_error(base) is Some(p) {
+        return Some(p)
+      }
+      for a in args {
+        if find_nested_compile_error(a) is Some(p) {
+          return Some(p)
+        }
+      }
+      None
+    }
+    Tuple(items) => {
+      for it in items {
+        if find_nested_compile_error(it) is Some(p) {
+          return Some(p)
+        }
+      }
+      None
+    }
+    NamedTuple(fields) => {
+      for f in fields {
+        if find_nested_compile_error(f.1) is Some(p) {
+          return Some(p)
+        }
+      }
+      None
+    }
+    TupleSpine(segs) => {
+      for s in segs {
+        match s {
+          Elem(t) =>
+            if find_nested_compile_error(t) is Some(p) {
+              return Some(p)
+            }
+          Splice(t) =>
+            if find_nested_compile_error(t) is Some(p) {
+              return Some(p)
+            }
+          Mapped(r, f) => {
+            if find_nested_compile_error(r) is Some(p) {
+              return Some(p)
+            }
+            if find_nested_compile_error(f) is Some(p) {
+              return Some(p)
+            }
+          }
+        }
+      }
+      None
+    }
+    RowSpine(segs) => {
+      for s in segs {
+        match s {
+          Field(k, v) => {
+            if find_nested_compile_error(k) is Some(p) {
+              return Some(p)
+            }
+            if find_nested_compile_error(v) is Some(p) {
+              return Some(p)
+            }
+          }
+          Splice(t) =>
+            if find_nested_compile_error(t) is Some(p) {
+              return Some(p)
+            }
+          Mapped(r, f) => {
+            if find_nested_compile_error(r) is Some(p) {
+              return Some(p)
+            }
+            if find_nested_compile_error(f) is Some(p) {
+              return Some(p)
+            }
+          }
+        }
+      }
+      None
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for pr in params {
+        if find_nested_compile_error(pr) is Some(p) {
+          return Some(p)
+        }
+      }
+      for u in using_tys {
+        if find_nested_compile_error(u) is Some(p) {
+          return Some(p)
+        }
+      }
+      if find_nested_compile_error(ret) is Some(p) {
+        return Some(p)
+      }
+      match err {
+        Typed(t) => find_nested_compile_error(t)
+        MaybeError(t) => find_nested_compile_error(t)
+        _ => None
+      }
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      if find_nested_compile_error(args) is Some(p) {
+        return Some(p)
+      }
+      if find_nested_compile_error(ret) is Some(p) {
+        return Some(p)
+      }
+      match err {
+        Typed(t) => find_nested_compile_error(t)
+        MaybeError(t) => find_nested_compile_error(t)
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn extract_scrutinee_compile_error(ty : Ty) -> Ty? {
+  find_nested_compile_error(ty).map(fn(parts) { Ty::CompileError(parts) })
+}
+
+///|
+fn pat_contains_non_builtin_named(pat : MatchTyPat) -> Bool {
+  match pat {
+    Nominal(def~, args~) =>
+      !is_known_builtin_non_alias_nominal(def) ||
+        args.any(pat_contains_non_builtin_named)
+    Option(inner) => pat_contains_non_builtin_named(inner)
+    TupleExact(items) => items.any(pat_contains_non_builtin_named)
+    TupleCons(head~, tail~) =>
+      pat_contains_non_builtin_named(head) ||
+        pat_contains_non_builtin_named(tail)
+    NamedCons(key~, val~, rest~) =>
+      pat_contains_non_builtin_named(key) ||
+        pat_contains_non_builtin_named(val) ||
+        pat_contains_non_builtin_named(rest)
+    NamedExact(fields) =>
+      fields.any(fn(f) { pat_contains_non_builtin_named(f.1) })
+    _ => false
+  }
+}
+
+///|
+fn select_match_arm(
+  decl : MatchTypeDecl,
+  scrutinee : Ty,
+  param_bindings : Map[String, Ty],
+) using (m : MatchTypeEnv, ctx : EvalCtx) -> #(matched : Ty?, stalled : Bool) {
+  if ty_contains_non_builtin_named(scrutinee) {
+    ctx.touched_sema_env.val = true
+  }
+  let scrut_exp : Array[TypeId] = []
+  let #(ty = norm_scrut, is_opaque = scrut_opaque) = normalize_for_apart(
+    scrutinee,
+    ctx.sema_env,
+    Some(m),
+    expanding=scrut_exp,
+  )
+  for arm in decl.arms {
+    if pat_contains_non_builtin_named(arm.pat) {
+      ctx.touched_sema_env.val = true
+    }
+    let pat_exp : Array[TypeId] = []
+    let #(pat = norm_pat, is_opaque = pat_opaque) = normalize_pat_for_apart(
+      arm.pat,
+      ctx.sema_env,
+      Some(m),
+      expanding=pat_exp,
+    )
+    if pat_opaque {
+      return #(matched = None, stalled = true)
+    }
+    match match_ty_pat_prenorm(
+      norm_scrut,
+      scrut_opaque,
+      norm_pat,
+      ctx.local_bounds,
+      ctx.sema_env,
+      Some(m),
+      expanding_ty=scrut_exp,
+      expanding_pat=pat_exp,
+    ) {
+      Some(pat_bindings) => {
+        let merged = param_bindings.copy()
+        for k, v in pat_bindings {
+          merged[k] = v
+        }
+        return #(
+          matched = Some(arm.rhs.subst(merged, env?=ctx.sema_env)),
+          stalled = false,
+        )
+      }
+      None =>
+        match apart_prenorm(
+          scrutinee,
+          norm_scrut,
+          scrut_opaque,
+          norm_pat,
+          ctx.local_apart,
+          ctx.local_bounds,
+          ctx.sema_env,
+          Some(m),
+          expanding_ty=scrut_exp,
+          expanding_pat=pat_exp,
+        ) {
+          Disjoint => continue
+          MayOverlap => return #(matched = None, stalled = true)
+        }
+    }
+  }
+  #(matched = None, stalled = false)
+}
+
+///|
+fn err_ty_is_pure_ground(err : ErrTy) -> Bool {
+  match err {
+    Typed(t) | MaybeError(t) => ty_is_pure_ground(t)
+    _ => true
+  }
+}
+
+///|
+/// Returns `true` iff `ty` is completely closed/ground (no inference metas,
+/// type params, skolems, bound quants, error sentinels, `CompileError`,
+/// `FromStructApp`, or `AssocProj`).
+fn ty_is_pure_ground(ty : Ty) -> Bool {
+  match ty {
+    Prim(_) | Label(_) | ConstBool(_) | ConstInt(_) | TraitObj(_) => true
+    Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error
+    | CompileError(_)
+    | FromStructApp(_)
+    | AssocProj(..) => false
+    Option(inner) => ty_is_pure_ground(inner)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => ty_is_pure_ground(a) && ty_is_pure_ground(b)
+    Named(args~, ..) | MatchTypeApp(args~, ..) => args.all(ty_is_pure_ground)
+    Tuple(items) => items.all(ty_is_pure_ground)
+    NamedTuple(fields) => fields.all(fn(f) { ty_is_pure_ground(f.1) })
+    TupleSpine(segs) =>
+      segs.all(
+        fn(s) {
+          match s {
+            Elem(t) | Splice(t) => ty_is_pure_ground(t)
+            Mapped(r, f) => ty_is_pure_ground(r) && ty_is_pure_ground(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.all(
+        fn(s) {
+          match s {
+            Field(k, v) => ty_is_pure_ground(k) && ty_is_pure_ground(v)
+            Splice(t) => ty_is_pure_ground(t)
+            Mapped(r, f) => ty_is_pure_ground(r) && ty_is_pure_ground(f)
+          }
+        },
+      )
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.all(ty_is_pure_ground) &&
+        using_tys.all(ty_is_pure_ground) &&
+        ty_is_pure_ground(ret) &&
+        err_ty_is_pure_ground(err)
+    FnFromTuple(args~, ret~, err~, ..) =>
+      ty_is_pure_ground(args) &&
+        ty_is_pure_ground(ret) &&
+        err_ty_is_pure_ground(err)
+  }
+}
+
+///|
+fn eval_builtin_or_fast_match_app(def : TypeId, args : Array[Ty]) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty? raise SemaError {
+  // Built-in irreducible structural constructors: `TupleCons`, `RowCons`, `Apply`, `RowValues`, `RowNames`, `FromTuple`.
+  if is_tuple_intrinsic_pkg(def.pkg) {
+    match (def.name, args) {
+      ("TupleCons", [h, tail]) => {
+        let eh = eval_inner(h)
+        if eh is CompileError(_) {
+          return Some(eh)
+        }
+        let et = eval_expand_alias(tail)
+        if et is CompileError(_) {
+          return Some(et)
+        }
+        return Some(normalize_tuple_spine([Elem(eh), Splice(et)]))
+      }
+      ("RowCons", [k, v, rest]) => {
+        let ek = eval_expand_alias(k)
+        if ek is CompileError(_) {
+          return Some(ek)
+        }
+        let ev = eval_inner(v)
+        if ev is CompileError(_) {
+          return Some(ev)
+        }
+        let er = eval_expand_alias(rest)
+        if er is CompileError(_) {
+          return Some(er)
+        }
+        return Some(
+          normalize_row_spine([Field(ek, ev), Splice(er)], span=ctx.span),
+        )
+      }
+      ("Apply", [f, x]) => {
+        let ex = eval_inner(x)
+        if ex is CompileError(_) {
+          return Some(ex)
+        }
+        return Some(apply_mapper_eval(f, ex))
+      }
+      ("RowValues", [r]) => {
+        let er = eval_expand_alias(r)
+        if er is CompileError(_) {
+          return Some(er)
+        }
+        return Some(
+          match row_values(er) {
+            Some(vals) => vals
+            None => MatchTypeApp(def~, args=[er])
+          },
+        )
+      }
+      ("RowNames", [r]) => {
+        let er = eval_expand_alias(r)
+        if er is CompileError(_) {
+          return Some(er)
+        }
+        return Some(
+          match row_names(er) {
+            Some(names) => names
+            None => MatchTypeApp(def~, args=[er])
+          },
+        )
+      }
+      ("FromTuple", [ns, vs]) => {
+        let ens = eval_expand_alias(ns)
+        if ens is CompileError(_) {
+          return Some(ens)
+        }
+        let evs = eval_expand_alias(vs)
+        if evs is CompileError(_) {
+          return Some(evs)
+        }
+        let ens_norm : Ty = match ens {
+          Tuple(items) => {
+            let out : Array[Ty] = []
+            for it in items {
+              let eit = eval_expand_alias(it)
+              if eit is CompileError(_) {
+                return Some(eit)
+              }
+              out.push(eit)
+            }
+            Tuple(out)
+          }
+          Prim(Unit) => Tuple([])
+          other => other
+        }
+        let evs_norm : Ty = match evs {
+          Prim(Unit) => Tuple([])
+          other => other
+        }
+        return Some(
+          match (ens_norm, evs_norm) {
+            (Tuple(_), Tuple(_)) =>
+              from_tuple_row(ens_norm, evs_norm, span=ctx.span)
+            _ => MatchTypeApp(def~, args=[ens_norm, evs_norm])
+          },
+        )
+      }
+      ("TypeEq", [a, b]) => {
+        let ea = canonicalize_for_type_eq(a, [])
+        if ea is CompileError(_) {
+          return Some(ea)
+        }
+        let eb = canonicalize_for_type_eq(b, [])
+        if eb is CompileError(_) {
+          return Some(eb)
+        }
+        if ty_is_ground_canonical(ea, ctx.sema_env, m) &&
+          ty_is_ground_canonical(eb, ctx.sema_env, m) {
+          return Some(.ConstBool(ea == eb))
+        }
+        return Some(MatchTypeApp(def~, args=[ea, eb]))
+      }
+      _ => ()
+    }
+    // Forward-only `const Bool` / `const Int` built-in operations.
+    if is_builtin_const_op_name(def.name) {
+      let ev_args : Array[Ty] = []
+      for a in args {
+        let ea = eval_expand_alias(a)
+        if ea is CompileError(_) {
+          return Some(ea)
+        }
+        ev_args.push(ea)
+      }
+      return Some(
+        match eval_builtin_const_match_app(def, ev_args) {
+          Some(res) => res
+          None => MatchTypeApp(def~, args=ev_args)
+        },
+      )
+    }
+  }
+
+  // Verified fast-paths (`Concat`, `Map`, `Size`, `HasKey`, `FieldType`, `Canonical`).
+  // Preserve CBN laziness by evaluating `args[0]` first and only evaluating `args[1]`
+  // when `args[0]` matches a fast-path shape that actually demands `args[1]`.
+  if ctx.use_fast_paths {
+    if m.is_fast_concat(def) && args.length() == 2 {
+      let ea = eval_expand_alias(args[0])
+      if ea is CompileError(_) {
+        return Some(ea)
+      }
+      if is_tuple_like_for_fast_path(ea, ctx.local_bounds) ||
+        is_row_like_for_fast_path(ea, ctx.local_bounds) {
+        let eb = eval_expand_alias(args[1])
+        if fast_concat(
+          ea,
+          eb,
+          local_bounds=ctx.local_bounds,
+          span=ctx.span,
+        ) is Some(fast_res) {
+          return Some(fast_res)
+        }
+      }
+    } else if m.is_fast_map(def) && args.length() == 2 {
+      if eval_fast_map(args[0], args[1]) is Some(fast_res) {
+        return Some(fast_res)
+      }
+    } else if m.is_fast_size(def) && args.length() == 1 {
+      let et = eval_expand_alias(args[0])
+      if fast_size(et) is Some(fast_res) {
+        return Some(fast_res)
+      }
+    } else if m.is_fast_has_key(def) && args.length() == 2 {
+      let er = eval_expand_alias(args[0])
+      if er is CompileError(_) {
+        return Some(er)
+      }
+      match er {
+        NamedTuple([]) => return Some(ConstBool(false))
+        RowSpine(segs) if segs.is_empty() => return Some(ConstBool(false))
+        NamedTuple(_) => {
+          let ek = eval_expand_alias(args[1])
+          if fast_has_key(er, ek) is Some(fast_res) {
+            return Some(fast_res)
+          }
+        }
+        RowSpine(segs) if segs[0] is Field(Label(_), _) => {
+          let ek = eval_expand_alias(args[1])
+          if fast_has_key(er, ek) is Some(fast_res) {
+            return Some(fast_res)
+          }
+        }
+        _ => ()
+      }
+    } else if m.is_fast_field_type(def) && args.length() == 2 {
+      let er = eval_expand_alias(args[0])
+      if er is CompileError(_) {
+        return Some(er)
+      }
+      let can_fast_field = match er {
+        NamedTuple(_) => true
+        RowSpine(segs) => segs.is_empty() || segs[0] is Field(Label(_), _)
+        _ => false
+      }
+      if can_fast_field {
+        let ek = eval_expand_alias(args[1])
+        if fast_field_type(er, ek) is Some(fast_res) {
+          if (fast_res is CompileError(_) && ctx.last_trace.val.is_empty()) ||
+            (ctx.collect_trace &&
+              ctx.active_frames.length() + 1 > ctx.last_trace.val.length()) {
+            let trace_snap = ctx.active_frames.copy()
+            let (origin, decl_span) : (MatchTypeOrigin, @syn.Span) = match m.decls.get(
+              def,
+            ) {
+              Some(d) => (d.origin, d.span)
+              None => (.UserDeclared, @syn.Span::empty())
+            }
+            trace_snap.push(
+              {
+                def,
+                args: [er, ek],
+                origin,
+                scrutinee: Some(er),
+                span: decl_span,
+              },
+            )
+            ctx.last_trace.val = trace_snap
+          }
+          return Some(fast_res)
+        }
+      }
+    } else if m.is_fast_canonical(def) && args.length() == 1 {
+      let er = eval_expand_alias(args[0])
+      if fast_canonical(er) is Some(fast_res) {
+        return Some(fast_res)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn extract_scrutinee_param_values(
+  pat_scrut : Ty,
+  eval_scrut : Ty,
+  out : Map[String, Ty],
+) -> Unit {
+  match (pat_scrut, eval_scrut) {
+    (Param(sp), v) => out[sp] = v
+    (Option(p), Option(v)) => extract_scrutinee_param_values(p, v, out)
+    (Tuple(ps), Tuple(vs)) if ps.length() == vs.length() =>
+      for i in 0..<ps.length() {
+        extract_scrutinee_param_values(ps[i], vs[i], out)
+      }
+    (NamedTuple(ps), NamedTuple(vs)) if ps.length() == vs.length() =>
+      for i in 0..<ps.length() {
+        if ps[i].0 == vs[i].0 {
+          extract_scrutinee_param_values(ps[i].1, vs[i].1, out)
+        }
+      }
+    (Named(def=d1, args=a1), Named(def=d2, args=a2)) if same_type_id(d1, d2) &&
+      a1.length() == a2.length() =>
+      for i in 0..<a1.length() {
+        extract_scrutinee_param_values(a1[i], a2[i], out)
+      }
+    _ => ()
+  }
+}
+
+///|
+fn eval_match_app(entry_def : TypeId, entry_args : Array[Ty]) using (
+  m : MatchTypeEnv,
+  ctx : EvalCtx,
+) -> Ty raise SemaError {
+  if ctx.steps.val >= ctx.max_steps {
+    let (origin, decl_span) : (MatchTypeOrigin, @syn.Span) = match m.decls.get(
+      entry_def,
+    ) {
+      Some(d) => (d.origin, d.span)
+      None => (.UserDeclared, @syn.Span::empty())
+    }
+    raise MatchTyBudget(
+      def=entry_def,
+      steps=ctx.steps.val,
+      origin~,
+      decl_span~,
+      trace=ctx.active_frames.copy(),
+      span=ctx.span,
+    )
+  }
+
+  // Deterministic pure-ground entry memoization (order-invariant via `seen_in_eval`).
+  let cacheable = ctx.use_fast_paths &&
+    ctx.use_global_memo &&
+    ctx.local_apart.is_empty() &&
+    ctx.local_bounds.is_empty() &&
+    ctx.local_ty_eq.is_empty() &&
+    entry_args.all(ty_is_pure_ground)
+  let entry_key : MemoKey = { def: entry_def, args: entry_args }
+  if cacheable && !ctx.collect_trace {
+    if m.global_memo.get(entry_key) is Some(cached) &&
+      cached.epoch == m.epoch.val {
+      match ctx.seen_in_eval.get(entry_key) {
+        Some(prev_seq) => {
+          if prev_seq < ctx.min_discount_seq.val {
+            ctx.min_discount_seq.val = prev_seq
+          }
+          if ctx.steps.val + 1 > ctx.max_steps {
+            let (origin, decl_span) : (MatchTypeOrigin, @syn.Span) = match m.decls.get(
+              entry_def,
+            ) {
+              Some(d) => (d.origin, d.span)
+              None => (.UserDeclared, @syn.Span::empty())
+            }
+            raise MatchTyBudget(
+              def=entry_def,
+              steps=ctx.steps.val + 1,
+              origin~,
+              decl_span~,
+              trace=ctx.active_frames.copy(),
+              span=ctx.span,
+            )
+          }
+          ctx.steps.val += 1
+          return cached.res
+        }
+        None => {
+          if ctx.steps.val + cached.fresh_steps > ctx.max_steps {
+            let (origin, decl_span) : (MatchTypeOrigin, @syn.Span) = match m.decls.get(
+              entry_def,
+            ) {
+              Some(d) => (d.origin, d.span)
+              None => (.UserDeclared, @syn.Span::empty())
+            }
+            raise MatchTyBudget(
+              def=entry_def,
+              steps=ctx.steps.val + cached.fresh_steps,
+              origin~,
+              decl_span~,
+              trace=ctx.active_frames.copy(),
+              span=ctx.span,
+            )
+          }
+          ctx.steps.val += cached.fresh_steps
+          let hit_seq = ctx.next_call_seq.val
+          ctx.next_call_seq.val += 1
+          ctx.seen_in_eval[entry_key] = hit_seq
+          return cached.res
+        }
+      }
+    }
+  }
+
+  let my_seq = ctx.next_call_seq.val
+  ctx.next_call_seq.val += 1
+  let steps_before = ctx.steps.val
+  let outer_touched_env = ctx.touched_sema_env.val
+  ctx.touched_sema_env.val = false
+  let outer_min_discount = ctx.min_discount_seq.val
+  ctx.min_discount_seq.val = 2147483647
+  let frames_base = ctx.active_frames.length()
+  let entry_last_active_def = ctx.last_active_def.val
+  let entry_same_def_run_start = ctx.same_def_run_start.val
+  let entry_last_non_embedded_seq = ctx.last_non_embedded_seq.val
+  let tre_exact_keys : Array[MemoKey] = []
+  let tre_def_bases : Map[TypeId, Int] = Map([])
+
+  // Tail-Recursion Elimination (TRE) loop: iterates in-place when selected arm RHS
+  // is a tail `MatchTypeApp` / registered `Named` Match Type call.
+  let mut cur_def = entry_def
+  let mut cur_args = entry_args
+  let mut result : Ty = .Error
+  while true {
+    if eval_builtin_or_fast_match_app(cur_def, cur_args) is Some(builtin_res) {
+      result = builtin_res
+      break
+    }
+    guard m.decls.get(cur_def) is Some(decl) else {
+      let ev_args : Array[Ty] = []
+      let mut ce_opt : Ty? = None
+      for a in cur_args {
+        let ev = eval_inner(a)
+        if ev is CompileError(_) {
+          ce_opt = Some(ev)
+          break
+        }
+        ev_args.push(ev)
+      }
+      result = match ce_opt {
+        Some(ce) => ce
+        None => MatchTypeApp(def=cur_def, args=ev_args)
+      }
+      break
+    }
+    if cur_args.length() != decl.type_params.length() {
+      raise ArityMismatch(
+        name=cur_def.to_string(),
+        expected=decl.type_params.length(),
+        actual=cur_args.length(),
+        span=ctx.span,
+      )
+    }
+    ctx.steps.val += 1
+    if ctx.steps.val > ctx.max_steps {
+      raise MatchTyBudget(
+        def=cur_def,
+        steps=ctx.steps.val,
+        origin=decl.origin,
+        decl_span=decl.span,
+        trace=ctx.active_frames.copy(),
+        span=ctx.span,
+      )
+    }
+    let param_bindings : Map[String, Ty] = Map([])
+    for i, tp in decl.type_params {
+      param_bindings[tp] = cur_args[i]
+    }
+    let raw_scrutinee = decl.scrutinee.subst(param_bindings, env?=ctx.sema_env)
+    let saved_scrut_last_def = ctx.last_active_def.val
+    let saved_scrut_run_start = ctx.same_def_run_start.val
+    let saved_scrut_non_emb = ctx.last_non_embedded_seq.val
+    let eval_scrut = eval_expand_scrutinee_alias(raw_scrutinee)
+    ctx.last_active_def.val = saved_scrut_last_def
+    ctx.same_def_run_start.val = saved_scrut_run_start
+    ctx.last_non_embedded_seq.val = saved_scrut_non_emb
+    let scrutinee = rewrite_scrutinee_local_eq(eval_scrut, ctx.local_ty_eq)
+    if extract_scrutinee_compile_error(scrutinee) is Some(ce) {
+      result = ce
+      break
+    }
+    // Normalize every parameter position covered by `decl.scrutinee`.
+    let frame_args = cur_args.copy()
+    let scrut_vals : Map[String, Ty] = Map([])
+    extract_scrutinee_param_values(decl.scrutinee, scrutinee, scrut_vals)
+    for i, tp in decl.type_params {
+      if scrut_vals.get(tp) is Some(v) && i < frame_args.length() {
+        frame_args[i] = v
+      }
+    }
+    let scrut_param_indices = m.scrut_param_indices.get(cur_def).unwrap_or([])
+    let cur_rf = frame_args.map(fn(a) { ty_is_redex_free(a, m.decls) })
+    let canon_cur_def = canonicalize_type_id(cur_def)
+    let my_growth_seq = ctx.growth_seq.val
+    ctx.growth_seq.val += 1
+    match ctx.last_active_def.val {
+      Some(prev_def) if same_type_id(prev_def, canon_cur_def) => ()
+      _ => {
+        ctx.last_active_def.val = Some(canon_cur_def)
+        ctx.same_def_run_start.val = my_growth_seq
+      }
+    }
+    let any_scrut_grew = check_dynamic_growth(
+      cur_def,
+      frame_args,
+      cur_rf,
+      ctx.active_frames,
+      ctx.active_exact,
+      ctx.active_by_def,
+      scrut_param_indices,
+      ctx.same_def_run_start.val,
+      ctx.last_non_embedded_seq.val,
+      ctx.span,
+      origin=decl.origin,
+      decl_span=decl.span,
+    )
+    if !any_scrut_grew {
+      ctx.last_non_embedded_seq.val = my_growth_seq
+    }
+    let exact_key : MemoKey = { def: canon_cur_def, args: frame_args }
+    let prev_cnt = ctx.active_exact.get(exact_key).unwrap_or(0)
+    ctx.active_exact[exact_key] = prev_cnt + 1
+    tre_exact_keys.push(exact_key)
+    let bucket = match ctx.active_by_def.get(canon_cur_def) {
+      Some(arr) => arr
+      None => {
+        let arr : Array[ActiveDefFrame] = []
+        ctx.active_by_def[canon_cur_def] = arr
+        arr
+      }
+    }
+    let def_base = match tre_def_bases.get(canon_cur_def) {
+      Some(b) => b
+      None => {
+        let b = bucket.length()
+        tre_def_bases[canon_cur_def] = b
+        b
+      }
+    }
+    if bucket.length() - def_base >= MAX_GROWTH_FRAMES_PER_DEF {
+      ignore(bucket.remove(def_base))
+    }
+    bucket.push({ args: frame_args, rf: cur_rf, seq: my_growth_seq })
+    let frame : MatchTypeTraceFrame = {
+      def: cur_def,
+      args: frame_args,
+      origin: decl.origin,
+      scrutinee: Some(scrutinee),
+      span: decl.span,
+    }
+    // Keep a bounded ring of TRE frames for O(1) error traces.
+    if ctx.active_frames.length() - frames_base >= MAX_TRE_TRACE_FRAMES {
+      ignore(ctx.active_frames.remove(frames_base + 1))
+    }
+    ctx.active_frames.push(frame)
+    let #(matched~, stalled~) = select_match_arm(
+      decl,
+      scrutinee,
+      param_bindings,
+    )
+    match matched {
+      Some(rhs) =>
+        match rhs {
+          MatchTypeApp(def=next_def, args=next_args) => {
+            cur_def = next_def
+            cur_args = next_args
+            continue
+          }
+          Named(def=next_def, args=next_args) if m.decls.get(next_def) is Some(
+              nd,
+            ) &&
+            next_args.length() == nd.type_params.length() => {
+            cur_def = next_def
+            cur_args = next_args
+            continue
+          }
+          _ => {
+            let res = eval_inner(rhs)
+            if ctx.collect_trace &&
+              ctx.active_frames.length() > ctx.last_trace.val.length() &&
+              !(res is CompileError(_)) {
+              ctx.last_trace.val = ctx.active_frames.copy()
+            }
+            result = res
+            break
+          }
+        }
+      None =>
+        if stalled {
+          if ctx.collect_trace && ctx.last_trace.val.is_empty() {
+            ctx.last_trace.val = ctx.active_frames.copy()
+          }
+          result = MatchTypeApp(def=cur_def, args=frame_args)
+          break
+        } else {
+          let trace_snap = ctx.active_frames.copy()
+          while ctx.active_frames.length() > frames_base {
+            ignore(ctx.active_frames.pop())
+          }
+          for ek in tre_exact_keys {
+            match ctx.active_exact.get(ek) {
+              Some(c) if c > 1 => ctx.active_exact[ek] = c - 1
+              _ => ctx.active_exact.remove(ek)
+            }
+          }
+          for def_k, base_len in tre_def_bases {
+            if ctx.active_by_def.get(def_k) is Some(def_bucket) {
+              while def_bucket.length() > base_len {
+                ignore(def_bucket.pop())
+              }
+            }
+          }
+          ctx.last_active_def.val = entry_last_active_def
+          ctx.same_def_run_start.val = entry_same_def_run_start
+          ctx.last_non_embedded_seq.val = entry_last_non_embedded_seq
+          raise MatchTyNoBranch(
+            def=cur_def,
+            scrutinee~,
+            origin=decl.origin,
+            decl_span=decl.span,
+            arm_pats=decl.arms.map(fn(a) { a.pat.to_gmbt_source() }),
+            trace=trace_snap,
+            span=ctx.span,
+          )
+        }
+    }
+  }
+  while ctx.active_frames.length() > frames_base {
+    ignore(ctx.active_frames.pop())
+  }
+  for ek in tre_exact_keys {
+    match ctx.active_exact.get(ek) {
+      Some(c) if c > 1 => ctx.active_exact[ek] = c - 1
+      _ => ctx.active_exact.remove(ek)
+    }
+  }
+  for def_k, base_len in tre_def_bases {
+    if ctx.active_by_def.get(def_k) is Some(def_bucket) {
+      while def_bucket.length() > base_len {
+        ignore(def_bucket.pop())
+      }
+    }
+  }
+  ctx.last_active_def.val = entry_last_active_def
+  ctx.same_def_run_start.val = entry_same_def_run_start
+  ctx.last_non_embedded_seq.val = entry_last_non_embedded_seq
+  let fresh_steps = ctx.steps.val - steps_before
+  let did_touch_env = ctx.touched_sema_env.val
+  let sub_min_discount = ctx.min_discount_seq.val
+  ctx.touched_sema_env.val = outer_touched_env || did_touch_env
+  ctx.min_discount_seq.val = if outer_min_discount < sub_min_discount {
+    outer_min_discount
+  } else {
+    sub_min_discount
+  }
+  // Cache ONLY entry key `(entry_def, entry_args) -> (result, fresh_steps)` when pure,
+  // env-independent, standalone-step-exact, and non-CompileError.
+  if cacheable &&
+    fresh_steps > 0 &&
+    !did_touch_env &&
+    sub_min_discount >= my_seq &&
+    !(result is CompileError(_)) &&
+    ty_is_pure_ground(result) {
+    if m.global_memo.length() >= m.max_memo_entries.val &&
+      !m.global_memo.contains(entry_key) {
+      m.global_memo.clear()
+    }
+    m.global_memo[entry_key] = { res: result, fresh_steps, epoch: m.epoch.val }
+    ctx.seen_in_eval[entry_key] = my_seq
+  }
+  result
+}
+
+///|
+/// Zero-allocation pre-scan returning `false` iff `eval_inner(ty)` is guaranteed
+/// to return `ty` unchanged with 0 steps, 0 trace frames, and no `SemaError`.
+fn ty_may_need_eval(ty : Ty, m : MatchTypeEnv) -> Bool {
+  match ty {
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TraitObj(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error => false
+    Option(inner) => ty_may_need_eval(inner, m)
+    Named(def~, args~) => {
+      if (m.decls.get(def) is Some(decl) &&
+          args.length() == decl.type_params.length()) ||
+        (is_tuple_intrinsic_pkg(def.pkg) &&
+          def.name == "TypeEq" &&
+          args.length() == 2) {
+        return true
+      }
+      for a in args {
+        if ty_may_need_eval(a, m) {
+          return true
+        }
+      }
+      false
+    }
+    Tuple(items) => {
+      for it in items {
+        if ty_may_need_eval(it, m) {
+          return true
+        }
+      }
+      false
+    }
+    NamedTuple(fields) => {
+      if fields.length() > 8 {
+        return true
+      }
+      let n = fields.length()
+      for i in 0..<n {
+        for j in (i + 1)..<n {
+          if fields[i].0 == fields[j].0 {
+            return true
+          }
+        }
+        if ty_may_need_eval(fields[i].1, m) {
+          return true
+        }
+      }
+      false
+    }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        if ty_may_need_eval(p, m) {
+          return true
+        }
+      }
+      for u in using_tys {
+        if ty_may_need_eval(u, m) {
+          return true
+        }
+      }
+      if ty_may_need_eval(ret, m) {
+        return true
+      }
+      match err {
+        Typed(t) | MaybeError(t) => ty_may_need_eval(t, m)
+        _ => false
+      }
+    }
+    AssocProj(..)
+    | TupleSpine(_)
+    | RowSpine(_)
+    | FnFromTuple(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | CompileError(_)
+    | MatchTypeApp(..) => true
+  }
+}
+
+///|
+fn MatchTypeEnv::eval_run(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(Ty, MatchTyPat)] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  local_ty_eq~ : Array[(Ty, Ty)] = [],
+  max_steps? : Int32,
+  use_fast_paths~ : Bool = true,
+  collect_trace~ : Bool = false,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> #(res : Ty, trace : Array[MatchTypeTraceFrame], steps : Int32) raise SemaError {
+  if !ty_may_need_eval(ty, self) {
+    return #(res = ty, trace = [], steps = 0)
+  }
+  let eff_max_steps = match max_steps {
+    Some(n) => if n <= 0 { 1 } else { n }
+    None => self.default_max_steps.val
+  }
+  let use_global_memo = max_steps is None
+  let steps : Ref[Int32] = { val: 0, }
+  let last_trace : Ref[Array[MatchTypeTraceFrame]] = { val: [], }
+  given m : MatchTypeEnv = self
+  given ctx : EvalCtx = {
+    sema_env,
+    from_pkg,
+    local_apart,
+    local_bounds,
+    local_ty_eq,
+    steps,
+    max_steps: eff_max_steps,
+    use_global_memo,
+    active_frames: [],
+    active_exact: Map([]),
+    active_by_def: Map([]),
+    growth_seq: { val: 0, },
+    last_active_def: { val: None, },
+    same_def_run_start: { val: 0, },
+    last_non_embedded_seq: { val: 0, },
+    active_all_goals: [],
+    last_trace,
+    use_fast_paths,
+    collect_trace,
+    seen_in_eval: Map([]),
+    next_call_seq: { val: 1, },
+    touched_sema_env: { val: false, },
+    min_discount_seq: { val: 2147483647, },
+    span,
+  }
+  let res = eval_inner(ty)
+  #(res~, trace = last_trace.val, steps = steps.val)
+}
+
+///|
+/// Internal helper sharing an active step budget and active `All` goal stack
+/// across `MatchTypeEnv::eval <-> Env::solve_all_constraint` mutual recursion.
+fn MatchTypeEnv::eval_shared(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  shared_steps~ : Ref[Int32],
+  max_steps~ : Int32,
+  active_all_goals~ : Array[AllConstraint],
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Ty raise SemaError {
+  if !ty_may_need_eval(ty, self) {
+    return ty
+  }
+  given m : MatchTypeEnv = self
+  given ctx : EvalCtx = {
+    sema_env,
+    from_pkg: "",
+    local_apart: [],
+    local_bounds,
+    local_ty_eq: [],
+    steps: shared_steps,
+    max_steps,
+    use_global_memo: false,
+    active_frames: [],
+    active_exact: Map([]),
+    active_by_def: Map([]),
+    growth_seq: { val: 0, },
+    last_active_def: { val: None, },
+    same_def_run_start: { val: 0, },
+    last_non_embedded_seq: { val: 0, },
+    active_all_goals,
+    last_trace: { val: [], },
+    use_fast_paths: true,
+    collect_trace: false,
+    seen_in_eval: Map([]),
+    next_call_seq: { val: 1, },
+    touched_sema_env: { val: false, },
+    min_discount_seq: { val: 2147483647, },
+    span,
+  }
+  eval_inner(ty)
+}
+
+///|
+/// Evaluates `ty` under this `MatchTypeEnv` and returns `(reduced_ty, steps_used)`
+/// (useful for verifying deterministic step counts and memoization invariants).
+pub fn MatchTypeEnv::eval_with_steps(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(Ty, MatchTyPat)] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  local_ty_eq~ : Array[(Ty, Ty)] = [],
+  max_steps? : Int32,
+  use_fast_paths~ : Bool = true,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> (Ty, Int32) raise SemaError {
+  let r = self.eval_run(
+    ty,
+    sema_env?,
+    from_pkg~,
+    local_apart~,
+    local_bounds~,
+    local_ty_eq~,
+    max_steps?,
+    use_fast_paths~,
+    collect_trace=false,
+    span~,
+  )
+  (r.res, r.steps)
+}
+
+///|
+/// Evaluates `ty` under this `MatchTypeEnv` and returns `(reduced_ty, trace_frames)`.
+pub fn MatchTypeEnv::eval_with_trace(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(Ty, MatchTyPat)] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  local_ty_eq~ : Array[(Ty, Ty)] = [],
+  max_steps? : Int32,
+  use_fast_paths~ : Bool = true,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> (Ty, Array[MatchTypeTraceFrame]) raise SemaError {
+  let r = self.eval_run(
+    ty,
+    sema_env?,
+    from_pkg~,
+    local_apart~,
+    local_bounds~,
+    local_ty_eq~,
+    max_steps?,
+    use_fast_paths~,
+    collect_trace=true,
+    span~,
+  )
+  (r.res, r.trace)
+}
+
+///|
+/// Evaluates `ty` under this `MatchTypeEnv`, reducing Match Types, `LabelEq`, `LabelLt`,
+/// forward-only `const` ops, `FromStruct` (when `sema_env` is supplied), and
+/// verified `Concat`/`Map`/`Size`/`HasKey`/`FieldType`/`Canonical` fast-paths.
+pub fn MatchTypeEnv::eval(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(Ty, MatchTyPat)] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  local_ty_eq~ : Array[(Ty, Ty)] = [],
+  max_steps? : Int32,
+  use_fast_paths~ : Bool = true,
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Ty raise SemaError {
+  self.eval_run(
+    ty,
+    sema_env?,
+    from_pkg~,
+    local_apart~,
+    local_bounds~,
+    local_ty_eq~,
+    max_steps?,
+    use_fast_paths~,
+    collect_trace=false,
+    span~,
+  ).res
+}
+
+///|
+/// Evaluates `ty` like `MatchTypeEnv::eval`, and additionally raises
+/// `SemaError::CompileErrorDiag` (`E-COMPILE-ERROR`) with the full reduction trace
+/// if reduction produces `Ty::CompileError`.
+pub fn MatchTypeEnv::eval_strict(
+  self : MatchTypeEnv,
+  ty : Ty,
+  sema_env? : Env,
+  from_pkg~ : String = "",
+  local_apart~ : Array[(Ty, MatchTyPat)] = [],
+  local_bounds~ : Array[(Ty, TraitId)] = [],
+  local_ty_eq~ : Array[(Ty, Ty)] = [],
+  max_steps? : Int32,
+  use_fast_paths~ : Bool = true,
+  current_pkg~ : String = "",
+  span~ : @syn.Span = @syn.Span::empty(),
+) -> Ty raise SemaError {
+  let eff_from_pkg = if from_pkg.is_empty() { current_pkg } else { from_pkg }
+  let r = self.eval_run(
+    ty,
+    sema_env?,
+    from_pkg=eff_from_pkg,
+    local_apart~,
+    local_bounds~,
+    local_ty_eq~,
+    max_steps?,
+    use_fast_paths~,
+    collect_trace=false,
+    span~,
+  )
+  match find_nested_compile_error(r.res) {
+    Some(parts) =>
+      raise CompileErrorDiag(
+        message=format_compile_error(parts, current_pkg~),
+        trace=r.trace,
+        span~,
+      )
+    None => r.res
+  }
+}

@@ -1,0 +1,1521 @@
+///|
+/// Structural Wadler-Lindig source formatter for Graft (`.gmbt`) files built over
+/// `graft/cst` and `coppice`.
+///
+/// Design invariants:
+/// - Traverses real structural `SyntaxNode`s into `@emit.Doc` IR and renders via `@emit.Doc::render`.
+/// - Distinguishes struct/map/record literals (`{ x: 1 }`) from type annotations (`x : Int`).
+/// - Respects `max_width` line breaking via `Doc::Group` + `Indent(2, ...)` + `SoftLine`/`SoftLineOrEmpty`.
+/// - Preserves `///|` separators, `///` doc comments, inline/standalone `//` comments,
+///   blank lines (at most 1), and `#|` / `$|` / `tag$|` multiline strings verbatim.
+/// - Returns `src` unchanged if the CST has syntax errors or token preservation fails.
+/// - Strictly idempotent: `format_gmbt(format_gmbt(src, max_width~), max_width~) == format_gmbt(src, max_width~)`.
+
+///|
+using @emit { type Doc }
+
+///|
+priv struct TokenTracker {
+  tokens : Array[#(src_start : Int32, src_end : Int32)]
+}
+
+///|
+let max_fmt_depth : Int32 = 256
+
+///|
+priv struct FmtCtx {
+  compact : Bool
+  indent_width : Int32
+  tracker : TokenTracker?
+  mut depth : Int32
+  mut in_attr : Bool
+}
+
+///|
+fn FmtCtx::new(
+  compact~ : Bool,
+  indent_width~ : Int32 = 2,
+  track~ : Bool = false,
+) -> FmtCtx {
+  let width = if indent_width > 0 { indent_width } else { 2 }
+  {
+    compact,
+    indent_width: width,
+    tracker: if track { Some({ tokens: [], }) } else { None },
+    depth: 0,
+    in_attr: false,
+  }
+}
+
+///|
+fn FmtCtx::tok(
+  self : FmtCtx,
+  tok : @coppice.SyntaxToken,
+  text : String,
+) -> Doc {
+  match self.tracker {
+    None => .Text(text)
+    Some(tr) => {
+      let id = tr.tokens.length()
+      let range = tok.text_range()
+      tr.tokens.push(
+        #(src_start = range.start().to_int(), src_end = range.end().to_int()),
+      )
+      let marked : Doc = .Mark(id, Text(text))
+      marked
+    }
+  }
+}
+
+///|
+fn FmtCtx::el_tok(
+  self : FmtCtx,
+  el : @coppice.SyntaxElement,
+  text : String,
+) -> Doc {
+  match el {
+    Token(t) => self.tok(t, text)
+    Node(_) => .Text(text)
+  }
+}
+
+///|
+/// Scans direct `children` starting at `start` for the first `open_kind` token
+/// and the last matching `close_kind` token after it.
+fn find_delim_indices(
+  children : Array[@coppice.SyntaxElement],
+  open_kind : @cst.GKind,
+  close_kind : @cst.GKind,
+  start~ : Int32 = 0,
+) -> #(open_idx : Int32, close_idx : Int32) {
+  let mut open_idx : Int32 = -1
+  let mut close_idx : Int32 = -1
+  for i in start..<children.length() {
+    if children[i] is Token(t) {
+      let tk = @cst.GKind::from_raw(t.kind())
+      if open_idx < 0 && tk == open_kind {
+        open_idx = i
+      } else if open_idx >= 0 && tk == close_kind {
+        close_idx = i
+      }
+    }
+  }
+  #(open_idx~, close_idx~)
+}
+
+///|
+/// Returns `true` when `node` is a 1-ary positional tuple (`(x,)`, `(Int,)`, `(p,)`),
+/// whose single trailing `,` is semantically load-bearing and must never be stripped.
+fn is_single_elem_tuple_node(node : @coppice.SyntaxNode) -> Bool {
+  let nk = @cst.GKind::from_raw(node.kind())
+  if nk != TupleExpr && nk != TupleType && nk != TuplePat {
+    return false
+  }
+  let mut comma_count : Int32 = 0
+  let mut has_elem = false
+  let mut last_sig_was_comma = false
+  for ch in node.children_with_tokens() {
+    match ch {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk == Whitespace ||
+          tk == Newline ||
+          tk == LineComment ||
+          tk == DocComment {
+          continue
+        }
+        if tk == LParen {
+          continue
+        }
+        if tk == RParen {
+          break
+        }
+        if tk == Comma {
+          comma_count += 1
+          last_sig_was_comma = true
+        } else {
+          has_elem = true
+          last_sig_was_comma = false
+        }
+      }
+      Node(_) => {
+        has_elem = true
+        last_sig_was_comma = false
+      }
+    }
+  }
+  has_elem && comma_count == 1 && last_sig_was_comma
+}
+
+///|
+priv enum PreserveWork {
+  EnterNode(@coppice.SyntaxNode)
+  EmitToken(@cst.GKind, String)
+}
+
+///|
+fn collect_preserved_tokens_into(
+  root : @coppice.SyntaxNode,
+  out : Array[#(kind : @cst.GKind, text : String)],
+) -> Unit {
+  let work : Array[PreserveWork] = [EnterNode(root)]
+  while !work.is_empty() {
+    match work.pop().unwrap() {
+      EmitToken(kind, text) => out.push(#(kind~, text~))
+      EnterNode(node) => {
+        let keep_single_tuple_comma = is_single_elem_tuple_node(node)
+        let children : Array[@coppice.SyntaxElement] = []
+        for ch in node.children_with_tokens() {
+          children.push(ch)
+        }
+        let n = children.length()
+        let mut i = n - 1
+        while i >= 0 {
+          match children[i] {
+            Node(sub) => work.push(EnterNode(sub))
+            Token(t) => {
+              let k = @cst.GKind::from_raw(t.kind())
+              if k != Whitespace && k != Newline {
+                let mut skip = false
+                if k == Comma && !keep_single_tuple_comma {
+                  // Strip optional trailing comma immediately before `)` / `]` / `}` (ignoring comments/trivia).
+                  let mut j = i + 1
+                  while j < n {
+                    match children[j] {
+                      Token(nt) => {
+                        let nk = @cst.GKind::from_raw(nt.kind())
+                        if nk == Whitespace ||
+                          nk == Newline ||
+                          nk == LineComment ||
+                          nk == DocComment {
+                          j += 1
+                          continue
+                        }
+                        if nk == RParen || nk == RBracket || nk == RBrace {
+                          skip = true
+                        }
+                        break
+                      }
+                      Node(_) => break
+                    }
+                  }
+                }
+                if !skip {
+                  let txt = if k == BlockSep ||
+                    k == DocComment ||
+                    k == LineComment {
+                    t.text().trim_end().to_owned()
+                  } else {
+                    t.text()
+                  }
+                  work.push(EmitToken(k, txt))
+                }
+              }
+            }
+          }
+          i -= 1
+        }
+      }
+    }
+  }
+}
+
+///|
+fn tokens_preserved_cst(
+  orig_root : @coppice.SyntaxNode,
+  cand_root : @coppice.SyntaxNode,
+) -> Bool {
+  let a : Array[#(kind : @cst.GKind, text : String)] = []
+  let b : Array[#(kind : @cst.GKind, text : String)] = []
+  collect_preserved_tokens_into(orig_root, a)
+  collect_preserved_tokens_into(cand_root, b)
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    let #(kind = ak, text = at) : #(kind : @cst.GKind, text : String) = a[i]
+    let #(kind = bk, text = bt) : #(kind : @cst.GKind, text : String) = b[i]
+    if ak != bk || at != bt {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn is_layout_ws(raw : @coppice.SyntaxKind) -> Bool {
+  let k = @cst.GKind::from_raw(raw)
+  k == Whitespace || k == Newline
+}
+
+///|
+fn first_sig_token_kind(el : @coppice.SyntaxElement) -> @cst.GKind? {
+  match el {
+    Token(t) => {
+      let k = @cst.GKind::from_raw(t.kind())
+      if k == Whitespace || k == Newline {
+        None
+      } else {
+        Some(k)
+      }
+    }
+    Node(n) =>
+      n.first_non_trivia_token(is_layout_ws).map(
+        fn(t) { @cst.GKind::from_raw(t.kind()) },
+      )
+  }
+}
+
+///|
+fn last_sig_token_kind(el : @coppice.SyntaxElement) -> @cst.GKind? {
+  last_sig_token(el).map(fn(t) { @cst.GKind::from_raw(t.kind()) })
+}
+
+///|
+fn node_has_newline(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.descendants_with_tokens() {
+    if el is Token(t) && @cst.GKind::from_raw(t.kind()) == Newline {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_line_terminated_tagged_str_text(text : String) -> Bool {
+  let len = text.length()
+  let mut i : Int32 = 0
+  while i < len {
+    let c = text.code_unit_at(i).to_int()
+    if (c >= 0x30 && c <= 0x39) ||
+      (c >= 0x41 && c <= 0x5a) ||
+      (c >= 0x61 && c <= 0x7a) ||
+      c == 0x5f {
+      i += 1
+    } else {
+      break
+    }
+  }
+  i + 1 < len &&
+  (text.code_unit_at(i) == 0x24 || text.code_unit_at(i) == 0x23) &&
+  text.code_unit_at(i + 1) == 0x7c
+}
+
+///|
+fn is_line_terminated_token(t : @coppice.SyntaxToken) -> Bool {
+  let k = @cst.GKind::from_raw(t.kind())
+  k == MultilineStrLine ||
+  (k == TaggedStr && is_line_terminated_tagged_str_text(t.text()))
+}
+
+///|
+fn last_sig_token(el : @coppice.SyntaxElement) -> @coppice.SyntaxToken? {
+  match el {
+    Token(t) => {
+      let k = @cst.GKind::from_raw(t.kind())
+      if k == Whitespace || k == Newline {
+        None
+      } else {
+        Some(t)
+      }
+    }
+    Node(n) => n.last_non_trivia_token(is_layout_ws)
+  }
+}
+
+///|
+fn ends_with_line_terminated_token(el : @coppice.SyntaxElement) -> Bool {
+  last_sig_token(el) is Some(t) && is_line_terminated_token(t)
+}
+
+///|
+fn node_has_comment_or_multiline(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.descendants_with_tokens() {
+    if el is Token(t) {
+      let k = @cst.GKind::from_raw(t.kind())
+      if k == LineComment || k == DocComment || is_line_terminated_token(t) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn is_binary_op_kind(k : @cst.GKind) -> Bool {
+  match k {
+    Eq
+    | EqEq
+    | EqTilde
+    | BangEq
+    | Lt
+    | LtEq
+    | Gt
+    | GtEq
+    | Plus
+    | Star
+    | Slash
+    | Percent
+    | AmpAmp
+    | PipePipe
+    | PipeGt
+    | LtPipe
+    | Caret
+    | Shl
+    | Shr
+    | PlusEq
+    | MinusEq
+    | StarEq
+    | SlashEq
+    | PercentEq
+    | FatArrow
+    | RArrow => true
+    _ => false
+  }
+}
+
+///|
+fn is_word_or_lit(k : @cst.GKind) -> Bool {
+  k == Ident ||
+  k == UpperIdent ||
+  k == IntLit ||
+  k == Int64Lit ||
+  k == UIntLit ||
+  k == UInt64Lit ||
+  k == BigIntLit ||
+  k == FloatLit ||
+  k == DoubleLit ||
+  k == StringLit ||
+  k == InterpStringLit ||
+  k == BytesLit ||
+  k == ByteCharLit ||
+  k == CharLit ||
+  k == TaggedStr ||
+  k == ProofSym ||
+  k.is_keyword()
+}
+
+///|
+fn is_tight_colon_parent(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  in_attr : Bool,
+) -> Bool {
+  in_attr ||
+  kind == RecordField ||
+  kind == FieldPat ||
+  kind == MapExpr ||
+  kind == MapPat ||
+  kind == Attr ||
+  kind == TraitItem ||
+  (kind == BraceGroup &&
+    node.parent() is Some(p) &&
+    @cst.GKind::from_raw(p.kind()) == WhereClause)
+}
+
+///|
+fn is_tight_eq_node(
+  node : @coppice.SyntaxNode,
+  kind : @cst.GKind,
+  in_attr : Bool,
+) -> Bool {
+  if in_attr || kind == Attr {
+    return true
+  }
+  if kind == Arg {
+    // Keep `using (c = ctx)` spaced while regular call args `table?=alias_` stay tight.
+    if node.parent() is Some(p) &&
+      p.parent() is Some(gp) &&
+      @cst.GKind::from_raw(gp.kind()) == UsingArg {
+      return false
+    }
+    return true
+  }
+  if kind == FieldPat {
+    // Keep ctor pattern labelled args `AggInWhere(func="COUNT")` tight,
+    // while `NamedTuplePat` `#(a = 1, b~)` stays spaced.
+    if node.parent() is Some(p) &&
+      p.parent() is Some(gp) &&
+      @cst.GKind::from_raw(gp.kind()) == CtorPat {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_tight_unary_parent(kind : @cst.GKind) -> Bool {
+  kind == UnaryExpr ||
+  kind == TraitObjType ||
+  kind == ConstLitType ||
+  kind == LitPat
+}
+
+///|
+fn is_unary_const_arg_node(node : @coppice.SyntaxNode) -> Bool {
+  if @cst.GKind::from_raw(node.kind()) != ConstArgType {
+    return false
+  }
+  for ch in node.children_with_tokens() {
+    match ch {
+      Token(t) => {
+        let tk = @cst.GKind::from_raw(t.kind())
+        if tk == Whitespace || tk == Newline {
+          continue
+        }
+        return tk == Minus || tk == Bang || tk == Tilde
+      }
+      Node(_) => return false
+    }
+  }
+  false
+}
+
+///|
+fn is_unary_preceder(tok : @cst.GKind?) -> Bool {
+  match tok {
+    None => true
+    Some(k) =>
+      k == Comma ||
+      k == Semi ||
+      k == Eq ||
+      k == Colon ||
+      k == LParen ||
+      k == LBracket ||
+      k == LBrace ||
+      k == FatArrow ||
+      k == RArrow ||
+      k == Minus ||
+      k == Plus ||
+      k == Bang ||
+      k == Amp ||
+      k == Pipe ||
+      is_binary_op_kind(k) ||
+      (k.is_keyword() &&
+        k != KwSelf &&
+        k != KwTrue &&
+        k != KwFalse &&
+        k != KwUnderscore)
+  }
+}
+
+///|
+fn has_direct_at_token(node : @coppice.SyntaxNode) -> Bool {
+  for ch in node.children_with_tokens() {
+    if ch is Token(t) && @cst.GKind::from_raw(t.kind()) == At {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_pkg_cont_tok(k : @cst.GKind, text : String) -> Bool {
+  if k == Ident || k == UpperIdent || k.is_keyword() || k == Minus {
+    return true
+  }
+  match k {
+    IntLit | Int64Lit | UIntLit | UInt64Lit | BigIntLit => true
+    FloatLit | DoubleLit => !text.contains(".") && !text.contains("+")
+    _ => false
+  }
+}
+
+///|
+fn is_pkg_path_tok_kind(k : @cst.GKind) -> Bool {
+  match k {
+    Ident
+    | UpperIdent
+    | Slash
+    | Minus
+    | IntLit
+    | Int64Lit
+    | UIntLit
+    | UInt64Lit
+    | BigIntLit
+    | FloatLit
+    | DoubleLit => true
+    _ => k.is_keyword()
+  }
+}
+
+///|
+/// Decides whether a single space belongs between consecutive elements whose
+/// boundary tokens are `prev` and `cur` inside `parent_kind`.
+fn needs_space_between(
+  parent_node : @coppice.SyntaxNode,
+  parent_kind : @cst.GKind,
+  in_attr : Bool,
+  prev : @cst.GKind,
+  cur : @cst.GKind,
+  prev_el_kind : @cst.GKind?,
+  cur_el_kind : @cst.GKind?,
+  prev_prev_tok~ : @cst.GKind? = None,
+  in_pkg_path~ : Bool = false,
+) -> Bool {
+  // Always tight punctuation
+  if cur == Comma ||
+    cur == Semi ||
+    cur == RParen ||
+    cur == RBracket ||
+    cur == ColonColon {
+    return false
+  }
+  // Postfix / package-alias `.` (`a.b`, `f().x`, `a[0].x`, `).x`, `@pkg.x`) is
+  // a direct `Dot` token child; leading-dot enum variants (`.None`, `.Some(x)`)
+  // are child nodes (`DotVariantExpr` / `CtorPat` / wrapped call) or raw tokens
+  // inside opaque macro `Arg` / delimited groups and must keep spacing after
+  // `=`, `return`, `=>`, `try!`, `guard!`, etc.
+  if cur == Dot && cur_el_kind == Some(Dot) {
+    let in_raw_group = parent_kind == ParenGroup ||
+      parent_kind == BracketGroup ||
+      parent_kind == BraceGroup ||
+      parent_kind == Arg
+    if !in_raw_group ||
+      in_pkg_path ||
+      prev == Ident ||
+      prev == UpperIdent ||
+      prev == RParen ||
+      prev == RBracket ||
+      prev == RBrace ||
+      prev == KwSelf ||
+      prev == KwTrue ||
+      prev == KwFalse ||
+      prev == Question ||
+      (!prev.is_keyword() && is_word_or_lit(prev)) {
+      return false
+    }
+  }
+  if prev == Dot ||
+    prev == ColonColon ||
+    prev == At ||
+    prev == Hash ||
+    prev == Dollar ||
+    prev == LParen ||
+    prev == LBracket {
+    return false
+  }
+  if parent_kind == QuoteSpliceNode && prev == Star && cur == LParen {
+    return false
+  }
+  // Unary prefix (`-x`, `!x`, `&Trait`, `-N`, `!B`, `~N`)
+  if is_tight_unary_parent(parent_kind) &&
+    (prev == Minus || prev == Plus || prev == Bang || prev == Amp) {
+    return false
+  }
+  if (parent_kind == ParenGroup ||
+    parent_kind == BracketGroup ||
+    parent_kind == BraceGroup ||
+    parent_kind == Arg) &&
+    (((prev == Minus || prev == Plus || prev == Amp) &&
+      prev_prev_tok != Some(Bang)) ||
+      (prev == Bang &&
+        prev_prev_tok != Some(KwTry) &&
+        prev_prev_tok != Some(KwCatch) &&
+        prev_prev_tok != Some(KwGuard))) &&
+    is_unary_preceder(prev_prev_tok) {
+    return false
+  }
+  if parent_kind == ConstArgType &&
+    (prev == Minus || prev == Bang || prev == Tilde) &&
+    is_unary_const_arg_node(parent_node) {
+    return false
+  }
+  // Comma and semicolon always followed by a space (except before closing delims caught above)
+  if prev == Comma || prev == Semi {
+    return true
+  }
+  // Ellipsis `...` / spread `..base` / slice pattern `.. as rest` / tight ranges (`0..<n`, `n>=..0`)
+  if prev == DotDotDot {
+    return false
+  }
+  if prev == DotDot && cur == KwAs {
+    return true
+  }
+  if (parent_kind == RangeExpr || parent_kind == RangePat) &&
+    (cur == GtEq || cur == Gt) {
+    return false
+  }
+  if prev == DotDot ||
+    prev == DotDotLt ||
+    prev == DotDotEq ||
+    cur == DotDot ||
+    cur == DotDotLt ||
+    cur == DotDotEq {
+    return false
+  }
+  // Labeled loops & blocks (`outer~: for`, `outer~: while`, `outer~: loop`, `outer~: { ... }`)
+  if prev == Tilde &&
+    cur == Colon &&
+    (parent_kind == ForExpr ||
+      parent_kind == WhileExpr ||
+      parent_kind == LoopExpr ||
+      parent_kind == BlockExpr) {
+    return false
+  }
+  // Labeled `break outer~ expr` / `continue outer~ a, b`
+  if prev == Tilde &&
+    (parent_kind == BreakExpr || parent_kind == ContinueExpr) &&
+    cur != Comma &&
+    cur != Semi &&
+    cur != RParen &&
+    cur != RBracket &&
+    cur != RBrace &&
+    cur != Tilde {
+    return true
+  }
+  // Optional/label punctuation (`x~`, `x?`, `table?=alias_`, `T?`, `raise?`)
+  if (cur == Tilde && cur_el_kind != Some(ConstArgType)) || cur == Question {
+    return false
+  }
+  // Postfix / attached `!` (`format!`, `@pkg.m!`, `try!`, `catch!`, `guard!`, `T!E`) is a
+  // direct `Bang` token child (or `CatchClause` starting with `!` right after `catch`),
+  // never an expression starting with unary `!`.
+  if cur == Bang &&
+    (cur_el_kind == Some(Bang) ||
+      (prev == KwCatch && cur_el_kind == Some(CatchClause))) {
+    return false
+  }
+  if prev == Bang {
+    if parent_kind == ErrorType {
+      return false
+    }
+    if parent_kind == TryExpr ||
+      parent_kind == GuardStmt ||
+      ((parent_kind == ParenGroup ||
+        parent_kind == BracketGroup ||
+        parent_kind == BraceGroup ||
+        parent_kind == Arg) &&
+        (prev_prev_tok == Some(KwTry) ||
+          prev_prev_tok == Some(KwCatch) ||
+          prev_prev_tok == Some(KwGuard))) ||
+      (parent_kind == ItemMacroItem && cur != LParen && cur != LBracket) {
+      return true
+    }
+  }
+  if prev == Question &&
+    (cur == RParen ||
+      cur == RBracket ||
+      cur == Comma ||
+      cur == Dot ||
+      cur == Semi) {
+    return false
+  }
+  // Tight `key=val` / `table?=alias_` in Attr and Arg (except `using (c = ctx)`)
+  if is_tight_eq_node(parent_node, parent_kind, in_attr) &&
+    (prev == Eq || cur == Eq) {
+    return false
+  }
+  // Slice syntax `b[:]`, `b[lo:]`, `b[:hi]`, `b[lo:hi]` keeps `:` tight on both sides
+  if parent_kind == IndexExpr && (cur == Colon || prev == Colon) {
+    return false
+  }
+  // Colon: structural distinction.
+  // Struct literal / record field / map / named tuple expr / field pat => `key: val` (no space before `:`).
+  // Type annotation / field decl / param / let / where bound => `x : T` (space on both sides).
+  if cur == Colon {
+    return !is_tight_colon_parent(parent_node, parent_kind, in_attr)
+  }
+  if prev == Colon {
+    return true
+  }
+  // `pub(all)` / `pub(open)` / `pub(readonly)`
+  if cur == LParen && (prev == KwPub || prev == KwPriv) {
+    return false
+  }
+  // `fn[T]` and `fn(...)`, `impl[T]`
+  if (cur == LBracket || cur == LParen) && prev == KwFn {
+    return false
+  }
+  if cur == LBracket && prev == KwImpl {
+    return false
+  }
+  // `for` / `if` / `while` / `using` / `return` / `match` / `loop` before `(` or `[`
+  if cur == LParen &&
+    (prev == KwUsing ||
+      prev == KwIf ||
+      prev == KwWhile ||
+      prev == KwMatch ||
+      prev == KwReturn ||
+      prev == KwRaise ||
+      prev == KwIn ||
+      prev == KwIs ||
+      prev == KwFor ||
+      prev == KwLoop ||
+      prev == KwGuard) {
+    return true
+  }
+  // Keep call / generic / index brackets tight: `foo(a)`, `Array[T]`, `x[0]`, `fn(a)(b)`, `lift_inc[T](x)`
+  if (cur == LParen || cur == LBracket) &&
+    (prev == Ident ||
+      prev == UpperIdent ||
+      prev == RParen ||
+      prev == RBracket ||
+      prev == KwSelf ||
+      prev == Bang) {
+    let _ = prev_el_kind
+    let _ = cur_el_kind
+    return false
+  }
+  // `{` always preceded by a space (except `::{` caught by `prev == ColonColon` above)
+  if cur == LBrace {
+    return true
+  }
+  if prev == LBrace && cur == RBrace {
+    return false
+  }
+  if prev == LBrace || cur == RBrace {
+    return true
+  }
+  // Package path separators `@a/b` and `@my-pkg` must stay tight inside paths, types, attributes,
+  // patterns, macro calls, match types, `derive(@a/b.Eq)`, and `using @a/b`.
+  if (prev == Slash || cur == Slash) &&
+    (in_attr ||
+      in_pkg_path ||
+      parent_kind == PathExpr ||
+      parent_kind == NamedType ||
+      parent_kind == UsingDeclItem ||
+      parent_kind == FnItem ||
+      parent_kind == ExternItem ||
+      parent_kind == ExtendItem ||
+      parent_kind == TaggedStrNode ||
+      parent_kind == CtorPat ||
+      parent_kind == RecordPat ||
+      parent_kind == IdentPat ||
+      parent_kind == MacroCallNode ||
+      parent_kind == QuoteBlockNode ||
+      parent_kind == RecordExpr ||
+      parent_kind == MatchTyPat ||
+      parent_kind == AssocProjType ||
+      (parent_kind != BinaryExpr &&
+        parent_kind != ConstArgType &&
+        parent_kind != ParenGroup &&
+        parent_kind != BracketGroup &&
+        parent_kind != BraceGroup &&
+        has_direct_at_token(parent_node))) {
+    return false
+  }
+  if in_pkg_path && is_pkg_path_tok_kind(prev) && is_pkg_path_tok_kind(cur) {
+    return false
+  }
+  // Binary / assignment / arrow operators get spaces on both sides
+  if is_binary_op_kind(prev) ||
+    is_binary_op_kind(cur) ||
+    prev == Minus ||
+    cur == Minus ||
+    prev == Amp ||
+    cur == Amp ||
+    prev == Pipe ||
+    cur == Pipe {
+    return true
+  }
+  // `x~ : Int` / `alias_? : String` -> space after `~`/`?` before word or `:`
+  if (prev == Tilde || prev == Question) &&
+    (cur == Colon || is_word_or_lit(cur) || cur == Eq) {
+    return true
+  }
+  // Adjacent words, keywords, literals, `@pkg`, `#attr`, `...`, leading-dot `.Variant`
+  if is_word_or_lit(prev) && is_word_or_lit(cur) {
+    return true
+  }
+  if (prev == RParen || prev == RBracket) &&
+    (is_word_or_lit(cur) ||
+      cur == At ||
+      cur == LParen ||
+      cur == Hash ||
+      cur == Dollar ||
+      cur == Dot) {
+    return true
+  }
+  if is_word_or_lit(prev) &&
+    (cur == LParen ||
+      cur == LBracket ||
+      cur == At ||
+      cur == Hash ||
+      cur == Dollar ||
+      cur == Bang ||
+      cur == Dot ||
+      cur == DotDotDot ||
+      cur == MultilineStrLine) {
+    return true
+  }
+  if prev == RBrace &&
+    (is_word_or_lit(cur) ||
+      cur == At ||
+      cur == Hash ||
+      cur == Dollar ||
+      cur == Dot) {
+    return true
+  }
+  false
+}
+
+///|
+/// Iterative lossless fallback emitted when `fmt_node` reaches `max_fmt_depth`,
+/// preventing stack overflow on pathologically deep CSTs while preserving tokens
+/// (and token-tracking marks when `ctx.tracker` is enabled).
+fn fmt_verbatim_fallback(node : @coppice.SyntaxNode) using (
+  ctx : FmtCtx,
+) -> Doc {
+  match ctx.tracker {
+    None => {
+      let buf = StringBuilder()
+      for el in node.descendants_with_tokens() {
+        if el is Token(t) {
+          buf.write_string(t.text())
+        }
+      }
+      let verbatim : Doc = .Verbatim(buf.to_string())
+      verbatim
+    }
+    Some(_) => {
+      let parts : Array[Doc] = []
+      for el in node.descendants_with_tokens() {
+        if el is Token(t) {
+          let tk = @cst.GKind::from_raw(t.kind())
+          if tk == Whitespace || tk == Newline {
+            parts.push(Verbatim(t.text()))
+          } else {
+            parts.push(ctx.tok(t, t.text()))
+          }
+        }
+      }
+      Doc::concat(parts)
+    }
+  }
+}
+
+///|
+fn FmtCtx::dec_depth(self : FmtCtx) -> Unit {
+  self.depth -= 1
+}
+
+///|
+fn is_multiline_label_type(node : @coppice.SyntaxNode) -> Bool {
+  if @cst.GKind::from_raw(node.kind()) != LabelType {
+    return false
+  }
+  for ch in node.children_with_tokens() {
+    if ch is Token(t) && @cst.GKind::from_raw(t.kind()) == MultilineStrLine {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Recursive structural CST -> Wadler-Lindig `Doc` dispatcher.
+fn fmt_node(node : @coppice.SyntaxNode) using (ctx : FmtCtx) -> Doc {
+  if ctx.depth >= max_fmt_depth {
+    return fmt_verbatim_fallback(node)
+  }
+  let kind = @cst.GKind::from_raw(node.kind())
+  let prev_in_attr = ctx.in_attr
+  if kind == Attr {
+    ctx.in_attr = true
+  }
+  ctx.depth += 1
+  defer {
+    ctx.in_attr = prev_in_attr
+    ctx.dec_depth()
+  }
+  match kind {
+    Root => fmt_root(node)
+    MultilineStrExpr => fmt_multiline_str(node)
+    LabelType if is_multiline_label_type(node) => fmt_multiline_str(node)
+    TaggedStrNode => fmt_tagged_str(node)
+    QuoteBlockNode => fmt_quote_block(node)
+    BinaryExpr => fmt_binary_expr(node)
+    IfExpr => fmt_if_expr(node)
+    OrPat => fmt_or_pat(node)
+    MatchArm | InlineMatchArm => fmt_match_arm(node)
+    // Top-level & member declarations with leading doc/attr lines + optional brace body
+    FnItem
+    | TestItem
+    | ExternItem
+    | TypeAliasItem
+    | ConstItem
+    | LetItem
+    | ExtendItem
+    | UsingDeclItem
+    | ItemMacroItem
+    | FieldDecl
+    | VariantDecl
+    | TraitMethodDecl
+    | AssocTypeDecl
+    | AssocTypeDef
+    | UsingEntry =>
+      fmt_item_with_braces(
+        node,
+        allow_single_line_body=true,
+        collapse_multiline_single=ctx.compact,
+      )
+    StructItem
+    | EnumItem
+    | SuberrorItem
+    | TraitItem
+    | ImplItem
+    | MatchTypeItem => fmt_item_with_braces(node, allow_single_line_body=false)
+    // Statement / match / do brace blocks
+    BlockExpr => {
+      let parent_kind = match node.parent() {
+        Some(p) => Some(@cst.GKind::from_raw(p.kind()))
+        None => None
+      }
+      let collapse_single = ctx.compact || parent_kind == Some(LambdaExpr)
+      fmt_item_with_braces(
+        node,
+        allow_single_line_body=true,
+        collapse_multiline_single=collapse_single,
+      )
+    }
+    TrailingBlock => fmt_trailing_block(node)
+    MatchExpr
+    | MatchType
+    | InlineMatchExpr
+    | LexmatchExpr
+    | LoopExpr
+    | CatchClause => fmt_item_with_braces(node, allow_single_line_body=false)
+    // Delimited comma-separated lists with Wadler-Lindig `max_width` wrapping
+    ParamList
+    | ArgList
+    | UsingClause
+    | TupleExpr
+    | NamedTupleExpr
+    | TupleType
+    | NamedTupleType
+    | TuplePat
+    | NamedTuplePat
+    | ParenGroup
+    | DeriveClause =>
+      fmt_delimited_list(node, .LParen, .RParen, space_inside_braces=false)
+    TypeParamList | BracketGroup => fmt_flat_type_brackets(node)
+    ArrayExpr | ArrayPat =>
+      fmt_delimited_list(node, .LBracket, .RBracket, space_inside_braces=false)
+    RecordExpr | MapExpr | RecordPat | MapPat =>
+      fmt_delimited_list(node, .LBrace, .RBrace, space_inside_braces=true)
+    BraceGroup => {
+      let parent_kind = match node.parent() {
+        Some(p) => Some(@cst.GKind::from_raw(p.kind()))
+        None => None
+      }
+      if parent_kind
+        is Some(MacroCallNode | QuoteBlockNode | ConstItem | ItemMacroItem) {
+        fmt_raw_brace_block(node)
+      } else if parent_kind == Some(WhereClause) {
+        fmt_item_with_braces(node, allow_single_line_body=false)
+      } else {
+        // e.g. `Eq::{equal, not_equal}` or `using @pkg { type Foo, fn bar }`
+        let is_tight_extend = parent_kind == Some(ExtendItem)
+        fmt_delimited_list(
+          node,
+          .LBrace,
+          .RBrace,
+          space_inside_braces=!is_tight_extend,
+        )
+      }
+    }
+    _ => {
+      let children : Array[@coppice.SyntaxElement] = []
+      for ch in node.children_with_tokens() {
+        children.push(ch)
+      }
+      fmt_seq_range(node, kind, children, 0, children.length())
+    }
+  }
+}
+
+///|
+fn trim_with_lead(s : String) -> #(trimmed : String, lead : Int32) {
+  let trimmed_start = s.trim_start()
+  let lead = s.length() - trimmed_start.length()
+  #(trimmed = trimmed_start.trim_end().to_owned(), lead~)
+}
+
+///|
+fn clamp_i32(v : Int32, lo : Int32, hi : Int32) -> Int32 {
+  if v < lo {
+    lo
+  } else if v > hi { hi } else { v }
+}
+
+///|
+fn shift_spans(
+  spans : Array[(Int32, Int32)],
+  lead : Int32,
+  max_len : Int32,
+) -> Array[(Int32, Int32)] {
+  spans.map(
+    fn(sp) {
+      let s = clamp_i32(sp.0 - lead, 0, max_len)
+      let e = clamp_i32(sp.1 - lead, s, max_len)
+      (s, e)
+    },
+  )
+}
+
+///|
+fn remap_span_via_tokens(
+  mapped : Array[#(
+    src_start : Int32,
+    src_end : Int32,
+    out_start : Int32,
+    out_end : Int32,
+  )],
+  raw_s : Int32,
+  raw_e : Int32,
+  lead : Int32,
+  trimmed_len : Int32,
+) -> (Int32, Int32) {
+  let s = clamp_i32(raw_s - lead, 0, trimmed_len)
+  let e = clamp_i32(raw_e - lead, s, trimmed_len)
+  let n = mapped.length()
+  if n == 0 {
+    return (0, 0)
+  }
+  if s == e {
+    let mut prev_out_end : Int32 = -1
+    for t in mapped {
+      let #(src_start~, src_end~, out_start~, out_end~) : #(
+        src_start : Int32,
+        src_end : Int32,
+        out_start : Int32,
+        out_end : Int32,
+      ) = t
+      if s >= src_start && s <= src_end {
+        let pos = if s == src_start {
+          out_start
+        } else if s == src_end {
+          out_end
+        } else {
+          clamp_i32(out_start + (s - src_start), out_start, out_end)
+        }
+        return (pos, pos)
+      }
+      if src_end < s {
+        prev_out_end = out_end
+      }
+    }
+    let #(out_start = first_out_start, ..) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[0]
+    let anchor = if prev_out_end >= 0 { prev_out_end } else { first_out_start }
+    return (anchor, anchor)
+  }
+  let mut first_idx : Int32 = -1
+  let mut last_idx : Int32 = -1
+  for i in 0..<n {
+    let #(src_start~, src_end~, ..) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[i]
+    if first_idx < 0 && src_end > s {
+      first_idx = i
+    }
+    if src_start < e {
+      last_idx = i
+    }
+  }
+  if first_idx >= 0 && last_idx >= first_idx {
+    let #(src_start = tf_ss, out_start = tf_os, out_end = tf_oe, ..) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[first_idx]
+    let #(
+      src_start = tl_ss,
+      src_end = tl_se,
+      out_start = tl_os,
+      out_end = tl_oe,
+    ) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[last_idx]
+    let out_s = if s <= tf_ss {
+      tf_os
+    } else {
+      clamp_i32(tf_os + (s - tf_ss), tf_os, tf_oe)
+    }
+    let out_e = if e >= tl_se {
+      tl_oe
+    } else {
+      clamp_i32(tl_os + (e - tl_ss), tl_os, tl_oe)
+    }
+    return (out_s, if out_e < out_s { out_s } else { out_e })
+  }
+  let anchor = if last_idx >= 0 {
+    let #(out_end~, ..) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[last_idx]
+    out_end
+  } else if first_idx >= 0 {
+    let #(out_start~, ..) : #(
+      src_start : Int32,
+      src_end : Int32,
+      out_start : Int32,
+      out_end : Int32,
+    ) = mapped[first_idx]
+    out_start
+  } else {
+    0
+  }
+  (anchor, anchor)
+}
+
+///|
+/// Formats a `.gmbt` source string using Wadler-Lindig layout (`@emit.Doc`)
+/// over the structural `graft/cst` syntax tree, respecting `max_width` line breaking,
+/// distinguishing struct literals `{ x: 1 }` from type annotations `x : Int`, and
+/// preserving comments, `///|` separators, and `#|` / `$|` / `tag$|` multiline strings.
+///
+/// Idempotent: `format_gmbt(format_gmbt(src, max_width~), max_width~) == format_gmbt(src, max_width~)`.
+/// Returns `src` untouched if it contains syntax errors.
+pub fn format_gmbt(
+  src : String,
+  max_width~ : Int32 = 80,
+  indent_width~ : Int32 = 2,
+) -> String {
+  if src.trim().is_empty() {
+    return ""
+  }
+  let cache = @coppice.NodeCache::new()
+  let parsed = @cst.parse_cst(src, cache~)
+  if !parsed.errors.is_empty() {
+    return src
+  }
+  given ctx : FmtCtx = FmtCtx::new(compact=false, indent_width~)
+  let doc = fmt_node(parsed.root)
+  let candidate = doc.render(style=@emit.EmitStyle::pretty(max_width~)).code
+  if candidate == src {
+    return src
+  }
+  let cand_parsed = @cst.reparse_cst_from(parsed, src, candidate, cache~)
+  if cand_parsed.errors.is_empty() &&
+    tokens_preserved_cst(parsed.root, cand_parsed.root) {
+    candidate
+  } else {
+    src
+  }
+}
+
+///|
+/// Formats a standalone generated MoonBit declaration block (e.g. synthesized VM macro
+/// output or lowered `Projected`/`Synthesized` block) under `style` (`Pretty` or `Compact`),
+/// returning trimmed block text ready for `@emit.FileBuilder::add_block`.
+/// Never touches unparseable input (returns `src.trim().to_owned()` safely).
+pub fn format_mbt_block(
+  src : String,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+) -> String {
+  let trimmed = src.trim().to_owned()
+  if trimmed.is_empty() {
+    return ""
+  }
+  let cache = @coppice.NodeCache::new()
+  let parsed = @cst.parse_cst(trimmed, cache~)
+  if !parsed.errors.is_empty() {
+    return trimmed
+  }
+  let compact = style is Compact
+  given ctx : FmtCtx = FmtCtx::new(compact~)
+  let doc = fmt_node(parsed.root)
+  let rendered = doc.render(style~).code.trim().to_owned()
+  if rendered == trimmed {
+    return trimmed
+  }
+  let cand_parsed = @cst.reparse_cst_from(parsed, trimmed, rendered, cache~)
+  if cand_parsed.errors.is_empty() &&
+    tokens_preserved_cst(parsed.root, cand_parsed.root) {
+    rendered
+  } else {
+    trimmed
+  }
+}
+
+///|
+/// Formats a standalone generated MoonBit declaration block under `style` (`Pretty`
+/// or `Compact`) while tracking arbitrary half-open UTF-16 `spans` (`[start, end)`
+/// in `src`) through formatting via token-level `@emit.Doc::Mark` instrumentation.
+///
+/// Supports nested, overlapping, multi-token, single-token, sub-token, zero-length
+/// cursor boundary, and error-recovered (e.g. `p.`) spans. Always returns
+/// `mapped_spans.length() == spans.length()`. Fast-paths with zero marks when
+/// `spans` is empty.
+pub fn format_mbt_block_tracked(
+  src : String,
+  spans : Array[(Int32, Int32)],
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+) -> (String, Array[(Int32, Int32)]) {
+  if spans.is_empty() {
+    return (format_mbt_block(src, style~), [])
+  }
+  let #(trimmed~, lead~) = trim_with_lead(src)
+  if trimmed.is_empty() {
+    return ("", spans.map(fn(_) { (0, 0) }))
+  }
+  let trimmed_len = trimmed.length()
+  let cache = @coppice.NodeCache::new()
+  let parsed = @cst.parse_cst(trimmed, cache~)
+  if !parsed.errors.is_empty() {
+    return (trimmed, shift_spans(spans, lead, trimmed_len))
+  }
+  let compact = style is Compact
+  given ctx : FmtCtx = FmtCtx::new(compact~, track=true)
+  let doc = fmt_node(parsed.root)
+  let rendered_doc = doc.render(style~)
+  let #(trimmed = rendered, lead = out_lead) = trim_with_lead(rendered_doc.code)
+  let cand_parsed = @cst.reparse_cst_from(parsed, trimmed, rendered, cache~)
+  if !cand_parsed.errors.is_empty() ||
+    !tokens_preserved_cst(parsed.root, cand_parsed.root) {
+    return (trimmed, shift_spans(spans, lead, trimmed_len))
+  }
+  let out_len = rendered.length()
+  let mapped : Array[#(
+    src_start : Int32,
+    src_end : Int32,
+    out_start : Int32,
+    out_end : Int32,
+  )] = []
+  if ctx.tracker is Some(tr) {
+    let tok_count = tr.tokens.length()
+    for m in rendered_doc.marks {
+      if m.id >= 0 && m.id < tok_count {
+        let #(src_start~, src_end~) : #(
+          src_start : Int32,
+          src_end : Int32,
+        ) = tr.tokens[m.id]
+        let out_start = clamp_i32(m.start - out_lead, 0, out_len)
+        let out_end = clamp_i32(m.end - out_lead, out_start, out_len)
+        mapped.push(#(src_start~, src_end~, out_start~, out_end~))
+      }
+    }
+  }
+  let out_spans = spans.map(
+    fn(sp) { remap_span_via_tokens(mapped, sp.0, sp.1, lead, trimmed_len) },
+  )
+  (rendered, out_spans)
+}
+
+///|
+fn node_has_errors(node : @coppice.SyntaxNode) -> Bool {
+  if @cst.GKind::from_raw(node.kind()).is_error_kind() {
+    return true
+  }
+  for el in node.descendants_with_tokens() {
+    match el {
+      Node(n) =>
+        if @cst.GKind::from_raw(n.kind()).is_error_kind() {
+          return true
+        }
+      Token(t) =>
+        if @cst.GKind::from_raw(t.kind()).is_error_kind() {
+          return true
+        }
+    }
+  }
+  false
+}
+
+///|
+/// Computes minimal `@coppice.TextEdit`s from an already-parsed `@cst.CstParseResult`
+/// and optional shared `@coppice.NodeCache`, avoiding redundant full reparsing of
+/// the input source. Returns `[]` when already formatted or when the CST contains
+/// syntax errors.
+pub fn format_parsed_cst(
+  parsed : @cst.CstParseResult,
+  node_cache? : @coppice.NodeCache,
+  indent_width~ : Int32 = 2,
+  max_width~ : Int32 = 80,
+) -> Array[@coppice.TextEdit] {
+  let src = parsed.root.text()
+  if src.trim().is_empty() {
+    if src.is_empty() {
+      return []
+    }
+    let full_range = @coppice.TextRange::new(
+      @coppice.TextSize::zero(),
+      @coppice.TextSize::from_int(src.length()),
+    )
+    return [@coppice.TextEdit::new(full_range, "")]
+  }
+  if !parsed.errors.is_empty() {
+    return []
+  }
+  given ctx : FmtCtx = FmtCtx::new(compact=false, indent_width~)
+  let doc = fmt_node(parsed.root)
+  let candidate = doc.render(style=@emit.EmitStyle::pretty(max_width~)).code
+  if candidate == src {
+    return []
+  }
+  let cache = match node_cache {
+    Some(c) => c
+    None => @coppice.NodeCache::new()
+  }
+  let new_parsed = @cst.reparse_cst_from(parsed, src, candidate, cache~)
+  if !new_parsed.errors.is_empty() ||
+    !tokens_preserved_cst(parsed.root, new_parsed.root) {
+    return []
+  }
+  let edits = @coppice.diff_trees(parsed.root.green(), new_parsed.root.green())
+  let applied_ok = try {
+    @coppice.apply_edits(src, edits) == candidate
+  } catch {
+    _ => false
+  }
+  if applied_ok {
+    edits
+  } else {
+    let full_range = @coppice.TextRange::new(
+      @coppice.TextSize::zero(),
+      @coppice.TextSize::from_int(src.length()),
+    )
+    [@coppice.TextEdit::new(full_range, candidate)]
+  }
+}
+
+///|
+/// Fault-tolerant range formatter over an already-parsed `@cst.CstParseResult`:
+/// formats every error-free top-level item overlapping `range` independently, so
+/// a syntax error in item B NEVER prevents formatting an error-free item A.
+pub fn format_parsed_cst_range(
+  parsed : @cst.CstParseResult,
+  range : @coppice.TextRange,
+  node_cache? : @coppice.NodeCache,
+  indent_width~ : Int32 = 2,
+  max_width~ : Int32 = 80,
+) -> Array[@coppice.TextEdit] {
+  if parsed.errors.is_empty() &&
+    range.start().is_zero() &&
+    range.end() >= parsed.root.text_len() {
+    return format_parsed_cst(parsed, node_cache?, indent_width~, max_width~)
+  }
+  let cache = match node_cache {
+    Some(c) => c
+    None => @coppice.NodeCache::new()
+  }
+  given ctx : FmtCtx = FmtCtx::new(compact=false, indent_width~)
+  let style = @emit.EmitStyle::pretty(max_width~)
+  let out : Array[@coppice.TextEdit] = []
+  for item in parsed.root.children() {
+    let ir = item.text_range()
+    let hits = if range.is_empty() {
+      ir.contains_inclusive(range.start())
+    } else {
+      ir.overlaps(range)
+    }
+    if !hits || node_has_errors(item) {
+      continue
+    }
+    // Defer stripping stray leading horizontal whitespace on the item's starting
+    // line until after formatting & token-preservation checks pass, so a bailout
+    // never leaves line 1 unindented while lines 2..N stay indented.
+    let leading_ws_edit : @coppice.TextEdit? = if item.prev_sibling_or_token()
+      is Some(Token(ws)) &&
+      @cst.GKind::from_raw(ws.kind()) == Whitespace {
+      let at_line_start = match ws.prev_sibling_or_token() {
+        None => true
+        Some(Token(prev_t)) => @cst.GKind::from_raw(prev_t.kind()) == Newline
+        _ => false
+      }
+      if at_line_start && !ws.text_range().is_empty() {
+        Some(@coppice.TextEdit::delete(ws.text_range()))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
+    let orig_item = item.text()
+    let formatted_item = fmt_node(item).render(style~).code
+    if formatted_item == orig_item {
+      if leading_ws_edit is Some(e) {
+        out.push(e)
+      }
+      continue
+    }
+    let reparsed = @cst.parse_cst(formatted_item, cache~)
+    if !reparsed.errors.is_empty() ||
+      !tokens_preserved_cst(item, reparsed.root) {
+      continue
+    }
+    if leading_ws_edit is Some(e) {
+      out.push(e)
+    }
+    let item_edits : Array[@coppice.TextEdit] = match reparsed.root.first_child() {
+      Some(new_item) if new_item.kind() == item.kind() &&
+        new_item.text_len().to_int() == formatted_item.length() => {
+        let local_edits = @coppice.diff_trees(item.green(), new_item.green())
+        let ok = try {
+          @coppice.apply_edits(orig_item, local_edits) == formatted_item
+        } catch {
+          _ => false
+        }
+        if ok {
+          local_edits.map(
+            fn(e) {
+              @coppice.TextEdit::new(
+                e.range.add_offset(ir.start()),
+                e.replacement,
+              )
+            },
+          )
+        } else {
+          [@coppice.TextEdit::new(ir, formatted_item)]
+        }
+      }
+      _ => [@coppice.TextEdit::new(ir, formatted_item)]
+    }
+    for e in item_edits {
+      out.push(e)
+    }
+  }
+  out
+}
+
+///|
+/// Fault-tolerant range formatter: formats every error-free top-level item
+/// overlapping `range` independently, isolating syntax errors in unrelated items.
+pub fn format_gmbt_range_edits(
+  src : String,
+  range : @coppice.TextRange,
+  node_cache? : @coppice.NodeCache,
+  indent_width~ : Int32 = 2,
+  max_width~ : Int32 = 80,
+) -> Array[@coppice.TextEdit] {
+  let cache = match node_cache {
+    Some(c) => c
+    None => @coppice.NodeCache::new()
+  }
+  let parsed = @cst.parse_cst(src, cache~)
+  format_parsed_cst_range(
+    parsed,
+    range,
+    node_cache=cache,
+    indent_width~,
+    max_width~,
+  )
+}
+
+///|
+/// Computes minimal `@coppice.TextEdit`s transforming `src` into `format_gmbt(src, max_width~)`
+/// using `@coppice.diff_trees` over shared `NodeCache` green trees.
+/// Returns `[]` when `src` is already formatted or contains syntax errors.
+pub fn format_gmbt_edits(
+  src : String,
+  max_width~ : Int32 = 80,
+) -> Array[@coppice.TextEdit] {
+  let cache = @coppice.NodeCache::new()
+  let old_parsed = @cst.parse_cst(src, cache~)
+  format_parsed_cst(old_parsed, node_cache=cache, max_width~)
+}

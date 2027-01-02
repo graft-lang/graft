@@ -1,0 +1,1088 @@
+///|
+/// Client-to-server LSP router: non-blocking `stdin_r` event loop, strict
+/// JSON-RPC classification, lifecycle FSM, debounced `.gmbt` document sync,
+/// per-request cancellation, and checked upstream forwarding.
+
+///|
+async fn drain_pending_invalidations_bg() using (
+  session : LspSession,
+) -> Unit noraise {
+  session.compile_mu.acquire()
+  defer session.compile_mu.release()
+  drain_pending_invalidations()
+}
+
+///|
+/// Spawns and tracks a per-URI background sync task across its entire lifecycle
+/// (debounce + compile + publish), cancelling any superseded task for `uri` and
+/// removing its slot under `protect_from_cancel` upon exit.
+async fn spawn_doc_sync_task(
+  group : @async.TaskGroup,
+  uri : String,
+  gen : Int32,
+  body : async () -> Unit noraise,
+) using (session : LspSession) -> Unit noraise {
+  session.state_mu.acquire()
+  let still_current = session.is_doc_gen_current(uri, gen)
+  session.state_mu.release()
+  if !still_current {
+    return
+  }
+  let tracked_uri = uri
+  let task = group.spawn(
+    no_wait=true,
+    allow_failure=true,
+    () => {
+      ignore(@async.handle_cancellation(() => { body() }))
+      @async.protect_from_cancel(
+        () => {
+          session.state_mu.acquire()
+          session.finish_debounce(tracked_uri, gen)
+          session.state_mu.release()
+        },
+      ) catch {
+        _ => ()
+      }
+    },
+  )
+  session.state_mu.acquire()
+  ignore(session.register_sync_task(tracked_uri, gen, task))
+  session.state_mu.release()
+}
+
+///|
+async fn handle_gmbt_did_open(group : @async.TaskGroup, params : Json) using (
+  session : LspSession,
+) -> Bool noraise {
+  guard extract_did_open(params) is Some(ev) else { return false }
+  if !@lsp.is_gmbt_uri(ev.uri) {
+    session.state_mu.acquire()
+    session.db.set_plain_document(
+      ev.uri,
+      ev.text,
+      version=ev.version,
+      language_id=ev.language_id,
+    )
+    session.state_mu.release()
+    return false
+  }
+  session.state_mu.acquire()
+  session.cancel_debounce(ev.uri)
+  let gen = session.bump_doc_generation(ev.uri)
+  ignore(session.db.begin_generation())
+  let st = session.db.set_document(ev.uri, ev.text, version=ev.version)
+  st.set_dirty(true)
+  session.closed_out_uris.remove(@lsp.normalize_uri(st.out_uri))
+  let out_path = st.out_path
+  let ev_uri = ev.uri
+  session.state_mu.release()
+  spawn_doc_sync_task(
+    group,
+    ev_uri,
+    gen,
+    () => {
+      let need_disk = !(@fs.exists(out_path) catch {
+        _ => false
+      })
+      ignore(sync_gmbt_document(ev_uri, gen, write_disk=need_disk))
+    },
+  )
+  true
+}
+
+///|
+async fn handle_gmbt_did_change(group : @async.TaskGroup, params : Json) using (
+  session : LspSession,
+) -> Bool noraise {
+  guard extract_did_change(params) is Some(ev) else { return false }
+  if !@lsp.is_gmbt_uri(ev.uri) {
+    session.state_mu.acquire()
+    let needs_convert = !(session.db.client_encoding() is Utf16)
+    let (next_text, converted_params) = apply_and_convert_plain_did_change(
+      session.db,
+      ev.uri,
+      params,
+      ev.changes,
+    )
+    session.db.set_plain_document(ev.uri, next_text, version=ev.version)
+    session.state_mu.release()
+    if needs_convert {
+      send_upstream_msg(
+        @lsp.make_notification(
+          "textDocument/didChange",
+          params=converted_params,
+        ),
+      )
+      return true
+    }
+    return false
+  }
+  session.state_mu.acquire()
+  session.cancel_debounce(ev.uri)
+  let gen = session.bump_doc_generation(ev.uri)
+  ignore(session.db.begin_generation())
+  let enc = session.db.client_encoding()
+  let base = match session.db.get_by_uri(ev.uri) {
+    Some(existing) => existing.text
+    None => ""
+  }
+  let next_text = @lsp.apply_content_changes(base, ev.changes, encoding=enc)
+  let st = session.db.set_document(ev.uri, next_text, version=ev.version)
+  st.set_dirty(true)
+  let st_path = st.path
+  let parsed = session.db.cst_of(ev.uri)
+  let cst_diags = @lsp.cst_errors_to_diagnostics(parsed, encoding=enc, uri=ev.uri)
+  let had_cst_diags = !st.cst_diags.is_empty()
+  session.db.set_cst_diagnostics(ev.uri, cst_diags)
+  if !cst_diags.is_empty() {
+    session.db.clear_moon_diagnostics(ev.uri)
+  }
+  let merged_if_needed : Array[Json]? = if !cst_diags.is_empty() ||
+    had_cst_diags {
+    Some(
+      @lsp.dedup_lsp_diagnostics(ev.uri, session.db.merged_diagnostics(ev.uri)),
+    )
+  } else {
+    None
+  }
+  session.state_mu.release()
+  // Emit immediate CST diagnostics before any async suspension so rapid edits
+  // never deliver stale CST diagnostics out of order.
+  if merged_if_needed is Some(merged) {
+    let ev_uri = ev.uri
+    send_client_msg(
+      @lsp.make_notification(
+        "textDocument/publishDiagnostics",
+        params=Json::object(
+          { "uri": Json::string(ev_uri), "diagnostics": Json::array(merged) },
+        ),
+      ),
+    )
+  }
+  if !st_path.has_suffix("_test.gmbt") {
+    let pdir = parent_dir(st_path)
+    let abs_pdir = session.cached_realpath(pdir)
+    session.state_mu.acquire()
+    session.invalidate_pkg_caches(abs_pdir, preserve_swr=true)
+    session.state_mu.release()
+  }
+  let ev_uri = ev.uri
+  spawn_doc_sync_task(
+    group,
+    ev_uri,
+    gen,
+    () => {
+      @async.sleep(LSP_DEBOUNCE_MS)
+      if !session.is_doc_gen_current(ev_uri, gen) {
+        return
+      }
+      ignore(sync_gmbt_document(ev_uri, gen, write_disk=false))
+    },
+  )
+  true
+}
+
+///|
+async fn handle_gmbt_did_save(group : @async.TaskGroup, params : Json) using (
+  session : LspSession,
+) -> Bool noraise {
+  guard extract_did_save(params) is Some(ev) else { return false }
+  let saved_path = @lsp.uri_to_path(ev.uri)
+  if !@lsp.is_gmbt_uri(ev.uri) {
+    let is_manifest = is_manifest_watch_path(saved_path)
+    let is_relevant = is_relevant_watch_path(saved_path)
+    session.state_mu.acquire()
+    session.pending_invalidations.push(saved_path)
+    if ev.text is Some(saved_text) {
+      session.db.set_plain_document(ev.uri, saved_text)
+    }
+    session.state_mu.release()
+    if is_relevant {
+      schedule_watched_resync_open_docs(
+        group,
+        [saved_path],
+        debounce=!is_manifest,
+      )
+    } else {
+      group.spawn_bg(
+        no_wait=true,
+        allow_failure=true,
+        () => {
+          ignore(
+            @async.handle_cancellation(() => drain_pending_invalidations_bg()),
+          )
+        },
+      )
+    }
+    return false
+  }
+  session.state_mu.acquire()
+  session.pending_invalidations.push(saved_path)
+  session.cancel_debounce(ev.uri)
+  let target_gen : Int32? = match session.db.get_by_uri(ev.uri) {
+    Some(st) => {
+      let gen = session.bump_doc_generation(ev.uri)
+      session.doc_meta_for(ev.uri).pending_write_disk = true
+      ignore(session.db.begin_generation())
+      if ev.text is Some(saved_text) {
+        ignore(session.db.set_document(ev.uri, saved_text, version=st.version))
+      }
+      st.set_dirty(true)
+      Some(gen)
+    }
+    None => None
+  }
+  session.state_mu.release()
+  let ev_uri = ev.uri
+  match target_gen {
+    Some(gen) =>
+      spawn_doc_sync_task(
+        group,
+        ev_uri,
+        gen,
+        () => {
+          let wrote_disk = sync_gmbt_document(ev_uri, gen, write_disk=true)
+          if !wrote_disk {
+            return
+          }
+          let mut out_uri_opt : String? = None
+          let mut up_opt : UpstreamHandle? = None
+          session.state_mu.acquire()
+          if session.is_doc_gen_current(ev_uri, gen) {
+            if session.db.get_by_uri(ev_uri) is Some(st) &&
+              session.is_moon_opened(ev_uri) {
+              out_uri_opt = Some(st.out_uri)
+              up_opt = session.upstream
+            }
+          }
+          session.state_mu.release()
+          if out_uri_opt is Some(out_uri) && up_opt is Some(up) {
+            up.enqueue(
+              @lsp.make_notification(
+                "textDocument/didSave",
+                params=Json::object(
+                  {
+                    "textDocument": Json::object(
+                      { "uri": Json::string(out_uri) },
+                    ),
+                  },
+                ),
+              ),
+            )
+          }
+        },
+      )
+    None =>
+      group.spawn_bg(
+        no_wait=true,
+        allow_failure=true,
+        () => {
+          ignore(
+            @async.handle_cancellation(() => drain_pending_invalidations_bg()),
+          )
+        },
+      )
+  }
+  true
+}
+
+///|
+async fn handle_gmbt_did_close(params : Json) using (
+  session : LspSession,
+) -> Bool noraise {
+  guard extract_doc_uri(params) is Some(uri) else { return false }
+  let norm_uri = @lsp.normalize_uri(uri)
+  if !@lsp.is_gmbt_uri(uri) {
+    session.state_mu.acquire()
+    session.db.remove_plain_document(uri)
+    session.state_mu.release()
+    return false
+  }
+  session.state_mu.acquire()
+  session.cancel_debounce(uri)
+  ignore(session.bump_doc_generation(uri))
+  let was_opened = match session.doc_meta.get(norm_uri) {
+    Some(m) => m.moon_opened
+    None => false
+  }
+  session.doc_meta.remove(norm_uri)
+  let out_uri_opt : String? = match session.db.get_by_uri(uri) {
+    Some(st) => {
+      let out_u = st.out_uri
+      session.db.remove_document(uri)
+      let norm_out = @lsp.normalize_uri(out_u)
+      session.bg_index_state.remove(norm_out)
+      session.ack_created_locked(norm_out)
+      session.record_closed_out_uri(norm_out)
+      Some(out_u)
+    }
+    None => None
+  }
+  let up_opt = if was_opened { session.upstream } else { None }
+  session.state_mu.release()
+  if up_opt is Some(up) && out_uri_opt is Some(out_uri) {
+    up.enqueue(
+      @lsp.make_notification(
+        "textDocument/didClose",
+        params=Json::object(
+          { "textDocument": Json::object({ "uri": Json::string(out_uri) }) },
+        ),
+      ),
+    )
+  }
+  send_client_msg(
+    @lsp.make_notification(
+      "textDocument/publishDiagnostics",
+      params=Json::object(
+        { "uri": Json::string(uri), "diagnostics": Json::array([]) },
+      ),
+    ),
+  )
+  true
+}
+
+///|
+async fn handle_gmbt_document_notification(
+  group : @async.TaskGroup,
+  method_name : String,
+  params : Json,
+) using (session : LspSession) -> Bool noraise {
+  match method_name {
+    "textDocument/didOpen" => handle_gmbt_did_open(group, params)
+    "textDocument/didChange" => handle_gmbt_did_change(group, params)
+    "textDocument/didSave" => handle_gmbt_did_save(group, params)
+    "textDocument/didClose" => handle_gmbt_did_close(params)
+    _ => false
+  }
+}
+
+///|
+/// Worker task executing one client request or forwarded notification off `stdin_r`.
+async fn process_client_request_worker(
+  method_name : String,
+  id_opt : Json?,
+  id_key_opt : String?,
+  params_opt : Json?,
+  params : Json,
+  msg : Json,
+) using (session : LspSession) -> Unit noraise {
+  if id_key_opt is Some(k) {
+    session.state_mu.acquire()
+    let active = session.in_flight_req_tasks.contains(k)
+    session.state_mu.release()
+    if !active {
+      return
+    }
+  }
+  if id_opt is Some(id_j) {
+    if try_handle_native_gmbt_request(method_name, id_j, id_key_opt, params) {
+      return
+    }
+  }
+  if extract_request_gmbt_uri(params) is Some(uri) {
+    flush_if_dirty(uri)
+    if id_opt is Some(_) {
+      wait_created_ack_if_pending(uri)
+    }
+  }
+  if id_opt is Some(id_j) &&
+    try_handle_unopened_gmbt_fallback(method_name, id_j, id_key_opt, params) {
+    return
+  }
+  session.state_mu.acquire()
+  if id_key_opt is Some(k) && !session.in_flight_req_tasks.contains(k) {
+    session.state_mu.release()
+    return
+  }
+  let rewrite_res = @lsp.rewrite_client_request(session.db, method_name, params)
+  match rewrite_res {
+    ShortCircuit(res) => {
+      if id_opt is Some(id_j) {
+        let safe_res = sanitize_lsp_317_result(method_name, res, Some(params))
+        ignore(send_client_req_ok_locked(id_key_opt, id_j, safe_res))
+      } else if id_key_opt is Some(k) {
+        session.in_flight_req_tasks.remove(k)
+        session.in_flight_req_ids.remove(k)
+      }
+      session.state_mu.release()
+    }
+    Forward(rewritten_params, meta) => {
+      let up_opt = session.upstream
+      if up_opt is None {
+        session.state_mu.release()
+        if id_opt is Some(id_j) {
+          handle_offline_upstream_request(method_name, id_j, id_key_opt, params)
+        }
+        return
+      }
+      if id_key_opt is Some(k) {
+        session.in_flight_req_tasks.remove(k)
+        session.in_flight_req_ids.remove(k)
+      }
+      if id_opt is Some(_) && id_key_opt is Some(key) {
+        session.pending[key] = { method_name, meta, orig_params: Some(params), }
+      }
+      session.state_mu.release()
+      if up_opt is Some(up) {
+        if id_opt is Some(id_j) && id_key_opt is Some(_) {
+          let fwd_params : Json? = if params_opt is None && !meta.is_gmbt() {
+            None
+          } else {
+            Some(rewritten_params)
+          }
+          let upstream_method = if meta.is_gmbt() &&
+            (method_name == "textDocument/semanticTokens/full/delta" ||
+              method_name == "textDocument/semanticTokens/range") {
+            "textDocument/semanticTokens/full"
+          } else {
+            method_name
+          }
+          up.enqueue(
+            @lsp.make_request(id_j, upstream_method, params?=fwd_params),
+          )
+        } else {
+          up.enqueue(
+            if meta.is_gmbt() {
+              @lsp.make_notification(method_name, params=rewritten_params)
+            } else {
+              msg
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+///|
+fn extract_snippet_support_from_init_params(params : Json) -> Bool {
+  guard params is Object(obj) else { return false }
+  guard obj.get("capabilities") is Some(Object(caps)) else { return false }
+  guard caps.get("textDocument") is Some(Object(td)) else { return false }
+  guard td.get("completion") is Some(Object(comp)) else { return false }
+  guard comp.get("completionItem") is Some(Object(ci)) else { return false }
+  ci.get("snippetSupport") is Some(True)
+}
+
+///|
+async fn handle_cancel_request(params : Json, msg : Json) using (
+  session : LspSession,
+) -> Unit noraise {
+  if params is Object(pobj) && pobj.get("id") is Some(cid) {
+    if @lsp.json_id_key(cid) is Some(ckey) {
+      session.state_mu.acquire()
+      if session.in_flight_req_tasks.contains(ckey) {
+        let task_opt = session.in_flight_req_tasks.get(ckey)
+        session.in_flight_req_tasks.remove(ckey)
+        session.in_flight_req_ids.remove(ckey)
+        send_client_err(cid, -32800, "Request cancelled")
+        session.state_mu.release()
+        if task_opt is Some(Some(t)) {
+          t.cancel()
+        }
+        return
+      }
+      let up_opt = session.upstream
+      if up_opt is None {
+        let was_pending = session.pending.contains(ckey)
+        if was_pending {
+          session.pending.remove(ckey)
+          session.cancelled_reqs.remove(ckey)
+          send_client_err(cid, -32800, "Request cancelled")
+        }
+        session.state_mu.release()
+        return
+      }
+      session.state_mu.release()
+      ignore(session.mark_request_cancelled(ckey))
+    }
+  }
+  send_upstream_msg(msg)
+}
+
+///|
+async fn handle_initialize_request(
+  id_opt : Json?,
+  method_name : String,
+  raw_params : Json,
+) using (session : LspSession) -> Unit noraise {
+  let init_style = extract_emit_style_from_init_params(raw_params)
+  let snippet_support = extract_snippet_support_from_init_params(raw_params)
+  session.state_mu.acquire()
+  if init_style is Some(s) && session.style_state.cli_override is None {
+    session.style_state.default_style = s
+  }
+  session.client_snippet_support = snippet_support
+  session.set_lifecycle(.Running)
+  let params = @lsp.negotiate_client_initialize(session.db, raw_params)
+  let client_enc = session.db.client_encoding()
+  session.cached_init_params = Some(params)
+  let up_opt = session.upstream
+  if up_opt is Some(_) && id_opt is Some(id_j) {
+    if @lsp.json_id_key(id_j) is Some(key) {
+      let init_meta = match @lsp.rewrite_client_request(
+        session.db,
+        "initialize",
+        params,
+      ) {
+        Forward(_, m) => m
+        ShortCircuit(_) => abort("unreachable")
+      }
+      session.pending[key] = { method_name, meta: init_meta, orig_params: Some(params), }
+    }
+  }
+  session.state_mu.release()
+  match up_opt {
+    Some(up) =>
+      if id_opt is Some(id_j) {
+        up.enqueue(@lsp.make_request(id_j, method_name, params?=Some(params)))
+      }
+    None =>
+      if id_opt is Some(id_j) {
+        send_client_ok(id_j, graft_native_initialize_result(client_enc))
+      }
+  }
+}
+
+///|
+async fn handle_did_change_configuration(
+  group : @async.TaskGroup,
+  params : Json,
+) using (session : LspSession) -> Unit noraise {
+  guard extract_emit_style_from_config_change(params) is Some(s) else { return }
+  let to_resync : Array[(String, Int32)] = []
+  session.state_mu.acquire()
+  if session.style_state.cli_override is None &&
+    session.style_state.default_style.to_string() != s.to_string() {
+    session.style_state.default_style = s
+    session.invalidate_pkg_caches("", preserve_swr=true)
+    session.db.clear_all_bg_segment_maps()
+    session.bg_index_state.clear()
+    let uris : Array[String] = []
+    for gmbt_uri, _ in session.doc_meta {
+      uris.push(gmbt_uri)
+    }
+    uris.sort()
+    for gmbt_uri in uris {
+      if session.db.get_by_uri(gmbt_uri) is Some(st) {
+        session.cancel_debounce(gmbt_uri)
+        st.set_dirty(true)
+        let gen = session.bump_doc_generation(gmbt_uri)
+        to_resync.push((gmbt_uri, gen))
+      }
+    }
+  }
+  session.state_mu.release()
+  for entry in to_resync {
+    let (u, gen) = entry
+    spawn_doc_sync_task(
+      group,
+      u,
+      gen,
+      () => { ignore(sync_gmbt_document(u, gen, write_disk=false)) },
+    )
+  }
+}
+
+///|
+fn is_manifest_watch_path(path : String) -> Bool {
+  path_has_basename(path, "graft.pkg") ||
+  path_has_basename(path, "moon.pkg") ||
+  path_has_basename(path, "moon.mod") ||
+  path_has_basename(path, "moon.work")
+}
+
+///|
+fn is_relevant_watch_path(path : String) -> Bool {
+  is_manifest_watch_path(path) ||
+  path.has_suffix(".gmbt") ||
+  path.has_suffix(".mbt") ||
+  path.has_suffix(".gmbti") ||
+  path.has_suffix(".mbti")
+}
+
+///|
+fn dir_matches_any_affected(
+  dir : String,
+  affected_dirs : Array[String],
+) -> Bool {
+  affected_dirs.any(
+    fn(r) {
+      dir == r || is_path_within_root(r, dir) || is_path_within_root(dir, r)
+    },
+  )
+}
+
+///|
+/// Collects cached macro plugin directories whose own `abs_dir` or transitive
+/// `dep_dirs` intersect `seed_dirs`.
+async fn collect_macro_dirs_affected_by(
+  seed_dirs : Array[String],
+) -> Array[String] noraise {
+  let out : Array[String] = []
+  if seed_dirs.is_empty() {
+    return out
+  }
+  macro_cache_mu.acquire()
+  for _, entry in macro_snapshot_cache {
+    let hit = dir_matches_any_affected(entry.abs_dir, seed_dirs) ||
+      entry.dep_dirs.any(fn(d) { dir_matches_any_affected(d, seed_dirs) })
+    if hit && !out.contains(entry.abs_dir) {
+      out.push(entry.abs_dir)
+    }
+  }
+  macro_cache_mu.release()
+  out
+}
+
+///|
+/// Checks whether an open document's package (or its test/wbtest scope, imports,
+/// or companion `uses`/`export_macros`) depends on any directory in `affected_dirs`.
+async fn doc_pkg_depends_on_any(
+  abs_doc_dir : String,
+  doc_path : String,
+  affected_dirs : Array[String],
+) using (session : LspSession) -> Bool noraise {
+  if affected_dirs.is_empty() {
+    return false
+  }
+  let target = detect_pkg_target(abs_doc_dir)
+  let pdeps = discover_pkg_deps(abs_doc_dir, "", active_target=target)
+  let check_imports : Array[@sema.PkgImport] = if doc_path.has_suffix(
+      "_wbtest.gmbt",
+    ) {
+    augment_deps_for_test_scope(
+      abs_doc_dir,
+      pdeps,
+      "wbtest",
+      active_target=target,
+    ).0
+  } else if doc_path.has_suffix("_test.gmbt") {
+    augment_deps_for_test_scope(
+      abs_doc_dir,
+      pdeps,
+      "test",
+      active_target=target,
+    ).0
+  } else {
+    pdeps.imports
+  }
+  for imp in check_imports {
+    if imp.package_name.has_prefix("moonbitlang/") {
+      continue
+    }
+    if resolve_pkg_dir(
+        imp.package_name,
+        pdeps.mod_dir,
+        pdeps.work_dir,
+        pdeps.member_dirs,
+      )
+      is Some(raw_d) {
+      let abs_d = session.cached_realpath(raw_d)
+      if dir_matches_any_affected(abs_d, affected_dirs) {
+        return true
+      }
+      let dep_mf = load_pkg_manifest(abs_d) catch {
+        _ => None
+      }
+      if dep_mf is Some(mf) && mf.export_macros is Some(rel_mac) {
+        let abs_m = session.cached_realpath(join_path(abs_d, rel_mac))
+        if dir_matches_any_affected(abs_m, affected_dirs) {
+          return true
+        }
+      }
+    }
+  }
+  let own_mf = load_pkg_manifest(abs_doc_dir) catch {
+    _ => None
+  }
+  let own_mpkg_src = @fs.read_text(join_path(abs_doc_dir, "moon.pkg")) catch {
+    _ => ""
+  }
+  let eff_mf = @manifest.resolve_effective_manifest(
+    own_mf,
+    moon_pkg_src=own_mpkg_src,
+  )
+  let avail = discover_available_macros(
+    eff_mf,
+    abs_doc_dir,
+    pdeps,
+    scope=use_scope_for_path(doc_path),
+    extra_imports=check_imports,
+  ) catch {
+    _ => []
+  }
+  for m in avail {
+    if dir_matches_any_affected(m.abs_dir, affected_dirs) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+/// Computes the open `.gmbt` URIs affected by changes/deletions to `watched_paths`,
+/// covering same-package edits, companion macros, sibling `.mbt`, dependency
+/// `.gmbt`/`.gmbti`/`.mbti`, dependency `graft.pkg`/`moon.pkg`, and workspace-wide
+/// `moon.mod`/`moon.work`.
+async fn collect_affected_open_uris_for_paths(
+  watched_paths : Array[String],
+) using (session : LspSession) -> Array[String] noraise {
+  let seed_dirs : Array[String] = []
+  let mut workspace_wide = false
+  for wp in watched_paths {
+    if path_has_basename(wp, "moon.work") || path_has_basename(wp, "moon.mod") {
+      workspace_wide = true
+    }
+    if !is_relevant_watch_path(wp) {
+      continue
+    }
+    let abs_dir = session.cached_realpath(parent_dir(wp))
+    if !seed_dirs.contains(abs_dir) {
+      seed_dirs.push(abs_dir)
+    }
+  }
+  let macro_dirs = if workspace_wide {
+    []
+  } else {
+    collect_macro_dirs_affected_by(seed_dirs)
+  }
+  let open_uris : Array[(String, String)] = []
+  let affected_dirs : Array[String] = []
+  session.state_mu.acquire()
+  if !workspace_wide {
+    let combined_seeds = seed_dirs.copy()
+    for md in macro_dirs {
+      if !combined_seeds.contains(md) {
+        combined_seeds.push(md)
+      }
+    }
+    for _, snap in session.ide_cache.snapshots {
+      let uses_affected_macro = snap.macro_plugin_dirs.any(
+        fn(mpd) { dir_matches_any_affected(mpd, combined_seeds) },
+      )
+      if uses_affected_macro && !combined_seeds.contains(snap.pkg_dir) {
+        combined_seeds.push(snap.pkg_dir)
+      }
+    }
+    for d in session.unified_cache.collect_reverse_dependents(combined_seeds) {
+      if !affected_dirs.contains(d) {
+        affected_dirs.push(d)
+      }
+    }
+  }
+  for gmbt_uri, _ in session.doc_meta {
+    if session.db.get_by_uri(gmbt_uri) is Some(_) {
+      open_uris.push((gmbt_uri, @lsp.uri_to_path(gmbt_uri)))
+    }
+  }
+  session.state_mu.release()
+  open_uris.sort_by(fn(a, b) { a.0.compare(b.0) })
+  let affected_uris : Array[String] = []
+  for pair in open_uris {
+    let (gmbt_uri, doc_path) = pair
+    if workspace_wide {
+      affected_uris.push(gmbt_uri)
+    } else if !affected_dirs.is_empty() {
+      let abs_doc_dir = session.cached_realpath(parent_dir(doc_path))
+      let direct_hit = affected_dirs.any(
+        fn(r) { abs_doc_dir == r || is_path_within_root(r, abs_doc_dir) },
+      )
+      if direct_hit ||
+        doc_pkg_depends_on_any(abs_doc_dir, doc_path, affected_dirs) {
+        affected_uris.push(gmbt_uri)
+      }
+    }
+  }
+  affected_uris
+}
+
+///|
+async fn schedule_watched_resync_open_docs(
+  group : @async.TaskGroup,
+  watched_paths : Array[String],
+  debounce~ : Bool = true,
+) using (session : LspSession) -> Unit noraise {
+  let workspace_wide = watched_paths.any(
+    fn(p) {
+      path_has_basename(p, "moon.work") || path_has_basename(p, "moon.mod")
+    },
+  )
+  let canon_paths : Array[String] = []
+  if !workspace_wide {
+    for wp in watched_paths {
+      canon_paths.push(wp)
+      let cp = session.cached_realpath(wp)
+      if cp != wp {
+        canon_paths.push(cp)
+      }
+    }
+  }
+  let affected_uris = collect_affected_open_uris_for_paths(watched_paths)
+  let to_resync : Array[(String, Int32)] = []
+  session.state_mu.acquire()
+  if workspace_wide {
+    session.db.clear_unopened_doc_texts()
+  } else {
+    for cp in canon_paths {
+      session.db.evict_unopened_doc_text(@lsp.path_to_uri(cp))
+    }
+  }
+  for gmbt_uri in affected_uris {
+    if session.db.get_by_uri(gmbt_uri) is Some(st) {
+      session.cancel_debounce(gmbt_uri)
+      st.set_dirty(true)
+      let gen = session.bump_doc_generation(gmbt_uri)
+      to_resync.push((gmbt_uri, gen))
+    }
+  }
+  session.state_mu.release()
+  if to_resync.is_empty() {
+    group.spawn_bg(
+      no_wait=true,
+      allow_failure=true,
+      () => {
+        ignore(
+          @async.handle_cancellation(() => drain_pending_invalidations_bg()),
+        )
+      },
+    )
+    return
+  }
+  for entry in to_resync {
+    let (u, gen) = entry
+    spawn_doc_sync_task(
+      group,
+      u,
+      gen,
+      () => {
+        if debounce {
+          @async.sleep(LSP_DEBOUNCE_MS)
+          session.state_mu.acquire()
+          let still_cur = session.is_doc_gen_current(u, gen)
+          session.state_mu.release()
+          if !still_cur {
+            return
+          }
+        }
+        ignore(sync_gmbt_document(u, gen, write_disk=false))
+      },
+    )
+  }
+}
+
+///|
+async fn handle_did_change_watched_files(
+  group : @async.TaskGroup,
+  params : Json,
+) using (session : LspSession) -> Unit noraise {
+  guard params is Object(pobj) &&
+    pobj.get("changes") is Some(Array(changes)) else {
+    return
+  }
+  let paths : Array[String] = []
+  let relevant_paths : Array[String] = []
+  for chg in changes {
+    if chg is Object(cobj) && cobj.get("uri") is Some(String(u)) {
+      // Ignore Graft's own generated `_gmbt_*.mbt` files so saving never wipes caches.
+      if @lsp.is_emitted_mbt_uri(u) {
+        continue
+      }
+      let p = @lsp.uri_to_path(u)
+      paths.push(p)
+      if is_relevant_watch_path(p) {
+        relevant_paths.push(p)
+      }
+    }
+  }
+  if paths.is_empty() {
+    return
+  }
+  session.state_mu.acquire()
+  for p in paths {
+    session.pending_invalidations.push(p)
+  }
+  session.state_mu.release()
+  if !relevant_paths.is_empty() {
+    schedule_watched_resync_open_docs(group, relevant_paths, debounce=true)
+  } else {
+    group.spawn_bg(
+      no_wait=true,
+      allow_failure=true,
+      () => {
+        ignore(
+          @async.handle_cancellation(() => drain_pending_invalidations_bg()),
+        )
+      },
+    )
+  }
+}
+
+///|
+/// Routes one incoming JSON-RPC message from the LSP client without blocking
+/// the `stdin_r` read loop on compilation or disk I/O.
+/// Returns `false` when `exit` has been processed and the read loop should stop.
+async fn handle_client_message(group : @async.TaskGroup, msg : Json) using (
+  session : LspSession,
+) -> Bool noraise {
+  guard msg is Object(obj) else {
+    send_upstream_msg(msg)
+    return true
+  }
+  let id_opt = obj.get("id")
+  let method_opt : String? = match obj.get("method") {
+    Some(String(m)) => Some(m)
+    _ => None
+  }
+  if id_opt is Some(_) && method_opt is None {
+    send_upstream_msg(msg)
+    return true
+  }
+  let method_name = method_opt.unwrap_or("")
+  let params_opt = obj.get("params")
+  let params = params_opt.unwrap_or(Json::object(Map([])))
+  if method_name == "exit" {
+    session.state_mu.acquire()
+    let code : Int32 = if session.lifecycle is ShuttingDown { 0 } else { 1 }
+    session.set_lifecycle(.Exited)
+    session.exit_code = Some(code)
+    let up_opt = session.upstream
+    session.state_mu.release()
+    session.cancel_all_debounces()
+    if up_opt is Some(up) {
+      up.enqueue(@lsp.make_notification("exit"))
+    }
+    return false
+  }
+  session.state_mu.acquire()
+  let cur_lifecycle = session.lifecycle
+  session.state_mu.release()
+  match cur_lifecycle {
+    Uninitialized =>
+      if method_name != "initialize" {
+        if id_opt is Some(id_j) {
+          send_client_err(id_j, -32002, "Server not initialized")
+        }
+        return true
+      }
+    ShuttingDown | Exited => {
+      if id_opt is Some(id_j) {
+        send_client_err(id_j, -32600, "Server is shutting down")
+      }
+      return true
+    }
+    Running =>
+      if method_name == "initialize" {
+        if id_opt is Some(id_j) {
+          send_client_err(id_j, -32600, "Server already initialized")
+        }
+        return true
+      }
+  }
+  if method_name == "shutdown" {
+    session.state_mu.acquire()
+    session.set_lifecycle(.ShuttingDown)
+    let up_opt = session.upstream
+    if up_opt is Some(_) && id_opt is Some(id_j) {
+      if @lsp.json_id_key(id_j) is Some(key) {
+        let shutdown_meta = match @lsp.rewrite_client_request(
+          session.db,
+          "shutdown",
+          Json::null(),
+        ) {
+          Forward(_, m) => m
+          ShortCircuit(_) => abort("unreachable")
+        }
+        session.pending[key] = {
+          method_name: "shutdown",
+          meta: shutdown_meta,
+          orig_params: None,
+        }
+      }
+    }
+    session.state_mu.release()
+    session.cancel_all_debounces(reply_cancelled=true)
+    if id_opt is Some(id_j) {
+      match up_opt {
+        Some(up) => up.enqueue(@lsp.make_request(id_j, "shutdown"))
+        None => send_client_ok(id_j, Json::null())
+      }
+    }
+    return true
+  }
+  if method_name == "$/cancelRequest" {
+    handle_cancel_request(params, msg)
+    return true
+  }
+  if method_name == "initialize" {
+    handle_initialize_request(id_opt, method_name, params)
+    return true
+  }
+  if method_name == "workspace/didChangeConfiguration" {
+    handle_did_change_configuration(group, params)
+  }
+  if method_name == "workspace/didChangeWatchedFiles" {
+    handle_did_change_watched_files(group, params)
+  }
+  if handle_gmbt_document_notification(group, method_name, params) {
+    return true
+  }
+  let id_key_opt : String? = match id_opt {
+    Some(id_j) => @lsp.json_id_key(id_j)
+    None => None
+  }
+  if id_opt is Some(id_j) {
+    if id_key_opt is Some(k) {
+      session.state_mu.acquire()
+      session.in_flight_req_tasks[k] = None
+      session.in_flight_req_ids[k] = id_j
+      session.state_mu.release()
+    }
+    let task = group.spawn(
+      no_wait=true,
+      allow_failure=true,
+      () => {
+        ignore(
+          @async.handle_cancellation(
+            () => {
+              process_client_request_worker(
+                method_name,
+                id_opt,
+                id_key_opt,
+                params_opt,
+                params,
+                msg,
+              )
+            },
+          ),
+        )
+      },
+    )
+    if id_key_opt is Some(k) {
+      session.state_mu.acquire()
+      let should_cancel = if session.lifecycle is Running &&
+        session.in_flight_req_tasks.contains(k) {
+        session.in_flight_req_tasks[k] = Some(task)
+        false
+      } else {
+        session.in_flight_req_tasks.remove(k)
+        session.in_flight_req_ids.remove(k)
+        true
+      }
+      session.state_mu.release()
+      if should_cancel {
+        task.cancel()
+      }
+    }
+  } else {
+    process_client_request_worker(
+      method_name,
+      None,
+      None,
+      params_opt,
+      params,
+      msg,
+    )
+  }
+  true
+}

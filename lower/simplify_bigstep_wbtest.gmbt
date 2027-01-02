@@ -1,0 +1,1758 @@
+///|
+/// Whitebox unit tests for big-step CoreIR `simplify`, `locals_infer`, and
+/// `owned_infer`:
+/// - `try_inline_immediate` effect-order barriers (side effects, `&&`/`||`
+///   short-circuit, mutated locals / `Assign`, omitted defaulted params,
+///   labeled-argument reordering, `While`/`Lambda`/`Defer`).
+/// - `expr_is_capture_free` with shadowed globals and re-bound local IDs.
+/// - Dead `let _ = v` elision when `v` has another non-discard use or starts
+///   with `_`, vs preservation when `v` has 0 non-discard uses (including across
+///   copy-prop chains `let __t0 = v; let _ = __t0`, non-Local folds, and
+///   `LetPat` tuple-split wildcards).
+/// - Single-use atomic `__t*` temp inlining (`Ok`/`Err`/`None`/refined `Lit`)
+///   with `Ascribe` when concrete, bare when `ty` contains `.Error`, and
+///   `Match` scrutinee `Ascribe` unwrapping (single-ctor + tuple-of-ctors),
+///   while preserving `__pipe_lhs_*` and user `let` bindings.
+/// - `owned_infer` (`infer_owned_attrs_decl`, `hoist_interleaved_destruct_decl`)
+///   and `locals_infer` (`infer_locals_attr_decl`) fast-exit and soundness gates.
+
+///|
+fn bs_span(line : Int32) -> @syn.Span {
+  @syn.Span::point("simplify_bigstep_wbtest.gmbt", line, 1)
+}
+
+///|
+fn bs_loc(id : Int32, hint : String) -> @elab.LocalId {
+  @elab.LocalId::synthetic(id~, hint~)
+}
+
+///|
+fn bs_param(
+  id : @elab.LocalId,
+  ty : @sema.Ty,
+  kind~ : @elab.CoreParamKind = @elab.CoreParamKind::Positional,
+) -> @elab.CoreParam {
+  { id, ty, kind, }
+}
+
+///|
+fn bs_fn_decl(
+  name : String,
+  params : Array[@elab.CoreParam],
+  ret : @sema.Ty,
+  body : @elab.CoreExpr,
+  attrs~ : Array[String] = [],
+  sp : @syn.Span,
+) -> @elab.CoreDecl {
+  .Func(
+    vis=.PubReadonly,
+    owner=None,
+    name~,
+    type_params=[],
+    where_bounds=[],
+    params~,
+    ret~,
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+    body~,
+    attrs~,
+    docs=[],
+    span=sp,
+  )
+}
+
+///|
+fn bs_call(
+  name : String,
+  args : Array[(String?, @elab.CoreExpr)],
+  ty : @sema.Ty,
+  sp : @syn.Span,
+) -> @elab.CoreExpr {
+  .Call(
+    callee=.Global(name~, ty=.Error, span=sp),
+    args~,
+    ty~,
+    span=sp,
+  )
+}
+
+///|
+test "try_inline_immediate: preserves effect order across side effects, short-circuit, mut-assign, default-args, labeled-args, and barriers" {
+  let sp = bs_span(10)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let bty = @sema.Ty::Prim(.Bool)
+  let unit = @sema.Ty::Prim(.Unit)
+
+  let env_src =
+    #|pub fn f(a : Int, b : Int) -> Int {
+    #|  a + b
+    #|}
+    #|pub fn g(a~ : Int, b~ : Int) -> Int {
+    #|  a + b
+    #|}
+    #|pub fn with_def(a : Int, b~ : Int = 0) -> Int {
+    #|  a + b
+    #|}
+  let env_sf = @syn.parse_file(env_src, path="lib.mbt")
+  let test_env = Some(@sema.Env::build(pkg_name="acme/inline_imm_test", sources=[env_sf]))
+
+  let t0 = bs_loc(10, "__t0")
+  let a = bs_loc(11, "a")
+  let m = bs_loc(12, "m")
+  let flag = bs_loc(13, "flag")
+
+  let t0_e : @elab.CoreExpr = .Local(t0, ty=i32, span=sp)
+  let t0_b : @elab.CoreExpr = .Local(t0, ty=bty, span=sp)
+  let a_e : @elab.CoreExpr = .Local(a, ty=i32, span=sp)
+  let m_e : @elab.CoreExpr = .Local(m, ty=i32, span=sp)
+  let flag_e : @elab.CoreExpr = .Local(flag, ty=bty, span=sp)
+  let eff_i = bs_call("eff", [], i32, sp)
+  let eff_b = bs_call("eff_b", [], bty, sp)
+  let side_i = bs_call("side_eff", [], i32, sp)
+
+  // 1. Immediate first argument before a later side effect IS inlined when
+  //    callee `f` is known immutable with no defaulted params, and fails closed
+  //    when `sema_env` is absent.
+  let call_first = bs_call("f", [(None, t0_e), (None, side_i)], i32, sp)
+  let occ1 = analyze_occ(call_first)
+  assert_true(
+    try_inline_immediate(call_first, t0.id(), eff_i, occ1, test_env)
+    is Replaced(_),
+  )
+  assert_true(
+    try_inline_immediate(call_first, t0.id(), eff_i, occ1, None) is Blocked,
+  )
+
+  // 2. Pure immutable preceding element `(a, __t0)` IS inlined.
+  let tup_pure : @elab.CoreExpr = .Tuple(
+    elems=[a_e, t0_e],
+    ty=.Tuple([i32, i32]),
+    span=sp,
+  )
+  let occ2 = analyze_occ(tup_pure)
+  assert_true(
+    try_inline_immediate(tup_pure, t0.id(), eff_i, occ2, None) is Replaced(_),
+  )
+
+  // 3. Blocked across preceding side effect: `f(side_eff(), __t0)`.
+  let call_after_side = bs_call("f", [(None, side_i), (None, t0_e)], i32, sp)
+  let occ3 = analyze_occ(call_after_side)
+  assert_true(
+    try_inline_immediate(call_after_side, t0.id(), eff_i, occ3, test_env)
+    is Blocked,
+  )
+  let let_side : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i32,
+    val=eff_i,
+    body=call_after_side,
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(let_side, test_env) is Let(..))
+
+  // 4. Blocked on RHS of `&&` and `||`, allowed on LHS.
+  let and_rhs : @elab.CoreExpr = .Binary(
+    op="&&",
+    lhs=flag_e,
+    rhs=t0_b,
+    ty=bty,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(and_rhs, t0.id(), eff_b, analyze_occ(and_rhs), None)
+    is Blocked,
+  )
+  let or_rhs : @elab.CoreExpr = .Binary(
+    op="||",
+    lhs=flag_e,
+    rhs=t0_b,
+    ty=bty,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(or_rhs, t0.id(), eff_b, analyze_occ(or_rhs), None)
+    is Blocked,
+  )
+  let and_lhs : @elab.CoreExpr = .Binary(
+    op="&&",
+    lhs=t0_b,
+    rhs=flag_e,
+    ty=bty,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(and_lhs, t0.id(), eff_b, analyze_occ(and_lhs), None)
+    is Replaced(_),
+  )
+
+  // 5. Blocked across mutated local read `m + __t0` and `Assign` `m = __t0`.
+  let add_mut : @elab.CoreExpr = .Binary(
+    op="+",
+    lhs=m_e,
+    rhs=t0_e,
+    ty=i32,
+    span=sp,
+  )
+  let occ_mut = analyze_occ(add_mut)
+  occ_mut.mark_mutated(m.id())
+  assert_true(
+    try_inline_immediate(add_mut, t0.id(), eff_i, occ_mut, None) is Blocked,
+  )
+  let assign_rhs : @elab.CoreExpr = .Assign(
+    target=m_e,
+    op="=",
+    value=t0_e,
+    ty=unit,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(
+      assign_rhs,
+      t0.id(),
+      eff_i,
+      analyze_occ(assign_rhs),
+      None,
+    )
+    is Blocked,
+  )
+
+  // 6. Blocked across labeled argument with impure sibling (before or after),
+  //    allowed when all other labeled arguments are pure & immutable.
+  let lbl_impure = bs_call(
+    "g",
+    [(Some("b"), side_i), (Some("a"), t0_e)],
+    i32,
+    sp,
+  )
+  assert_true(
+    try_inline_immediate(
+      lbl_impure,
+      t0.id(),
+      eff_i,
+      analyze_occ(lbl_impure),
+      test_env,
+    )
+    is Blocked,
+  )
+  let lbl_impure_after = bs_call(
+    "g",
+    [(Some("a"), t0_e), (Some("b"), side_i)],
+    i32,
+    sp,
+  )
+  assert_true(
+    try_inline_immediate(
+      lbl_impure_after,
+      t0.id(),
+      eff_i,
+      analyze_occ(lbl_impure_after),
+      test_env,
+    )
+    is Blocked,
+  )
+  let lbl_pure = bs_call(
+    "g",
+    [
+      (Some("b"), @elab.CoreExpr::Lit(.Int("1"), ty=i32, span=sp)),
+      (Some("a"), t0_e),
+    ],
+    i32,
+    sp,
+  )
+  assert_true(
+    try_inline_immediate(
+      lbl_pure,
+      t0.id(),
+      eff_i,
+      analyze_occ(lbl_pure),
+      test_env,
+    )
+    is Replaced(_),
+  )
+
+  // 7. Blocked when a call omits a defaulted parameter (`call_may_run_defaulted_param`).
+  let call_omit_def = bs_call("with_def", [(None, t0_e)], i32, sp)
+  assert_true(
+    try_inline_immediate(
+      call_omit_def,
+      t0.id(),
+      eff_i,
+      analyze_occ(call_omit_def),
+      test_env,
+    )
+    is Blocked,
+  )
+  let call_supply_def = bs_call(
+    "with_def",
+    [
+      (None, t0_e),
+      (Some("b"), @elab.CoreExpr::Lit(.Int("1"), ty=i32, span=sp)),
+    ],
+    i32,
+    sp,
+  )
+  assert_true(
+    try_inline_immediate(
+      call_supply_def,
+      t0.id(),
+      eff_i,
+      analyze_occ(call_supply_def),
+      test_env,
+    )
+    is Replaced(_),
+  )
+
+  // 8. Blocked across While, Lambda, and Defer barriers.
+  let while_e : @elab.CoreExpr = .While(
+    cond=flag_e,
+    body=bs_call("use", [(None, t0_e)], unit, sp),
+    ty=unit,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(while_e, t0.id(), eff_i, analyze_occ(while_e), None)
+    is Blocked,
+  )
+  let lam_e : @elab.CoreExpr = .Lambda(
+    params=[],
+    body=t0_e,
+    is_nocancel=false,
+    ty=.Arrow(
+      params=[],
+      using_tys=[],
+      ret=i32,
+      err=.None,
+      is_async=false,
+      is_nocancel=false,
+    ),
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(lam_e, t0.id(), eff_i, analyze_occ(lam_e), None)
+    is Blocked,
+  )
+  let defer_e : @elab.CoreExpr = .Defer(
+    is_err=false,
+    expr=bs_call("use", [(None, t0_e)], unit, sp),
+    body=.Lit(.Unit, ty=unit, span=sp),
+    ty=unit,
+    span=sp,
+  )
+  assert_true(
+    try_inline_immediate(defer_e, t0.id(), eff_i, analyze_occ(defer_e), None)
+    is Blocked,
+  )
+}
+
+///|
+test "expr_is_capture_free: blocks inlining shadowed globals and re-bound locals" {
+  let sp = bs_span(100)
+  let i32 = @sema.Ty::Prim(.Int32)
+
+  let t0 = bs_loc(20, "__t0")
+  let g_local = bs_loc(21, "g")
+  let x = bs_loc(22, "x")
+  let g_global : @elab.CoreExpr = .Global(name="g", ty=i32, span=sp)
+
+  // Inner body binds `let g = 42; __t0 + g` -> `occ.bound_hints` contains `"g"`.
+  let shadowed_body : @elab.CoreExpr = .Let(
+    binder=g_local,
+    mutable=false,
+    ty=i32,
+    val=.Lit(.Int("42"), ty=i32, span=sp),
+    body=.Binary(
+      op="+",
+      lhs=.Local(t0, ty=i32, span=sp),
+      rhs=.Local(g_local, ty=i32, span=sp),
+      ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  let occ = analyze_occ(shadowed_body)
+  assert_false(expr_is_capture_free(g_global, occ))
+  assert_true(expr_is_capture_free(.Local(x, ty=i32, span=sp), occ))
+
+  // Full `simplify_core_expr`: `let __t0 = g; let g = 42; __t0 + g` MUST NOT
+  // inline `g` past `let g = 42`.
+  let whole : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i32,
+    val=g_global,
+    body=shadowed_body,
+    result_ty=i32,
+    span=sp,
+  )
+  let sim = simplify_core_expr(whole, None)
+  match sim {
+    Let(binder=b, val=Global(name="g", ..), ..) => assert_eq(b.id(), t0.id())
+    _ => fail("expected shadowed global binding to remain un-inlined")
+  }
+
+  // Unshadowed pure expression `let __t0 = x + 1; use(__t0)` DOES inline.
+  let pure_val : @elab.CoreExpr = .Binary(
+    op="+",
+    lhs=.Local(x, ty=i32, span=sp),
+    rhs=.Lit(.Int("1"), ty=i32, span=sp),
+    ty=i32,
+    span=sp,
+  )
+  let unshadowed : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i32,
+    val=pure_val,
+    body=bs_call("use", [(None, .Local(t0, ty=i32, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(unshadowed, None)
+    is Call(args=[(_, Binary(op="+", ..))], ..),
+  )
+}
+
+///|
+test "dead let _ = v: elides when v is used elsewhere or underscore-prefixed, preserves when unused" {
+  let sp = bs_span(160)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let i64 = @sema.Ty::Prim(.Int64)
+  let unit = @sema.Ty::Prim(.Unit)
+
+  let wild = bs_loc(30, "_")
+  let v = bs_loc(31, "v")
+  let under_v = bs_loc(32, "_unused")
+  let t0 = bs_loc(33, "__t0")
+  let v_e : @elab.CoreExpr = .Local(v, ty=i32, span=sp)
+  let under_e : @elab.CoreExpr = .Local(under_v, ty=i32, span=sp)
+  let unit_e : @elab.CoreExpr = .Lit(.Unit, ty=unit, span=sp)
+
+  // 1. `let _ = v; use(v)` -> `v` has non_discard_uses == 1 -> elides `let _ = v`.
+  let discard_used : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=v_e,
+    body=bs_call("use", [(None, v_e)], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(discard_used, None) is Call(..))
+
+  // 2. `let _ = _unused; ()` -> `_unused` starts with `_` -> elides `let _ = _unused`.
+  let discard_under : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=under_e,
+    body=unit_e,
+    result_ty=unit,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(discard_under, None) is Lit(Unit, ..))
+
+  // 3. `let _ = v; ()` -> `v` has 0 non-discard uses -> PRESERVES `let _ = v`.
+  let discard_only : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=v_e,
+    body=unit_e,
+    result_ty=unit,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(discard_only, None) is Let(val=Local(_, ..), ..))
+
+  // 4. Copy-prop chain `let __t0 = v; let _ = __t0; ()` where `v` has NO other
+  //    non-discard use -> MUST preserve `let _ = v; ()` (no unused-var warning).
+  let chain_unused : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i32,
+    val=v_e,
+    body=.Let(
+      binder=wild,
+      mutable=false,
+      ty=i32,
+      val=.Local(t0, ty=i32, span=sp),
+      body=unit_e,
+      result_ty=unit,
+      span=sp,
+    ),
+    result_ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(chain_unused, None) {
+    Let(binder=b, val=Local(vid, ..), body=Lit(Unit, ..), ..) => {
+      assert_eq(b.hint(), "_")
+      assert_eq(vid.id(), v.id())
+    }
+    _ => fail("expected `let _ = v; ()` to be preserved across copy-prop chain")
+  }
+
+  // 5. Copy-prop chain `let __t0 = v; let _ = __t0; use(v)` where `v` HAS another
+  //    non-discard use -> elides BOTH `let __t0` and `let _ = __t0`.
+  let chain_used : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i32,
+    val=v_e,
+    body=.Let(
+      binder=wild,
+      mutable=false,
+      ty=i32,
+      val=.Local(t0, ty=i32, span=sp),
+      body=bs_call("use", [(None, v_e)], i32, sp),
+      result_ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(chain_used, None) is Call(..))
+
+  // 6. Type-refining `let _ : Int64 = v; use(v)` (where `v.ty == Int32 != Int64`)
+  //    is preserved as a type anchor.
+  let discard_refining : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i64,
+    val=v_e,
+    body=bs_call("use", [(None, v_e)], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(discard_refining, None) is Let(..))
+}
+
+///|
+test "atomic __t* temp inlining with Ascribe, Match scrutinee unwrapping, and __pipe_lhs_/user let preservation" {
+  let sp = bs_span(240)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let i64 = @sema.Ty::Prim(.Int64)
+  let str_ty = @sema.Ty::Prim(.String)
+  let res_tid : @sema.TypeId = { pkg: "", name: "Result", }
+  let opt_tid : @sema.TypeId = { pkg: "", name: "Option", }
+  let res_is : @sema.Ty = .Named(def=res_tid, args=[i32, str_ty])
+  let res_ie : @sema.Ty = .Named(def=res_tid, args=[i32, @sema.Ty::Error])
+  let opt_i : @sema.Ty = .Option(i32)
+
+  let t0 = bs_loc(40, "__t0")
+  let pipe_lhs = bs_loc(41, "__pipe_lhs_0")
+  let user_x = bs_loc(42, "user_x")
+  let tx = bs_loc(43, "__t_x")
+  let ta = bs_loc(44, "__t_a")
+  let tb = bs_loc(45, "__t_b")
+  let x_user = bs_loc(46, "x")
+
+  let lit_1 : @elab.CoreExpr = .Lit(.Int("1"), ty=i32, span=sp)
+  let lit_2 : @elab.CoreExpr = .Lit(.Int("2"), ty=i32, span=sp)
+  let lit_10 : @elab.CoreExpr = .Lit(.Int("10"), ty=i32, span=sp)
+  let lit_e : @elab.CoreExpr = .Lit(.String("e"), ty=str_ty, span=sp)
+
+  let ok_1 : @elab.CoreExpr = .Ctor(
+    def=res_tid,
+    name="Ok",
+    args=[(None, lit_1)],
+    ty=res_is,
+    span=sp,
+  )
+  let err_s : @elab.CoreExpr = .Ctor(
+    def=res_tid,
+    name="Err",
+    args=[(None, lit_e)],
+    ty=res_is,
+    span=sp,
+  )
+  let none_i : @elab.CoreExpr = .Ctor(
+    def=opt_tid,
+    name="None",
+    args=[],
+    ty=opt_i,
+    span=sp,
+  )
+
+  // 1. Concrete `Ok(1)` -> inlined with `Ascribe(..., Result[Int, String])`.
+  let let_ok : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=res_is,
+    val=ok_1,
+    body=bs_call("f", [(None, .Local(t0, ty=res_is, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(let_ok, None)
+    is Call(
+      args=[
+        (
+          _,
+          Ascribe(
+            expr=Ctor(name="Ok", ..),
+            target_ty=Named(def={ name: "Result", .. }, ..),
+            ..,
+          ),
+        ),
+      ],
+      ..,
+    ),
+  )
+
+  // 2. Concrete `Err("e")` and `None` -> inlined with `Ascribe`.
+  let let_err : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=res_is,
+    val=err_s,
+    body=bs_call("f", [(None, .Local(t0, ty=res_is, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(let_err, None)
+    is Call(
+      args=[
+        (
+          _,
+          Ascribe(
+            expr=Ctor(name="Err", ..),
+            target_ty=Named(def={ name: "Result", .. }, ..),
+            ..,
+          ),
+        ),
+      ],
+      ..,
+    ),
+  )
+  let let_none : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=opt_i,
+    val=none_i,
+    body=bs_call("f", [(None, .Local(t0, ty=opt_i, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(let_none, None)
+    is Call(args=[(_, Ascribe(expr=Ctor(name="None", ..), target_ty=Option(_), ..))], ..),
+  )
+
+  // 3. Error-containing type `Result[Int, Error]` -> inlined BARE (no `Ascribe`).
+  let ok_err : @elab.CoreExpr = .Ctor(
+    def=res_tid,
+    name="Ok",
+    args=[(None, lit_1)],
+    ty=res_ie,
+    span=sp,
+  )
+  let let_ok_err : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=res_ie,
+    val=ok_err,
+    body=bs_call("f", [(None, .Local(t0, ty=res_ie, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(let_ok_err, None)
+    is Call(args=[(_, Ctor(name="Ok", ..))], ..),
+  )
+
+  // 4. Refined integer literal `let __t0 : Int64 = 1; f(__t0)` -> `Ascribe(1, Int64)`.
+  let let_i64 : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=i64,
+    val=lit_1,
+    body=bs_call("f", [(None, .Local(t0, ty=i64, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(
+    simplify_core_expr(let_i64, None)
+    is Call(args=[(_, Ascribe(expr=Lit(Int("1"), ..), target_ty=Prim(Int64), ..))], ..),
+  )
+
+  // 5. `Match` scrutinee unwraps `Ascribe` around builtin `Ctor` and folds:
+  //    synthetic `__t_x` folds all the way to `11`, while user `x` folds the
+  //    `Match` away into `let x = 10; x + 1` preserving the user binding.
+  let pat_tx : @elab.CorePat = .Bind(tx, ty=i32)
+  let pat_x_user : @elab.CorePat = .Bind(x_user, ty=i32)
+  let pat_wild : @elab.CorePat = .Wildcard
+  let match_ascribed : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=res_is,
+    val=.Ctor(
+      def=res_tid,
+      name="Ok",
+      args=[(None, lit_10)],
+      ty=res_is,
+      span=sp,
+    ),
+    body=.Match(
+      scrut=.Local(t0, ty=res_is, span=sp),
+      arms=[
+        {
+          pat: .Ctor(def=res_tid, name="Ok", args=[(None, pat_tx)]),
+          guard_: None,
+          body: .Binary(
+            op="+",
+            lhs=.Local(tx, ty=i32, span=sp),
+            rhs=lit_1,
+            ty=i32,
+            span=sp,
+          ),
+          span: sp,
+        },
+        {
+          pat: .Ctor(def=res_tid, name="Err", args=[(None, pat_wild)]),
+          guard_: None,
+          body: .Lit(.Int("0"), ty=i32, span=sp),
+          span: sp,
+        },
+      ],
+      ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(match_ascribed, None) is Lit(Int("11"), ..))
+
+  let match_ascribed_user : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=res_is,
+    val=.Ctor(
+      def=res_tid,
+      name="Ok",
+      args=[(None, lit_10)],
+      ty=res_is,
+      span=sp,
+    ),
+    body=.Match(
+      scrut=.Local(t0, ty=res_is, span=sp),
+      arms=[
+        {
+          pat: .Ctor(def=res_tid, name="Ok", args=[(None, pat_x_user)]),
+          guard_: None,
+          body: .Binary(
+            op="+",
+            lhs=.Local(x_user, ty=i32, span=sp),
+            rhs=lit_1,
+            ty=i32,
+            span=sp,
+          ),
+          span: sp,
+        },
+        {
+          pat: .Ctor(def=res_tid, name="Err", args=[(None, pat_wild)]),
+          guard_: None,
+          body: .Lit(.Int("0"), ty=i32, span=sp),
+          span: sp,
+        },
+      ],
+      ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(match_ascribed_user, None) {
+    Let(binder=b, val=Lit(Int("10"), ..), body=Binary(op="+", ..), ..) =>
+      assert_eq(b.id(), x_user.id())
+    _ => fail("expected ascribed Ok match to fold into preserved user let")
+  }
+
+  // 6. Tuple-of-ctors `Match` unwraps `Ascribe` on each element and folds:
+  //    `match ((Ok(1) : Result[Int, String]), (Some(2) : Option[Int])) { (Ok(__t_a), Some(__t_b)) => __t_a + __t_b, _ => 0 }` -> `3`.
+  let pat_ta : @elab.CorePat = .Bind(ta, ty=i32)
+  let pat_tb : @elab.CorePat = .Bind(tb, ty=i32)
+  let tuple_ctor_match : @elab.CoreExpr = .Match(
+    scrut=.Tuple(
+      elems=[
+        .Ascribe(expr=ok_1, target_ty=res_is, span=sp),
+        .Ascribe(
+          expr=.Ctor(
+            def=opt_tid,
+            name="Some",
+            args=[(None, lit_2)],
+            ty=opt_i,
+            span=sp,
+          ),
+          target_ty=opt_i,
+          span=sp,
+        ),
+      ],
+      ty=.Tuple([res_is, opt_i]),
+      span=sp,
+    ),
+    arms=[
+      {
+        pat: .Tuple([
+          .Ctor(def=res_tid, name="Ok", args=[(None, pat_ta)]),
+          .Ctor(def=opt_tid, name="Some", args=[(None, pat_tb)]),
+        ]),
+        guard_: None,
+        body: .Binary(
+          op="+",
+          lhs=.Local(ta, ty=i32, span=sp),
+          rhs=.Local(tb, ty=i32, span=sp),
+          ty=i32,
+          span=sp,
+        ),
+        span: sp,
+      },
+      {
+        pat: .Wildcard,
+        guard_: None,
+        body: .Lit(.Int("0"), ty=i32, span=sp),
+        span: sp,
+      },
+    ],
+    ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(tuple_ctor_match, None) is Lit(Int("3"), ..))
+
+  // 7. `__pipe_lhs_*` and user `let` bindings MUST be preserved.
+  let let_pipe : @elab.CoreExpr = .Let(
+    binder=pipe_lhs,
+    mutable=false,
+    ty=opt_i,
+    val=none_i,
+    body=bs_call("f", [(None, .Local(pipe_lhs, ty=opt_i, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(let_pipe, None) is Let(..))
+
+  let let_user : @elab.CoreExpr = .Let(
+    binder=user_x,
+    mutable=false,
+    ty=opt_i,
+    val=none_i,
+    body=bs_call("f", [(None, .Local(user_x, ty=opt_i, span=sp))], i32, sp),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(let_user, None) is Let(..))
+}
+
+///|
+test "owned_infer & locals_infer: tracked consume/borrow, defer/closure rejection, interleaved hoist, and single-#locals selection" {
+  let sp = bs_span(380)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let str_ty = @sema.Ty::Prim(.String)
+  let unit = @sema.Ty::Prim(.Unit)
+  let pair_ss : @sema.Ty = .Tuple([str_ty, str_ty])
+  let arr_i : @sema.Ty = .Named(def={ pkg: "", name: "Array", }, args=[i32])
+  let fn_i_i : @sema.Ty = .Arrow(
+    params=[i32],
+    using_tys=[],
+    ret=i32,
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+
+  // 1. `infer_owned_attrs_decl`: nested `LetPat(Tuple)` consuming a non-scalar
+  //    element emits `#owned(p)`.
+  let p = bs_loc(50, "p")
+  let p_a = bs_loc(51, "a")
+  let p_b = bs_loc(52, "b")
+  let consume_pat_fn = bs_fn_decl(
+    "consume_pat",
+    [bs_param(p, pair_ss)],
+    pair_ss,
+    .LetPat(
+      pat=.Tuple([.Bind(p_a, ty=str_ty), .Bind(p_b, ty=str_ty)]),
+      val=.Local(p, ty=pair_ss, span=sp),
+      body=.Tuple(
+        elems=[
+          .Local(p_b, ty=str_ty, span=sp),
+          .Local(p_a, ty=str_ty, span=sp),
+        ],
+        ty=pair_ss,
+        span=sp,
+      ),
+      ty=pair_ss,
+      span=sp,
+    ),
+    sp,
+  )
+  match infer_owned_attrs_decl(consume_pat_fn) {
+    Func(attrs=[attr], ..) => assert_eq(attr, "#owned(p)")
+    _ => fail("expected #owned(p) on consuming nested LetPat")
+  }
+
+  // 2. Borrowed read on destructured non-scalar binder (`a.length()`) rejects `#owned(p)`.
+  let borrow_pat_fn = bs_fn_decl(
+    "borrow_pat",
+    [bs_param(p, pair_ss)],
+    i32,
+    .LetPat(
+      pat=.Tuple([.Bind(p_a, ty=str_ty), .Bind(p_b, ty=str_ty)]),
+      val=.Local(p, ty=pair_ss, span=sp),
+      body=.MethodCall(
+        receiver=.Local(p_a, ty=str_ty, span=sp),
+        name="length",
+        args=[],
+        cascade=false,
+        ty=i32,
+        span=sp,
+      ),
+      ty=i32,
+      span=sp,
+    ),
+    sp,
+  )
+  assert_true(infer_owned_attrs_decl(borrow_pat_fn) is Func(attrs=[], ..))
+
+  // 3. Param used in `Defer` is rejected by `OccTable.in_loop_or_lam`.
+  let defer_fn = bs_fn_decl(
+    "defer_use",
+    [bs_param(p, str_ty)],
+    str_ty,
+    .Defer(
+      is_err=false,
+      expr=bs_call("log", [(None, .Local(p, ty=str_ty, span=sp))], unit, sp),
+      body=.Local(p, ty=str_ty, span=sp),
+      ty=str_ty,
+      span=sp,
+    ),
+    sp,
+  )
+  assert_true(infer_owned_attrs_decl(defer_fn) is Func(attrs=[], ..))
+
+  // 4. Scalar-only params fast-exit with no `#owned`.
+  let s = bs_loc(53, "n")
+  let scalar_fn = bs_fn_decl(
+    "scalar_id",
+    [bs_param(s, i32)],
+    i32,
+    .Local(s, ty=i32, span=sp),
+    sp,
+  )
+  assert_true(infer_owned_attrs_decl(scalar_fn) is Func(attrs=[], ..))
+
+  // 5. `hoist_interleaved_destruct_decl`: hoists interleaved tuple projection
+  //    `(t.0, side(), t.1)` into `LetPat(Tuple(..), t, ..)` and skips
+  //    snapshotting closure-captured `mut` locals.
+  let t = bs_loc(54, "t")
+  let t_e : @elab.CoreExpr = .Local(t, ty=pair_ss, span=sp)
+  let interleaved_fn = bs_fn_decl(
+    "interleaved",
+    [bs_param(t, pair_ss)],
+    .Tuple([str_ty, i32, str_ty]),
+    .Tuple(
+      elems=[
+        .TupleIndex(tuple=t_e, index=0, ty=str_ty, span=sp),
+        bs_call("side", [], i32, sp),
+        .TupleIndex(tuple=t_e, index=1, ty=str_ty, span=sp),
+      ],
+      ty=.Tuple([str_ty, i32, str_ty]),
+      span=sp,
+    ),
+    sp,
+  )
+  assert_true(
+    hoist_interleaved_destruct_decl(interleaved_fn)
+    is Func(body=LetPat(pat=Tuple(_), val=Local(_, ..), ..), ..),
+  )
+
+  // Closure-captured `mut m` projected twice in `(m.0, bump(), m.1)` must NOT
+  // be snapshotted into `let __snap_m = m`.
+  let m = bs_loc(55, "m")
+  let m_e : @elab.CoreExpr = .Local(m, ty=pair_ss, span=sp)
+  let pair_lit : @elab.CoreExpr = .Tuple(
+    elems=[
+      .Lit(.String("a"), ty=str_ty, span=sp),
+      .Lit(.String("b"), ty=str_ty, span=sp),
+    ],
+    ty=pair_ss,
+    span=sp,
+  )
+  let tri_ty : @sema.Ty = .Tuple([str_ty, i32, str_ty])
+  let cap_mut_fn = bs_fn_decl(
+    "cap_mut",
+    [],
+    tri_ty,
+    .Let(
+      binder=m,
+      mutable=true,
+      ty=pair_ss,
+      val=pair_lit,
+      body=.Seq(
+        stmts=[
+          bs_call(
+            "register",
+            [
+              (
+                None,
+                .Lambda(
+                  params=[],
+                  body=.Assign(
+                    target=m_e,
+                    op="=",
+                    value=pair_lit,
+                    ty=unit,
+                    span=sp,
+                  ),
+                  is_nocancel=false,
+                  ty=.Arrow(
+                    params=[],
+                    using_tys=[],
+                    ret=unit,
+                    err=.None,
+                    is_async=false,
+                    is_nocancel=false,
+                  ),
+                  span=sp,
+                ),
+              ),
+            ],
+            unit,
+            sp,
+          ),
+        ],
+        last=.Tuple(
+          elems=[
+            .TupleIndex(tuple=m_e, index=0, ty=str_ty, span=sp),
+            bs_call("bump", [], i32, sp),
+            .TupleIndex(tuple=m_e, index=1, ty=str_ty, span=sp),
+          ],
+          ty=tri_ty,
+          span=sp,
+        ),
+        ty=tri_ty,
+        span=sp,
+      ),
+      result_ty=tri_ty,
+      span=sp,
+    ),
+    sp,
+  )
+  match hoist_interleaved_destruct_decl(cap_mut_fn) {
+    Func(
+      body=Let(
+        body=Seq(
+          last=Tuple(
+            elems=[TupleIndex(tuple=Local(id, ..), ..), Call(..), _],
+            ..,
+          ),
+          ..,
+        ),
+        ..,
+      ),
+      ..,
+    ) => assert_eq(id.id(), m.id())
+    _ => fail("expected closure-captured mut local not to be snapshotted")
+  }
+
+  // 6. `infer_locals_attr_decl`: emits AT MOST ONE `#locals(f)`, preferring
+  //    the loop-called callback `g` over once-called `f`.
+  let f = bs_loc(60, "f")
+  let g = bs_loc(61, "g")
+  let xs = bs_loc(62, "xs")
+  let item = bs_loc(63, "item")
+  let item_pat : @elab.CorePat = .Bind(item, ty=i32)
+  let two_cb_fn = bs_fn_decl(
+    "two_cbs",
+    [bs_param(xs, arr_i), bs_param(f, fn_i_i), bs_param(g, fn_i_i)],
+    i32,
+    .Seq(
+      stmts=[
+        .ForEach(
+          pats=[item_pat],
+          iter=.Local(xs, ty=arr_i, span=sp),
+          body=.Call(
+            callee=.Local(g, ty=fn_i_i, span=sp),
+            args=[(None, .Local(item, ty=i32, span=sp))],
+            ty=i32,
+            span=sp,
+          ),
+          else_=None,
+          ty=unit,
+          span=sp,
+        ),
+      ],
+      last=.Call(
+        callee=.Local(f, ty=fn_i_i, span=sp),
+        args=[(None, .Lit(.Int("1"), ty=i32, span=sp))],
+        ty=i32,
+        span=sp,
+      ),
+      ty=i32,
+      span=sp,
+    ),
+    sp,
+  )
+  match infer_locals_attr_decl(two_cb_fn) {
+    Func(attrs=[attr], ..) => assert_eq(attr, "#locals(g)")
+    _ => fail("expected single #locals(g) preferring loop-called callback")
+  }
+
+  // 7. `infer_locals_attr_decl`: fast-exit on non-Arrow params and > 25-node body.
+  assert_true(infer_locals_attr_decl(scalar_fn) is Func(attrs=[], ..))
+
+  let mut big_body : @elab.CoreExpr = .Call(
+    callee=.Local(f, ty=fn_i_i, span=sp),
+    args=[(None, .Lit(.Int("0"), ty=i32, span=sp))],
+    ty=i32,
+    span=sp,
+  )
+  for _ in 0..<26 {
+    big_body = .Binary(
+      op="+",
+      lhs=big_body,
+      rhs=.Lit(.Int("1"), ty=i32, span=sp),
+      ty=i32,
+      span=sp,
+    )
+  }
+  let big_cb_fn = bs_fn_decl("big_cb", [bs_param(f, fn_i_i)], i32, big_body, sp)
+  assert_true(infer_locals_attr_decl(big_cb_fn) is Func(attrs=[], ..))
+}
+
+///|
+test "rebuild_local_redex: substitutes newly copy-propped and single-use Let bodies" {
+  let sp = bs_span(500)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let box_tid : @sema.TypeId = { pkg: "", name: "Box", }
+  let box_ty : @sema.Ty = .Named(def=box_tid, args=[])
+
+  let t0 = bs_loc(70, "__t0")
+  let t1 = bs_loc(71, "__t1")
+  let v = bs_loc(72, "v")
+
+  // 1. CopyProp newly enabled by `rebuild_local_redex` on `Let`:
+  //    `let __t0 = Box { x: 1 }; let __t1 = __t0.x; __t1 + __t1` -> `2`
+  //    (with sema_env=None, `Record` skips Step 2 and inlines via Step 7;
+  //    `__t1` has 2 uses so `rebuild_local_redex` folds `Box { x: 1 }.x -> 1`,
+  //    enabling Step 1 CopyProp which MUST substitute into `__t1 + __t1`).
+  let expr_copyprop : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=box_ty,
+    val=.Record(
+      def=box_tid,
+      fields=[("x", .Lit(.Int("1"), ty=i32, span=sp))],
+      ty=box_ty,
+      span=sp,
+    ),
+    body=.Let(
+      binder=t1,
+      mutable=false,
+      ty=i32,
+      val=.Field(
+        record=.Local(t0, ty=box_ty, span=sp),
+        name="x",
+        ty=i32,
+        span=sp,
+      ),
+      body=.Binary(
+        op="+",
+        lhs=.Local(t1, ty=i32, span=sp),
+        rhs=.Local(t1, ty=i32, span=sp),
+        ty=i32,
+        span=sp,
+      ),
+      result_ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  assert_true(simplify_core_expr(expr_copyprop, None) is Lit(Int("2"), ..))
+
+  // 2. Single-use pure `__t*` inlining (Step 2) newly enabled by `rebuild_local_redex`:
+  //    `let __t0 = Box { x: v }; let __t1 = __t0.x; use(__t1)` -> `use(v)`.
+  let expr_single_use : @elab.CoreExpr = .Let(
+    binder=t0,
+    mutable=false,
+    ty=box_ty,
+    val=.Record(
+      def=box_tid,
+      fields=[("x", .Local(v, ty=i32, span=sp))],
+      ty=box_ty,
+      span=sp,
+    ),
+    body=.Let(
+      binder=t1,
+      mutable=false,
+      ty=i32,
+      val=.Field(
+        record=.Local(t0, ty=box_ty, span=sp),
+        name="x",
+        ty=i32,
+        span=sp,
+      ),
+      body=bs_call("use", [(None, .Local(t1, ty=i32, span=sp))], i32, sp),
+      result_ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(expr_single_use, None) {
+    Call(args=[(_, Local(vid, ..))], ..) => assert_eq(vid.id(), v.id())
+    _ => fail("expected rebuild_local_redex to substitute single-use __t1 -> v")
+  }
+}
+
+///|
+test "discard non_discard_uses: preserves let _ = v across non-Local folds, LetPat tuple-split Wildcard, and immediate replacement" {
+  let sp = bs_span(560)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let i64 = @sema.Ty::Prim(.Int64)
+  let bty = @sema.Ty::Prim(.Bool)
+  let unit = @sema.Ty::Prim(.Unit)
+
+  let wild = bs_loc(73, "_")
+  let wild2 = bs_loc(74, "_")
+  let v = bs_loc(75, "v")
+  let w = bs_loc(76, "w")
+  let b = bs_loc(77, "b")
+  let m = bs_loc(78, "m")
+  let t0 = bs_loc(79, "__t0")
+
+  let v_e : @elab.CoreExpr = .Local(v, ty=i32, span=sp)
+  let w_e : @elab.CoreExpr = .Local(w, ty=i32, span=sp)
+  let m_e : @elab.CoreExpr = .Local(m, ty=i32, span=sp)
+  let lit_1 : @elab.CoreExpr = .Lit(.Int("1"), ty=i32, span=sp)
+  let unit_e : @elab.CoreExpr = .Lit(.Unit, ty=unit, span=sp)
+
+  // 1. `let _ = (v, 1).0; ()` -> folds to `let _ = v; ()` and MUST NOT elide.
+  let fold_tup_proj : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=.TupleIndex(
+      tuple=.Tuple(elems=[v_e, lit_1], ty=.Tuple([i32, i32]), span=sp),
+      index=0,
+      ty=i32,
+      span=sp,
+    ),
+    body=unit_e,
+    result_ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(fold_tup_proj, None) {
+    Let(binder=wb, val=Local(vid, ..), body=Lit(Unit, ..), ..) => {
+      assert_eq(wb.hint(), "_")
+      assert_eq(vid.id(), v.id())
+    }
+    _ => fail("expected `let _ = (v, 1).0; ()` to preserve `let _ = v`")
+  }
+
+  // 2. `let _ = (v : Int); ()` -> unwraps Ascribe and MUST NOT elide.
+  let fold_ascribe : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=.Ascribe(expr=v_e, target_ty=i32, span=sp),
+    body=unit_e,
+    result_ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(fold_ascribe, None) {
+    Let(binder=wb, val=Local(vid, ..), body=Lit(Unit, ..), ..) => {
+      assert_eq(wb.hint(), "_")
+      assert_eq(vid.id(), v.id())
+    }
+    _ => fail("expected `let _ = (v : Int); ()` to preserve `let _ = v`")
+  }
+
+  // 3. `let _ = if true { v } else { w }; ()` -> folds to `let _ = v; ()` and MUST NOT elide.
+  let fold_if : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=.If(
+      cond=.Lit(.Bool(true), ty=bty, span=sp),
+      then_=v_e,
+      else_=Some(w_e),
+      ty=i32,
+      span=sp,
+    ),
+    body=unit_e,
+    result_ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(fold_if, None) {
+    Let(binder=wb, val=Local(vid, ..), body=Lit(Unit, ..), ..) => {
+      assert_eq(wb.hint(), "_")
+      assert_eq(vid.id(), v.id())
+    }
+    _ => fail("expected `let _ = if true { v } else { w }; ()` to preserve `let _ = v`")
+  }
+
+  // 4. `LetPat(Wildcard, (v, 1).0, ())` -> MUST preserve `LetPat(Wildcard, v, ())`.
+  let letpat_fold : @elab.CoreExpr = .LetPat(
+    pat=.Wildcard,
+    val=.TupleIndex(
+      tuple=.Tuple(elems=[v_e, lit_1], ty=.Tuple([i32, i32]), span=sp),
+      index=0,
+      ty=i32,
+      span=sp,
+    ),
+    body=unit_e,
+    ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(letpat_fold, None) {
+    LetPat(pat=Wildcard, val=Local(vid, ..), body=Lit(Unit, ..), ..) =>
+      assert_eq(vid.id(), v.id())
+    _ => fail("expected LetPat(Wildcard, (v, 1).0, ()) to preserve LetPat(Wildcard, v, ())")
+  }
+
+  // 5. `LetPat(Tuple([Wildcard, Bind(b)]), Tuple([v, 1]), b)` MUST retain
+  //    `LetPat(Wildcard, v, ...)` when `v` has no other uses, and elide it when
+  //    `v` IS used in the body.
+  let split_unused : @elab.CoreExpr = .LetPat(
+    pat=.Tuple([.Wildcard, .Bind(b, ty=i32)]),
+    val=.Tuple(elems=[v_e, lit_1], ty=.Tuple([i32, i32]), span=sp),
+    body=.Local(b, ty=i32, span=sp),
+    ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(split_unused, None) {
+    LetPat(pat=Wildcard, val=Local(vid, ..), body=Lit(Int("1"), ..), ..) =>
+      assert_eq(vid.id(), v.id())
+    _ => fail("expected tuple-split Wildcard to retain unused Local(v)")
+  }
+
+  let split_used : @elab.CoreExpr = .LetPat(
+    pat=.Tuple([.Wildcard, .Bind(b, ty=i32)]),
+    val=.Tuple(elems=[v_e, lit_1], ty=.Tuple([i32, i32]), span=sp),
+    body=.Binary(
+      op="+",
+      lhs=.Local(b, ty=i32, span=sp),
+      rhs=v_e,
+      ty=i32,
+      span=sp,
+    ),
+    ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(split_used, None) {
+    Let(binder=bb, val=Lit(Int("1"), ..), body=Binary(op="+", ..), ..) =>
+      assert_eq(bb.id(), b.id())
+    _ => fail("expected tuple-split Wildcard to elide Local(v) when v is used elsewhere")
+  }
+
+  // 6. `try_inline_immediate` replacing `val` of `let _ = __t0` with `Local(m)`
+  //    (mutated `m` skips Step 2 and inlines via Step 7) MUST preserve `let _ = m`.
+  let imm_val_replace : @elab.CoreExpr = .Let(
+    binder=m,
+    mutable=true,
+    ty=i32,
+    val=lit_1,
+    body=.Let(
+      binder=t0,
+      mutable=false,
+      ty=i32,
+      val=m_e,
+      body=.Let(
+        binder=wild,
+        mutable=false,
+        ty=i32,
+        val=.Local(t0, ty=i32, span=sp),
+        body=unit_e,
+        result_ty=unit,
+        span=sp,
+      ),
+      result_ty=unit,
+      span=sp,
+    ),
+    result_ty=unit,
+    span=sp,
+  )
+  match simplify_core_expr(imm_val_replace, None) {
+    Let(
+      binder=mb,
+      mutable=true,
+      body=Let(binder=wb, val=Local(mid, ..), body=Lit(Unit, ..), ..),
+      ..,
+    ) => {
+      assert_eq(mb.id(), m.id())
+      assert_eq(wb.hint(), "_")
+      assert_eq(mid.id(), m.id())
+    }
+    _ => fail("expected immediate replacement into `let _ = __t0` to preserve `let _ = m`")
+  }
+
+  // 7. `try_inline_immediate` walking past an unchanged `let _ : Int64 = v`
+  //    into `body` passes `Preserve`, keeping `non_discard_uses(v) == 1` so an
+  //    outer redundant `let _ = v` still elides.
+  let imm_walk_past : @elab.CoreExpr = .Let(
+    binder=wild,
+    mutable=false,
+    ty=i32,
+    val=v_e,
+    body=.Let(
+      binder=t0,
+      mutable=false,
+      ty=i32,
+      val=bs_call("eff", [], i32, sp),
+      body=.Let(
+        binder=wild2,
+        mutable=false,
+        ty=i64,
+        val=v_e,
+        body=.Tuple(
+          elems=[.Local(t0, ty=i32, span=sp), v_e],
+          ty=.Tuple([i32, i32]),
+          span=sp,
+        ),
+        result_ty=.Tuple([i32, i32]),
+        span=sp,
+      ),
+      result_ty=.Tuple([i32, i32]),
+      span=sp,
+    ),
+    result_ty=.Tuple([i32, i32]),
+    span=sp,
+  )
+  match simplify_core_expr(imm_walk_past, None) {
+    Let(
+      binder=wb,
+      ty=Prim(Int64),
+      val=Local(vid, ..),
+      body=Tuple(elems=[Call(..), Local(vid2, ..)], ..),
+      ..,
+    ) => {
+      assert_eq(wb.hint(), "_")
+      assert_eq(vid.id(), v.id())
+      assert_eq(vid2.id(), v.id())
+    }
+    _ => fail("expected walk-past Preserve to keep non_discard_uses(v) accurate")
+  }
+}
+
+///|
+test "call_may_run_defaulted_param: blocks Lambda and LetFn callees with defaulted parameters" {
+  let sp = bs_span(720)
+  let i32 = @sema.Ty::Prim(.Int32)
+
+  let t0 = bs_loc(80, "__t0")
+  let p_a = bs_loc(81, "a")
+  let p_b = bs_loc(82, "b")
+  let helper = bs_loc(83, "helper")
+  let plain = bs_loc(84, "plain")
+
+  let t0_e : @elab.CoreExpr = .Local(t0, ty=i32, span=sp)
+  let lit_1 : @elab.CoreExpr = .Lit(.Int("1"), ty=i32, span=sp)
+  let eff_i = bs_call("eff", [], i32, sp)
+  let side_i = bs_call("side_def", [], i32, sp)
+  let fn_def_ty : @sema.Ty = .Arrow(
+    params=[i32, i32],
+    using_tys=[],
+    ret=i32,
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+  let fn_plain_ty : @sema.Ty = .Arrow(
+    params=[i32],
+    using_tys=[],
+    ret=i32,
+    err=.None,
+    is_async=false,
+    is_nocancel=false,
+  )
+
+  // 1. `Lambda` with a `Defaulted` parameter blocks when omitted, allows when supplied.
+  let lam_def : @elab.CoreExpr = .Lambda(
+    params=[bs_param(p_a, i32), bs_param(p_b, i32, kind=.Defaulted(side_i))],
+    body=.Binary(
+      op="+",
+      lhs=.Local(p_a, ty=i32, span=sp),
+      rhs=.Local(p_b, ty=i32, span=sp),
+      ty=i32,
+      span=sp,
+    ),
+    is_nocancel=false,
+    ty=fn_def_ty,
+    span=sp,
+  )
+  assert_true(call_may_run_defaulted_param(lam_def, [(None, t0_e)], None))
+  assert_false(
+    call_may_run_defaulted_param(
+      lam_def,
+      [(None, t0_e), (Some("b"), lit_1)],
+      None,
+    ),
+  )
+
+  // 2. `LetFn` with a `Defaulted` parameter is recorded in `OccTable.letfn_has_defaulted`
+  //    and blocks `try_inline_immediate` from reordering `eff()` across `side_def()`.
+  let letfn_def : @elab.CoreExpr = .LetFn(
+    binder=helper,
+    params=[bs_param(p_a, i32), bs_param(p_b, i32, kind=.Defaulted(side_i))],
+    ret=i32,
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+    fn_body=.Binary(
+      op="+",
+      lhs=.Local(p_a, ty=i32, span=sp),
+      rhs=.Local(p_b, ty=i32, span=sp),
+      ty=i32,
+      span=sp,
+    ),
+    body=.Let(
+      binder=t0,
+      mutable=false,
+      ty=i32,
+      val=eff_i,
+      body=.Call(
+        callee=.Local(helper, ty=fn_def_ty, span=sp),
+        args=[(None, t0_e)],
+        ty=i32,
+        span=sp,
+      ),
+      result_ty=i32,
+      span=sp,
+    ),
+    ty=i32,
+    span=sp,
+  )
+  let occ_def = analyze_occ(letfn_def)
+  assert_true(occ_def.letfn_has_defaulted.contains(helper.id()))
+  assert_true(
+    call_may_run_defaulted_param(
+      .Local(helper, ty=fn_def_ty, span=sp),
+      [(None, t0_e)],
+      None,
+      occ=Some(occ_def),
+    ),
+  )
+  assert_true(simplify_core_expr(letfn_def, None) is LetFn(body=Let(..), ..))
+
+  // 3. `LetFn` without defaulted parameters allows immediate inlining.
+  let letfn_plain : @elab.CoreExpr = .LetFn(
+    binder=plain,
+    params=[bs_param(p_a, i32)],
+    ret=i32,
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+    fn_body=.Local(p_a, ty=i32, span=sp),
+    body=.Let(
+      binder=t0,
+      mutable=false,
+      ty=i32,
+      val=eff_i,
+      body=.Call(
+        callee=.Local(plain, ty=fn_plain_ty, span=sp),
+        args=[(None, t0_e)],
+        ty=i32,
+        span=sp,
+      ),
+      result_ty=i32,
+      span=sp,
+    ),
+    ty=i32,
+    span=sp,
+  )
+  let occ_plain = analyze_occ(letfn_plain)
+  assert_false(occ_plain.letfn_has_defaulted.contains(plain.id()))
+  assert_true(
+    simplify_core_expr(letfn_plain, None)
+    is LetFn(body=Call(args=[(_, Call(..))], ..), ..),
+  )
+}
+
+///|
+test "OccTable.uses: shadowed LocalId does not undercount outer binding in CopyProp or single-use temp inlining" {
+  let sp = bs_span(820)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let unit = @sema.Ty::Prim(.Unit)
+
+  let dup_cp = bs_loc(85, "__t0")
+  let dup_su = bs_loc(86, "__t0")
+  let x = bs_loc(87, "x")
+
+  // 1. Inner CopyProp candidate (`Lit(Unit)`) sharing LocalId 85 with an outer
+  //    binding MUST NOT decrement outer uses to 0 or wildcard/elide outer binding.
+  let shadowed_copyprop : @elab.CoreExpr = .Let(
+    binder=dup_cp,
+    mutable=false,
+    ty=i32,
+    val=bs_call("side_a", [], i32, sp),
+    body=.Seq(
+      stmts=[
+        .Let(
+          binder=dup_cp,
+          mutable=false,
+          ty=unit,
+          val=.Lit(.Unit, ty=unit, span=sp),
+          body=bs_call(
+            "use_u",
+            [(None, .Local(dup_cp, ty=unit, span=sp))],
+            unit,
+            sp,
+          ),
+          result_ty=unit,
+          span=sp,
+        ),
+      ],
+      last=bs_call(
+        "use_i",
+        [(None, .Local(dup_cp, ty=i32, span=sp))],
+        i32,
+        sp,
+      ),
+      ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(shadowed_copyprop, None) {
+    Let(binder=ob, ..) => {
+      assert_eq(ob.id(), dup_cp.id())
+      assert_eq(ob.hint(), "__t0")
+    }
+    _ => fail("expected outer shadowed LocalId binding to be preserved after CopyProp check")
+  }
+
+  // 2. Inner single-use pure candidate (`x + 1` with 0 inner uses, 1 outer use ->
+  //    total `uses_pre == 1`, `bound_id_count == 2`) MUST NOT steal the outer use.
+  let shadowed_single_use : @elab.CoreExpr = .Let(
+    binder=dup_su,
+    mutable=false,
+    ty=i32,
+    val=bs_call("side_a", [], i32, sp),
+    body=.Seq(
+      stmts=[
+        .Let(
+          binder=dup_su,
+          mutable=false,
+          ty=i32,
+          val=.Binary(
+            op="+",
+            lhs=.Local(x, ty=i32, span=sp),
+            rhs=.Lit(.Int("1"), ty=i32, span=sp),
+            ty=i32,
+            span=sp,
+          ),
+          body=.Lit(.Int("42"), ty=i32, span=sp),
+          result_ty=i32,
+          span=sp,
+        ),
+      ],
+      last=bs_call(
+        "use_i",
+        [(None, .Local(dup_su, ty=i32, span=sp))],
+        i32,
+        sp,
+      ),
+      ty=i32,
+      span=sp,
+    ),
+    result_ty=i32,
+    span=sp,
+  )
+  match simplify_core_expr(shadowed_single_use, None) {
+    Let(binder=ob, ..) => {
+      assert_eq(ob.id(), dup_su.id())
+      assert_eq(ob.hint(), "__t0")
+    }
+    _ => fail("expected outer shadowed LocalId binding to be preserved after single-use check")
+  }
+}
+
+///|
+test "collect_closure_captured: top-level Passthrough and Raw at depth 0 prevent mut-local snapshotting" {
+  let sp = bs_span(900)
+  let i32 = @sema.Ty::Prim(.Int32)
+  let str_ty = @sema.Ty::Prim(.String)
+  let unit = @sema.Ty::Prim(.Unit)
+  let pair_ss : @sema.Ty = .Tuple([str_ty, str_ty])
+  let tri_ty : @sema.Ty = .Tuple([str_ty, i32, str_ty])
+
+  let m = bs_loc(90, "m")
+  let m_e : @elab.CoreExpr = .Local(m, ty=pair_ss, span=sp)
+  let pair_lit : @elab.CoreExpr = .Tuple(
+    elems=[
+      .Lit(.String("a"), ty=str_ty, span=sp),
+      .Lit(.String("b"), ty=str_ty, span=sp),
+    ],
+    ty=pair_ss,
+    span=sp,
+  )
+  let agg : @elab.CoreExpr = .Tuple(
+    elems=[
+      .TupleIndex(tuple=m_e, index=0, ty=str_ty, span=sp),
+      bs_call("bump", [], i32, sp),
+      .TupleIndex(tuple=m_e, index=1, ty=str_ty, span=sp),
+    ],
+    ty=tri_ty,
+    span=sp,
+  )
+  let mk_body = fn(stmt : @elab.CoreExpr) -> @elab.CoreExpr {
+    .Let(
+      binder=m,
+      mutable=true,
+      ty=pair_ss,
+      val=pair_lit,
+      body=.Seq(stmts=[stmt], last=agg, ty=tri_ty, span=sp),
+      result_ty=tri_ty,
+      span=sp,
+    )
+  }
+
+  // 1. Control: without closure capture or opaque nodes, `mut m` IS snapshotted.
+  let clean_fn = bs_fn_decl(
+    "clean_mut_snap",
+    [],
+    tri_ty,
+    mk_body(bs_call("noop", [], unit, sp)),
+    sp,
+  )
+  match hoist_interleaved_destruct_decl(clean_fn) {
+    Func(body=Let(body=Seq(last=Let(binder=sb, ..), ..), ..), ..) =>
+      assert_eq(sb.hint(), "__snap_m")
+    _ => fail("expected non-captured mut local to be snapshotted")
+  }
+
+  // 2. Top-level `Passthrough` at depth 0 marks `m` as potentially closure-captured
+  //    and blocks snapshotting.
+  let pt_body = mk_body(
+    .Passthrough(code="register(fn() { m = (\"c\", \"d\") })", ty=unit, span=sp),
+  )
+  let mut_pt : Map[Int32, Bool] = Map([])
+  collect_mutated_locals(pt_body, using out = mut_pt)
+  assert_true(collect_closure_captured(pt_body, mut_pt).contains(m.id()))
+  let pt_fn = bs_fn_decl("pt_mut_no_snap", [], tri_ty, pt_body, sp)
+  assert_true(
+    hoist_interleaved_destruct_decl(pt_fn)
+    is Func(body=Let(body=Seq(last=Tuple(..), ..), ..), ..),
+  )
+
+  // 3. Top-level `Raw` at depth 0 likewise marks `m` and blocks snapshotting.
+  let raw_body = mk_body(
+    .Raw(code="register(fn() { m = (\"c\", \"d\") })", ty=unit, span=sp),
+  )
+  let mut_raw : Map[Int32, Bool] = Map([])
+  collect_mutated_locals(raw_body, using out = mut_raw)
+  assert_true(collect_closure_captured(raw_body, mut_raw).contains(m.id()))
+  let raw_fn = bs_fn_decl("raw_mut_no_snap", [], tri_ty, raw_body, sp)
+  assert_true(
+    hoist_interleaved_destruct_decl(raw_fn)
+    is Func(body=Let(body=Seq(last=Tuple(..), ..), ..), ..),
+  )
+}
+

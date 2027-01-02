@@ -1,0 +1,417 @@
+///|
+priv struct MonoCallSink {
+  active : Array[(@sema.Ty, @sema.MatchTyPat)]
+  out : Array[MonoCallEdge]
+}
+
+///|
+priv struct MonoPassCtx {
+  match_env : @sema.MatchTypeEnv
+  sema_env : @sema.Env
+  pkg_aliases : Map[String, String]
+  fn_sigs : Map[String, CstFnSig]
+  fn_deferred_distinct : Map[String, Array[(@sema.Ty, @sema.Ty, @syn.Span)]]
+  tolerant : Bool
+  diagnostics : Array[Diagnostic]
+}
+
+///|
+fn core_expr_uses_inline_match(expr : CoreExpr) -> Bool {
+  any_core_expr(expr, fn(e) { e is InlineMatch(..) })
+}
+
+///|
+/// Picks the active `InlineMatch` `(scrutinee, pat)` refinement whose strict
+/// sub-pattern variables actually appear in `mono_targs` (so nested `InlineMatch`
+/// blocks preserve the decreasing `Tail < Cur` witness).
+fn pick_matching_refinement(
+  active : Array[(@sema.Ty, @sema.MatchTyPat)],
+  mono_targs : Array[@sema.Ty],
+) -> #(scrut : @sema.Ty?, pat : @sema.MatchTyPat?) {
+  let arg_params : Array[String] = []
+  for ta in mono_targs {
+    if ta is Param(vn) && !arg_params.contains(vn) {
+      arg_params.push(vn)
+    }
+  }
+  let mut i = active.length() - 1
+  while i >= 0 {
+    let (scrut, pat) = active[i]
+    let sub_vars : Array[String] = []
+    collect_strict_sub_vars_pat(pat, false, sub_vars)
+    for sv in sub_vars {
+      if arg_params.contains(sv) {
+        return #(scrut = Some(scrut), pat = Some(pat))
+      }
+    }
+    i -= 1
+  }
+  if active.is_empty() {
+    #(scrut = None, pat = None)
+  } else {
+    let last = active[active.length() - 1]
+    #(scrut = Some(last.0), pat = Some(last.1))
+  }
+}
+
+///|
+fn push_inline_match_refinements(
+  scrut : @sema.Ty,
+  pat : @sema.MatchTyPat,
+  active : Array[(@sema.Ty, @sema.MatchTyPat)],
+) -> Unit {
+  active.push((scrut, pat))
+  match (scrut, pat) {
+    (Tuple(ss), TupleExact(ps)) => {
+      let n = if ss.length() < ps.length() { ss.length() } else { ps.length() }
+      for i in 0..<n {
+        push_inline_match_refinements(ss[i], ps[i], active)
+      }
+    }
+    (NamedTuple(sfs), NamedExact(pfs)) =>
+      for pf in pfs {
+        for sf in sfs {
+          if sf.0 == pf.0 {
+            push_inline_match_refinements(sf.1, pf.1, active)
+            break
+          }
+        }
+      }
+    (Option(st), Option(pp)) => push_inline_match_refinements(st, pp, active)
+    (Named(def=sd, args=sas), Nominal(def=pd, args=pas)) =>
+      if @sema.same_type_id(sd, pd) {
+        let n = if sas.length() < pas.length() {
+          sas.length()
+        } else {
+          pas.length()
+        }
+        for i in 0..<n {
+          push_inline_match_refinements(sas[i], pas[i], active)
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Extracts `MonoCallEdge`s from a function body for `MonoCollector::check_growth_cycles`.
+fn collect_mono_call_edges(expr : CoreExpr) using (
+  sink : MonoCallSink,
+) -> Unit {
+  match expr {
+    Call(callee~, span~, ..) => {
+      if callee is Global(name~, ty~, ..) {
+        if ty is Named(def~, args=mono_targs) &&
+          def.pkg == "__graft" &&
+          (def.name == "MonoArgs" || def.name == "InferredMonoArgs") {
+          let #(scrut~, pat~) = pick_matching_refinement(
+            sink.active,
+            mono_targs,
+          )
+          sink.out.push(
+            MonoCallEdge::new(
+              callee_id=name,
+              arg_exprs=mono_targs,
+              when_scrutinee?=scrut,
+              when_pat?=pat,
+              span~,
+            ),
+          )
+        }
+      }
+      visit_core_expr_children(expr, fn(c) { collect_mono_call_edges(c) })
+    }
+    InlineMatch(scrutinee~, arms~, ..) =>
+      for arm in arms {
+        let base_len = sink.active.length()
+        push_inline_match_refinements(scrutinee, arm.pat, sink.active)
+        collect_mono_call_edges(arm.body)
+        while sink.active.length() > base_len {
+          ignore(sink.active.pop())
+        }
+      }
+    _ => visit_core_expr_children(expr, fn(c) { collect_mono_call_edges(c) })
+  }
+}
+
+///|
+fn is_sealed_tuple_constraint(
+  constraint : String,
+  pkg_aliases : Map[String, String],
+) -> Bool {
+  let c = constraint.trim().to_owned()
+  if c == "Tuple" || c == "NamedTuple" || c == "Label" {
+    return true
+  }
+  if c.has_prefix("@") {
+    match c.find(".") {
+      Some(dot_idx) if dot_idx > 1 => {
+        let alias_ = c.clamped_view(start=1, end=dot_idx).to_owned()
+        let bare = c.clamped_view(start=dot_idx + 1, end=c.length()).to_owned()
+        let resolved_pkg = pkg_aliases.get(alias_).unwrap_or(alias_)
+        return @sema.is_tuple_intrinsic_pkg(resolved_pkg) &&
+          (bare == "Tuple" || bare == "NamedTuple" || bare == "Label")
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn ty_is_concrete_mono_arg(ty : @sema.Ty) -> Bool {
+  !(ty is Error) && !cst_ty_contains_param(ty) && !ty.contains_meta()
+}
+
+///|
+fn run_mono_collector_pass(
+  file_results : Array[ElabFileResult],
+  mono_templates : Array[CoreDecl],
+) using (mp : MonoPassCtx) -> Unit raise ElabError {
+  let mono_collector = MonoCollector::new(
+    match_env=mp.match_env,
+    sema_env=mp.sema_env,
+  )
+  let local_paths : Map[String, Bool] = Map([])
+  for f in file_results {
+    if !f.is_test_file {
+      local_paths[f.path] = true
+    }
+  }
+  let has_any_mono_sig = !mono_templates.is_empty() ||
+    !mp.fn_deferred_distinct.is_empty() ||
+    mp.fn_sigs.values().any(fn(s) { s.is_mono || s.has_mono_attr })
+  fn register_func_in_mono_collector(decl : CoreDecl) -> Unit raise ElabError {
+    guard decl is Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      params~,
+      ret~,
+      err~,
+      body~,
+      attrs~,
+      span~,
+      ..
+    ) else {
+      return
+    }
+    if !local_paths.contains(span.file) {
+      return
+    }
+    let is_pub = match vis {
+      PubReadonly | PubAll | PubOpen => true
+      _ => false
+    }
+    let has_mono_attr = attrs.any(
+      fn(a) {
+        let t = a.trim().to_owned()
+        @attr.is_graft_directive(t, "monomorph") ||
+        @attr.is_graft_directive(t, "intrinsic") ||
+        @attr.is_graft_directive(t, "export_mbt") ||
+        t.has_prefix("#doc(hidden)")
+      },
+    )
+    let tp_names = type_params.map(fn(tp) { tp.name })
+    let sealed_tps : Array[String] = []
+    for tp in type_params {
+      for c in tp.constraints {
+        if is_sealed_tuple_constraint(c, mp.pkg_aliases) &&
+          !sealed_tps.contains(tp.name) {
+          sealed_tps.push(tp.name)
+        }
+      }
+    }
+    // Evaluate param/ret types so concrete reduced Match Types (e.g. `Map[#(a: Int), Option[_]]`)
+    // do not spuriously trigger `E-PUB-MONO-REQUIRED`.
+    let eval_ptys = params.map(
+      fn(p) {
+        if ty_has_reducible_type_level(p.ty) {
+          mp.match_env.eval(p.ty, sema_env=mp.sema_env, span~) catch {
+            _ => p.ty
+          }
+        } else {
+          p.ty
+        }
+      },
+    )
+    let eval_ret = if ty_has_reducible_type_level(ret) {
+      mp.match_env.eval(ret, sema_env=mp.sema_env, span~) catch {
+        _ => ret
+      }
+    } else {
+      ret
+    }
+    let eval_err : @sema.ErrTy = match err {
+      Typed(et) =>
+        if ty_has_reducible_type_level(et) {
+          .Typed(
+            mp.match_env.eval(et, sema_env=mp.sema_env, span~) catch {
+              _ => et
+            },
+          )
+        } else {
+          err
+        }
+      MaybeError(et) =>
+        if ty_has_reducible_type_level(et) {
+          .MaybeError(
+            mp.match_env.eval(et, sema_env=mp.sema_env, span~) catch {
+              _ => et
+            },
+          )
+        } else {
+          err
+        }
+      other => other
+    }
+    let uses_im = !type_params.is_empty() && core_expr_uses_inline_match(body)
+    let def_id = match owner {
+      Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+      None => name
+    }
+    let calls : Array[MonoCallEdge] = []
+    if has_any_mono_sig &&
+      (!type_params.is_empty() ||
+        has_mono_attr ||
+        !sealed_tps.is_empty() ||
+        uses_im) {
+      given cur_sink : MonoCallSink = { active: [], out: calls, }
+      collect_mono_call_edges(body)
+    }
+    if is_pub && !has_mono_attr && !type_params.is_empty() {
+      for edge in calls {
+        let callee_is_mono = match mp.fn_sigs.get(edge.callee_id) {
+          Some(sig) => sig.is_mono || sig.has_mono_attr
+          None => false
+        }
+        if callee_is_mono &&
+          edge.arg_exprs.any(fn(a) { cst_ty_contains_param(a) }) {
+          raise PubMonoRequired(def_id~, span~)
+        }
+      }
+    }
+    let deferred_distinct_checks = mp.fn_deferred_distinct
+      .get(def_id)
+      .unwrap_or([])
+    let mdef = MonoFnDef::new(
+      def_id~,
+      is_pub~,
+      has_monomorph_attr=has_mono_attr,
+      type_params=tp_names,
+      sealed_type_params=sealed_tps,
+      param_tys=eval_ptys,
+      ret_ty=eval_ret,
+      err=eval_err,
+      uses_inline_match=uses_im,
+      calls~,
+      deferred_distinct_checks~,
+      span~,
+    )
+    mono_collector.register(mdef)
+  }
+
+  for f in file_results {
+    if f.is_test_file {
+      continue
+    }
+    for d in f.decls {
+      if mono_templates.is_empty() && mp.fn_deferred_distinct.is_empty() {
+        // When no mono templates or deferred distinct checks exist, only public functions can violate `PubMonoRequired`.
+        if d is Func(vis~, ..) {
+          let is_pub = match vis {
+            PubReadonly | PubAll | PubOpen => true
+            _ => false
+          }
+          if !is_pub {
+            continue
+          }
+        } else {
+          continue
+        }
+      }
+      register_func_in_mono_collector(d) catch {
+        e =>
+          if mp.tolerant {
+            mp.diagnostics.push(e.to_diagnostic())
+          } else {
+            raise e
+          }
+      }
+    }
+  }
+  if mono_templates.is_empty() && mp.fn_deferred_distinct.is_empty() {
+    return
+  }
+  for mt in mono_templates {
+    register_func_in_mono_collector(mt) catch {
+      e =>
+        if mp.tolerant {
+          mp.diagnostics.push(e.to_diagnostic())
+        } else {
+          raise e
+        }
+    }
+  }
+  let root_edges : Array[MonoCallEdge] = []
+  let collect_decl_roots = fn(d : CoreDecl) -> Unit {
+    given cur_sink : MonoCallSink = { active: [], out: root_edges, }
+    match d {
+      Func(body~, ..) => collect_mono_call_edges(body)
+      Impl(body~, ..) => collect_mono_call_edges(body)
+      AssocImpl(methods~, ..) | HktImpl(methods~, ..) =>
+        for m in methods {
+          if m is Func(body~, ..) {
+            collect_mono_call_edges(body)
+          }
+        }
+      Test(body~, ..) => collect_mono_call_edges(body)
+      Const(value~, ..) | Let(value~, ..) => collect_mono_call_edges(value)
+      _ => ()
+    }
+  }
+  for f in file_results {
+    for d in f.decls {
+      collect_decl_roots(d)
+    }
+  }
+  let roots : Array[MonoKey] = []
+  for edge in root_edges {
+    if mono_collector.lookup(edge.callee_id) is Some(def) &&
+      !edge.arg_exprs.is_empty() &&
+      edge.arg_exprs.length() == def.type_params.length() &&
+      edge.arg_exprs.all(ty_is_concrete_mono_arg) {
+      roots.push(
+        {
+          def_id: edge.callee_id,
+          concrete_args: edge.arg_exprs,
+          trait_providers: edge.trait_providers,
+        },
+      )
+    }
+  }
+  if roots.is_empty() {
+    mono_collector.check_growth_cycles() catch {
+      e =>
+        if mp.tolerant {
+          mp.diagnostics.push(e.to_diagnostic())
+        } else {
+          raise e
+        }
+    }
+  } else {
+    ignore(
+      mono_collector.collect(roots) catch {
+        e => {
+          if mp.tolerant {
+            mp.diagnostics.push(e.to_diagnostic())
+          } else {
+            raise e
+          }
+          []
+        }
+      },
+    )
+  }
+}

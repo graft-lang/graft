@@ -1,0 +1,3013 @@
+///|
+/// Concurrency-safe in-process `graft/vm` macro package loader with persistent
+/// disk bytecode caching (`$XDG_CACHE_HOME/graft/plugins/<alias>_<hash>.gvm`).
+///
+/// Caches immutable `@vm.ModuleSnapshot` instances keyed by `(alias_, abs_dir, content_hash)`
+/// computed via `@vm.fingerprint_packages`, and spawns a fresh isolated VM per compilation
+/// invocation so parallel workspace builds (`@async.all`) never share mutable VM state.
+priv struct CachedMacroSnapshot {
+  alias_ : String
+  abs_dir : String
+  dep_dirs : Array[String]
+  raw_closure_fp : String
+  content_hash : UInt64
+  effective_hash : UInt64
+  full_fingerprint : String
+  snapshot : @vm.ModuleSnapshot
+  macro_defs : Array[@lsp.MacroDefLocation]
+  locations_loaded : Bool
+}
+
+///|
+/// Ambient macro snapshot caching coordinates threaded into cache helpers via `using`/`given`.
+priv struct MacroCacheCtx {
+  alias_ : String
+  abs_dir : String
+  include_locations : Bool
+}
+
+///|
+fn u64_to_hex(v : UInt64) -> String {
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder()
+  for i in 0..<16 {
+    let shift = (15 - i) * 4
+    let nib = ((v >> shift) & 0xfUL).to_int()
+    if digits.code_unit_at(nib).to_int().to_char() is Some(ch) {
+      sb.write_char(ch)
+    }
+  }
+  sb.to_string()
+}
+
+///|
+fn sanitize_plugin_cache_alias(alias_ : String) -> String {
+  if alias_.is_empty() {
+    return "plugin"
+  }
+  let sb = StringBuilder()
+  for i in 0..<alias_.length() {
+    let cu = alias_.code_unit_at(i).to_int()
+    let safe = (cu >= 0x61 && cu <= 0x7a) ||
+      (cu >= 0x41 && cu <= 0x5a) ||
+      (cu >= 0x30 && cu <= 0x39) ||
+      cu == 0x5f ||
+      cu == 0x2d
+    if safe {
+      if cu.to_char() is Some(ch) {
+        sb.write_char(ch)
+      }
+    } else {
+      sb.write_char('_')
+    }
+  }
+  let s = sb.to_string()
+  if s.is_empty() {
+    "plugin"
+  } else {
+    s
+  }
+}
+
+///|
+/// Resolves the persistent plugin bytecode cache directory:
+/// `$XDG_CACHE_HOME/graft/plugins` (falling back to `$HOME/.cache/graft/plugins`).
+fn resolve_plugin_cache_dir() -> String? {
+  match @env.get_env_var("XDG_CACHE_HOME") {
+    Some(xdg) if !xdg.is_empty() => return Some(join_path(xdg, "graft/plugins"))
+    _ => ()
+  }
+  match @env.get_env_var("HOME") {
+    Some(home) if !home.is_empty() =>
+      return Some(join_path(home, ".cache/graft/plugins"))
+    _ => ()
+  }
+  None
+}
+
+///|
+/// Returns the canonical `.gvm` bytecode cache file path for `(alias_, full_fingerprint)`.
+fn plugin_cache_path(alias_ : String, full_fingerprint : String) -> String? {
+  guard resolve_plugin_cache_dir() is Some(dir) else { return None }
+  let safe_alias = sanitize_plugin_cache_alias(alias_)
+  let hash_hex = if full_fingerprint.length() >= 32 {
+    full_fingerprint.clamped_view(start=0, end=32).to_owned()
+  } else {
+    full_fingerprint
+  }
+  Some(
+    join_path(
+      dir,
+      @graft_macros.fmt_str!("{:s}_{:s}.gvm", safe_alias, hash_hex),
+    ),
+  )
+}
+
+///|
+/// Reads and validates a cached `@vm.Module` from disk, verifying magic, checksum,
+/// structure, and `expected_hash`. Removes corrupt or mismatched files.
+async fn read_cached_vm_module(
+  path : String,
+  expected_hash : UInt64,
+) -> @vm.Module? noraise {
+  let exists = @fs.exists(path) catch {
+    _ => false
+  }
+  if !exists {
+    return None
+  }
+  let raw = @fs.read_binary(path) catch {
+    _ => return None
+  }
+  if @vm.Module::from_bytes(raw) is Some(mod_) &&
+    mod_.content_hash() == expected_hash {
+    return Some(mod_)
+  }
+  @fs.remove(path, allow_missing=true) catch {
+    _ => ()
+  }
+  None
+}
+
+///|
+/// Persists a compiled `@vm.Module` atomically to `path` via a unique sibling temp
+/// file and `rename(..., replace=true)`, leaving no partial files on failure.
+async fn write_cached_vm_module(
+  path : String,
+  module_ : @vm.Module,
+) -> Unit noraise {
+  let dir = parent_dir(path)
+  @fs.mkdir(dir, recursive=true, allow_existing=true) catch {
+    _ => return
+  }
+  let bytes = module_.to_bytes() catch {
+    _ => return
+  }
+  let mut tmp_path = ""
+  let mut created = false
+  for attempt in 0..<16 {
+    let tag = next_atomic_tmp_tag(module_.content_hash(), attempt)
+    let cand = @graft_macros.fmt_str!("{:s}.tmp.{:s}", path, tag)
+    let ok = try {
+      @fs.write_binary(cand, bytes[:], create_mode=CreateNew)
+      true
+    } catch {
+      _ => false
+    }
+    if ok {
+      tmp_path = cand
+      created = true
+      break
+    }
+  }
+  if !created {
+    return
+  }
+  let renamed = try {
+    @fs.rename(tmp_path, path, replace=true)
+    true
+  } catch {
+    _ => false
+  }
+  if !renamed {
+    @fs.remove(tmp_path, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+}
+
+///|
+fn gkind_is(actual : @cst.GKind, expected : @cst.GKind) -> Bool {
+  actual == expected
+}
+
+///|
+priv struct SigFormatState {
+  tokens : Array[(String, Bool)]
+  mut started : Bool
+  mut pending_space : Bool
+  mut stopped : Bool
+}
+
+///|
+fn collect_sig_tokens(
+  node : @coppice.SyntaxNode,
+  state : SigFormatState,
+) -> Unit {
+  for el in node.children_with_tokens() {
+    if state.stopped {
+      return
+    }
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk.is_trivia() ||
+          tk.is_comment() ||
+          gkind_is(tk, .DocComment) ||
+          gkind_is(tk, .LineComment) ||
+          gkind_is(tk, .BlockSep) {
+          if state.started {
+            state.pending_space = true
+          }
+          continue
+        }
+        if gkind_is(tk, .LBrace) {
+          state.stopped = true
+          return
+        }
+        let text = tok.text()
+        if text.is_empty() {
+          continue
+        }
+        if (text == ")" || text == "]") && !state.tokens.is_empty() {
+          let last_idx = state.tokens.length() - 1
+          if state.tokens[last_idx].0 == "," {
+            ignore(state.tokens.pop())
+          }
+        }
+        let prev_text = if state.tokens.is_empty() {
+          ""
+        } else {
+          state.tokens[state.tokens.length() - 1].0
+        }
+        let suppress_space = !state.started ||
+          text == "," ||
+          text == ";" ||
+          text == "~" ||
+          text == ")" ||
+          text == "]" ||
+          prev_text == "(" ||
+          prev_text == "["
+        let space_before = state.pending_space && !suppress_space
+        state.tokens.push((text, space_before))
+        state.started = true
+        state.pending_space = false
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if gkind_is(sk, .Attr) {
+          continue
+        }
+        if gkind_is(sk, .BlockExpr) {
+          state.stopped = true
+          return
+        }
+        collect_sig_tokens(sub, state)
+      }
+    }
+  }
+}
+
+///|
+fn extract_fn_signature(item : @coppice.SyntaxNode) -> String {
+  let state : SigFormatState = {
+    tokens: [],
+    started: false,
+    pending_space: false,
+    stopped: false,
+  }
+  collect_sig_tokens(item, state)
+  let sb = StringBuilder()
+  for entry in state.tokens {
+    if entry.1 {
+      sb.write_char(' ')
+    }
+    sb.write_string(entry.0)
+  }
+  sb.to_string().trim().to_owned()
+}
+
+///|
+fn extract_fn_item_key(item : @coppice.SyntaxNode) -> String {
+  let mut saw_fn = false
+  let mut saw_cc = false
+  let mut owner = ""
+  let mut name = ""
+  for el in item.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if gkind_is(tk, .KwFn) {
+          saw_fn = true
+        } else if saw_fn && gkind_is(tk, .ColonColon) {
+          saw_cc = true
+        } else if saw_fn &&
+          (gkind_is(tk, .Ident) || gkind_is(tk, .UpperIdent)) {
+          if saw_cc {
+            owner = name
+            name = tok.text()
+            saw_cc = false
+          } else if name.is_empty() {
+            name = tok.text()
+          }
+        } else if saw_fn && (gkind_is(tk, .LParen) || gkind_is(tk, .LBrace)) {
+          break
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if gkind_is(sk, .ParamList) || gkind_is(sk, .BlockExpr) {
+          break
+        }
+      }
+    }
+  }
+  if owner.is_empty() {
+    name
+  } else {
+    @graft_macros.fmt_str!("{:s}::{:s}", owner, name)
+  }
+}
+
+///|
+fn fn_item_attr_insert_offset(item : @coppice.SyntaxNode) -> Int32 {
+  for el in item.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if !tk.is_trivia() && !tk.is_comment() {
+          return tok.text_range().start().to_int()
+        }
+      }
+      Node(sub) => return sub.text_range().start().to_int()
+    }
+  }
+  item.text_range().start().to_int()
+}
+
+///|
+fn extract_helpers_from_attr_text(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  guard raw.find("helpers") is Some(hpos) else { return out }
+  let rest = raw.clamped_view(start=hpos + 7).to_owned()
+  guard rest.find("[") is Some(lb) else { return out }
+  let after_lb = rest.clamped_view(start=lb + 1).to_owned()
+  guard after_lb.find("]") is Some(rb) else { return out }
+  let inside = after_lb.clamped_view(start=0, end=rb).to_owned()
+  let mut i : Int32 = 0
+  let len = inside.length()
+  while i < len {
+    if inside.code_unit_at(i).to_int() == 0x22 {
+      let start = i + 1
+      i += 1
+      while i < len && inside.code_unit_at(i).to_int() != 0x22 {
+        if inside.code_unit_at(i).to_int() == 0x5c && i + 1 < len {
+          i += 2
+        } else {
+          i += 1
+        }
+      }
+      if i < len && i > start {
+        let h = inside.clamped_view(start~, end=i).to_owned()
+        if !h.is_empty() && !out.contains(h) {
+          out.push(h)
+        }
+      }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
+///|
+fn extract_graft_macro_attr_info(attr_node : @coppice.SyntaxNode) -> #(
+  kind : String,
+  name : String,
+  helpers : Array[String],
+  offset : @coppice.TextSize,
+)? {
+  let path_parts : Array[String] = []
+  let mut paren_node : @coppice.SyntaxNode? = None
+  for el in attr_node.children_with_tokens() {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if !tk.is_trivia() {
+          path_parts.push(tok.text())
+        }
+      }
+      Node(sub) =>
+        if gkind_is(@cst.GKind::from_raw(sub.kind()), .ParenGroup) {
+          paren_node = Some(sub)
+          break
+        }
+    }
+  }
+  let kind = match path_parts.join("") {
+    "#graft.decl_elab" => "decl_elab"
+    "#graft.body_elab" => "body_elab"
+    "#graft.term_elab" => "term_elab"
+    "#graft.ide_elab" => "ide_elab"
+    _ => return None
+  }
+  guard paren_node is Some(pg) else { return None }
+  let helpers = extract_helpers_from_attr_text(attr_node.text())
+  for el in pg.descendants_with_tokens() {
+    if el is Token(tok) &&
+      gkind_is(@cst.GKind::from_raw(tok.kind()), .StringLit) {
+      let raw = tok.text()
+      if raw.length() >= 2 &&
+        raw.code_unit_at(0) == 0x22 &&
+        raw.code_unit_at(raw.length() - 1) == 0x22 {
+        let mname = raw.clamped_view(start=1, end=raw.length() - 1).to_owned()
+        if !mname.is_empty() {
+          let name_off = @coppice.TextSize::from_int(
+            tok.text_range().start().to_int() + 1,
+          )
+          return Some(#(kind~, name = mname, helpers~, offset = name_off))
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Scans a macro package directory via `@cst.parse_cst` (0 VM compilation) to extract
+/// `ExportMacrosMeta` (`attrs`, `bodies`, `terms`, `ides`, `helpers`) for `.gmbti`
+/// generation and LSP 0-VM completion fallback.
+async fn scan_macro_dir_exports_cst(
+  plugin_dir : String,
+  rel_path : String,
+) -> @iface.ExportMacrosMeta noraise {
+  let attrs : Array[String] = []
+  let bodies : Array[String] = []
+  let terms : Array[String] = []
+  let ides : Array[String] = []
+  let helpers : Array[String] = []
+  let push_uniq = fn(dst : Array[String], v : String) {
+    if !v.is_empty() && !dst.contains(v) {
+      dst.push(v)
+    }
+  }
+  let entries = @fs.readdir(plugin_dir, sort=true) catch {
+    _ => []
+  }
+  for name in entries {
+    if is_test_source_name(name) || is_graft_emitted_mbt(name) {
+      continue
+    }
+    if !name.has_suffix(".mbt") && !name.has_suffix(".gmbt") {
+      continue
+    }
+    let full = join_path(plugin_dir, name)
+    if is_dir(full) {
+      continue
+    }
+    let src = @fs.read_text(full) catch {
+      _ => continue
+    }
+    if !src.contains("_elab") {
+      continue
+    }
+    let parsed = @cst.parse_cst(src)
+    for item in parsed.root.children() {
+      if !gkind_is(@cst.GKind::from_raw(item.kind()), .FnItem) {
+        continue
+      }
+      for child in item.children() {
+        if gkind_is(@cst.GKind::from_raw(child.kind()), .Attr) {
+          if extract_graft_macro_attr_info(child) is Some(info) {
+            match info.kind {
+              "decl_elab" => push_uniq(attrs, info.name)
+              "body_elab" => push_uniq(bodies, info.name)
+              "term_elab" => push_uniq(terms, info.name)
+              "ide_elab" => push_uniq(ides, info.name)
+              _ => ()
+            }
+            for h in info.helpers {
+              push_uniq(helpers, h)
+            }
+          }
+        }
+      }
+    }
+  }
+  attrs.sort_by(fn(a, b) { a.lexical_compare(b) })
+  bodies.sort_by(fn(a, b) { a.lexical_compare(b) })
+  terms.sort_by(fn(a, b) { a.lexical_compare(b) })
+  ides.sort_by(fn(a, b) { a.lexical_compare(b) })
+  helpers.sort_by(fn(a, b) { a.lexical_compare(b) })
+  @iface.ExportMacrosMeta::new(
+    rel_path,
+    attrs~,
+    bodies~,
+    terms~,
+    ides~,
+    helpers~,
+  )
+}
+
+///|
+/// Builds LSP macro completion metadata directly from `.gmbti` / CST `ExportMacrosMeta` (0 VM).
+fn macro_completion_info_from_export_meta(
+  alias_ : String,
+  meta : @iface.ExportMacrosMeta,
+) -> @lsp.MacroCompletionInfo {
+  let attrs : Array[String] = []
+  let tags : Array[String] = []
+  let exprs : Array[String] = []
+  for a in meta.attrs {
+    if !attrs.contains(a) {
+      attrs.push(a)
+    }
+    if !exprs.contains(a) {
+      exprs.push(a)
+    }
+  }
+  for b in meta.bodies {
+    if !attrs.contains(b) {
+      attrs.push(b)
+    }
+  }
+  for t in meta.terms {
+    if !tags.contains(t) {
+      tags.push(t)
+    }
+    if !exprs.contains(t) {
+      exprs.push(t)
+    }
+  }
+  attrs.sort()
+  tags.sort()
+  exprs.sort()
+  { alias_, attrs, tags, exprs, }
+}
+
+///|
+/// Scans macro definition locations directly from disk via `@cst.parse_cst` (0 VM).
+async fn scan_macro_dir_def_locations(
+  alias_ : String,
+  plugin_dir : String,
+) -> Array[@lsp.MacroDefLocation] noraise {
+  let files : Array[(String, String)] = []
+  let entries = @fs.readdir(plugin_dir, sort=true) catch {
+    _ => []
+  }
+  for name in entries {
+    if is_test_source_name(name) || is_graft_emitted_mbt(name) {
+      continue
+    }
+    if !name.has_suffix(".mbt") && !name.has_suffix(".gmbt") {
+      continue
+    }
+    let full = join_path(plugin_dir, name)
+    if is_dir(full) {
+      continue
+    }
+    let src = @fs.read_text(full) catch {
+      _ => continue
+    }
+    if src.contains("_elab") {
+      files.push((full, src))
+    }
+  }
+  collect_macro_def_locations_from_files(alias_, files)
+}
+
+///|
+/// Preserves `#graft.{decl_elab,body_elab,term_elab,ide_elab}("...")`
+/// entrypoint annotations on lowered `.gmbt` macro functions for `@vm.compile_packages` even
+/// when `.mbt` lowering strips `#graft.*` directives for `moonc`.
+fn restore_macro_entry_attrs(
+  orig_src : String,
+  lowered_code : String,
+) -> String {
+  if !orig_src.contains("#graft.") {
+    return lowered_code
+  }
+  let orig_parsed = @cst.parse_cst(orig_src)
+  let attrs_by_fn : Map[String, Array[String]] = Map([])
+  for item in orig_parsed.root.children() {
+    if !gkind_is(@cst.GKind::from_raw(item.kind()), .FnItem) {
+      continue
+    }
+    let macro_attrs : Array[String] = []
+    for child in item.children() {
+      if gkind_is(@cst.GKind::from_raw(child.kind()), .Attr) &&
+        extract_graft_macro_attr_info(child) is Some(_) {
+        macro_attrs.push(child.text().trim().to_owned())
+      }
+    }
+    if !macro_attrs.is_empty() {
+      let key = extract_fn_item_key(item)
+      if !key.is_empty() {
+        attrs_by_fn[key] = macro_attrs
+      }
+    }
+  }
+  if attrs_by_fn.is_empty() {
+    return lowered_code
+  }
+  let lowered_parsed = @cst.parse_cst(lowered_code)
+  let edits : Array[#(offset : Int32, text : String)] = []
+  for item in lowered_parsed.root.children() {
+    if !gkind_is(@cst.GKind::from_raw(item.kind()), .FnItem) {
+      continue
+    }
+    let key = extract_fn_item_key(item)
+    guard attrs_by_fn.get(key) is Some(needed_attrs) else { continue }
+    let existing : Array[String] = []
+    for child in item.children() {
+      if gkind_is(@cst.GKind::from_raw(child.kind()), .Attr) {
+        existing.push(child.text().trim().to_owned())
+      }
+    }
+    let missing : Array[String] = []
+    for a in needed_attrs {
+      if !existing.contains(a) {
+        missing.push(a)
+      }
+    }
+    if !missing.is_empty() {
+      let off = fn_item_attr_insert_offset(item)
+      edits.push(#(offset = off, text = missing.join("\n") + "\n"))
+    }
+  }
+  if edits.is_empty() {
+    return lowered_code
+  }
+  edits.sort_by(
+    fn(
+      a : #(offset : Int32, text : String),
+      b : #(offset : Int32, text : String),
+    ) { a.offset.compare(b.offset) },
+  )
+  let sb = StringBuilder()
+  let mut cursor : Int32 = 0
+  let total = lowered_code.length()
+  for edit in edits {
+    let clamped = if edit.offset < cursor {
+      cursor
+    } else if edit.offset > total { total } else { edit.offset }
+    if clamped > cursor {
+      sb.write_view(lowered_code.clamped_view(start=cursor, end=clamped))
+    }
+    sb.write_string(edit.text)
+    cursor = clamped
+  }
+  if cursor < total {
+    sb.write_view(lowered_code.clamped_view(start=cursor, end=total))
+  }
+  sb.to_string()
+}
+
+///|
+priv struct LoadedMacroPkg {
+  vm_pkg : @vm.PackageSource
+  raw_files : Array[(String, String)]
+}
+
+///|
+/// Extracts `MacroDefLocation` entries (`#graft.{decl_elab,body_elab,term_elab}("name")`)
+/// from original `(file_path, src)` pairs via `@cst.parse_cst`, capturing exact doc
+/// comments, signatures, and unshifted source line/col coordinates.
+fn collect_macro_def_locations_from_files(
+  alias_ : String,
+  files : Array[(String, String)],
+) -> Array[@lsp.MacroDefLocation] {
+  let out : Array[@lsp.MacroDefLocation] = []
+  for pair in files {
+    let (file_path, src) = pair
+    let uri = @lsp.path_to_uri(file_path)
+    let parsed = @cst.parse_cst(src)
+    for item in parsed.root.children() {
+      if !gkind_is(@cst.GKind::from_raw(item.kind()), .FnItem) {
+        continue
+      }
+      let matches : Array[#(
+        kind : String,
+        name : String,
+        helpers : Array[String],
+        offset : @coppice.TextSize,
+      )] = []
+      for child in item.children() {
+        if gkind_is(@cst.GKind::from_raw(child.kind()), .Attr) {
+          if extract_graft_macro_attr_info(child) is Some(info) {
+            matches.push(info)
+          }
+        }
+      }
+      if matches.is_empty() {
+        continue
+      }
+      let doc = @cst.extract_doc_comments(item).join("\n")
+      let signature = extract_fn_signature(item)
+      for info in matches {
+        if info.kind == "ide_elab" {
+          continue
+        }
+        let lc = parsed.line_index.line_col(info.offset)
+        out.push(
+          {
+            alias_,
+            kind: info.kind,
+            name: info.name,
+            uri,
+            line: lc.line,
+            col: lc.col,
+            doc,
+            signature,
+          },
+        )
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Extracts `MacroDefLocation` entries (`#graft.{decl_elab,body_elab,term_elab}("name")`)
+/// from macro package sources via `@cst.parse_cst`, capturing exact doc comments and signatures
+/// so `graft lsp` supports go-to-definition and rich hover on macro refs.
+fn collect_macro_def_locations(
+  alias_ : String,
+  pkg_sources : Array[@vm.PackageSource],
+) -> Array[@lsp.MacroDefLocation] {
+  let files : Array[(String, String)] = []
+  for pkg in pkg_sources {
+    for pair in pkg.files {
+      files.push(pair)
+    }
+  }
+  collect_macro_def_locations_from_files(alias_, files)
+}
+
+///|
+/// Builds deterministic LSP completion metadata directly from a `@vm.ModuleSnapshot`.
+fn macro_completion_info_from_snapshot(
+  alias_ : String,
+  snap : @vm.ModuleSnapshot,
+) -> @lsp.MacroCompletionInfo {
+  let attrs : Array[String] = []
+  let tags : Array[String] = []
+  let exprs : Array[String] = []
+  for entry in snap.macro_entries() {
+    match entry.kind {
+      DeclElab => {
+        if !attrs.contains(entry.name) {
+          attrs.push(entry.name)
+        }
+        if !exprs.contains(entry.name) {
+          exprs.push(entry.name)
+        }
+      }
+      BodyElab =>
+        if !attrs.contains(entry.name) {
+          attrs.push(entry.name)
+        }
+      TermElab => {
+        if !tags.contains(entry.name) {
+          tags.push(entry.name)
+        }
+        if !exprs.contains(entry.name) {
+          exprs.push(entry.name)
+        }
+      }
+      IdeElab => ()
+    }
+  }
+  attrs.sort()
+  tags.sort()
+  exprs.sort()
+  { alias_, attrs, tags, exprs, }
+}
+
+///|
+/// Builds an `@elab.MacroExpander` directly from loaded `@vm.ModuleSnapshot`s.
+fn macro_expander_from_snapshots(
+  snaps : Map[String, @vm.ModuleSnapshot],
+) -> @elab.MacroExpander? {
+  if snaps.is_empty() {
+    None
+  } else {
+    Some(@elab.MacroExpander::from_vm_snapshots(snaps))
+  }
+}
+
+///|
+let macro_snapshot_cache : Map[String, CachedMacroSnapshot] = Map([])
+
+///|
+let macro_cache_mu : @async.Mutex = @async.Mutex::Mutex()
+
+///|
+let macro_cache_epoch : Ref[Int64] = { val: 0L, }
+
+///|
+let macro_cache_clear_seq : Ref[Int64] = { val: 0L, }
+
+///|
+let macro_dir_evict_seq : Map[String, Int64] = Map([])
+
+///|
+/// Returns `true` if no full clear or directory invalidation affecting
+/// `abs_dir` or any directory in `dep_dirs` occurred after `expected_epoch`.
+/// Caller MUST hold `macro_cache_mu`.
+fn macro_cache_epoch_valid(
+  expected_epoch : Int64,
+  abs_dir : String,
+  dep_dirs : Array[String],
+) -> Bool {
+  if macro_cache_clear_seq.val > expected_epoch {
+    return false
+  }
+  if macro_dir_evict_seq.get(abs_dir) is Some(ev) && ev > expected_epoch {
+    return false
+  }
+  for dd in dep_dirs {
+    if macro_dir_evict_seq.get(dd) is Some(ev) && ev > expected_epoch {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Drops cached `@vm.ModuleSnapshot` entries belonging to `dir` (or depending on `dir`),
+/// returning the evicted plugin package `abs_dir`s. Clears all entries when `dir` is empty.
+/// Also advances `macro_cache_epoch` under `macro_cache_mu` and invalidates
+/// `std_elab_fp_cache` under `std_elab_fp_cache_mu`.
+async fn evict_macro_cache_for_dir(dir : String) -> Array[String] noraise {
+  let evicted_dirs : Array[String] = []
+  macro_cache_mu.acquire()
+  macro_cache_epoch.val += 1L
+  let seq = macro_cache_epoch.val
+  if dir.is_empty() {
+    macro_cache_clear_seq.val = seq
+    macro_snapshot_cache.clear()
+    macro_cache_mu.release()
+    invalidate_std_elab_fp_cache_locked()
+    return []
+  }
+  macro_dir_evict_seq[dir] = seq
+  let needle = @graft_macros.fmt_str!("::{:s}::", dir)
+  let stale : Array[String] = []
+  for key, entry in macro_snapshot_cache {
+    if entry.abs_dir == dir ||
+      entry.dep_dirs.contains(dir) ||
+      key.contains(needle) {
+      stale.push(key)
+      macro_dir_evict_seq[entry.abs_dir] = seq
+      if !evicted_dirs.contains(entry.abs_dir) {
+        evicted_dirs.push(entry.abs_dir)
+      }
+    }
+  }
+  for key in stale {
+    macro_snapshot_cache.remove(key)
+  }
+  macro_cache_mu.release()
+  invalidate_std_elab_fp_cache_locked(dir~)
+  evicted_dirs
+}
+
+///|
+/// Drops cached `@vm.ModuleSnapshot` entries belonging to `dir` (or all entries if `dir` is empty),
+/// acquiring `macro_cache_mu` and `std_elab_fp_cache_mu`.
+async fn invalidate_macro_cache_for_dir(dir : String) -> Unit noraise {
+  ignore(evict_macro_cache_for_dir(dir))
+}
+
+///|
+fn is_test_source_name(name : String) -> Bool {
+  name.has_suffix("_test.mbt") ||
+  name.has_suffix("_wbtest.mbt") ||
+  name.has_suffix("_test.gmbt") ||
+  name.has_suffix("_wbtest.gmbt")
+}
+
+///|
+fn compute_optional_macro_defs_in(
+  pkg_sources : Array[@vm.PackageSource],
+  raw_def_files : Array[(String, String)]?,
+) using (mctx : MacroCacheCtx) -> Array[@lsp.MacroDefLocation] {
+  if !mctx.include_locations {
+    return []
+  }
+  match raw_def_files {
+    Some(files) => collect_macro_def_locations_from_files(mctx.alias_, files)
+    None => collect_macro_def_locations(mctx.alias_, pkg_sources)
+  }
+}
+
+///|
+fn format_cycle_path(stack : Array[String], target : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut started = false
+  for item in stack {
+    if !started && item == target {
+      started = true
+    }
+    if started {
+      out.push(item)
+    }
+  }
+  out.push(target)
+  out
+}
+
+///|
+fn compute_vm_sources_blake3(pkg_sources : Array[@vm.PackageSource]) -> String {
+  let h = FpHasher::new("graft vm sources v1")
+  h.u64_field("pkg_count", pkg_sources.length().to_uint64())
+  for pkg in pkg_sources {
+    h.field("pkg_name", pkg.pkg_name)
+    let imp_pairs : Array[(String, String)] = []
+    for k, v in pkg.imports {
+      imp_pairs.push((k, v))
+    }
+    imp_pairs.sort_by(fn(a, b) { a.0.compare(b.0) })
+    h.u64_field("imp_count", imp_pairs.length().to_uint64())
+    for pair in imp_pairs {
+      h.field("imp_alias", pair.0)
+      h.field("imp_pkg", pair.1)
+    }
+    let files = pkg.files.copy()
+    files.sort_by(fn(a, b) { a.0.compare(b.0) })
+    h.u64_field("file_count", files.length().to_uint64())
+    for f in files {
+      h.field("file_path", f.0)
+      h.field("file_code", f.1)
+    }
+  }
+  h.finalize_hex()
+}
+
+///|
+/// Computes a fast, content-sound BLAKE3 fingerprint over raw files in `abs_dir`
+/// and `dep_dirs` (plus ancestor `moon.mod` and `std/elab` interface)
+/// without parsing, elaborating `.gmbt`, or compiling VM bytecode.
+/// Target-independent: consumer `active_target` never pollutes `.gvm` keys.
+/// Returns `None` if any file cannot be read (forcing the full slow path).
+async fn compute_macro_raw_dirs_fingerprint(
+  alias_ : String,
+  abs_dir : String,
+  deps : PkgDeps,
+  dep_dirs : Array[String],
+) -> String? noraise {
+  let std_fp = compute_std_elab_fingerprint(deps)
+  if std_fp.is_empty() {
+    return None
+  }
+  let h = FpHasher::new("graft macro raw dirs v1")
+  h.field("alias", alias_)
+  h.field("abs_dir", abs_dir)
+  h.field("std_elab_fp", std_fp)
+  h.field("deps_work_dir", deps.work_dir.unwrap_or(""))
+  if deps.work_dir is Some(wd) {
+    if !hash_optional_file(h, "deps_mwork", join_path(wd, "moon.work")) {
+      return None
+    }
+  }
+  h.field("deps_mod_dir", deps.mod_dir.unwrap_or(""))
+  if deps.mod_dir is Some(md) {
+    if !hash_optional_file(h, "deps_mmod", join_path(md, "moon.mod")) {
+      return None
+    }
+  }
+  let member_entries : Array[(String, String)] = []
+  for k, v in deps.member_dirs {
+    member_entries.push((k, v))
+  }
+  member_entries.sort_by(fn(a, b) { a.0.compare(b.0) })
+  h.u64_field("member_count", member_entries.length().to_uint64())
+  for entry in member_entries {
+    h.field("member_k", entry.0)
+    h.field("member_v", entry.1)
+  }
+  let all_dirs : Array[String] = [abs_dir]
+  for dd in dep_dirs {
+    push_unique_dir(all_dirs, dd)
+  }
+  all_dirs.sort()
+  h.u64_field("dir_count", all_dirs.length().to_uint64())
+  let seen_mods : Map[String, Bool] = Map([])
+  let seen_works : Map[String, Bool] = Map([])
+  for d in all_dirs {
+    h.field("dir", d)
+    if !hash_optional_file(h, "mpkg", join_path(d, "moon.pkg")) {
+      return None
+    }
+    if !hash_optional_file(h, "gpkg", join_path(d, "graft.pkg")) {
+      return None
+    }
+    if !hash_optional_file(h, "mbti", join_path(d, "pkg.generated.mbti")) {
+      return None
+    }
+    if !hash_optional_file(h, "gmbti", join_path(d, "pkg.generated.gmbti")) {
+      return None
+    }
+    if find_ancestor_with(d, "moon.mod") is Some(md) {
+      if !seen_mods.contains(md) {
+        seen_mods[md] = true
+        h.field("mod_dir", md)
+        if !hash_optional_file(h, "mmod", join_path(md, "moon.mod")) {
+          return None
+        }
+      }
+    }
+    if find_ancestor_with(d, "moon.work") is Some(wd) {
+      if !seen_works.contains(wd) {
+        seen_works[wd] = true
+        h.field("work_dir", wd)
+        if !hash_optional_file(h, "mwork", join_path(wd, "moon.work")) {
+          return None
+        }
+      }
+    }
+    let entries = @fs.readdir(d, sort=true) catch {
+      _ => return None
+    }
+    let src_names : Array[String] = []
+    for name in entries {
+      if is_test_source_name(name) || is_graft_emitted_mbt(name) {
+        continue
+      }
+      if !name.has_suffix(".mbt") && !name.has_suffix(".gmbt") {
+        continue
+      }
+      let full = join_path(d, name)
+      if is_dir(full) {
+        continue
+      }
+      src_names.push(name)
+    }
+    src_names.sort()
+    h.u64_field("src_count", src_names.length().to_uint64())
+    for name in src_names {
+      let full = join_path(d, name)
+      let txt = @fs.read_text(full) catch {
+        _ => return None
+      }
+      h.field("src_name", name)
+      h.field("src_bytes", txt)
+    }
+  }
+  Some(h.finalize_hex())
+}
+
+///|
+async fn compute_macro_plugin_full_fingerprint(
+  alias_ : String,
+  abs_dir : String,
+  deps : PkgDeps,
+  closure : Array[ClosurePkgItem],
+  pkg_sources : Array[@vm.PackageSource],
+  raw_def_files : Array[(String, String)],
+  content_hash : UInt64,
+  extra_macro_fps : Array[(String, String)],
+) -> String? noraise {
+  let std_fp = compute_std_elab_fingerprint(deps)
+  if std_fp.is_empty() {
+    return None
+  }
+  let h = FpHasher::new("graft macro plugin v1")
+  h.field("alias", alias_)
+  h.field("abs_dir", abs_dir)
+  h.field("std_elab_fp", std_fp)
+  h.u64_field("vm_content_hash", content_hash)
+  h.field("vm_sources_fp", compute_vm_sources_blake3(pkg_sources))
+  h.u64_field("closure_count", closure.length().to_uint64())
+  for item in closure {
+    h.field("closure_dir", item.dir)
+    h.field("closure_pkg", item.pkg_name)
+    h.bool_field("closure_root", item.is_root)
+    if !hash_optional_file(h, "closure_mpkg", join_path(item.dir, "moon.pkg")) {
+      return None
+    }
+    if !hash_optional_file(h, "closure_gpkg", join_path(item.dir, "graft.pkg")) {
+      return None
+    }
+    if !hash_optional_file(
+      h,
+      "closure_mbti",
+      join_path(item.dir, "pkg.generated.mbti"),
+    ) {
+      return None
+    }
+    if !hash_optional_file(
+      h,
+      "closure_gmbti",
+      join_path(item.dir, "pkg.generated.gmbti"),
+    ) {
+      return None
+    }
+    if find_ancestor_with(item.dir, "moon.mod") is Some(md) {
+      if !hash_optional_file(h, "closure_mmod", join_path(md, "moon.mod")) {
+        return None
+      }
+    }
+  }
+  let sorted_raw = raw_def_files.copy()
+  sorted_raw.sort_by(fn(a, b) { a.0.compare(b.0) })
+  h.u64_field("raw_files:count", sorted_raw.length().to_uint64())
+  for rf in sorted_raw {
+    h.field("raw_path", rf.0)
+    h.field("raw_bytes", rf.1)
+  }
+  let sorted_extra = extra_macro_fps.copy()
+  sorted_extra.sort_by(
+    fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 { c } else { a.1.compare(b.1) }
+    },
+  )
+  h.u64_field("nested_macros:count", sorted_extra.length().to_uint64())
+  for pair in sorted_extra {
+    h.field("nested_alias", pair.0)
+    h.field("nested_fp", pair.1)
+  }
+  Some(h.finalize_hex())
+}
+
+///|
+fn push_unique_dir(out : Array[String], dir : String) -> Unit {
+  if !dir.is_empty() && !out.contains(dir) {
+    out.push(dir)
+  }
+}
+
+///|
+/// Stores a compiled macro snapshot in `macro_snapshot_cache` under `macro_cache_mu`,
+/// refusing to evict or store if `macro_cache_epoch` has advanced past `expected_epoch`.
+fn store_macro_snapshot_in_memory_ctx(
+  content_hash : UInt64,
+  effective_hash : UInt64,
+  full_fingerprint : String,
+  cache_key : String,
+  snapshot : @vm.ModuleSnapshot,
+  macro_defs : Array[@lsp.MacroDefLocation],
+  expected_epoch~ : Int64,
+  dep_dirs~ : Array[String] = [],
+  raw_closure_fp~ : String = "",
+) using (mctx : MacroCacheCtx) -> Unit {
+  if !macro_cache_epoch_valid(expected_epoch, mctx.abs_dir, dep_dirs) {
+    return
+  }
+  let stale : Array[String] = []
+  for k, v in macro_snapshot_cache {
+    if v.alias_ == mctx.alias_ && v.abs_dir == mctx.abs_dir && k != cache_key {
+      stale.push(k)
+    }
+  }
+  for k in stale {
+    macro_snapshot_cache.remove(k)
+  }
+  macro_snapshot_cache[cache_key] = {
+    alias_: mctx.alias_,
+    abs_dir: mctx.abs_dir,
+    dep_dirs,
+    raw_closure_fp,
+    content_hash,
+    effective_hash,
+    full_fingerprint,
+    snapshot,
+    macro_defs,
+    locations_loaded: mctx.include_locations,
+  }
+}
+
+///|
+/// Compiles or retrieves an in-memory cached immutable `@vm.ModuleSnapshot` keyed by
+/// `(alias_, abs_dir, full_fingerprint)` where `content_hash = @vm.fingerprint_packages(pkg_sources)`.
+/// Skips `@cst.parse_cst` definition-location scanning unless `include_locations=true`.
+/// Releases `macro_cache_mu` across `@vm.compile_packages` and `@vm.ModuleSnapshot::build`
+/// so concurrent compilation tasks never serialize on the cache mutex, and checks
+/// `expected_epoch` before storing or evicting so invalidations are never clobbered.
+/// Returns `(snapshot, was_mem_hit, macro_defs)` directly so callers never need to
+/// re-query `macro_snapshot_cache` after releasing `macro_cache_mu`.
+async fn load_or_build_macro_snapshot_with_defs(
+  alias_ : String,
+  abs_dir : String,
+  pkg_sources : Array[@vm.PackageSource],
+  raw_def_files? : Array[(String, String)],
+  include_locations~ : Bool = false,
+  dep_dirs~ : Array[String] = [],
+  effective_hash? : UInt64,
+  full_fingerprint? : String,
+  raw_closure_fp~ : String = "",
+  expected_epoch? : Int64,
+) -> (@vm.ModuleSnapshot, Bool, Array[@lsp.MacroDefLocation]) {
+  given mctx : MacroCacheCtx = { alias_, abs_dir, include_locations, }
+  let content_hash = @vm.fingerprint_packages(pkg_sources)
+  let fp = match full_fingerprint {
+    Some(f) => f
+    None => compute_vm_sources_blake3(pkg_sources)
+  }
+  let eff_hash = effective_hash.unwrap_or(blake3_hex_prefix_u64(fp))
+  let cache_key = @graft_macros.fmt_str!(
+    "{:s}::{:s}::{:s}",
+    alias_,
+    abs_dir,
+    fp,
+  )
+  let (eff_epoch, hit_opt) : (Int64, CachedMacroSnapshot?) = {
+    macro_cache_mu.acquire()
+    defer macro_cache_mu.release()
+    let ep = expected_epoch.unwrap_or(macro_cache_epoch.val)
+    let hit = match macro_snapshot_cache.get(cache_key) {
+      Some(cached) if cached.content_hash == content_hash &&
+        cached.effective_hash == eff_hash &&
+        cached.full_fingerprint == fp => Some(cached)
+      _ => None
+    }
+    (ep, hit)
+  }
+  if hit_opt is Some(cached) {
+    if include_locations && !cached.locations_loaded {
+      let macro_defs = compute_optional_macro_defs_in(
+        pkg_sources,
+        raw_def_files,
+      )
+      macro_cache_mu.acquire()
+      defer macro_cache_mu.release()
+      if macro_cache_epoch_valid(eff_epoch, abs_dir, dep_dirs) &&
+        macro_snapshot_cache.get(cache_key) is Some(cur) &&
+        !cur.locations_loaded {
+        macro_snapshot_cache[cache_key] = {
+          ..cur,
+          macro_defs,
+          locations_loaded: true,
+        }
+      }
+      return (cached.snapshot, true, macro_defs)
+    }
+    return (cached.snapshot, true, cached.macro_defs)
+  }
+  let module_ = @vm.compile_packages(pkg_sources) catch {
+    e =>
+      raise DriverError::Io(
+        @graft_macros.fmt_str!(
+          "failed to compile macro '@{:s}': {}",
+          alias_,
+          e,
+        ),
+      )
+  }
+  let built_snapshot = @vm.ModuleSnapshot::build(module_) catch {
+    e =>
+      raise DriverError::Io(
+        @graft_macros.fmt_str!(
+          "failed to initialize macro snapshot '@{:s}': {}",
+          alias_,
+          e,
+        ),
+      )
+  }
+  let macro_defs = compute_optional_macro_defs_in(pkg_sources, raw_def_files)
+  macro_cache_mu.acquire()
+  defer macro_cache_mu.release()
+  if macro_cache_epoch_valid(eff_epoch, abs_dir, dep_dirs) &&
+    macro_snapshot_cache.get(cache_key) is Some(existing) &&
+    existing.content_hash == content_hash &&
+    existing.effective_hash == eff_hash &&
+    existing.full_fingerprint == fp {
+    if include_locations && !existing.locations_loaded {
+      macro_snapshot_cache[cache_key] = {
+        ..existing,
+        macro_defs,
+        locations_loaded: true,
+      }
+      return (existing.snapshot, true, macro_defs)
+    }
+    return (existing.snapshot, true, existing.macro_defs)
+  }
+  store_macro_snapshot_in_memory_ctx(
+    content_hash,
+    eff_hash,
+    fp,
+    cache_key,
+    built_snapshot,
+    macro_defs,
+    expected_epoch=eff_epoch,
+    dep_dirs~,
+    raw_closure_fp~,
+  )
+  (built_snapshot, false, macro_defs)
+}
+
+///|
+priv struct ClosurePkgItem {
+  dir : String
+  pkg_name : String
+  is_root : Bool
+  macro_snaps : Map[String, @vm.ModuleSnapshot]
+}
+
+///|
+/// Recursively collects the full package dependency closure across BOTH `moon.pkg`
+/// `import` edges AND `graft.pkg` `uses {}` edges under a single unified
+/// `visiting` cycle stack, raising `MacroCycleError` on any cycle.
+async fn collect_macro_pkg_closure(
+  pkg_dir : String,
+  pkg_name : String,
+  deps : PkgDeps,
+  visited : Map[String, Bool],
+  visiting : Map[String, Bool],
+  visit_stack : Array[String],
+  is_root : Bool,
+  already_pushed_root : Bool,
+  extra_dep_dirs : Array[String],
+  extra_macro_fps : Array[(String, String)],
+  out : Array[ClosurePkgItem],
+) -> Unit {
+  let abs_dir = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  if !already_pushed_root {
+    if visiting.contains(abs_dir) {
+      raise MacroCycleError(cycle=format_cycle_path(visit_stack, abs_dir))
+    }
+    if visited.contains(abs_dir) {
+      return
+    }
+    visiting[abs_dir] = true
+    visit_stack.push(abs_dir)
+  } else if visited.contains(abs_dir) {
+    return
+  }
+  defer {
+    if !already_pushed_root {
+      ignore(visit_stack.pop())
+      visiting.remove(abs_dir)
+    }
+  }
+  let mod_dir = find_ancestor_with(abs_dir, "moon.mod")
+  let work_dir = match mod_dir {
+    Some(md) => find_ancestor_with(md, "moon.work")
+    None => deps.work_dir
+  }
+  let mpkg_path = join_path(abs_dir, "moon.pkg")
+  let psrc = @fs.read_text(mpkg_path) catch {
+    _ => ""
+  }
+  let pkg_mf = load_pkg_manifest(abs_dir)
+  ensure_macro_pkg_has_no_moon_pkg(abs_dir, pkg_mf)
+  let (user_imps, core_imps) = collect_macro_pkg_direct_imports(psrc, pkg_mf)
+  for imp in core_imps {
+    if !is_vm_supported_moonbitlang_pkg(imp.package_name) {
+      let label = if pkg_name.is_empty() { abs_dir } else { pkg_name }
+      raise DriverError::Io(
+        "macro package '\{label}' imports unsupported standard library package '\{imp.package_name}' (not available in the sandboxed Graft macro VM)",
+      )
+    }
+  }
+  for imp in user_imps {
+    if is_relative_pkg_ref(imp.package_name) {
+      continue
+    }
+    if imp.package_name.has_prefix("moonbitlang/") {
+      if !is_vm_supported_moonbitlang_pkg(imp.package_name) {
+        let label = if pkg_name.is_empty() { abs_dir } else { pkg_name }
+        raise DriverError::Io(
+          "macro package '\{label}' imports unsupported standard library package '\{imp.package_name}' (not available in the sandboxed Graft macro VM)",
+        )
+      }
+      continue
+    }
+    let resolved_dep = match resolve_pkg_dir(
+      imp.package_name,
+      mod_dir,
+      work_dir,
+      deps.member_dirs,
+    ) {
+      Some(d) => Some(d)
+      None =>
+        resolve_pkg_dir(
+          imp.package_name,
+          deps.mod_dir,
+          deps.work_dir,
+          deps.member_dirs,
+        )
+    }
+    if resolved_dep is Some(dep_dir) {
+      if is_macro_kind_pkg_dir(dep_dir) {
+        continue
+      }
+      collect_macro_pkg_closure(
+        dep_dir,
+        imp.package_name,
+        deps,
+        visited,
+        visiting,
+        visit_stack,
+        false,
+        false,
+        extra_dep_dirs,
+        extra_macro_fps,
+        out,
+      )
+    }
+  }
+  let eff_mf = @manifest.resolve_effective_manifest(
+    pkg_mf,
+    moon_pkg_src=psrc,
+  )
+  let cur_snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+  if !eff_mf.uses.is_empty() {
+    let local_deps : PkgDeps = {
+      pkg_name,
+      mod_dir,
+      work_dir,
+      member_dirs: deps.member_dirs,
+      member_mod_dirs: deps.member_mod_dirs,
+      imports: [],
+      deps_mbti: [],
+      deps_mbti_raw: Map([]),
+      deps_gmbti: [],
+      gmbti_errors: [],
+    }
+    let active_macros = collect_unified_manifest_macro_bindings(
+      eff_mf,
+      local_deps,
+      scope=.Default,
+      fallback_mod_dir?=deps.mod_dir,
+      fallback_work_dir?=deps.work_dir,
+    )
+    if active_macros.length() == 1 {
+      let b = active_macros[0]
+      let mdir = resolve_macro_binding_dir(
+        b.source,
+        abs_dir,
+        local_deps,
+        fallback_mod_dir?=deps.mod_dir,
+        fallback_work_dir?=deps.work_dir,
+      )
+      let abs_mdir = @fs.realpath(mdir) catch {
+        _ => mdir
+      }
+      let (msnap, _, mfp, mdep_dirs, _) = compile_macro_snapshot_inner(
+        b.alias_,
+        abs_mdir,
+        local_deps,
+        include_locations=false,
+        visiting,
+        visit_stack,
+      )
+      cur_snaps[b.alias_] = msnap
+      push_unique_dir(extra_dep_dirs, abs_mdir)
+      for dd in mdep_dirs {
+        push_unique_dir(extra_dep_dirs, dd)
+      }
+      extra_macro_fps.push((b.alias_, mfp))
+    } else if active_macros.length() > 1 {
+      let loaded : Array[(
+        String,
+        String,
+        @vm.ModuleSnapshot,
+        String,
+        Array[String],
+      )?] = Array::make(active_macros.length(), None)
+      @async.with_task_group(
+        group => {
+          let tasks : Array[@async.Task[Unit]] = []
+          for idx in 0..<active_macros.length() {
+            let b = active_macros[idx]
+            let branch_visiting = visiting.copy()
+            let branch_stack = visit_stack.copy()
+            let t = group.spawn(
+              () => {
+                let mdir = resolve_macro_binding_dir(
+                  b.source,
+                  abs_dir,
+                  local_deps,
+                  fallback_mod_dir?=deps.mod_dir,
+                  fallback_work_dir?=deps.work_dir,
+                )
+                let abs_mdir = @fs.realpath(mdir) catch {
+                  _ => mdir
+                }
+                let (msnap, _, mfp, mdep_dirs, _) = compile_macro_snapshot_inner(
+                  b.alias_,
+                  abs_mdir,
+                  local_deps,
+                  include_locations=false,
+                  branch_visiting,
+                  branch_stack,
+                )
+                loaded[idx] = Some((b.alias_, abs_mdir, msnap, mfp, mdep_dirs))
+              },
+            )
+            tasks.push(t)
+          }
+          for t in tasks {
+            t.wait()
+          }
+        },
+      )
+      for item_opt in loaded {
+        if item_opt is Some((m_alias, abs_mdir, msnap, mfp, mdep_dirs)) {
+          cur_snaps[m_alias] = msnap
+          push_unique_dir(extra_dep_dirs, abs_mdir)
+          for dd in mdep_dirs {
+            push_unique_dir(extra_dep_dirs, dd)
+          }
+          extra_macro_fps.push((m_alias, mfp))
+        }
+      }
+    }
+  }
+  visited[abs_dir] = true
+  out.push({ dir: abs_dir, pkg_name, is_root, macro_snaps: cur_snaps, })
+}
+
+///|
+async fn package_name_for_dir(pkg_dir : String) -> String noraise {
+  let abs_pkg = @fs.realpath(pkg_dir) catch {
+    _ => pkg_dir
+  }
+  match find_ancestor_with(abs_pkg, "moon.mod") {
+    Some(md) => {
+      let msrc = @fs.read_text(join_path(md, "moon.mod")) catch {
+        _ => ""
+      }
+      match parse_moon_mod_name(msrc) {
+        Some(mname) => {
+          let sroot = mod_source_root(md, msrc)
+          let abs_sroot = @fs.realpath(sroot) catch {
+            _ => sroot
+          }
+          let base = if is_path_within_root(abs_sroot, abs_pkg) {
+            abs_sroot
+          } else {
+            md
+          }
+          match relative_subpath_opt(base, abs_pkg) {
+            Some("") => mname
+            Some(sub) => @graft_macros.fmt_str!("{:s}/{:s}", mname, sub)
+            None => ""
+          }
+        }
+        None => ""
+      }
+    }
+    None => ""
+  }
+}
+
+///|
+/// Collects direct imports for a macro package from both `moon.pkg` (if present)
+/// and `graft.pkg` `uses { ... }` (default scope), allowing `macro = true`
+/// plugins to omit `moon.pkg` entirely.
+fn collect_macro_pkg_direct_imports(
+  moon_pkg_src : String,
+  pkg_mf : @manifest.PkgManifest?,
+) -> (Array[@sema.PkgImport], Array[@sema.PkgImport]) {
+  let user_out : Array[@sema.PkgImport] = []
+  let core_out : Array[@sema.PkgImport] = []
+  if !moon_pkg_src.is_empty() {
+    let (u, c) = parse_moon_pkg_imports_all(moon_pkg_src)
+    for imp in u {
+      push_unique_import(user_out, {
+        alias_: imp.alias_,
+        package_name: canonical_builtin_std_pkg_name(imp.package_name),
+      })
+    }
+    for imp in c {
+      push_unique_import(core_out, imp)
+    }
+  }
+  if pkg_mf is Some(mf) {
+    let (u, c) = extract_graft_pkg_uses_for_scope(mf, "")
+    for imp in u {
+      push_unique_import(user_out, imp)
+    }
+    for imp in c {
+      push_unique_import(core_out, imp)
+    }
+  }
+  (user_out, core_out)
+}
+
+///|
+async fn load_single_pkg_source(
+  pkg_dir : String,
+  pkg_name : String,
+  is_root~ : Bool = true,
+  active_target~ : String = "native",
+  macro_snaps~ : Map[String, @vm.ModuleSnapshot] = Map([]),
+  fallback_mod_dir? : String,
+  fallback_work_dir? : String,
+  fallback_member_dirs? : Map[String, String],
+  fallback_member_mod_dirs? : Map[String, String],
+) -> LoadedMacroPkg {
+  let mpkg_path = join_path(pkg_dir, "moon.pkg")
+  let psrc = @fs.read_text(mpkg_path) catch {
+    _ => ""
+  }
+  let pkg_mf = load_pkg_manifest(pkg_dir)
+  let imp_map : Map[String, String] = Map([])
+  let (user_imps, core_imps) = collect_macro_pkg_direct_imports(psrc, pkg_mf)
+  let local_mod_dir = find_ancestor_with(pkg_dir, "moon.mod")
+  let local_work_dir = match local_mod_dir {
+    Some(md) => find_ancestor_with(md, "moon.work")
+    None => fallback_work_dir
+  }
+  let local_member_dirs = fallback_member_dirs.unwrap_or(Map([]))
+  let non_macro_imps = filter_non_macro_uses_imports(
+    user_imps,
+    local_mod_dir,
+    local_work_dir,
+    local_member_dirs,
+  )
+  let non_macro_imps = if fallback_mod_dir is Some(fmd) &&
+    fallback_mod_dir != local_mod_dir {
+    filter_non_macro_uses_imports(
+      non_macro_imps,
+      Some(fmd),
+      fallback_work_dir,
+      local_member_dirs,
+    )
+  } else {
+    non_macro_imps
+  }
+  for imp in non_macro_imps {
+    imp_map[imp.alias_] = imp.package_name
+  }
+  for imp in core_imps {
+    imp_map[imp.alias_] = imp.package_name
+  }
+  let entries = @fs.readdir(pkg_dir, sort=true) catch {
+    e =>
+      raise DriverError::Io(
+        "cannot read macro package dir '\{pkg_dir}': \{e}",
+      )
+  }
+  let raw_mbt : Array[(String, String)] = []
+  let raw_gmbt : Array[(String, String)] = []
+  for name in entries {
+    if is_test_source_name(name) || is_graft_emitted_mbt(name) {
+      continue
+    }
+    let full = join_path(pkg_dir, name)
+    if is_dir(full) {
+      continue
+    }
+    if name.has_suffix(".mbt") {
+      let src = @fs.read_text(full) catch {
+        e => raise DriverError::Io("cannot read '\{full}': \{e}")
+      }
+      raw_mbt.push((full, src))
+    } else if name.has_suffix(".gmbt") {
+      let src = @fs.read_text(full) catch {
+        e => raise DriverError::Io("cannot read '\{full}': \{e}")
+      }
+      raw_gmbt.push((full, src))
+    }
+  }
+  let raw_files : Array[(String, String)] = []
+  let vm_files : Array[(String, String)] = []
+  for pair in raw_mbt {
+    raw_files.push(pair)
+    vm_files.push(pair)
+  }
+  for pair in raw_gmbt {
+    raw_files.push(pair)
+  }
+  if !raw_gmbt.is_empty() {
+    let pkg_deps = discover_pkg_deps(
+      pkg_dir,
+      pkg_name,
+      active_target~,
+      fallback_work_dir?,
+      fallback_member_dirs?,
+      fallback_member_mod_dirs?,
+    )
+    let dep_cache : Map[String, @elab.ElabPackageResult] = Map([])
+    let dep_visiting : Map[String, Bool] = Map([(pkg_dir, true)])
+    let (dep_mono, dep_match_env, dep_aliases) = load_imported_gmbt_deps(
+      pkg_deps.imports,
+      pkg_deps.mod_dir,
+      pkg_deps.work_dir,
+      pkg_deps.member_dirs,
+      active_target~,
+      dep_cache,
+      dep_visiting,
+    )
+    let macro_expander = macro_expander_from_snapshots(macro_snaps)
+    let compiled = compile_pkg_unified(
+      pkg_name~,
+      files=raw_gmbt,
+      imports=pkg_deps.imports,
+      deps_mbti=pkg_deps.deps_mbti,
+      deps_gmbti=pkg_deps.deps_gmbti,
+      imported_mono=dep_mono,
+      imported_match_env=dep_match_env,
+      imported_pkg_aliases=dep_aliases,
+      sibling_mbt=raw_mbt,
+      macro_expander?,
+      header="",
+      validate=false,
+    )
+    let orig_by_path : Map[String, String] = Map([])
+    for pair in raw_gmbt {
+      orig_by_path[pair.0] = pair.1
+    }
+    for lf in compiled.lowered.files {
+      let vm_code = if is_root {
+        match orig_by_path.get(lf.path) {
+          Some(orig_src) => restore_macro_entry_attrs(orig_src, lf.code)
+          None => lf.code
+        }
+      } else {
+        lf.code
+      }
+      vm_files.push((lf.path, vm_code))
+    }
+  }
+  { vm_pkg: { pkg_name, imports: imp_map, files: vm_files, }, raw_files, }
+}
+
+///|
+///|
+/// Whitelist of `moonbitlang/*` packages whose APIs are implemented by the sandboxed
+/// Graft macro VM. Any other `moonbitlang/*` import (e.g. `moonbitlang/core/json`,
+/// `moonbitlang/x/*`, `moonbitlang/async/*`) is rejected eagerly with a clear error.
+fn is_vm_supported_moonbitlang_pkg(pkg : String) -> Bool {
+  match pkg {
+    "moonbitlang/core/builtin"
+    | "moonbitlang/core/string"
+    | "moonbitlang/core/math"
+    | "moonbitlang/core/array"
+    | "moonbitlang/core/bytes"
+    | "moonbitlang/core/char"
+    | "moonbitlang/core/int"
+    | "moonbitlang/core/int64"
+    | "moonbitlang/core/uint"
+    | "moonbitlang/core/uint64"
+    | "moonbitlang/core/double"
+    | "moonbitlang/core/bool"
+    | "moonbitlang/core/option"
+    | "moonbitlang/core/result"
+    | "moonbitlang/core/map"
+    | "moonbitlang/core/buffer"
+    | "moonbitlang/core/debug"
+    | "moonbitlang/core/cmp"
+    | "moonbitlang/core/hash" => true
+    _ => false
+  }
+}
+
+///|
+/// Compiled macro snapshot entry returning `abs_dir` and `macro_defs` directly
+/// alongside the snapshot so callers never need to re-query `macro_snapshot_cache`.
+priv struct CompiledMacroEntry {
+  alias_ : String
+  abs_dir : String
+  snapshot : @vm.ModuleSnapshot
+  effective_hash : UInt64
+  full_fingerprint : String
+  macro_defs : Array[@lsp.MacroDefLocation]
+}
+
+///|
+/// Compiles or loads an immutable `@vm.ModuleSnapshot` for `macro_pkg_dir`,
+/// checking in-memory cache first, then persistent disk bytecode cache under
+/// `$XDG_CACHE_HOME/graft/plugins/<alias>_<full_fingerprint>.gvm`.
+/// Target-independent: consumer `active_target` never pollutes `.gvm` keys.
+/// Performs disk I/O and VM compilation outside `macro_cache_mu` so independent
+/// plugins compile concurrently without serializing on the cache mutex.
+/// Captures `macro_cache_epoch` before reading files and checks it before
+/// updating/storing in `macro_snapshot_cache` so concurrent invalidations are
+/// never overwritten by stale compilations.
+async fn compile_macro_snapshot_inner(
+  alias_ : String,
+  macro_pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  visiting : Map[String, Bool],
+  visit_stack : Array[String],
+) -> (
+  @vm.ModuleSnapshot,
+  UInt64,
+  String,
+  Array[String],
+  Array[@lsp.MacroDefLocation],
+) {
+  let abs_dir = @fs.realpath(macro_pkg_dir) catch {
+    _ => macro_pkg_dir
+  }
+  if visiting.contains(abs_dir) {
+    raise MacroCycleError(cycle=format_cycle_path(visit_stack, abs_dir))
+  }
+  visiting[abs_dir] = true
+  visit_stack.push(abs_dir)
+  defer {
+    ignore(visit_stack.pop())
+    visiting.remove(abs_dir)
+  }
+  given mctx : MacroCacheCtx = { alias_, abs_dir, include_locations, }
+  // Fast path: check in-memory snapshot via raw closure file bytes before
+  // running full dependency walking, `.gmbt` elaboration, or VM compilation.
+  let mut candidate_cached : CachedMacroSnapshot? = None
+  macro_cache_mu.acquire()
+  let start_epoch = macro_cache_epoch.val
+  for _, entry in macro_snapshot_cache {
+    if entry.alias_ == alias_ &&
+      entry.abs_dir == abs_dir &&
+      !entry.raw_closure_fp.is_empty() &&
+      (!include_locations || entry.locations_loaded) {
+      candidate_cached = Some(entry)
+      break
+    }
+  }
+  macro_cache_mu.release()
+  if candidate_cached is Some(cand) {
+    let mut cycle_in_deps = false
+    for dd in cand.dep_dirs {
+      if visiting.contains(dd) {
+        cycle_in_deps = true
+        raise MacroCycleError(cycle=format_cycle_path(visit_stack, dd))
+      }
+    }
+    if !cycle_in_deps {
+      if compute_macro_raw_dirs_fingerprint(
+        alias_,
+        abs_dir,
+        deps,
+        cand.dep_dirs,
+      ) is Some(raw_sig) &&
+        raw_sig == cand.raw_closure_fp {
+        return (
+          cand.snapshot,
+          cand.effective_hash,
+          cand.full_fingerprint,
+          cand.dep_dirs,
+          cand.macro_defs,
+        )
+      }
+    }
+  }
+  let root_pkg_name = package_name_for_dir(abs_dir)
+  let visited : Map[String, Bool] = Map([])
+  let closure : Array[ClosurePkgItem] = []
+  let dep_dirs : Array[String] = []
+  let extra_macro_fps : Array[(String, String)] = []
+  collect_macro_pkg_closure(
+    abs_dir,
+    root_pkg_name,
+    deps,
+    visited,
+    visiting,
+    visit_stack,
+    true,
+    true,
+    dep_dirs,
+    extra_macro_fps,
+    closure,
+  )
+  let pkg_sources : Array[@vm.PackageSource] = []
+  let raw_def_files : Array[(String, String)] = []
+  for item in closure {
+    if item.dir != abs_dir {
+      push_unique_dir(dep_dirs, item.dir)
+    }
+    let resolved_name = if item.pkg_name.is_empty() {
+      package_name_for_dir(item.dir)
+    } else {
+      item.pkg_name
+    }
+    let loaded = load_single_pkg_source(
+      item.dir,
+      resolved_name,
+      is_root=item.is_root,
+      macro_snaps=item.macro_snaps,
+      fallback_mod_dir?=deps.mod_dir,
+      fallback_work_dir?=deps.work_dir,
+      fallback_member_dirs=deps.member_dirs,
+      fallback_member_mod_dirs=deps.member_mod_dirs,
+    )
+    pkg_sources.push(loaded.vm_pkg)
+    for rf in loaded.raw_files {
+      raw_def_files.push(rf)
+    }
+  }
+  let content_hash = @vm.fingerprint_packages(pkg_sources)
+  let full_fp_opt = compute_macro_plugin_full_fingerprint(
+    alias_,
+    abs_dir,
+    deps,
+    closure,
+    pkg_sources,
+    raw_def_files,
+    content_hash,
+    extra_macro_fps,
+  )
+  let full_fingerprint = match full_fp_opt {
+    Some(f) => f
+    None => compute_vm_sources_blake3(pkg_sources)
+  }
+  let can_persist_cache = full_fp_opt is Some(_)
+  let raw_closure_fp = if can_persist_cache {
+    compute_macro_raw_dirs_fingerprint(alias_, abs_dir, deps, dep_dirs).unwrap_or(
+      "",
+    )
+  } else {
+    ""
+  }
+  let effective_hash = blake3_hex_prefix_u64(full_fingerprint)
+  let cache_key = @graft_macros.fmt_str!(
+    "{:s}::{:s}::{:s}",
+    alias_,
+    abs_dir,
+    full_fingerprint,
+  )
+  let mut mem_hit : CachedMacroSnapshot? = None
+  if can_persist_cache {
+    macro_cache_mu.acquire()
+    if macro_snapshot_cache.get(cache_key) is Some(cached) &&
+      cached.content_hash == content_hash &&
+      cached.effective_hash == effective_hash &&
+      cached.full_fingerprint == full_fingerprint {
+      mem_hit = Some(cached)
+    }
+    macro_cache_mu.release()
+  }
+  if mem_hit is Some(cached) {
+    for dd in cached.dep_dirs {
+      if visiting.contains(dd) {
+        raise MacroCycleError(cycle=format_cycle_path(visit_stack, dd))
+      }
+    }
+    if include_locations && !cached.locations_loaded {
+      let macro_defs = compute_optional_macro_defs_in(
+        pkg_sources,
+        Some(raw_def_files),
+      )
+      macro_cache_mu.acquire()
+      if macro_cache_epoch_valid(start_epoch, abs_dir, dep_dirs) &&
+        macro_snapshot_cache.get(cache_key) is Some(cur) &&
+        !cur.locations_loaded {
+        macro_snapshot_cache[cache_key] = {
+          ..cur,
+          macro_defs,
+          locations_loaded: true,
+        }
+      }
+      macro_cache_mu.release()
+      return (
+        cached.snapshot,
+        cached.effective_hash,
+        cached.full_fingerprint,
+        cached.dep_dirs,
+        macro_defs,
+      )
+    }
+    return (
+      cached.snapshot,
+      cached.effective_hash,
+      cached.full_fingerprint,
+      cached.dep_dirs,
+      cached.macro_defs,
+    )
+  }
+  let no_disk_cache = incr_cache_disabled() || !can_persist_cache
+  let disk_path_opt = if no_disk_cache {
+    None
+  } else {
+    plugin_cache_path(alias_, full_fingerprint)
+  }
+  let mut resolved_snap : @vm.ModuleSnapshot? = None
+  if disk_path_opt is Some(disk_path) {
+    if read_cached_vm_module(disk_path, content_hash) is Some(disk_mod) {
+      let disk_snap_opt : @vm.ModuleSnapshot? = Some(
+        @vm.ModuleSnapshot::build(disk_mod),
+      ) catch {
+        _ => {
+          @fs.remove(disk_path, allow_missing=true) catch {
+            _ => ()
+          }
+          None
+        }
+      }
+      resolved_snap = disk_snap_opt
+    }
+  }
+  if resolved_snap is Some(snapshot) {
+    let macro_defs = compute_optional_macro_defs_in(
+      pkg_sources,
+      Some(raw_def_files),
+    )
+    macro_cache_mu.acquire()
+    if macro_cache_epoch_valid(start_epoch, abs_dir, dep_dirs) &&
+      macro_snapshot_cache.get(cache_key) is Some(existing) &&
+      existing.full_fingerprint == full_fingerprint {
+      let out_defs = if include_locations && !existing.locations_loaded {
+        macro_snapshot_cache[cache_key] = {
+          ..existing,
+          macro_defs,
+          locations_loaded: true,
+        }
+        macro_defs
+      } else {
+        existing.macro_defs
+      }
+      macro_cache_mu.release()
+      return (
+        existing.snapshot,
+        existing.effective_hash,
+        existing.full_fingerprint,
+        existing.dep_dirs,
+        out_defs,
+      )
+    }
+    store_macro_snapshot_in_memory_ctx(
+      content_hash,
+      effective_hash,
+      full_fingerprint,
+      cache_key,
+      snapshot,
+      macro_defs,
+      expected_epoch=start_epoch,
+      dep_dirs~,
+      raw_closure_fp~,
+    )
+    macro_cache_mu.release()
+    return (snapshot, effective_hash, full_fingerprint, dep_dirs, macro_defs)
+  }
+  if !can_persist_cache {
+    let module_ = @vm.compile_packages(pkg_sources) catch {
+      e =>
+        raise DriverError::Io(
+          @graft_macros.fmt_str!(
+            "failed to compile macro '@{:s}': {}",
+            alias_,
+            e,
+          ),
+        )
+    }
+    let snapshot = @vm.ModuleSnapshot::build(module_) catch {
+      e =>
+        raise DriverError::Io(
+          @graft_macros.fmt_str!(
+            "failed to initialize macro snapshot '@{:s}': {}",
+            alias_,
+            e,
+          ),
+        )
+    }
+    let macro_defs = compute_optional_macro_defs_in(
+      pkg_sources,
+      Some(raw_def_files),
+    )
+    return (snapshot, effective_hash, full_fingerprint, dep_dirs, macro_defs)
+  }
+  let (snapshot, was_mem_hit, macro_defs) = load_or_build_macro_snapshot_with_defs(
+    alias_,
+    abs_dir,
+    pkg_sources,
+    raw_def_files~,
+    include_locations~,
+    dep_dirs~,
+    effective_hash~,
+    full_fingerprint~,
+    raw_closure_fp~,
+    expected_epoch=start_epoch,
+  )
+  if !was_mem_hit {
+    if disk_path_opt is Some(disk_path) {
+      write_cached_vm_module(disk_path, snapshot.module_())
+    }
+  }
+  (snapshot, effective_hash, full_fingerprint, dep_dirs, macro_defs)
+}
+
+///|
+/// Compiles or loads an immutable `@vm.ModuleSnapshot` for `macro_pkg_dir`,
+/// returning `CompiledMacroEntry` with `abs_dir` and `macro_defs` directly.
+async fn compile_macro_snapshot_detailed(
+  alias_ : String,
+  macro_pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  visiting? : Map[String, Bool],
+) -> CompiledMacroEntry {
+  let abs_dir = @fs.realpath(macro_pkg_dir) catch {
+    _ => macro_pkg_dir
+  }
+  let local_visiting : Map[String, Bool] = Map([])
+  let visit_stack : Array[String] = []
+  if visiting is Some(v) {
+    for k, flag in v {
+      if flag {
+        local_visiting[k] = true
+        visit_stack.push(k)
+      }
+    }
+    visit_stack.sort()
+  }
+  let (snapshot, effective_hash, full_fingerprint, _, macro_defs) = compile_macro_snapshot_inner(
+    alias_,
+    abs_dir,
+    deps,
+    include_locations~,
+    local_visiting,
+    visit_stack,
+  )
+  {
+    alias_,
+    abs_dir,
+    snapshot,
+    effective_hash,
+    full_fingerprint,
+    macro_defs,
+  }
+}
+
+///|
+/// Compiles or loads an immutable `@vm.ModuleSnapshot` for `macro_pkg_dir`,
+/// returning `(snapshot, effective_hash, full_fingerprint)`.
+async fn compile_macro_snapshot_with_fp(
+  alias_ : String,
+  macro_pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+) -> (@vm.ModuleSnapshot, UInt64, String) {
+  let entry = compile_macro_snapshot_detailed(
+    alias_,
+    macro_pkg_dir,
+    deps,
+    include_locations~,
+  )
+  (entry.snapshot, entry.effective_hash, entry.full_fingerprint)
+}
+
+///|
+/// Compiles or loads an immutable `@vm.ModuleSnapshot` for `macro_pkg_dir`,
+/// checking in-memory cache first, then persistent disk bytecode cache under
+/// `$XDG_CACHE_HOME/graft/plugins/<alias>_<hash>.gvm` (falling back
+/// to compilation + atomic cache write on miss or corruption).
+async fn compile_macro_snapshot(
+  alias_ : String,
+  macro_pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+) -> @vm.ModuleSnapshot {
+  let (snapshot, _, _) = compile_macro_snapshot_with_fp(
+    alias_,
+    macro_pkg_dir,
+    deps,
+    include_locations~,
+  )
+  snapshot
+}
+
+///|
+/// Candidate macro namespace binding available to a package either explicitly via
+/// `graft.pkg` `uses { ... }` or implicitly via an imported package's `export_macros`.
+priv struct AvailableMacro {
+  alias_ : String
+  abs_dir : String
+  from_export : Bool
+  source_pkg : String
+}
+
+///|
+/// Resolves and validates `export_macros = "./..."` relative to `dep_dir`, ensuring
+/// the target directory exists and remains strictly inside `dep_dir`'s `moon.mod` root.
+async fn resolve_export_macros_dir(
+  dep_dir : String,
+  rel_path : String,
+  dep_pkg_name : String,
+) -> String raise DriverError {
+  let raw_target = join_path(dep_dir, rel_path)
+  let abs_target = @fs.realpath(raw_target) catch {
+    _ =>
+      raise DriverError::Io(
+        "cannot resolve export_macros path '\{rel_path}' declared by package '\{dep_pkg_name}'",
+      )
+  }
+  if !is_dir(abs_target) {
+    raise DriverError::Io(
+      "export_macros path '\{rel_path}' declared by package '\{dep_pkg_name}' is not a directory",
+    )
+  }
+  if find_ancestor_with(dep_dir, "moon.mod") is Some(dep_mod_dir) {
+    let abs_mod = @fs.realpath(dep_mod_dir) catch {
+      _ => dep_mod_dir
+    }
+    if !is_path_within_root(abs_mod, abs_target) {
+      raise DriverError::Io(
+        "export_macros path '\{rel_path}' declared by package '\{dep_pkg_name}' escapes its module root '\{abs_mod}'",
+      )
+    }
+  }
+  abs_target
+}
+
+///|
+async fn ensure_macro_pkg_has_no_moon_pkg(
+  dir : String,
+  pkg_mf : @manifest.PkgManifest?,
+) -> Unit raise DriverError {
+  if pkg_mf is Some(mf) && mf.is_macro {
+    let has_moon_pkg = @fs.exists(join_path(dir, "moon.pkg")) catch {
+      _ => false
+    }
+    if has_moon_pkg {
+      raise DriverError::Io(
+        "macro = true package '\{dir}' must not contain moon.pkg (remove moon.pkg and declare dependencies via uses in graft.pkg)",
+      )
+    }
+  }
+}
+
+///|
+fn use_scope_for_path(path : String) -> @manifest.UseScope {
+  if path.has_suffix("_wbtest.gmbt") {
+    .Wbtest
+  } else if path.has_suffix("_test.gmbt") {
+    .Test
+  } else {
+    .Default
+  }
+}
+
+///|
+/// Resolved `graft.pkg` `uses { ... }` binding targeting a macro package.
+priv struct ManifestMacroBinding {
+  source : String
+  alias_ : String
+  scope : @manifest.UseScope
+}
+
+///|
+/// Collects all macro bindings declared in `manifest` from `uses { ... }`
+/// entries targeting `macro = true` packages (or relative paths).
+async fn collect_unified_manifest_macro_bindings(
+  manifest : @manifest.PkgManifest,
+  deps : PkgDeps,
+  scope~ : @manifest.UseScope = .Default,
+  all_scopes~ : Bool = false,
+  fallback_mod_dir? : String,
+  fallback_work_dir? : String,
+) -> Array[ManifestMacroBinding] noraise {
+  let out : Array[ManifestMacroBinding] = []
+  for u in manifest.uses {
+    let u_scope = @manifest.UseScope::from_target(u.target)
+    let active = if all_scopes {
+      true
+    } else {
+      match scope {
+        Default => u_scope is Default
+        Test => u_scope is Default || u_scope is Test
+        Wbtest => u_scope is Default || u_scope is Wbtest
+      }
+    }
+    if !active {
+      continue
+    }
+    let is_macro_target = if is_relative_pkg_ref(u.package_name) {
+      true
+    } else {
+      let resolved = match
+        resolve_pkg_dir(
+          u.package_name,
+          deps.mod_dir,
+          deps.work_dir,
+          deps.member_dirs,
+        ) {
+        Some(dep_dir) => Some(dep_dir)
+        None =>
+          if fallback_mod_dir is Some(_) || fallback_work_dir is Some(_) {
+            resolve_pkg_dir(
+              u.package_name,
+              fallback_mod_dir,
+              fallback_work_dir,
+              deps.member_dirs,
+            )
+          } else {
+            None
+          }
+      }
+      match resolved {
+        Some(dep_dir) => is_macro_kind_pkg_dir(dep_dir)
+        None => false
+      }
+    }
+    if is_macro_target {
+      out.push({
+        source: u.package_name,
+        alias_: u.alias_,
+        scope: u_scope,
+      })
+    }
+  }
+  out
+}
+
+///|
+/// Resolves explicit `graft.pkg` macro bindings for `scope` (Default always active;
+/// more-specific `for "test"` / `for "wbtest"` bindings override a `Default` alias,
+/// while duplicate aliases within the same scope raise a conflict error).
+async fn resolve_scoped_explicit_macros(
+  manifest : @manifest.PkgManifest,
+  pkg_dir : String,
+  deps : PkgDeps,
+  scope~ : @manifest.UseScope = .Default,
+  fallback_mod_dir? : String,
+  fallback_work_dir? : String,
+) -> (Array[AvailableMacro], Map[String, AvailableMacro]) {
+  let out : Array[AvailableMacro] = []
+  let by_alias : Map[String, AvailableMacro] = Map([])
+  let by_alias_scope : Map[String, @manifest.UseScope] = Map([])
+  let by_alias_idx : Map[String, Int] = Map([])
+  let unified_macros = collect_unified_manifest_macro_bindings(
+    manifest,
+    deps,
+    scope~,
+    fallback_mod_dir?,
+    fallback_work_dir?,
+  )
+  for b in unified_macros {
+    let mdir = resolve_macro_binding_dir(
+      b.source,
+      pkg_dir,
+      deps,
+      fallback_mod_dir?,
+      fallback_work_dir?,
+    )
+    let abs_mdir = @fs.realpath(mdir) catch {
+      _ => mdir
+    }
+    let entry : AvailableMacro = {
+      alias_: b.alias_,
+      abs_dir: abs_mdir,
+      from_export: false,
+      source_pkg: b.source,
+    }
+    match (by_alias.get(b.alias_), by_alias_scope.get(b.alias_)) {
+      (Some(prev), Some(prev_scope)) =>
+        if prev_scope == b.scope {
+          if prev.abs_dir != abs_mdir {
+            raise DriverError::Io(
+              "macro alias conflict for '@\{b.alias_}' in graft.pkg: bound to both '\{prev.source_pkg}' and '\{b.source}'",
+            )
+          }
+        } else if prev_scope is Default {
+          // More-specific Test/Wbtest binding overrides Default binding for this scope.
+          by_alias[b.alias_] = entry
+          by_alias_scope[b.alias_] = b.scope
+          if by_alias_idx.get(b.alias_) is Some(idx) {
+            out[idx] = entry
+          }
+        }
+      _ => {
+        by_alias_idx[b.alias_] = out.length()
+        by_alias[b.alias_] = entry
+        by_alias_scope[b.alias_] = b.scope
+        out.push(entry)
+      }
+    }
+  }
+  (out, by_alias)
+}
+
+///|
+/// Collects all macro namespaces available to `pkg_dir` for `scope` (combining explicit
+/// `graft.pkg` `uses { ... }` macro bindings with companion `export_macros` declared by
+/// directly imported packages), WITHOUT eagerly compiling any macro VM.
+/// Raises an error if an imported package's `export_macros` alias collides with an
+/// explicit `graft.pkg` macro binding or another `export_macros` import.
+async fn discover_available_macros(
+  manifest : @manifest.PkgManifest,
+  pkg_dir : String,
+  deps : PkgDeps,
+  scope~ : @manifest.UseScope = .Default,
+  extra_imports~ : Array[@sema.PkgImport] = [],
+) -> Array[AvailableMacro] {
+  // 1. Explicit `graft.pkg` macro bindings (`uses` targeting `macro = true` packages)
+  //    matching `scope` (Default always active; scoped `for "test"` / `for "wbtest"`
+  //    bindings may override a `Default` alias).
+  let (out, by_alias) = resolve_scoped_explicit_macros(
+    manifest,
+    pkg_dir,
+    deps,
+    scope~,
+  )
+  // 2. Companion `export_macros` from direct `moon.pkg` imports.
+  let all_imps : Array[@sema.PkgImport] = deps.imports.copy()
+  for imp in extra_imports {
+    all_imps.push(imp)
+  }
+  let seen_imp_pair : Map[String, Bool] = Map([])
+  for imp in all_imps {
+    if imp.package_name.has_prefix("moonbitlang/") {
+      continue
+    }
+    let pair_key = @graft_macros.fmt_str!(
+      "{:s}::{:s}",
+      imp.alias_,
+      imp.package_name,
+    )
+    if seen_imp_pair.contains(pair_key) {
+      continue
+    }
+    seen_imp_pair[pair_key] = true
+    guard resolve_pkg_dir(
+      imp.package_name,
+      deps.mod_dir,
+      deps.work_dir,
+      deps.member_dirs,
+    ) is Some(dep_dir) else {
+      continue
+    }
+    let dep_pm = load_pkg_manifest(dep_dir) catch {
+      _ => None
+    }
+    guard dep_pm is Some(pm) && pm.export_macros is Some(rel_path) else {
+      continue
+    }
+    let abs_plugin_dir = resolve_export_macros_dir(
+      dep_dir,
+      rel_path,
+      imp.package_name,
+    )
+    if by_alias.get(imp.alias_) is Some(prev) {
+      if !prev.from_export {
+        raise DriverError::Io(
+          "macro alias conflict for '@\{imp.alias_}': imported package '\{imp.package_name}' exports companion macros ('\{rel_path}'), which conflicts with explicit `uses` binding '\{prev.source_pkg}' in graft.pkg (rename the import alias in moon.pkg or remove the duplicate `uses` entry)",
+        )
+      } else if prev.abs_dir != abs_plugin_dir {
+        raise DriverError::Io(
+          "macro alias conflict for '@\{imp.alias_}': both '\{prev.source_pkg}' and '\{imp.package_name}' export companion macros under '@\{imp.alias_}'",
+        )
+      }
+      continue
+    }
+    let entry : AvailableMacro = {
+      alias_: imp.alias_,
+      abs_dir: abs_plugin_dir,
+      from_export: true,
+      source_pkg: imp.package_name,
+    }
+    by_alias[imp.alias_] = entry
+    out.push(entry)
+  }
+  out
+}
+
+///|
+/// Walks a macro package's transitive dependency directories using only manifest files
+/// (`moon.pkg` imports + `graft.pkg` `uses`), with ZERO `.gmbt` elaboration or VM compilation.
+async fn collect_macro_raw_dep_dirs_lightweight(
+  root_dir : String,
+  deps : PkgDeps,
+) -> Array[String] noraise {
+  let visited : Map[String, Bool] = Map([])
+  let dep_dirs : Array[String] = []
+  let queue : Array[String] = [root_dir]
+  let mut qi : Int32 = 0
+  while qi < queue.length() {
+    let raw_d = queue[qi]
+    qi += 1
+    let abs_d = @fs.realpath(raw_d) catch {
+      _ => raw_d
+    }
+    if visited.contains(abs_d) {
+      continue
+    }
+    visited[abs_d] = true
+    if abs_d != root_dir {
+      push_unique_dir(dep_dirs, abs_d)
+    }
+    let mod_dir = find_ancestor_with(abs_d, "moon.mod")
+    let work_dir = match mod_dir {
+      Some(md) => find_ancestor_with(md, "moon.work")
+      None => deps.work_dir
+    }
+    let psrc = @fs.read_text(join_path(abs_d, "moon.pkg")) catch {
+      _ => ""
+    }
+    let gsrc = @fs.read_text(join_path(abs_d, "graft.pkg")) catch {
+      _ => ""
+    }
+    let pm_opt : @manifest.PkgManifest? = if !gsrc.is_empty() {
+      Some(
+        @manifest.parse_pkg_manifest(gsrc, path=join_path(abs_d, "graft.pkg")) catch {
+          _ => @manifest.PkgManifest::default()
+        },
+      )
+    } else {
+      None
+    }
+    let (direct_user_imps, _) = collect_macro_pkg_direct_imports(psrc, pm_opt)
+    for imp in direct_user_imps {
+      if imp.package_name.has_prefix("moonbitlang/") {
+        continue
+      }
+      let resolved = match resolve_pkg_dir(
+        imp.package_name,
+        mod_dir,
+        work_dir,
+        deps.member_dirs,
+      ) {
+        Some(d) => Some(d)
+        None =>
+          resolve_pkg_dir(
+            imp.package_name,
+            deps.mod_dir,
+            deps.work_dir,
+            deps.member_dirs,
+          )
+      }
+      if resolved is Some(d) {
+        queue.push(d)
+      }
+    }
+    if pm_opt is Some(pm) {
+      let local_deps : PkgDeps = {
+        pkg_name: "",
+        mod_dir,
+        work_dir,
+        member_dirs: deps.member_dirs,
+        member_mod_dirs: deps.member_mod_dirs,
+        imports: [],
+        deps_mbti: [],
+        deps_mbti_raw: Map([]),
+        deps_gmbti: [],
+        gmbti_errors: [],
+      }
+      let unified_mb = collect_unified_manifest_macro_bindings(
+        pm,
+        local_deps,
+        scope=.Default,
+        fallback_mod_dir?=deps.mod_dir,
+        fallback_work_dir?=deps.work_dir,
+      )
+      for mb in unified_mb {
+        let resolved_opt : String? = Some(
+          resolve_macro_binding_dir(
+            mb.source,
+            abs_d,
+            local_deps,
+            fallback_mod_dir?=deps.mod_dir,
+            fallback_work_dir?=deps.work_dir,
+          ),
+        ) catch {
+          _ => None
+        }
+        if resolved_opt is Some(md) {
+          queue.push(md)
+        }
+      }
+    }
+  }
+  dep_dirs.sort()
+  dep_dirs
+}
+
+///|
+/// Computes lightweight BLAKE3 fingerprints for a list of `(alias_, abs_plugin_dir)`
+/// macro closures directly from raw files on disk (ZERO VM compilation).
+async fn compute_used_macros_raw_fingerprints(
+  used_macros : Array[(String, String)],
+  deps : PkgDeps,
+) -> Array[(String, String)]? noraise {
+  let out : Array[(String, String)] = []
+  for pair in used_macros {
+    let (alias_, abs_dir) = pair
+    let dep_dirs = collect_macro_raw_dep_dirs_lightweight(abs_dir, deps)
+    guard compute_macro_raw_dirs_fingerprint(alias_, abs_dir, deps, dep_dirs) is Some(
+      fp,
+    ) else {
+      return None
+    }
+    out.push((alias_, fp))
+  }
+  Some(out)
+}
+
+///|
+/// Fast lexical scan over `.gmbt` source files returning candidate macro aliases
+/// directly invoked via `#@<alias>.`, `@<alias>.<ident>!`, or `@<alias>.<ident>$|`.
+/// Purely an optimization to eliminate lazy retry passes for direct macro calls;
+/// indirect Wave-2 / nested macro calls are still caught soundly by deferred snapshots.
+fn scan_direct_macro_aliases_in_sources(
+  files : Array[(String, String)],
+  candidate_aliases : Map[String, Bool],
+) -> Array[String] {
+  let found : Array[String] = []
+  if candidate_aliases.is_empty() {
+    return found
+  }
+  for pair in files {
+    let src = pair.1
+    if !src.contains("@") {
+      continue
+    }
+    let toks = lex_non_trivia(src)
+    let n = toks.length()
+    for i in 0..<n {
+      let (kind, text) = toks[i]
+      // Form 1: `#@<alias>.` (Hash, At, Ident, Dot)
+      if kind == .Hash &&
+        i + 3 < n &&
+        toks[i + 1].0 == .At &&
+        (toks[i + 2].0 == .Ident || toks[i + 2].0 == .UpperIdent) &&
+        toks[i + 3].0 == .Dot {
+        let al = toks[i + 2].1
+        if candidate_aliases.contains(al) && !found.contains(al) {
+          found.push(al)
+        }
+        continue
+      }
+      // Form 2 & 3: `@<alias>.<ident>!` or `@<alias>.<ident>$|`
+      if kind == .At &&
+        i + 4 < n &&
+        (toks[i + 1].0 == .Ident || toks[i + 1].0 == .UpperIdent) &&
+        toks[i + 2].0 == .Dot &&
+        (toks[i + 3].0 == .Ident || toks[i + 3].0 == .UpperIdent) {
+        let next_k = toks[i + 4].0
+        let next_t = toks[i + 4].1
+        if next_k == .Bang ||
+          next_t == "!" ||
+          next_t.has_prefix("$|") ||
+          next_k == .MultilineStrLine ||
+          next_k == .InterpStringLit {
+          let al = toks[i + 1].1
+          if candidate_aliases.contains(al) && !found.contains(al) {
+            found.push(al)
+          }
+        }
+      }
+      // Form 4: `@<alias>.<tagged_str>` (`@sylquel.pg$|...|`, `@sylquel.pg"..."`, `@sylquel.pg#|...`)
+      if kind == .At &&
+        i + 3 < n &&
+        (toks[i + 1].0 == .Ident || toks[i + 1].0 == .UpperIdent) &&
+        toks[i + 2].0 == .Dot &&
+        toks[i + 3].0 == .TaggedStr {
+        let al = toks[i + 1].1
+        if candidate_aliases.contains(al) && !found.contains(al) {
+          found.push(al)
+        }
+      }
+      ignore(text)
+    }
+  }
+  found.sort()
+  found
+}
+
+///|
+async fn resolve_macro_binding_dir(
+  source : String,
+  pkg_dir : String,
+  deps : PkgDeps,
+  fallback_mod_dir? : String,
+  fallback_work_dir? : String,
+) -> String raise DriverError {
+  if is_relative_pkg_ref(source) || source.has_prefix("/") {
+    let target = if source.has_prefix("/") {
+      source
+    } else {
+      join_path(pkg_dir, source)
+    }
+    @fs.realpath(target) catch {
+      _ =>
+        raise DriverError::Io(
+          "cannot resolve macro package path '\{source}'",
+        )
+    }
+  } else {
+    let resolved = match
+      resolve_pkg_dir(
+        source,
+        deps.mod_dir,
+        deps.work_dir,
+        deps.member_dirs,
+      ) {
+      Some(p) => Some(p)
+      None =>
+        if fallback_mod_dir is Some(_) || fallback_work_dir is Some(_) {
+          resolve_pkg_dir(
+            source,
+            fallback_mod_dir,
+            fallback_work_dir,
+            deps.member_dirs,
+          )
+        } else {
+          None
+        }
+    }
+    match resolved {
+      Some(p) => p
+      None =>
+        raise DriverError::Io(
+          "cannot locate macro package '\{source}' in workspace or .mooncakes",
+        )
+    }
+  }
+}
+
+///|
+/// Compiles a requested subset of `AvailableMacro` entries concurrently into
+/// `CompiledMacroEntry` values (returning `abs_dir` and `macro_defs` directly
+/// without re-querying `macro_snapshot_cache`) in deterministic input order.
+async fn compile_available_macros_subset_detailed(
+  targets : Array[AvailableMacro],
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  visiting? : Map[String, Bool],
+) -> Array[CompiledMacroEntry] {
+  let out : Array[CompiledMacroEntry] = []
+  if targets.is_empty() {
+    return out
+  }
+  if targets.length() == 1 {
+    let t = targets[0]
+    out.push(
+      compile_macro_snapshot_detailed(
+        t.alias_,
+        t.abs_dir,
+        deps,
+        include_locations~,
+        visiting?,
+      ),
+    )
+    return out
+  }
+  let loaded : Array[CompiledMacroEntry?] = Array::make(targets.length(), None)
+  @async.with_task_group(
+    group => {
+      let tasks : Array[@async.Task[Unit]] = []
+      for idx in 0..<targets.length() {
+        let item = targets[idx]
+        let task = group.spawn(
+          () => {
+            loaded[idx] = Some(
+              compile_macro_snapshot_detailed(
+                item.alias_,
+                item.abs_dir,
+                deps,
+                include_locations~,
+                visiting?,
+              ),
+            )
+          },
+        )
+        tasks.push(task)
+      }
+      for task in tasks {
+        task.wait()
+      }
+    },
+  )
+  for item_opt in loaded {
+    if item_opt is Some(entry) {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///|
+/// Compiles a requested subset of `AvailableMacro` entries concurrently into
+/// `@vm.ModuleSnapshot`s, returning `(alias_, abs_dir, snapshot, eff_hash, full_fp)`
+/// in deterministic input order.
+async fn compile_available_macros_subset(
+  targets : Array[AvailableMacro],
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  visiting? : Map[String, Bool],
+) -> Array[(String, String, @vm.ModuleSnapshot, UInt64, String)] {
+  let detailed = compile_available_macros_subset_detailed(
+    targets,
+    deps,
+    include_locations~,
+    visiting?,
+  )
+  detailed.map(
+    fn(e) {
+      (e.alias_, e.abs_dir, e.snapshot, e.effective_hash, e.full_fingerprint)
+    },
+  )
+}
+
+///|
+/// Loads manifest macro entries (plus companion `export_macros` from imported
+/// packages when `include_exports=true`) concurrently via `@async.with_task_group`
+/// into `CompiledMacroEntry` values (returning `abs_dir` and `macro_defs` directly).
+async fn load_manifest_macro_snapshots_detailed(
+  manifest : @manifest.PkgManifest,
+  pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  include_exports~ : Bool = true,
+  scope~ : @manifest.UseScope = .Default,
+  extra_imports~ : Array[@sema.PkgImport] = [],
+) -> Array[CompiledMacroEntry] {
+  let targets : Array[(String, String)] = []
+  let avail = if include_exports {
+    discover_available_macros(manifest, pkg_dir, deps, scope~, extra_imports~)
+  } else {
+    resolve_scoped_explicit_macros(manifest, pkg_dir, deps, scope~).0
+  }
+  for av in avail {
+    targets.push((av.alias_, av.abs_dir))
+  }
+  let out : Array[CompiledMacroEntry] = []
+  if targets.is_empty() {
+    return out
+  }
+  if targets.length() == 1 {
+    let (m_alias, macro_pkg_dir) = targets[0]
+    out.push(
+      compile_macro_snapshot_detailed(
+        m_alias,
+        macro_pkg_dir,
+        deps,
+        include_locations~,
+      ),
+    )
+    return out
+  }
+  let loaded : Array[CompiledMacroEntry?] = Array::make(targets.length(), None)
+  @async.with_task_group(
+    group => {
+      let tasks : Array[@async.Task[Unit]] = []
+      for idx in 0..<targets.length() {
+        let (m_alias, macro_pkg_dir) = targets[idx]
+        let t = group.spawn(
+          () => {
+            loaded[idx] = Some(
+              compile_macro_snapshot_detailed(
+                m_alias,
+                macro_pkg_dir,
+                deps,
+                include_locations~,
+              ),
+            )
+          },
+        )
+        tasks.push(t)
+      }
+      for t in tasks {
+        t.wait()
+      }
+    },
+  )
+  for item_opt in loaded {
+    if item_opt is Some(entry) {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///|
+/// Loads manifest macro entries (plus companion `export_macros` from imported
+/// packages when `include_exports=true`) concurrently via `@async.with_task_group`
+/// into immutable `@vm.ModuleSnapshot`s, registering results in deterministic order
+/// alongside both `effective_hash` and full BLAKE3 plugin fingerprints.
+/// Target-independent: `.gvm` caches are shared across all consumer targets.
+async fn load_manifest_macro_snapshots_with_fingerprints(
+  manifest : @manifest.PkgManifest,
+  pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  include_exports~ : Bool = true,
+  scope~ : @manifest.UseScope = .Default,
+  extra_imports~ : Array[@sema.PkgImport] = [],
+) -> (
+  Map[String, @vm.ModuleSnapshot],
+  Array[(String, UInt64)],
+  Array[(String, String)],
+) {
+  let entries = load_manifest_macro_snapshots_detailed(
+    manifest,
+    pkg_dir,
+    deps,
+    include_locations~,
+    include_exports~,
+    scope~,
+    extra_imports~,
+  )
+  let snaps : Map[String, @vm.ModuleSnapshot] = Map([])
+  let hashes : Array[(String, UInt64)] = []
+  let fps : Array[(String, String)] = []
+  for e in entries {
+    snaps[e.alias_] = e.snapshot
+    hashes.push((e.alias_, e.effective_hash))
+    fps.push((e.alias_, e.full_fingerprint))
+  }
+  (snaps, hashes, fps)
+}
+
+///|
+/// Loads manifest macro entries (plus companion `export_macros` when
+/// `include_exports=true`) into immutable `@vm.ModuleSnapshot`s plus their
+/// deterministic `(alias, effective_hash)` fingerprints.
+async fn load_manifest_macro_snapshots_for_manifest(
+  manifest : @manifest.PkgManifest,
+  pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  include_exports~ : Bool = true,
+  scope~ : @manifest.UseScope = .Default,
+  extra_imports~ : Array[@sema.PkgImport] = [],
+) -> (Map[String, @vm.ModuleSnapshot], Array[(String, UInt64)]) {
+  let (snaps, hashes, _) = load_manifest_macro_snapshots_with_fingerprints(
+    manifest,
+    pkg_dir,
+    deps,
+    include_locations~,
+    include_exports~,
+    scope~,
+    extra_imports~,
+  )
+  (snaps, hashes)
+}
+
+///|
+/// Loads `graft.pkg` `uses { ... }` macro entries into immutable `@vm.ModuleSnapshot`s
+/// keyed by macro alias for unified pipeline `@elab.MacroExpander` expansion.
+/// Propagates manifest parse errors instead of swallowing them.
+async fn load_manifest_macro_snapshots(
+  pkg_dir : String,
+  deps : PkgDeps,
+  include_locations~ : Bool = false,
+  scope~ : @manifest.UseScope = .Default,
+  extra_imports~ : Array[@sema.PkgImport] = [],
+) -> Map[String, @vm.ModuleSnapshot] {
+  let pkg_mf = load_pkg_manifest(pkg_dir)
+  let mpkg_src = @fs.read_text(join_path(pkg_dir, "moon.pkg")) catch {
+    _ => ""
+  }
+  let effective = @manifest.resolve_effective_manifest(
+    pkg_mf,
+    moon_pkg_src=mpkg_src,
+  )
+  load_manifest_macro_snapshots_for_manifest(
+    effective,
+    pkg_dir,
+    deps,
+    include_locations~,
+    scope~,
+    extra_imports~,
+  ).0
+}
+
+///|
+/// Validates and persistently prewarms the companion macro package exported by
+/// a newly added dependency (`graft add`) via `graft.pkg` `export_macros`.
+async fn prewarm_dependency(
+  dep_spec : String,
+  dep_dir : String,
+) -> Unit noraise {
+  let abs_dir = @fs.realpath(dep_dir) catch {
+    _ => dep_dir
+  }
+  let gpkg_path = join_path(abs_dir, "graft.pkg")
+  let has_gpkg = @fs.exists(gpkg_path) catch {
+    _ => false
+  }
+  if !has_gpkg {
+    return
+  }
+  let src = @fs.read_text(gpkg_path) catch {
+    _ => return
+  }
+  let mf = @manifest.parse_pkg_manifest(src, path=gpkg_path) catch {
+    e => {
+      eprintln("  warning: invalid '\{gpkg_path}': \{e}")
+      return
+    }
+  }
+  guard mf.export_macros is Some(rel_path) else { return }
+  let deps = discover_pkg_deps(abs_dir, "")
+  let m_alias = last_segment(dep_spec)
+  let mdir = resolve_export_macros_dir(abs_dir, rel_path, dep_spec) catch {
+    e => {
+      eprintln("  warning: invalid export_macros for '\{dep_spec}': \{e}")
+      return
+    }
+  }
+  let res : (@vm.ModuleSnapshot?, String?) = try {
+    (Some(compile_macro_snapshot(m_alias, mdir, deps)), None)
+  } catch {
+    e => (None, Some("\{e}"))
+  }
+  match res {
+    (Some(snap), _) =>
+      if !cli_quiet.val {
+        let info = macro_completion_info_from_snapshot(m_alias, snap)
+        println(
+          @graft_macros.fmt_str!(
+            "  verified VM macro @{:s} (attrs={}, tags={}, exprs={}) for '{:s}'",
+            m_alias,
+            info.attrs.length(),
+            info.tags.length(),
+            info.exprs.length(),
+            dep_spec,
+          ),
+        )
+      }
+    (None, Some(err_msg)) =>
+      eprintln("  warning: failed to load macro @\{m_alias}: \{err_msg}")
+    _ => ()
+  }
+}

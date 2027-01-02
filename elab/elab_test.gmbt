@@ -1,0 +1,1056 @@
+///|
+priv type SpanRangeSpec = #(
+  line : Int32,
+  col : Int32,
+  end_line : Int32,
+  end_col : Int32,
+)
+
+///|
+fn elab_arr_of(elem : @sema.Ty) -> @sema.Ty {
+  .Named(def={ pkg: "", name: "Array", }, args=[elem])
+}
+
+///|
+fn elab_unify_fails(
+  lhs : @sema.Ty,
+  rhs : @sema.Ty,
+  pred : (@elab.ElabError) -> Bool,
+) using (mc : @elab.MetaCtx) -> Bool {
+  try {
+    mc.unify(lhs, rhs)
+    false
+  } catch {
+    e => pred(e)
+  }
+}
+
+///|
+fn record_note(
+  file : String,
+  range : SpanRangeSpec,
+  kind : @elab.InfoKind,
+) using (tree : @elab.InfoTree) -> Unit {
+  let #(line~, col~, end_line~, end_col~) = range
+  tree.record_range(
+    span=@syn.Span::point(file, line, col),
+    end_line~,
+    end_col~,
+    kind~,
+  )
+}
+
+///|
+test "MetaCtx preserves origin span/hint across rollback and enforces monotonic tombstones" {
+  given mc : @elab.MetaCtx = @elab.MetaCtx::new()
+  let sp0 : @syn.Span = @syn.Span::point("a.gmbt", 10, 3)
+  let sp1 : @syn.Span = @syn.Span::point("a.gmbt", 11, 5)
+  let (id0, m0) = mc.fresh_id(span=sp0, hint="alpha")
+  let (id1, m1) = mc.fresh_id(span=sp1, hint="beta")
+  assert_true(mc.is_outermost_meta(m0) == Some(id0))
+  assert_true(mc.is_outermost_meta(elab_arr_of(m1)) is None)
+
+  mc.unify(m0, .Prim(Int32))
+  assert_eq(mc.zonk(m0), @sema.Ty::Prim(Int32))
+
+  let cp = mc.checkpoint()
+  let (id2, m2) = mc.fresh_id(span=sp1, hint="temp")
+  let failed = try {
+    mc.unify(.Tuple([m1, m2]), .Tuple([.Prim(String), .Prim(Bool)]))
+    mc.unify(m1, .Prim(Int64))
+    false
+  } catch {
+    @elab.ElabError::TypeMismatch(..) => true
+    _ => false
+  }
+  assert_true(failed)
+  mc.rollback(cp)
+  assert_true(mc.is_outermost_meta(m1) == Some(id1))
+  // Immutable origin span & hint must survive rollback.
+  assert_eq(mc.origin(id1), Some((sp1, "beta")))
+  assert_true(mc.is_tombstone(id2))
+  let (id3, m3) = mc.fresh_id(hint="after")
+  assert_true(id2 != id3 && m2 != m3)
+
+  // Unifying against a tombstoned MetaId must raise InvalidMeta.
+  assert_true(
+    elab_unify_fails(
+      m2,
+      .Prim(Int32),
+      fn(e) { e is @elab.ElabError::InvalidMeta(..) },
+    ),
+  )
+}
+
+///|
+test "MetaCtx read-only zonk prevents path-compression rollback pollution" {
+  let mc = @elab.MetaCtx::new()
+  let m0 = mc.fresh(hint="outer")
+  let m1 = mc.fresh(hint="inner")
+  // Solve m0 -> Array[m1] BEFORE checkpoint.
+  mc.unify(m0, elab_arr_of(m1))
+  let cp = mc.checkpoint()
+  // Speculatively solve m1 -> Int32 AND zonk m0 inside the transaction.
+  mc.unify(m1, .Prim(Int32))
+  assert_eq(mc.zonk(m0), elab_arr_of(.Prim(Int32)))
+  // Roll back the speculative transaction.
+  mc.rollback(cp)
+  // m0 MUST still contain unsolved m1, NOT permanently compressed Int32.
+  assert_eq(mc.zonk(m0), elab_arr_of(m1))
+  assert_true(mc.is_outermost_meta(m1) is Some(_))
+}
+
+///|
+test "MetaCtx occurs check, Option equivalence, and NamedTuple strict vs erase modes" {
+  given mc : @elab.MetaCtx = @elab.MetaCtx::new()
+  let m = mc.fresh(hint="rec")
+  assert_true(
+    elab_unify_fails(
+      m,
+      elab_arr_of(m),
+      fn(e) { e is @elab.ElabError::OccursCheck(..) },
+    ),
+  )
+
+  let m_opt = mc.fresh(hint="opt")
+  mc.unify(
+    .Option(m_opt),
+    .Named(def={ pkg: "", name: "Option", }, args=[.Prim(String)]),
+  )
+  assert_eq(mc.zonk(m_opt), @sema.Ty::Prim(String))
+
+  let nt : @sema.Ty =.NamedTuple(
+    [("id", .Prim(Int64)), ("name", .Prim(String))],
+  )
+  let tup : @sema.Ty =.Tuple([.Prim(Int64), .Prim(String)])
+  assert_true(!mc.try_unify(nt, tup))
+  assert_true(!mc.try_unify(tup, nt))
+}
+
+///|
+test "CST elaborator resolves enum ctors, records, closures, pipes, and control flow" {
+  let src =
+    #|pub enum Align { Center; Start }
+    #|pub(all) struct Style {
+    #|  align : Align
+    #|  gap : Int64
+    #|}
+    #|pub fn double(x : Int) -> Int { x + x }
+    #|pub fn demo() -> Style {
+    #|  let g : Int64 = 12L
+    #|  let n = 5 |> double
+    #|  let _ = n
+    #|  Style::{ align: Align::Center, gap: g }
+    #|}
+    #|pub fn ctrl(xs : Array[Int]) -> Int {
+    #|  let mut sum = 0
+    #|  for x in xs {
+    #|    sum = sum + x
+    #|  }
+    #|  try {
+    #|    sum
+    #|  } catch {
+    #|    _ => 0
+    #|  }
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="p",
+    files=[("demo.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  assert_eq(res.files.length(), 1)
+  assert_true(res.files[0].decls.length() >= 4)
+}
+
+///|
+test "block-local given enforces module ban, shadowing, bare-meta gate, and ambiguity candidates" {
+  let env = @sema.Env::build(pkg_name="p")
+  let ctx = @elab.BodyElabCtx::new(env)
+  let theme_ty : @sema.Ty =.Named(def={ pkg: "p", name: "Theme", }, args=[])
+
+  // Module-top-level `given` is strictly forbidden.
+  let top_err = try {
+    let _ = ctx.bind_local_checked("global_t", theme_ty, is_given=true)
+    false
+  } catch {
+    @elab.ElabError::TopLevelGiven(..) => true
+    _ => false
+  }
+  assert_true(top_err)
+
+  let #(missing~, bare_missing~, inner_hint~, ambig~) = ctx.with_scope(
+    kind=Function,
+    fn() raise @elab.ElabError {
+      // Missing when unbound.
+      let missing = try {
+        let _ = ctx.lookup_given(theme_ty)
+        false
+      } catch {
+        @elab.ElabError::MissingImplicit(..) => true
+        _ => false
+      }
+      let _ = ctx.bind_local_checked("t1", theme_ty, is_given=true)
+      // Bare metavar must never guess the single candidate.
+      let bare_m = ctx.fresh_meta(hint="guess")
+      let bare_missing = try {
+        let _ = ctx.lookup_given(bare_m)
+        false
+      } catch {
+        @elab.ElabError::MissingImplicit(..) => true
+        _ => false
+      }
+      // Nested block shadows outer frame.
+      let inner_hint = ctx.with_scope(
+        kind=Block,
+        fn() raise @elab.ElabError {
+          let _ = ctx.bind_local_checked("inner_t", theme_ty, is_given=true)
+          match ctx.lookup_given(theme_ty) {
+            Local(id, ty=_, ..) => id.hint()
+            _ => ""
+          }
+        },
+      )
+      // Same-frame duplicate raises AmbiguousImplicit listing candidates.
+      let _ = ctx.bind_local_checked("t2", theme_ty, is_given=true)
+      let ambig = try {
+        let _ = ctx.lookup_given(theme_ty)
+        false
+      } catch {
+        @elab.ElabError::AmbiguousImplicit(candidates~, ..) =>
+          candidates.contains("t1") && candidates.contains("t2")
+        _ => false
+      }
+      #(missing~, bare_missing~, inner_hint~, ambig~)
+    },
+  )
+  assert_true(missing)
+  assert_true(bare_missing)
+  assert_eq(inner_hint, "inner_t")
+  assert_true(ambig)
+}
+
+///|
+test "postpone scheduler terminates on WaitAny Retry loop and catches cyclic/unfilled holes" {
+  let env = @sema.Env::build(pkg_name="p")
+  let ctx = @elab.BodyElabCtx::new(env)
+  let (m0, t0) = ctx.fresh_meta_id(hint="m0")
+  let (m1, _t1) = ctx.fresh_meta_id(hint="m1")
+  let sp : @syn.Span = @syn.Span::point("post.gmbt", 7, 2)
+  ctx.unify(t0, .Prim(Int32))
+  // WaitAny([m0, m1]) where m0 is already solved, returning Retry forever if scheduler is buggy.
+  ctx.postpone(
+    cond=WaitAny([m0, m1]),
+    span=sp,
+    reason="needs m1 too",
+    fn(_c) { Retry(WaitAny([m0, m1])) },
+  )
+  let stuck = try {
+    ctx.solve_postponed()
+    false
+  } catch {
+    @elab.ElabError::StuckMeta(tasks~, ..) =>
+      tasks.length() == 1 && tasks[0].span == sp
+    _ => false
+  }
+  assert_true(stuck)
+
+  // Unfilled hole detection in verify_decl.
+  let ctx2 = @elab.BodyElabCtx::new(env)
+  let (hid, hexpr) = ctx2.fresh_hole(.Prim(Int32), span=sp)
+  let unfilled_decl : @elab.CoreDecl = Func(
+    vis=Default,
+    owner=None,
+    name="f",
+    type_params=[],
+    where_bounds=[],
+    params=[],
+    ret=Prim(Int32),
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+    body=hexpr,
+    attrs=[],
+    docs=[],
+    span=sp,
+  )
+  let unfilled = try {
+    let _ = ctx2.verify_decl(unfilled_decl)
+    false
+  } catch {
+    @elab.ElabError::UnfilledHole(hole_id~, ..) => hole_id == hid
+    _ => false
+  }
+  assert_true(unfilled)
+
+  // Cyclic hole detection.
+  let ctx3 = @elab.BodyElabCtx::new(env)
+  let (h0, e0) = ctx3.fresh_hole(.Prim(Int32), span=sp)
+  let (h1, e1) = ctx3.fresh_hole(.Prim(Int32), span=sp)
+  ctx3.fill_hole(h0, e1)
+  ctx3.fill_hole(h1, e0)
+  let cyc_decl : @elab.CoreDecl = Func(
+    vis=Default,
+    owner=None,
+    name="cyc",
+    type_params=[],
+    where_bounds=[],
+    params=[],
+    ret=Prim(Int32),
+    err=None,
+    is_async=false,
+    is_nocancel=false,
+    body=e0,
+    attrs=[],
+    docs=[],
+    span=sp,
+  )
+  let cyclic = try {
+    let _ = ctx3.verify_decl(cyc_decl)
+    false
+  } catch {
+    @elab.ElabError::CyclicHole(..) => true
+    _ => false
+  }
+  assert_true(cyclic)
+}
+
+///|
+test "RangedInfoIndex and InfoTree::query_all_at_pos preserve all complementary notes tightest-first" {
+  let src =
+    #|fn demo(x : Int) -> String {
+    #|  let res = solve(x)
+    #|  res
+    #|}
+    #|
+  let line_idx = @coppice.LineIndex::new(src)
+  given tree : @elab.InfoTree = @elab.InfoTree::new()
+  let notes : Array[#(range : SpanRangeSpec, kind : @elab.InfoKind)] = [
+    // Outer function TermTy spanning lines 1..4
+    #(
+      range = #(line = 1, col = 1, end_line = 4, end_col = 2),
+      kind =.TermTy(Prim(String)),
+    ),
+    // Enclosing MatchTypeEval spanning line 2 col 3..21 (`let res = solve(x)`)
+    #(
+      range = #(line = 2, col = 3, end_line = 2, end_col = 21),
+      kind =.MatchTypeEval(orig=Prim(Int32), reduced=Prim(String)),
+    ),
+    // Inner ImplicitInject spanning `solve(x)` (line 2 col 13..21)
+    #(
+      range = #(line = 2, col = 13, end_line = 2, end_col = 21),
+      kind =.ImplicitInject("show_int", Prim(String)),
+    ),
+    // Tightest TermTy and HoleSolved on `x` (line 2 col 19..20)
+    #(
+      range = #(line = 2, col = 19, end_line = 2, end_col = 20),
+      kind =.TermTy(Prim(Int32)),
+    ),
+    #(
+      range = #(line = 2, col = 19, end_line = 2, end_col = 20),
+      kind =.HoleSolved(@elab.HoleId::from_raw(1), Prim(Int32)),
+    ),
+  ]
+  for note in notes {
+    let #(range~, kind~) = note
+    record_note("pkg/demo.gmbt", range, kind)
+  }
+  // Point-only MacroExpanded right at line 2 col 19
+  tree.record(
+    @syn.Span::point("pkg/demo.gmbt", 2, 19),
+    MacroExpanded(alias_="m", name="check", kind="expr", summary="checked x"),
+  )
+
+  let idx = tree.build_index(line_idx, file="/ws/pkg/demo.gmbt")
+  assert_eq(idx.length(), 6)
+
+  // Querying at `x` (line 2, col 19) returns ALL 6 complementary notes tightest-first.
+  let by_idx = idx.query_at_pos(line_idx, line=2, col=19)
+  assert_eq(by_idx.length(), 6)
+  assert_true(by_idx[0].entry.entry.kind is MacroExpanded(..))
+  assert_true(by_idx[1].entry.entry.kind is TermTy(Prim(Int32)))
+  assert_true(by_idx[2].entry.entry.kind is HoleSolved(_, _))
+  assert_true(by_idx[3].entry.entry.kind is ImplicitInject(_, _))
+  assert_true(by_idx[4].entry.entry.kind is MatchTypeEval(..))
+  assert_true(by_idx[5].entry.entry.kind is TermTy(Prim(String)))
+
+  // Position-based `query_all_at_pos` also returns all 6 notes tightest-first without LineIndex.
+  let by_pos = tree.query_all_at_pos(file="/ws/pkg/demo.gmbt", line=2, col=19)
+  assert_eq(by_pos.length(), 6)
+  assert_true(by_pos[0].entry.kind is MacroExpanded(..))
+  assert_true(by_pos[1].entry.kind is TermTy(Prim(Int32)))
+  assert_true(by_pos[2].entry.kind is HoleSolved(_, _))
+  assert_true(by_pos[3].entry.kind is ImplicitInject(_, _))
+  assert_true(by_pos[4].entry.kind is MatchTypeEval(..))
+  assert_true(by_pos[5].entry.kind is TermTy(Prim(String)))
+
+  // Viewport range query covering only line 2 returns all 6 overlapping entries.
+  let line2_range = line_idx.line_range(1).unwrap()
+  let in_line2 = idx.query_range(line2_range)
+  assert_eq(in_line2.length(), 6)
+  // Viewport range query covering only line 3 (`  res`) returns only the outer function TermTy.
+  let line3_range = line_idx.line_range(2).unwrap()
+  let in_line3 = idx.query_range(line3_range)
+  assert_eq(in_line3.length(), 1)
+  assert_true(in_line3[0].entry.entry.kind is TermTy(Prim(String)))
+
+  // One-shot `InfoTree::query_all_at_offset` agrees with `RangedInfoIndex`.
+  let x_off = line_idx.offset_clamped(@coppice.LineCol::new(1, 18)).to_int()
+  assert_eq(
+    tree.query_all_at_offset(line_idx, x_off, file="/ws/pkg/demo.gmbt"),
+    by_idx,
+  )
+
+  // Verify no brittle 100000L line-weight distortion on ultra-wide lines.
+  {
+    given tree : @elab.InfoTree = @elab.InfoTree::new()
+    record_note(
+      "wide.gmbt",
+      #(line = 1, col = 1, end_line = 2, end_col = 2),
+      .TermTy(Prim(String)),
+    )
+    record_note(
+      "wide.gmbt",
+      #(line = 1, col = 1, end_line = 1, end_col = 200000),
+      .TermTy(Prim(Int32)),
+    )
+    // Single-line wide span (dline=0) is strictly contained in multi-line span (1:1..2:2).
+    let wide_hit = tree.query_at_ranged(file="wide.gmbt", line=1, col=50)
+    assert_eq(wide_hit.length(), 1)
+    assert_true(wide_hit[0].entry.kind is TermTy(Prim(Int32)))
+  }
+}
+
+///|
+test "InfoTree::remap_source_edits projects recovered spans back to original text with zero drift" {
+  let orig = "fn f(p : Point) -> Int {\n  p.\n  let y = 1\n  y\n}\n"
+  let orig_idx = @coppice.LineIndex::new(orig)
+  let p_dot_start = orig_idx.offset_clamped(@coppice.LineCol::new(1, 2))
+  let p_dot_end = orig_idx.offset_clamped(@coppice.LineCol::new(1, 4))
+  assert_eq(
+    orig.clamped_view(
+      start=p_dot_start.to_int(),
+      end=p_dot_end.to_int(),
+    ).to_owned(),
+    "p.",
+  )
+  // Multi-line recovery edit shifts both line numbers and columns of subsequent lines.
+  let repl = "{\n    let _ = p\n    panic()\n  }"
+  let edit = @coppice.TextEdit::new(
+    @coppice.TextRange::new(p_dot_start, p_dot_end),
+    repl,
+  )
+  let recovered = @coppice.apply_edits(orig, [edit][:])
+  let rec_idx = @coppice.LineIndex::new(recovered)
+
+  // In recovered text:
+  // Line 1: `fn f(p : Point) -> Int {`
+  // Line 2: `  {`
+  // Line 3: `    let _ = p`       (`p` is at line 3, col 13..14)
+  // Line 4: `    panic()`
+  // Line 5: `  }`
+  // Line 6: `  let y = 1`         (`y` is at line 6, col 7..8; originally line 3, col 7..8)
+  // Line 7: `  y`                 (`y` is at line 7, col 3..4; originally line 4, col 3..4)
+  // Line 8: `}`
+  given tree : @elab.InfoTree = @elab.InfoTree::new()
+  // Before edit: `p` param at line 1 col 6..7
+  record_note(
+    "rec.gmbt",
+    #(line = 1, col = 6, end_line = 1, end_col = 7),
+    .TermTy(Prim(Int32)),
+  )
+  // Inside recovery edit: `p` at line 3 col 13..14
+  record_note(
+    "rec.gmbt",
+    #(line = 3, col = 13, end_line = 3, end_col = 14),
+    .TermTy(Prim(String)),
+  )
+  // After edit (nested inside Context): `y` on line 6 col 7..8 and point-only leaf on line 7 col 3
+  tree.push_node(
+    Context(
+      ext="demo",
+      origin=@syn.Span::point("rec.gmbt", 6, 3),
+      children=[
+        RangedLeaf(
+          entry={
+            span: @syn.Span::point("rec.gmbt", 6, 7),
+            kind: TermTy(Prim(Int32)),
+          },
+          end_line=6,
+          end_col=8,
+        ),
+        Leaf(
+          {
+            span: @syn.Span::point("rec.gmbt", 7, 3),
+            kind: ImplicitInject("ret_y", Prim(Int32)),
+          },
+        ),
+      ],
+    ),
+  )
+  // Unrelated file entry (must stay untouched when `file="rec.gmbt"` is passed)
+  record_note(
+    "other.gmbt",
+    #(line = 6, col = 7, end_line = 6, end_col = 8),
+    .TermTy(Prim(Bool)),
+  )
+
+  let remapped = tree.remap_source_edits(
+    recovered_index=rec_idx,
+    orig_index=orig_idx,
+    [edit],
+    file="rec.gmbt",
+  )
+  let flat = remapped.flatten_ranged()
+  assert_eq(flat.length(), 5)
+
+  let expected_spans : Array[#(
+    idx : Int32,
+    file : String,
+    line : Int32,
+    col : Int32,
+    end_line : Int32,
+    end_col : Int32,
+  )] = [
+    // Before edit: unchanged at line 1 col 6..7.
+    #(idx = 0, file = "rec.gmbt", line = 1, col = 6, end_line = 1, end_col = 7),
+    // Inside multi-line replacement: mapped back to original `p.` (line 2 col 3..5).
+    #(idx = 1, file = "rec.gmbt", line = 2, col = 3, end_line = 2, end_col = 5),
+    // After multi-line replacement: `y` on recovered line 6 projects back to original line 3 col 7..8.
+    #(idx = 2, file = "rec.gmbt", line = 3, col = 7, end_line = 3, end_col = 8),
+    // Point-only leaf on recovered line 7 col 3 projects back to original line 4 col 3.
+    #(idx = 3, file = "rec.gmbt", line = 4, col = 3, end_line = 0, end_col = 0),
+    // Other file entry stays untouched.
+    #(
+      idx = 4,
+      file = "other.gmbt",
+      line = 6,
+      col = 7,
+      end_line = 6,
+      end_col = 8,
+    ),
+  ]
+  for entry in expected_spans {
+    let #(idx~, file~, line~, col~, end_line~, end_col~) = entry
+    assert_eq(flat[idx].entry.span, @syn.Span::point(file, line, col))
+    assert_eq(flat[idx].end_line, end_line)
+    assert_eq(flat[idx].end_col, end_col)
+  }
+
+  // Verify single-entry helpers (`InfoEntry::remap_source_edits` & `RangedInfoEntry::remap_source_edits`).
+  let single_leaf : @elab.InfoEntry = {
+    span: @syn.Span::point("rec.gmbt", 7, 3),
+    kind: TermTy(Prim(Int32)),
+  }
+  let mapped_leaf = single_leaf.remap_source_edits(
+    recovered_index=rec_idx,
+    orig_index=orig_idx,
+    [edit],
+  )
+  assert_eq(mapped_leaf.span, @syn.Span::point("rec.gmbt", 4, 3))
+
+  let single_ranged = single_leaf.with_range(end_line=7, end_col=4)
+  let mapped_ranged = single_ranged.remap_source_edits(
+    recovered_index=rec_idx,
+    orig_index=orig_idx,
+    [edit],
+  )
+  assert_eq(mapped_ranged.entry.span, @syn.Span::point("rec.gmbt", 4, 3))
+  assert_eq(mapped_ranged.end_line, 4)
+  assert_eq(mapped_ranged.end_col, 4)
+
+  // Querying the remapped InfoTree via RangedInfoIndex against original `orig_idx` finds exact hits.
+  let orig_info_idx = remapped.build_index(orig_idx, file="rec.gmbt")
+  let y_hits = orig_info_idx.query_at_pos(orig_idx, line=3, col=7)
+  assert_eq(y_hits.length(), 1)
+  assert_true(y_hits[0].entry.entry.kind is TermTy(Prim(Int32)))
+}
+
+///|
+test "CoreIR declarations and expressions (AssocTrait, AssocImpl, HktTrait, HktImpl, DotVariant, ConstValue, is_nocancel) and ElabPkgInput" {
+  let sp : @syn.Span = @syn.Span::point("ir.gmbt", 1, 1)
+  let env = @sema.Env::build(pkg_name="app", sources=[])
+  let ctx = @elab.BodyElabCtx::new(env)
+
+  let m_ret = ctx.fresh_meta(span=sp, hint="ret")
+  ctx.unify(m_ret, .Prim(Int32), span=sp)
+  let dv : @elab.CoreExpr =.DotVariant(
+    name="Some",
+    args=[(None, Lit(Int("1"), ty=Prim(Int32), span=sp))],
+    expected_enum=None,
+    ty=Option(m_ret),
+    span=sp,
+  )
+  let cv : @elab.CoreExpr =.ConstValue(
+    ty=ConstInt(42L),
+    kind=IntVal,
+    result_ty=m_ret,
+    span=sp,
+  )
+  let d0 = ctx.verify_decl(
+    @elab.CoreDecl::func(
+      vis=PubReadonly,
+      owner=None,
+      name="demo_b1",
+      type_params=[],
+      where_bounds=[
+        All(target=Tuple([m_ret]), trait_id={ pkg: "", name: "Show", }),
+        ConstEq(lhs=ConstInt(4L), rhs=ConstInt(4L)),
+      ],
+      params=[],
+      ret=m_ret,
+      is_async=true,
+      is_nocancel=true,
+      body=Seq(stmts=[dv], last=cv, ty=m_ret, span=sp),
+      span=sp,
+    ),
+  )
+  let d1 = ctx.verify_decl(
+    AssocTrait(
+      vis=PubOpen,
+      name="Iter",
+      type_params=[],
+      supers=[],
+      assoc_types=[{ name: "Item", bounds: [], default_ty: None, }],
+      methods=[
+        {
+          name: "next",
+          type_params: [],
+          params: [],
+          ret: Option(
+            AssocProj(base=Param("Self"), trait_id=None, assoc="Item", args=[]),
+          ),
+          err: None,
+          is_async: false,
+          is_nocancel: false,
+          default_body: None,
+          attrs: [],
+          span: sp,
+        },
+      ],
+      attrs=[],
+      docs=[],
+      span=sp,
+    ),
+  )
+  let d2 = ctx.verify_decl(
+    @elab.CoreDecl::test_(
+      name=Some("async_test"),
+      err=DefaultError,
+      is_async=true,
+      body=Lit(Unit, ty=Prim(Unit), span=sp),
+      span=sp,
+    ),
+  )
+  assert_true(
+    d0 is Func(
+      name="demo_b1",
+      is_async=true,
+      is_nocancel=true,
+      ret=Prim(Int32),
+      where_bounds=[All(..), ConstEq(..)],
+      body=Seq(
+        stmts=[DotVariant(ty=Option(Prim(Int32)), ..)],
+        last=ConstValue(kind=IntVal, result_ty=Prim(Int32), ..),
+        ..
+      ),
+      ..
+    ),
+  )
+  assert_true(d1 is AssocTrait(name="Iter", ..))
+  assert_true(d2 is Test(is_async=true, err=Some(DefaultError), ..))
+
+  let pkg_res = @elab.elaborate_pkg(
+    @elab.ElabPkgInput::new(
+      pkg_name="app/pkg",
+      files=[("a.gmbt", "pub fn answer() -> Int { 42 }")],
+    ),
+  )
+  assert_eq(pkg_res.diagnostics, [])
+  assert_eq(pkg_res.files.length(), 1)
+  assert_eq(pkg_res.match_env.max_steps(), @sema.MAX_MATCH_TY_STEPS)
+}
+
+///|
+test "ElabPkgInput.max_match_ty_steps configures package MatchTypeEnv budget" {
+  let src =
+    #|pub type Countdown[const N : Int] = match N {
+    #|  0 => Int
+    #|  _ => Countdown[N - 1]
+    #|}
+    #|pub fn f(x : Int) -> Countdown[12] { x }
+  let low_res = @elab.elaborate_pkg(
+    @elab.ElabPkgInput::new(
+      pkg_name="app/budget_low",
+      files=[("b.gmbt", src)],
+      max_match_ty_steps=5,
+      tolerant=true,
+    ),
+  )
+  assert_eq(low_res.match_env.max_steps(), 5)
+  let low_cd_ty : @sema.Ty = .MatchTypeApp(
+    def={ pkg: "app/budget_low", name: "Countdown", },
+    args=[ConstInt(12L)],
+  )
+  let hit_budget = try {
+    ignore(low_res.match_env.eval(low_cd_ty, sema_env=low_res.sema_env))
+    false
+  } catch {
+    @sema.SemaError::MatchTyBudget(steps~, ..) => steps >= 5
+    _ => false
+  }
+  assert_true(hit_budget)
+  assert_true(!low_res.diagnostics.is_empty())
+  assert_false(
+    low_res.files[0].decls.any(
+      fn(d) { d is Func(name="f", ret=Prim(Int32), ..) },
+    ),
+  )
+
+  let ok_res = @elab.elaborate_pkg(
+    @elab.ElabPkgInput::new(
+      pkg_name="app/budget_ok",
+      files=[("b.gmbt", src)],
+      max_match_ty_steps=64,
+      tolerant=true,
+    ),
+  )
+  assert_eq(ok_res.match_env.max_steps(), 64)
+  assert_eq(ok_res.diagnostics, [])
+  let ok_cd_ty : @sema.Ty = .MatchTypeApp(
+    def={ pkg: "app/budget_ok", name: "Countdown", },
+    args=[ConstInt(12L)],
+  )
+  assert_eq(
+    ok_res.match_env.eval(ok_cd_ty, sema_env=ok_res.sema_env),
+    @sema.Ty::Prim(Int32),
+  )
+  let ok_all = ok_res.files[0].decls.copy()
+  for mt in ok_res.mono_templates {
+    ok_all.push(mt)
+  }
+  let ok_f_ret = ok_all.filter_map(
+    fn(d) {
+      match d {
+        Func(name="f", ret~, ..) => Some(ret)
+        _ => None
+      }
+    },
+  )
+  assert_eq(ok_f_ret, [@sema.Ty::Prim(Int32)])
+}
+
+///|
+test "elab: MapExpr lowers to CoreExpr::MapLit, expr_has_opaque_passthrough gate, and defaulted param meta zonking" {
+  let src =
+    #|pub fn make_map() -> Map[String, Int] {
+    #|  { "a": 1, "b": 2 }
+    #|}
+    #|pub fn make_json() -> Json {
+    #|  { "k": 1, "s": "hi" }
+    #|}
+    #|pub fn defaulted_empty(xs~ = []) -> Unit {
+    #|  ignore(xs)
+    #|}
+  let res = @elab.elaborate_gmbt_package(
+    pkg_name="app/map_gate",
+    files=[("m.gmbt", src)],
+    tolerant=false,
+  )
+  assert_eq(res.diagnostics, [])
+  let mut checked_map = false
+  let mut checked_json = false
+  let check_meta = @elab.MetaCtx::new()
+  for d in res.files[0].decls {
+    // Hard Meta-Free Exit Gate must pass with an empty MetaCtx (including Defaulted params).
+    @elab.verify_decl_no_unsolved_metas(d, check_meta)
+    match d {
+      Func(name="make_map", body~, ..) => {
+        assert_false(@elab.expr_has_opaque_passthrough(body))
+        assert_true(
+          body is MapLit(
+            entries=[
+              (String("a"), Lit(Int("1"), ..)),
+              (String("b"), Lit(Int("2"), ..)),
+            ],
+            ty=Named(def={ pkg: "", name: "Map", }, args=[Prim(String), Prim(Int32)]),
+            ..,
+          ),
+        )
+        checked_map = true
+      }
+      Func(name="make_json", body~, ..) => {
+        assert_false(@elab.expr_has_opaque_passthrough(body))
+        assert_true(
+          body is MapLit(
+            entries=[
+              (String("k"), Lit(Int("1"), ..)),
+              (String("s"), Lit(String("hi"), ..)),
+            ],
+            ty=Named(def={ pkg: "", name: "Json", }, args=[]),
+            ..,
+          ),
+        )
+        checked_json = true
+      }
+      _ => ()
+    }
+  }
+  assert_true(checked_map)
+  assert_true(checked_json)
+
+  // Soundness gate `expr_has_opaque_passthrough` detects Passthrough and Raw at arbitrary nesting depths.
+  let sp = @syn.Span::empty()
+  let clean_lit : @elab.CoreExpr = Lit(Int("1"), ty=Prim(Int32), span=sp)
+  let opaque_pt : @elab.CoreExpr = Passthrough(
+    code="loop x { _ => () }",
+    ty=Prim(Unit),
+    span=sp,
+  )
+  let opaque_raw : @elab.CoreExpr = Raw(
+    code="raw_code",
+    ty=Prim(Unit),
+    span=sp,
+  )
+  assert_false(@elab.expr_has_opaque_passthrough(clean_lit))
+  assert_true(@elab.expr_has_opaque_passthrough(opaque_pt))
+  assert_true(@elab.expr_has_opaque_passthrough(opaque_raw))
+  assert_true(
+    @elab.expr_has_opaque_passthrough(
+      MapLit(entries=[(String("k"), opaque_pt)], ty=Error, span=sp),
+    ),
+  )
+  assert_true(
+    @elab.expr_has_opaque_passthrough(
+      @elab.CoreExpr::lambda(
+        params=[
+          {
+            id: @elab.LocalId::synthetic(id=1, hint="x"),
+            ty: Prim(Unit),
+            kind: Defaulted(opaque_raw),
+          },
+        ],
+        body=clean_lit,
+        ty=Error,
+        span=sp,
+      ),
+    ),
+  )
+}
+
+///|
+test "elab: visit_core_expr_children and visit_core_pat_children exhaustive coverage" {
+  let sp = @syn.Span::empty()
+  let int_ty : @sema.Ty = Prim(Int32)
+  let lit_i = fn(n : String) -> @elab.CoreExpr {
+    Lit(Int(n), ty=int_ty, span=sp)
+  }
+  let collect_child_ints = fn(expr : @elab.CoreExpr) -> Array[String] {
+    let out : Array[String] = []
+    @elab.visit_core_expr_children(
+      expr,
+      fn(c) {
+        if c is Lit(Int(s), ..) {
+          out.push(s)
+        }
+      },
+    )
+    out
+  }
+  let x_id = @elab.LocalId::synthetic(id=1, hint="x")
+  let f_id = @elab.LocalId::synthetic(id=2, hint="f")
+
+  // Lambda with Defaulted parameter expression
+  let lam = @elab.CoreExpr::lambda(
+    params=[{ id: x_id, ty: int_ty, kind: Defaulted(lit_i("1")), }],
+    body=lit_i("2"),
+    ty=Error,
+    span=sp,
+  )
+  assert_eq(collect_child_ints(lam), ["1", "2"])
+
+  // LetFn with Defaulted parameter expression, fn_body, and body
+  let let_fn_expr = @elab.CoreExpr::let_fn(
+    binder=f_id,
+    params=[{ id: x_id, ty: int_ty, kind: Defaulted(lit_i("1")), }],
+    ret=int_ty,
+    fn_body=lit_i("2"),
+    body=lit_i("3"),
+    ty=int_ty,
+    span=sp,
+  )
+  assert_eq(collect_child_ints(let_fn_expr), ["1", "2", "3"])
+
+  // Try with catch_ (guard + body) and noraise_ (guard + body)
+  let try_expr : @elab.CoreExpr = Try(
+    body=lit_i("1"),
+    catch_=[{ pat: Wildcard, guard_: Some(lit_i("2")), body: lit_i("3"), span: sp, }],
+    noraise_=Some(
+      [{ pat: Wildcard, guard_: Some(lit_i("4")), body: lit_i("5"), span: sp, }],
+    ),
+    ty=int_ty,
+    span=sp,
+  )
+  assert_eq(collect_child_ints(try_expr), ["1", "2", "3", "4", "5"])
+
+  // TuplePrim variants (unary, binary, and leaf ops)
+  assert_eq(
+    collect_child_ints(
+      TuplePrim(
+        op=ConsHead(head=lit_i("1"), tail=lit_i("2"), label=None),
+        ty=Error,
+        span=sp,
+      ),
+    ),
+    ["1", "2"],
+  )
+  assert_eq(
+    collect_child_ints(
+      TuplePrim(
+        op=CallTupled(callee=lit_i("3"), args=lit_i("4")),
+        ty=Error,
+        span=sp,
+      ),
+    ),
+    ["3", "4"],
+  )
+  assert_eq(
+    collect_child_ints(
+      TuplePrim(op=SplitHead(expr=lit_i("5")), ty=Error, span=sp),
+    ),
+    ["5"],
+  )
+  assert_eq(
+    collect_child_ints(
+      TuplePrim(op=LabelName(label=Label("k")), ty=Error, span=sp),
+    ),
+    [],
+  )
+  assert_eq(
+    collect_child_ints(
+      TuplePrim(op=CompileError(message="err"), ty=Error, span=sp),
+    ),
+    [],
+  )
+
+  // MapLit
+  assert_eq(
+    collect_child_ints(
+      MapLit(
+        entries=[(String("a"), lit_i("1")), (String("b"), lit_i("2"))],
+        ty=Error,
+        span=sp,
+      ),
+    ),
+    ["1", "2"],
+  )
+
+  // InlineMatch and For
+  assert_eq(
+    collect_child_ints(
+      InlineMatch(
+        scrutinee=int_ty,
+        arms=[
+          { pat: Wildcard, bound_skolems: [], body: lit_i("1"), span: sp, },
+          { pat: Wildcard, bound_skolems: [], body: lit_i("2"), span: sp, },
+        ],
+        ty=int_ty,
+        span=sp,
+      ),
+    ),
+    ["1", "2"],
+  )
+  assert_eq(
+    collect_child_ints(
+      For(
+        inits=[(x_id, int_ty, lit_i("1"))],
+        cond=Some(lit_i("2")),
+        steps=[(x_id, lit_i("3"))],
+        body=lit_i("4"),
+        else_=Some(lit_i("5")),
+        ty=int_ty,
+        span=sp,
+      ),
+    ),
+    ["1", "2", "3", "4", "5"],
+  )
+
+  // CorePat child visitor across all 11 variants
+  let pat_bind = fn(id : Int32, hint : String) -> @elab.CorePat {
+    Bind(@elab.LocalId::synthetic(id~, hint~), ty=int_ty)
+  }
+  let collect_pat_hints = fn(pat : @elab.CorePat) -> Array[String] {
+    let out : Array[String] = []
+    @elab.visit_core_pat_children(
+      pat,
+      fn(c) {
+        if c is Bind(lid, ..) {
+          out.push(lid.hint())
+        }
+      },
+    )
+    out
+  }
+  assert_eq(collect_pat_hints(Wildcard), [])
+  assert_eq(collect_pat_hints(Lit(Unit)), [])
+  assert_eq(collect_pat_hints(pat_bind(1, "leaf")), [])
+  assert_eq(
+    collect_pat_hints(Tuple([pat_bind(1, "a"), pat_bind(2, "b")])),
+    ["a", "b"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      NamedTuple(
+        fields=[("k1", pat_bind(1, "x")), ("k2", pat_bind(2, "y"))],
+        has_rest=false,
+        expected_labels=["k1", "k2"],
+      ),
+    ),
+    ["x", "y"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      Array(prefix=[pat_bind(1, "p")], rest=None, suffix=[pat_bind(2, "s")]),
+    ),
+    ["p", "s"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      Range(lhs=pat_bind(1, "lo"), rhs=pat_bind(2, "hi"), inclusive=true),
+    ),
+    ["lo", "hi"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      Ctor(def={ pkg: "", name: "E", }, name="A", args=[(None, pat_bind(1, "c"))]),
+    ),
+    ["c"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      Record(
+        def={ pkg: "", name: "R", },
+        fields=[("f", pat_bind(1, "r"))],
+        is_closed=true,
+      ),
+    ),
+    ["r"],
+  )
+  assert_eq(
+    collect_pat_hints(Or(pat_bind(1, "l"), pat_bind(2, "r"))),
+    ["l", "r"],
+  )
+  assert_eq(
+    collect_pat_hints(
+      Alias(
+        pat=pat_bind(1, "inner"),
+        binder=@elab.LocalId::synthetic(id=2, hint="outer"),
+        ty=int_ty,
+      ),
+    ),
+    ["inner"],
+  )
+}
+
+
+

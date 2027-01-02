@@ -1,0 +1,209 @@
+///|
+/// Lossless CST `textDocument/formatting` and `textDocument/rangeFormatting`
+/// handlers backed by cached `@fmt.format_parsed_cst` / `@fmt.format_parsed_cst_range`
+/// with per-item error isolation and direct `db.client_encoding()` range encoding.
+
+///|
+priv struct FormatEditCtx {
+  text : String
+  line_index : @coppice.LineIndex
+  encoding : PositionEncoding
+}
+
+///|
+fn normalize_tab_size(tab_size : Int32?) -> Int32 {
+  match tab_size {
+    Some(n) if n > 0 && n <= 16 => n
+    _ => 2
+  }
+}
+
+///|
+fn encode_coppice_edit(ed : @coppice.TextEdit) using (
+  ctx : FormatEditCtx,
+) -> Json {
+  let sr : SpanRange[Src, Zero] = coppice_range_to_span_range(
+    ctx.line_index,
+    ed.range,
+  )
+  let client_range = range_to_client(ctx.text, ctx.line_index, sr, ctx.encoding)
+  lsp_text_edit_json(to_lsp_range_json(client_range), ed.replacement)
+}
+
+///|
+fn encode_coppice_edits(raw_edits : Array[@coppice.TextEdit]) using (
+  ctx : FormatEditCtx,
+) -> Json {
+  if raw_edits.is_empty() {
+    return Json::array([])
+  }
+  let out : Array[Json] = Array(capacity=raw_edits.length())
+  for ed in raw_edits {
+    if !ed.is_noop() {
+      out.push(encode_coppice_edit(ed))
+    }
+  }
+  Json::array(out)
+}
+
+///|
+fn decode_client_format_range(
+  sl : Int32,
+  sc : Int32,
+  el : Int32,
+  ec : Int32,
+) using (ctx : FormatEditCtx) -> @coppice.TextRange {
+  let #(raw_start~, raw_end~) = if sl > el || (sl == el && sc > ec) {
+    #(raw_start = src_pos_zero(el, ec), raw_end = src_pos_zero(sl, sc))
+  } else {
+    #(raw_start = src_pos_zero(sl, sc), raw_end = src_pos_zero(el, ec))
+  }
+  let raw_span : SpanRange[Src, Zero] = SpanRange::new(raw_start, raw_end)
+  let u16_span = range_to_utf16(
+    ctx.text,
+    ctx.line_index,
+    raw_span,
+    ctx.encoding,
+  )
+  coppice_span_range_to_text_range(ctx.line_index, u16_span)
+}
+
+///|
+fn collect_inter_item_whitespace_edits(
+  parsed : @cst.CstParseResult,
+  target_range : @coppice.TextRange,
+  item_edits : Array[@coppice.TextEdit],
+) -> Array[@coppice.TextEdit] {
+  if target_range.is_empty() {
+    return item_edits
+  }
+  // Find the span covered by selected top-level items so we only trim trailing
+  // horizontal spaces on blank lines strictly between selected items inside `target_range`.
+  let mut first_end : @coppice.TextSize? = None
+  let mut last_start : @coppice.TextSize? = None
+  for item in parsed.root.children() {
+    let ir = item.text_range()
+    if ir.overlaps(target_range) {
+      if first_end is None {
+        first_end = Some(ir.end())
+      }
+      last_start = Some(ir.start())
+    }
+  }
+  guard (first_end, last_start) is (Some(span_lo), Some(span_hi)) &&
+    span_lo < span_hi else {
+    return item_edits
+  }
+  let between = @coppice.TextRange::new(span_lo, span_hi)
+  let extra : Array[@coppice.TextEdit] = []
+  for el in parsed.root.children_with_tokens() {
+    if el is Token(tok) {
+      let tr = tok.text_range()
+      if !between.contains_range(tr) || !target_range.contains_range(tr) {
+        continue
+      }
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if tk != Whitespace || tr.is_empty() {
+        continue
+      }
+      let next_is_nl = match tok.next_sibling_or_token() {
+        Some(Token(nt)) => @cst.GKind::from_raw(nt.kind()) == Newline
+        _ => false
+      }
+      if !next_is_nl {
+        continue
+      }
+      let mut conflicts = false
+      for ed in item_edits {
+        if ed.range.overlaps(tr) || ed.range == tr {
+          conflicts = true
+          break
+        }
+      }
+      if !conflicts {
+        extra.push(@coppice.TextEdit::delete(tr))
+      }
+    }
+  }
+  if extra.is_empty() {
+    return item_edits
+  }
+  let merged = item_edits.copy()
+  for ed in extra {
+    merged.push(ed)
+  }
+  merged.sort_by(
+    fn(a, b) {
+      let ds = a.range.start().to_int() - b.range.start().to_int()
+      if ds != 0 {
+        ds
+      } else {
+        a.range.end().to_int() - b.range.end().to_int()
+      }
+    },
+  )
+  merged
+}
+
+///|
+/// Handles `textDocument/formatting` directly on `.gmbt` sources via cached
+/// `@fmt.format_parsed_cst` (zero redundant full reparse) and encodes minimal
+/// `TextEdit[]` directly into `db.client_encoding()`.
+pub fn handle_formatting(db : LspDb, uri : String, tab_size? : Int32) -> Json {
+  guard db.get_by_uri(uri) is Some(_) else { return Json::array([]) }
+  let parsed = db.cst_of(uri)
+  let indent_width = normalize_tab_size(tab_size)
+  let raw_edits = @fmt.format_parsed_cst(
+    parsed,
+    node_cache=db.node_cache,
+    indent_width~,
+  )
+  if raw_edits.is_empty() {
+    return Json::array([])
+  }
+  let text = resolve_parsed_source_text(db, uri, parsed)
+  given ctx : FormatEditCtx = {
+    text,
+    line_index: parsed.line_index,
+    encoding: db.client_encoding(),
+  }
+  encode_coppice_edits(raw_edits)
+}
+
+///|
+/// Handles `textDocument/rangeFormatting` directly on `.gmbt` sources via
+/// per-item fault-tolerant `@fmt.format_parsed_cst_range` (so syntax errors in
+/// unrelated items never block formatting valid items) with inclusive boundary
+/// handling and direct `db.client_encoding()` range encoding.
+pub fn handle_range_formatting(
+  db : LspDb,
+  uri : String,
+  sl : Int32,
+  sc : Int32,
+  el : Int32,
+  ec : Int32,
+  tab_size? : Int32,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(_) else { return Json::array([]) }
+  let parsed = db.cst_of(uri)
+  let text = resolve_parsed_source_text(db, uri, parsed)
+  given ctx : FormatEditCtx = {
+    text,
+    line_index: parsed.line_index,
+    encoding: db.client_encoding(),
+  }
+  let target_range = decode_client_format_range(sl, sc, el, ec)
+  let indent_width = normalize_tab_size(tab_size)
+  let raw_edits = @fmt.format_parsed_cst_range(
+    parsed,
+    target_range,
+    node_cache=db.node_cache,
+    indent_width~,
+  )
+  let final_edits = collect_inter_item_whitespace_edits(
+    parsed,
+    target_range,
+    raw_edits,
+  )
+  encode_coppice_edits(final_edits)
+}

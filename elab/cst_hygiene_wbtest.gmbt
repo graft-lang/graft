@@ -1,0 +1,249 @@
+///|
+/// Whitebox tests for `BodyElabCtx` maximal-subset sets-of-scopes hygiene:
+/// `[T-Using-Hygiene-Filter]` (`M_bind ⊆ M_call`), `best_marks` specificity,
+/// inner-block shadowing, cross-frame capture prevention, order-independent
+/// `resolve_using_params`, and same-frame ambiguity detection (`AmbiguousImplicit`).
+
+///|
+priv type HygScopeLattice = #(
+  root : @sema.MacroScopeSetId,
+  m1 : @sema.MacroScopeSetId,
+  m2 : @sema.MacroScopeSetId,
+  m12 : @sema.MacroScopeSetId,
+)
+
+///|
+fn mk_hygiene_test_ctx() -> BodyElabCtx {
+  let sema_env = @sema.Env::build(pkg_name="acme/hyg", sources=[]) catch {
+    e => abort(@graft_macros.fmt_str!("Env::build failed: {}", e))
+  }
+  let parsed = @cst.parse_cst("")
+  let ctx = BodyElabCtx::new(
+    sema_env,
+    pkg_name="acme/hyg",
+    file_path="hyg.gmbt",
+    line_index=parsed.line_index,
+  )
+  ctx.push_scope(kind=Function)
+  ctx
+}
+
+///|
+fn hyg_bind_given(name : String, ty : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> LocalId {
+  ctx.bind_local(name, ty, is_given=true)
+}
+
+///|
+fn hyg_bind_val(name : String, ty : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> LocalId {
+  ctx.bind_local(name, ty)
+}
+
+///|
+fn hyg_mk_lattice(mark1 : Int32, mark2 : Int32) using (
+  ctx : BodyElabCtx,
+) -> HygScopeLattice {
+  let root = ctx.cur_macro_scope
+  let m1 = ctx.macro_scopes.add_mark(root, mark1)
+  let m2 = ctx.macro_scopes.add_mark(root, mark2)
+  let m12 = ctx.macro_scopes.add_mark(m1, mark2)
+  #(root~, m1~, m2~, m12~)
+}
+
+///|
+fn hyg_lookup_given(ty : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> (LocalId, @sema.Ty)? raise ElabError {
+  match ctx.probe_given_status(ty) {
+    Found(chosen) => Some((chosen.id, chosen.ty))
+    Ambiguous(bindings) => {
+      let names = bindings.map(fn(b) { b.display_name() })
+      raise AmbiguousImplicit(ty~, candidates=names, span=@syn.Span::empty())
+    }
+    NotFound | Stuck(_) => None
+  }
+}
+
+///|
+fn hyg_lookup_ambiguous_given(ty : @sema.Ty) using (
+  ctx : BodyElabCtx,
+) -> Array[String]? {
+  try {
+    ignore(hyg_lookup_given(ty))
+    None
+  } catch {
+    AmbiguousImplicit(candidates~, ..) => Some(candidates)
+    _ => None
+  }
+}
+
+///|
+test "BodyElabCtx hygiene: lookup_given_hygienic enforces best_marks, ambiguity, shadowing, and M_bind <= M_call" {
+  given ctx : BodyElabCtx = mk_hygiene_test_ctx()
+  let theme_ty : @sema.Ty =.Named(
+    def={ pkg: "acme/hyg", name: "Theme", },
+    args=[],
+  )
+  let root_scope = ctx.cur_macro_scope
+
+  // Bind caller `given` at root scope `{}` and a macro `given` at `{m1}` in the same frame.
+  let g_outer = hyg_bind_given("outer_theme", theme_ty)
+  let m1_scope = ctx.fresh_macro_scope()
+  ctx.cur_macro_scope = m1_scope
+  let g_macro = hyg_bind_given("macro_theme", theme_ty)
+
+  // Inside `{m1}`: narrower macro scope (`marks.length() == 1`) MUST beat root scope (`0`).
+  assert_eq(hyg_lookup_given(theme_ty), Some((g_macro, theme_ty)))
+
+  // Back at caller `{}`: `{m1}` is NOT a subset of `{}` -> MUST resolve `g_outer`.
+  ctx.cur_macro_scope = root_scope
+  assert_eq(hyg_lookup_given(theme_ty), Some((g_outer, theme_ty)))
+
+  // Inner block shadows outer block without ambiguity.
+  ctx.push_scope()
+  let g_inner = hyg_bind_given("inner_theme", theme_ty)
+  assert_eq(hyg_lookup_given(theme_ty), Some((g_inner, theme_ty)))
+
+  // Second `given` of the same type at the SAME mark specificity in the SAME frame
+  // MUST raise `AmbiguousImplicit` listing both candidates in declaration order.
+  ignore(hyg_bind_given("inner_theme_2", theme_ty))
+  assert_eq(
+    hyg_lookup_ambiguous_given(theme_ty),
+    Some(["inner_theme", "inner_theme_2"]),
+  )
+  ctx.pop_scope()
+}
+
+///|
+test "BodyElabCtx maximal-subset hygiene: incomparable marks, cross-frame capture, and order-independent using" {
+  given ctx : BodyElabCtx = mk_hygiene_test_ctx()
+  let theme_ty : @sema.Ty =.Named(
+    def={ pkg: "acme/hyg", name: "Theme", },
+    args=[],
+  )
+  let int_ty : @sema.Ty =.Prim(Int32)
+  let str_ty : @sema.Ty =.Prim(String)
+  let #(m1~, m2~, m12~, ..) = hyg_mk_lattice(10, 20)
+
+  // Incomparable maximal subsets `{m1}` vs `{m2}` at call site `{m1, m2}`
+  // MUST be Ambiguous (never pick by cardinality or insertion order).
+  ctx.cur_macro_scope = m1
+  let _ = hyg_bind_val("x", int_ty)
+  let _ = hyg_bind_given("g1", theme_ty)
+  ctx.cur_macro_scope = m2
+  let _ = hyg_bind_val("x", int_ty)
+  let _ = hyg_bind_given("g2", theme_ty)
+
+  ctx.cur_macro_scope = m12
+  assert_eq(ctx.lookup_local("x"), None)
+  let ambig_given = match hyg_lookup_ambiguous_given(theme_ty) {
+    Some(candidates) => candidates.contains("g1") && candidates.contains("g2")
+    None => false
+  }
+  assert_true(ambig_given)
+
+  // Adding a `{m1, m2}` binding strictly dominates BOTH `{m1}` and `{m2}` under `{m1, m2}`.
+  let x12 = hyg_bind_val("x", int_ty)
+  assert_eq(ctx.lookup_local("x"), Some((x12, int_ty)))
+
+  // Cross-frame capture prevention: outer macro `{m1}` MUST beat inner caller `{}` at `{m1}`.
+  {
+    given ctx : BodyElabCtx = mk_hygiene_test_ctx()
+    let r2 = ctx.cur_macro_scope
+    let m_out = ctx.macro_scopes.add_mark(r2, 77)
+    ctx.cur_macro_scope = m_out
+    let outer_macro_y = hyg_bind_val("y", int_ty)
+    let outer_macro_g = hyg_bind_given("g_macro", theme_ty)
+    ctx.push_scope()
+    ctx.cur_macro_scope = r2
+    ignore(hyg_bind_val("y", str_ty))
+    ignore(hyg_bind_given("g_user", theme_ty))
+    ctx.cur_macro_scope = m_out
+    assert_eq(ctx.lookup_local("y"), Some((outer_macro_y, int_ty)))
+    assert_eq(
+      hyg_lookup_given(theme_ty),
+      Some((outer_macro_g, theme_ty)),
+    )
+    ctx.pop_scope()
+  }
+
+  // Same maximal-subset invariant holds identically via `lookup_local_checked` + `resolve_using_params`.
+  {
+    let sp = @syn.Span::empty()
+    given ectx : BodyElabCtx = mk_hygiene_test_ctx()
+    let #(root = e_root, m1 = em1, m2 = em2, m12 = em12) = hyg_mk_lattice(1, 2)
+    let #(
+      incomp_local_err~,
+      outer_beats_inner~,
+      cord_order_indep~,
+    ) = ectx.with_scope(
+      kind=Function,
+      fn() raise ElabError {
+        let _ = ectx.bind_local("v", int_ty, scope_set=em1)
+        let _ = ectx.bind_local("v", int_ty, scope_set=em2)
+        let incomp_local_err = ectx.with_macro_scope(
+          em12,
+          fn() {
+            try {
+              let _ = ectx.lookup_local_checked("v", sp)
+              false
+            } catch {
+              Custom(message~, ..) => message.contains("ambiguous")
+              _ => false
+            }
+          },
+        )
+        let macro_id = ectx.bind_local("z", int_ty, scope_set=em1)
+        let outer_beats_inner = ectx.with_scope(
+          kind=Block,
+          fn() raise ElabError {
+            let _ = ectx.bind_local("z", str_ty, scope_set=e_root)
+            ectx.with_macro_scope(
+              em1,
+              fn() raise ElabError {
+                match ectx.lookup_local_checked("z", sp) {
+                  Some(b) => b.id == macro_id
+                  None => false
+                }
+              },
+            )
+          },
+        )
+        // Two `using` parameters sharing a meta `?T` probe atomically against frozen snapshot.
+        let box_def : @sema.TypeId = { pkg: "acme/hyg", name: "Box", }
+        let tag_def : @sema.TypeId = { pkg: "acme/hyg", name: "Tag", }
+        let _ = ectx.bind_local(
+          "g_box",
+          Named(def=box_def, args=[int_ty]),
+          is_given=true,
+        )
+        let _ = ectx.bind_local(
+          "g_tag",
+          Named(def=tag_def, args=[int_ty]),
+          is_given=true,
+        )
+        let m_a = ectx.fresh_meta(hint="T1")
+        let r1 = ectx.resolve_using_params(
+          [Named(def=box_def, args=[m_a]), Named(def=tag_def, args=[m_a])],
+          span=sp,
+        )
+        let m_b = ectx.fresh_meta(hint="T2")
+        let r2 = ectx.resolve_using_params(
+          [Named(def=tag_def, args=[m_b]), Named(def=box_def, args=[m_b])],
+          span=sp,
+        )
+        let cord_order_indep = ectx.zonk(m_a) == int_ty &&
+          ectx.zonk(m_b) == int_ty &&
+          r1.length() == 2 &&
+          r2.length() == 2
+        #(incomp_local_err~, outer_beats_inner~, cord_order_indep~)
+      },
+    )
+    assert_true(incomp_local_err)
+    assert_true(outer_beats_inner)
+    assert_true(cord_order_indep)
+  }
+}

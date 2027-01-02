@@ -1,0 +1,582 @@
+///|
+/// Unified `.gmbt` semantic tokens engine (`full`, `range`, `full/delta`) and
+/// passthrough `.mbt` UTF-32 -> client re-encoders.
+///
+/// Layers tokens collected by `semantic_tokens_collect.gmbt`, delta-encodes in
+/// O(T + L) into `db.client_encoding()`, preserves Priority-1 `moon lsp` tokens
+/// across `.gmbt` `full/delta` via `DocState.last_upstream_sem_json`, and tracks
+/// plain `.mbt` UTF-32 streams on `LspDb.plain_sem_tokens_cache` for exact delta diffs.
+
+///|
+fn cmp_sem_token(a : SemToken, b : SemToken) -> Int32 {
+  if a.line != b.line { a.line - b.line } else if a.col != b.col {
+    a.col - b.col
+  } else if a.priority != b.priority {
+    a.priority - b.priority
+  } else {
+    a.len - b.len
+  }
+}
+
+///|
+fn layer_semantic_tokens(mapped : Array[SemToken]) -> Array[SemToken] {
+  if mapped.is_empty() {
+    return []
+  }
+  let buckets : Array[Array[SemToken]] = [[], [], [], []]
+  for tok in mapped {
+    if tok.priority >= 0 && tok.priority < 4 {
+      buckets[tok.priority].push(tok)
+    }
+  }
+  let mut accepted : Array[SemToken] = []
+  for prio in 0..<4 {
+    let layer = buckets[prio]
+    if layer.is_empty() { continue }
+    layer.sort_by(cmp_sem_token)
+    let acc_len = accepted.length()
+    if acc_len == 0 {
+      let next : Array[SemToken] = Array(capacity=layer.length())
+      let mut prev_line : Int32 = -1
+      let mut prev_end : Int32 = 0
+      for tok in layer {
+        let mut cur_s = tok.col
+        let cur_e = tok.col + tok.len
+        if tok.line == prev_line && cur_s < prev_end { cur_s = prev_end }
+        if cur_s >= cur_e { continue }
+        next.push(
+          if cur_s == tok.col { tok } else { tok.slice(cur_s, cur_e - cur_s) },
+        )
+        prev_line = tok.line
+        prev_end = cur_e
+      }
+      accepted = next
+      continue
+    }
+    let merged : Array[SemToken] = Array(capacity=acc_len + layer.length())
+    let mut acc_idx : Int32 = 0
+    let mut prev_line : Int32 = -1
+    let mut prev_end : Int32 = 0
+    for tok in layer {
+      let mut cur_s = tok.col
+      let cur_e = tok.col + tok.len
+      if tok.line == prev_line && cur_s < prev_end { cur_s = prev_end }
+      if cur_s >= cur_e { continue }
+      while acc_idx < acc_len &&
+        (accepted[acc_idx].line < tok.line ||
+          (accepted[acc_idx].line == tok.line &&
+            accepted[acc_idx].col + accepted[acc_idx].len <= cur_s)) {
+        merged.push(accepted[acc_idx])
+        acc_idx += 1
+      }
+      while acc_idx < acc_len &&
+        accepted[acc_idx].line == tok.line &&
+        accepted[acc_idx].col < cur_e {
+        let acc = accepted[acc_idx]
+        let fs = acc.col
+        let fe = fs + acc.len
+        if fs > cur_s { merged.push(tok.slice(cur_s, fs - cur_s)) }
+        if fe <= cur_e {
+          merged.push(acc)
+          acc_idx += 1
+          if fe > cur_s { cur_s = fe }
+          if cur_s >= cur_e { break }
+        } else {
+          cur_s = fe
+          break
+        }
+      }
+      if cur_s < cur_e {
+        merged.push(
+          if cur_s == tok.col { tok } else { tok.slice(cur_s, cur_e - cur_s) },
+        )
+      }
+      prev_line = tok.line
+      prev_end = cur_e
+    }
+    while acc_idx < acc_len {
+      merged.push(accepted[acc_idx])
+      acc_idx += 1
+    }
+    accepted = merged
+  }
+  accepted
+}
+
+///|
+/// Single-pass O(T + L) delta encoder from sorted UTF-16 `SemToken`s into client
+/// `PositionEncoding`, guaranteeing `data.length() % 5 == 0`, monotonic non-overlapping
+/// spans, `deltaLine >= 0`, `deltaStart >= 0`, and `len > 0`.
+fn encode_semantic_tokens_ints(
+  tokens : Array[SemToken],
+  text : String,
+  idx : @coppice.LineIndex,
+  enc : PositionEncoding,
+) -> Array[Int32] {
+  let encoded : Array[Int32] = Array(capacity=tokens.length() * 5)
+  let line_count = idx.line_count()
+  let mut last_line : Int32 = 0
+  let mut last_col : Int32 = 0
+  let mut last_client_end : Int32 = 0
+  let mut prev_u16_line : Int32 = -1
+  let mut prev_u16_end : Int32 = 0
+  let mut cur_line : Int32 = -1
+  let mut cur_u16_col : Int32 = 0
+  let mut cur_client_col : Int32 = 0
+  let mut cur_line_u16_len : Int32 = 0
+  let fast_ascii = enc is Utf16 || idx.is_ascii_only()
+  for tok in tokens {
+    if tok.line < 0 || tok.line >= line_count || tok.col < 0 || tok.len <= 0 {
+      continue
+    }
+    if tok.line == prev_u16_line && tok.col < prev_u16_end { continue }
+    if tok.line != cur_line {
+      cur_line = tok.line
+      cur_u16_col = 0
+      cur_client_col = 0
+      cur_line_u16_len = match idx.line_range_trimmed(tok.line) {
+        Some(lr) => lr.end().to_int() - lr.start().to_int()
+        None => 0
+      }
+    }
+    if tok.col >= cur_line_u16_len { continue }
+    let clamped_len = if tok.col + tok.len > cur_line_u16_len {
+      cur_line_u16_len - tok.col
+    } else {
+      tok.len
+    }
+    if clamped_len <= 0 { continue }
+    let (client_col, client_len) = if fast_ascii ||
+      idx.is_line_ascii(tok.line) {
+      (tok.col, clamped_len)
+    } else {
+      if tok.col > cur_u16_col {
+        cur_client_col += len_utf16_to_client(
+          text,
+          idx,
+          tok.line,
+          cur_u16_col,
+          tok.col - cur_u16_col,
+          enc,
+        )
+        cur_u16_col = tok.col
+      } else if tok.col < cur_u16_col {
+        cur_client_col = col_utf16_to_client(text, idx, tok.line, tok.col, enc)
+        cur_u16_col = tok.col
+      }
+      let clen = len_utf16_to_client(
+        text,
+        idx,
+        tok.line,
+        tok.col,
+        clamped_len,
+        enc,
+      )
+      let ccol = cur_client_col
+      cur_u16_col = tok.col + clamped_len
+      cur_client_col = ccol + clen
+      (ccol, clen)
+    }
+    if client_len <= 0 { continue }
+    let d_line = tok.line - last_line
+    let d_start = if d_line == 0 { client_col - last_col } else { client_col }
+    if d_line < 0 ||
+      d_start < 0 ||
+      (d_line == 0 && !encoded.is_empty() && client_col < last_client_end) {
+      continue
+    }
+    encoded.push(d_line)
+    encoded.push(d_start)
+    encoded.push(client_len)
+    encoded.push(tok.token_type)
+    encoded.push(tok.token_mods)
+    last_line = tok.line
+    last_col = client_col
+    last_client_end = client_col + client_len
+    prev_u16_line = tok.line
+    prev_u16_end = tok.col + clamped_len
+  }
+  encoded
+}
+
+///|
+fn lookup_doc_text_and_coppice(db : LspDb, uri : String) -> (
+  String,
+  @coppice.LineIndex,
+)? {
+  let key = normalize_uri(uri)
+  match db.docs_by_uri.get(key) {
+    Some(st) => Some((st.text, st.src_coppice_index))
+    None =>
+      match db.plain_docs.get(key) {
+        Some(pdoc) => Some((pdoc.text, pdoc.line_index))
+        None => None
+      }
+  }
+}
+
+///|
+fn json_int32_array(raw : Array[Json]) -> Array[Int32] {
+  let out : Array[Int32] = Array(capacity=raw.length())
+  for v in raw {
+    if json_int32_val(v) is Some(n) { out.push(n) }
+  }
+  out
+}
+
+///|
+fn reencode_utf32_ints_to_client(
+  raw_u32 : Array[Int32],
+  text : String,
+  idx : @coppice.LineIndex,
+  enc : PositionEncoding,
+) -> Array[Int32] {
+  let toks : Array[SemToken] = []
+  for raw in decode_int32_delta_tokens(raw_u32) {
+    let #(line~, col = col_u32, len = tlen_u32, tt~, tm~) = raw
+    if tlen_u32 > 0 {
+      let sc = upstream_query_col_to_utf16(text, idx, line, col_u32)
+      let ec = upstream_query_col_to_utf16(text, idx, line, col_u32 + tlen_u32)
+      if ec > sc {
+        toks.push(
+          {
+            line,
+            col: sc,
+            len: ec - sc,
+            token_type: tt,
+            token_mods: tm,
+            priority: 1,
+          },
+        )
+      }
+    }
+  }
+  encode_semantic_tokens_ints(toks, text, idx, enc)
+}
+
+///|
+priv struct RawSemDeltaEdit {
+  start : Int32
+  del : Int32
+  ins : Array[Int32]
+}
+
+///|
+fn apply_raw_sem_delta_edits(
+  prev : Array[Int32],
+  raw_edits : Array[Json],
+) -> Array[Int32]? {
+  let parsed : Array[RawSemDeltaEdit] = []
+  for ed in raw_edits {
+    guard ed is Object(eobj) else { return None }
+    let start = match eobj.get("start") {
+      Some(v) =>
+        match json_int32_val(v) {
+          Some(n) => if n >= 0 { n } else { return None }
+          None => return None
+        }
+      None => return None
+    }
+    let del = match eobj.get("deleteCount") {
+      Some(v) =>
+        match json_int32_val(v) {
+          Some(n) => if n >= 0 { n } else { return None }
+          None => return None
+        }
+      None => return None
+    }
+    let ins : Array[Int32] = match eobj.get("data") {
+      Some(Array(ed_data)) => json_int32_array(ed_data)
+      _ => []
+    }
+    parsed.push({ start, del, ins, })
+  }
+  parsed.sort_by(fn(a, b) { a.start - b.start })
+  let out : Array[Int32] = []
+  let prev_len = prev.length()
+  let mut cursor : Int32 = 0
+  for e in parsed {
+    if e.start < cursor || e.start > prev_len || e.start + e.del > prev_len {
+      return None
+    }
+    let mut i = cursor
+    while i < e.start {
+      out.push(prev[i])
+      i += 1
+    }
+    for v in e.ins { out.push(v) }
+    cursor = e.start + e.del
+  }
+  let mut i = cursor
+  while i < prev_len {
+    out.push(prev[i])
+    i += 1
+  }
+  Some(out)
+}
+
+///|
+/// Re-encodes passthrough `.mbt` `semanticTokens` from upstream `moon lsp`
+/// UTF-32 coordinates into `db.client_encoding()` in O(T + L) and caches
+/// `(raw_u32, client_data)` on `db.plain_sem_tokens_cache` for exact delta diffs.
+fn reencode_passthrough_semantic_tokens(
+  db : LspDb,
+  uri : String,
+  result : Json,
+  is_range~ : Bool = false,
+) -> Json {
+  guard result is Object(obj) && obj.get("data") is Some(Array(raw_data)) else {
+    return result
+  }
+  let raw_u32 = json_int32_array(raw_data)
+  let key = normalize_uri(uri)
+  guard lookup_doc_text_and_coppice(db, uri) is Some((text, idx)) else {
+    if !is_range {
+      db.plain_sem_tokens_cache[key] = (raw_u32, raw_u32)
+    }
+    return result
+  }
+  let enc = db.client_encoding()
+  if idx.is_ascii_only() || enc is Utf32 {
+    if !is_range {
+      db.plain_sem_tokens_cache[key] = (raw_u32, raw_u32)
+    }
+    return result
+  }
+  let client_data = reencode_utf32_ints_to_client(raw_u32, text, idx, enc)
+  if !is_range {
+    db.plain_sem_tokens_cache[key] = (raw_u32, client_data)
+  }
+  let next = copy_json_map(obj)
+  next["data"] = Json::array(
+    client_data.map(fn(v) { Json::number(v.to_double()) }),
+  )
+  Json::object(next)
+}
+
+///|
+/// Re-encodes passthrough `.mbt` `semanticTokens/full/delta` from upstream
+/// `moon lsp` UTF-32 coordinates into `db.client_encoding()`, diffing against the
+/// exact pre-edit `prev_client` cached on `db.plain_sem_tokens_cache`.
+fn reencode_passthrough_semantic_tokens_delta(
+  db : LspDb,
+  uri : String,
+  result : Json,
+) -> Json {
+  guard result is Object(obj) else { return result }
+  if obj.get("data") is Some(Array(_)) {
+    return reencode_passthrough_semantic_tokens(db, uri, result)
+  }
+  guard obj.get("edits") is Some(Array(raw_edits)) else { return result }
+  if raw_edits.is_empty() {
+    return result
+  }
+  let key = normalize_uri(uri)
+  guard lookup_doc_text_and_coppice(db, uri) is Some((text, idx)) else {
+    return result
+  }
+  let enc = db.client_encoding()
+  match db.plain_sem_tokens_cache.get(key) {
+    Some((prev_u32, prev_client)) =>
+      match apply_raw_sem_delta_edits(prev_u32, raw_edits) {
+        Some(next_u32) => {
+          let next_is_identity = idx.is_ascii_only() || enc is Utf32
+          let next_client = if next_is_identity {
+            next_u32
+          } else {
+            reencode_utf32_ints_to_client(next_u32, text, idx, enc)
+          }
+          db.plain_sem_tokens_cache[key] = (next_u32, next_client)
+          if next_is_identity && prev_client == prev_u32 {
+            return result
+          }
+          let next = copy_json_map(obj)
+          next["edits"] = Json::array(
+            compute_semantic_tokens_delta_edits(prev_client, next_client),
+          )
+          Json::object(next)
+        }
+        None =>
+          if idx.is_ascii_only() || enc is Utf32 {
+            result
+          } else {
+            Json::null()
+          }
+      }
+    None => {
+      if idx.is_ascii_only() || enc is Utf32 {
+        return result
+      }
+      if raw_edits.length() == 1 &&
+        raw_edits[0] is Object(eobj) &&
+        eobj.get("start") is Some(sv) &&
+        json_int32_val(sv) == Some(0) &&
+        eobj.get("data") is Some(Array(ed_data)) {
+        let ed_u32 = json_int32_array(ed_data)
+        let encoded = reencode_utf32_ints_to_client(ed_u32, text, idx, enc)
+        db.plain_sem_tokens_cache[key] = (ed_u32, encoded)
+        let rid_opt : String? = match obj.get("resultId") {
+          Some(String(r)) => Some(r)
+          _ => None
+        }
+        return lsp_semantic_tokens_json(encoded, result_id?=rid_opt)
+      }
+      Json::null()
+    }
+  }
+}
+
+///|
+fn compute_gmbt_semantic_tokens_data(
+  db : LspDb,
+  st : DocState,
+  res : Json,
+  line_range : (Int32, Int32)?,
+) -> Array[Int32] {
+  let parsed = db.cst_of(st.uri)
+  let text = resolve_parsed_source_text(db, st.uri, parsed)
+  let type_legend = effective_token_types(db)
+  let mod_legend = effective_token_modifiers(db)
+  given ctx : SemEmitCtx = {
+    line_index: parsed.line_index,
+    line_count: parsed.line_index.line_count(),
+    line_range,
+    out: [],
+  }
+  collect_gmbt_cst_semantic_tokens(parsed, type_legend)
+  collect_macro_semantic_tokens(st, type_legend, mod_legend)
+  if res is Object(obj) && obj.get("data") is Some(Array(raw_data)) {
+    collect_moon_lsp_semantic_tokens(st, parsed, raw_data, type_legend.length())
+  }
+  encode_semantic_tokens_ints(
+    layer_semantic_tokens(ctx.out),
+    text,
+    parsed.line_index,
+    db.client_encoding(),
+  )
+}
+
+///|
+fn compute_semantic_tokens_delta_edits(
+  prev : Array[Int32],
+  curr : Array[Int32],
+) -> Array[Json] {
+  let old_len = prev.length()
+  let new_len = curr.length()
+  let min_len = if old_len < new_len { old_len } else { new_len }
+  let mut prefix = 0
+  while prefix < min_len && prev[prefix] == curr[prefix] { prefix += 1 }
+  let mut suffix = 0
+  let max_suffix = min_len - prefix
+  while suffix < max_suffix &&
+    prev[old_len - 1 - suffix] == curr[new_len - 1 - suffix] {
+    suffix += 1
+  }
+  let delete_count = old_len - prefix - suffix
+  let insert_len = new_len - prefix - suffix
+  if delete_count == 0 && insert_len == 0 { return [] }
+  let insert_data : Array[Int32]? = if insert_len > 0 {
+    let slice : Array[Int32] = Array(capacity=insert_len)
+    let mut i = prefix
+    let end_i = prefix + insert_len
+    while i < end_i {
+      slice.push(curr[i])
+      i += 1
+    }
+    Some(slice)
+  } else { None }
+  [lsp_semantic_tokens_edit_json(prefix, delete_count, data?=insert_data)]
+}
+
+///|
+/// Rewrites upstream `moon lsp` semantic tokens back to `.gmbt`, caching the
+/// latest full upstream response on `st.last_upstream_sem_json`.
+fn rewrite_semantic_tokens_response(
+  db : LspDb,
+  st : DocState,
+  res : Json,
+  line_range? : (Int32, Int32),
+  cache_full~ : Bool = false,
+) -> Json {
+  let effective_res = if res is Object(obj) &&
+    obj.get("data") is Some(Array(_)) {
+    if line_range is None || cache_full {
+      st.last_upstream_sem_json = Some(res)
+    }
+    res
+  } else if line_range is Some(_) {
+    st.last_upstream_sem_json.unwrap_or(res)
+  } else {
+    res
+  }
+  let data = compute_gmbt_semantic_tokens_data(
+    db,
+    st,
+    effective_res,
+    line_range,
+  )
+  match line_range {
+    None => {
+      let rid = db.next_semantic_tokens_result_id()
+      db.set_semantic_tokens_cache(st.uri, rid, data)
+      lsp_semantic_tokens_json(data, result_id=rid)
+    }
+    Some(_) => lsp_semantic_tokens_json(data)
+  }
+}
+
+///|
+fn rewrite_semantic_tokens_delta_response(
+  db : LspDb,
+  st : DocState,
+  previous_result_id : String,
+  res : Json,
+) -> Json {
+  if res is Object(obj) && obj.get("data") is Some(Array(_)) {
+    st.last_upstream_sem_json = Some(res)
+  }
+  handle_semantic_tokens_delta(db, st.uri, previous_result_id)
+}
+
+///|
+/// Synthesizes semantic tokens natively for a `.gmbt` document (full or line range),
+/// caching `(result_id, data)` on full requests for subsequent `full/delta` diffs.
+pub fn handle_native_semantic_tokens(
+  db : LspDb,
+  uri : String,
+  line_range? : (Int32, Int32),
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else {
+    return lsp_semantic_tokens_json([])
+  }
+  rewrite_semantic_tokens_response(db, st, Json::null(), line_range?)
+}
+
+///|
+/// Handles `textDocument/semanticTokens/full/delta`, preserving Priority-1
+/// `moon lsp` tokens from `st.last_upstream_sem_json` and emitting minimal
+/// prefix/suffix `SemanticTokensEdit`s when `previous_result_id` matches.
+pub fn handle_semantic_tokens_delta(
+  db : LspDb,
+  uri : String,
+  previous_result_id : String,
+) -> Json {
+  guard db.get_by_uri(uri) is Some(st) else {
+    return lsp_semantic_tokens_json([])
+  }
+  let upstream_res = st.last_upstream_sem_json.unwrap_or(Json::null())
+  let curr = compute_gmbt_semantic_tokens_data(db, st, upstream_res, None)
+  let next_rid = db.next_semantic_tokens_result_id()
+  let prev_opt = db.get_semantic_tokens_cache(st.uri)
+  db.set_semantic_tokens_cache(st.uri, next_rid, curr)
+  match prev_opt {
+    Some(cached) =>
+      if cached.result_id == previous_result_id {
+        let edits = compute_semantic_tokens_delta_edits(cached.data, curr)
+        lsp_semantic_tokens_delta_json(edits, result_id=next_rid)
+      } else {
+        lsp_semantic_tokens_json(curr, result_id=next_rid)
+      }
+    None => lsp_semantic_tokens_json(curr, result_id=next_rid)
+  }
+}

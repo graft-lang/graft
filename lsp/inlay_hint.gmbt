@@ -1,0 +1,920 @@
+///|
+/// Graft-native LSP 3.17 `textDocument/inlayHint` with clickable `InlayHintLabelPart`
+/// (`location`) links (`using` witnesses, `MatchTypeEval`, NamedTuple `let` types,
+/// `HoleSolved`) and strict viewport + zero-leak `moon lsp` hint remapping.
+
+///|
+fn pos_in_viewport(
+  pos : Pos[Src, Zero],
+  orig_range : SpanRange[Src, Zero]?,
+) -> Bool {
+  match orig_range {
+    None => true
+    Some(vp) => {
+      let ge_start = pos.line > vp.start.line ||
+        (pos.line == vp.start.line && pos.col >= vp.start.col)
+      let le_end = pos.line < vp.end.line ||
+        (pos.line == vp.end.line && pos.col <= vp.end.col)
+      ge_start && le_end
+    }
+  }
+}
+
+///|
+fn client_pos_json(
+  st : DocState,
+  pos : Pos[Src, Zero],
+  enc : PositionEncoding,
+) -> Json {
+  pos_to_lsp_json(pos_to_client(st.text, st.src_coppice_index, pos, enc))
+}
+
+///|
+fn find_given_loc_with_db(
+  db : LspDb,
+  parsed : @cst.CstParseResult,
+  uri : String,
+  wname : String,
+  off : @coppice.TextSize,
+) -> Json? {
+  given cur_db : LspDb = db
+  find_enclosing_given_location(parsed, uri, wname, off)
+}
+
+///|
+fn ty_has_unreduced_type_fn(ty : @sema.Ty) -> Bool {
+  match ty {
+    MatchTypeApp(..)
+    | AssocProj(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | FromStructApp(_)
+    | CompileError(_)
+    | TupleSpine(_)
+    | RowSpine(_)
+    | Meta(_)
+    | Error => true
+    FnFromTuple(args~, ret~, ..) =>
+      match args {
+        Tuple(_) | Prim(Unit) =>
+          ty_has_unreduced_type_fn(args) || ty_has_unreduced_type_fn(ret)
+        _ => true
+      }
+    Named(args~, ..) => args.any(ty_has_unreduced_type_fn)
+    Tuple(elems) => elems.any(ty_has_unreduced_type_fn)
+    NamedTuple(fields) => fields.any(fn(f) { ty_has_unreduced_type_fn(f.1) })
+    Option(inner) => ty_has_unreduced_type_fn(inner)
+    Arrow(params~, using_tys~, ret~, ..) =>
+      params.any(ty_has_unreduced_type_fn) ||
+        using_tys.any(ty_has_unreduced_type_fn) ||
+        ty_has_unreduced_type_fn(ret)
+    _ => false
+  }
+}
+
+///|
+fn is_type_position_offset(
+  parsed : @cst.CstParseResult,
+  offset : Int32,
+) -> Bool {
+  let tok_opt : @coppice.SyntaxToken? = match parsed.root.token_at_offset(
+    @coppice.TextSize::from_int(offset),
+  ) {
+    None => None
+    Single(t) => Some(t)
+    Between(left, right) => {
+      let rk = @cst.GKind::from_raw(right.kind())
+      if rk.is_trivia() { Some(left) } else { Some(right) }
+    }
+  }
+  guard tok_opt is Some(tok) else { return false }
+  let mut cur : @coppice.SyntaxNode? = Some(tok.parent())
+  while cur is Some(node) {
+    match @cst.GKind::from_raw(node.kind()) {
+      NamedType
+      | OptionType
+      | TupleType
+      | NamedTupleType
+      | FnType
+      | TraitObjType
+      | AssocProjType
+      | ConstArgType
+      | MatchType
+      | LabelType
+      | ConstLitType
+      | SpliceType
+      | ParenType
+      | ReturnType
+      | TypeAliasItem
+      | MatchTypeItem => return true
+      CallExpr
+      | MethodCallExpr
+      | PathExpr
+      | BlockExpr
+      | TrailingBlock
+      | MatchExpr
+      | InlineMatchExpr => return false
+      _ => cur = node.parent()
+    }
+  }
+  false
+}
+
+///|
+fn range_has_newline(text : String, start : Int32, end : Int32) -> Bool {
+  let n = text.length()
+  let s = if start < 0 { 0 } else { start }
+  let e = if end > n { n } else { end }
+  for i in s..<e {
+    let cu = text.code_unit_at(i)
+    if cu == 0x0a || cu == 0x0d {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn find_call_using_insert_pos(
+  parsed : @cst.CstParseResult,
+  text : String,
+  call_start : Int32,
+) -> (Int32, String, Bool)? {
+  let tok_opt : @coppice.SyntaxToken? = match parsed.root.token_at_offset(
+    @coppice.TextSize::from_int(call_start),
+  ) {
+    None => None
+    Single(t) => Some(t)
+    Between(_, right) => Some(right)
+  }
+  guard tok_opt is Some(tok) else { return None }
+  let mut matched_call : @coppice.SyntaxNode? = None
+  let mut cur : @coppice.SyntaxNode? = Some(tok.parent())
+  while cur is Some(node) {
+    let nk = @cst.GKind::from_raw(node.kind())
+    let nstart = node.text_range().start().to_int()
+    if nk == CallExpr {
+      if nstart == call_start {
+        matched_call = Some(node)
+        break
+      }
+      if nstart < call_start {
+        break
+      }
+    } else if nk == MethodCallExpr {
+      if nstart == call_start {
+        matched_call = Some(node)
+        break
+      }
+      let mut hit_method_tok = false
+      for ch in node.children_with_tokens() {
+        if ch is Token(ctok) &&
+          ctok.text_range().start().to_int() == call_start {
+          hit_method_tok = true
+          break
+        }
+      }
+      if hit_method_tok {
+        matched_call = Some(node)
+        break
+      }
+      if nstart < call_start {
+        break
+      }
+    }
+    cur = node.parent()
+  }
+  guard matched_call is Some(call_node) else { return None }
+  let mut arg_list_opt : @coppice.SyntaxNode? = None
+  let mut tb_opt : @coppice.SyntaxNode? = None
+  for ch in call_node.children_with_tokens() {
+    if ch is Node(cn) {
+      let ck = @cst.GKind::from_raw(cn.kind())
+      if ck == ArgList && arg_list_opt is None {
+        arg_list_opt = Some(cn)
+      } else if ck == TrailingBlock && tb_opt is None {
+        tb_opt = Some(cn)
+      }
+    }
+  }
+  guard arg_list_opt is Some(arg_list) else {
+    return match tb_opt {
+      Some(tb) => Some((tb.text_range().start().to_int(), "using ", true))
+      None => None
+    }
+  }
+  let mut rparen_start : Int32? = None
+  let mut last_is_comma = false
+  let mut last_end : Int32 = -1
+  let mut prev_end : Int32 = -1
+  for ch in arg_list.children_with_tokens() {
+    match ch {
+      Token(ctok) => {
+        let tk = @cst.GKind::from_raw(ctok.kind())
+        if tk == RParen {
+          rparen_start = Some(ctok.text_range().start().to_int())
+          break
+        }
+        if tk.is_trivia() || tk == DocComment || tk == LParen {
+          continue
+        }
+        prev_end = last_end
+        last_end = ctok.text_range().end().to_int()
+        last_is_comma = tk == Comma
+      }
+      Node(cn) => {
+        prev_end = last_end
+        last_end = cn.text_range().end().to_int()
+        last_is_comma = false
+      }
+    }
+  }
+  guard rparen_start is Some(rp_start) else { return None }
+  if last_end < 0 {
+    return Some((rp_start, "using ", false))
+  }
+  if last_is_comma {
+    if range_has_newline(text, last_end, rp_start) && prev_end >= 0 {
+      return Some((prev_end, ", using ", false))
+    }
+    return Some((last_end, " using ", false))
+  }
+  Some((rp_start, ", using ", false))
+}
+
+///|
+priv struct MatchTypeHintCandidate {
+  start : Int32
+  end : Int32
+  end_pos : Pos[Src, Zero]
+  os : String
+  rs : String
+}
+
+///|
+fn cap_hint_type_str(s : String) -> String {
+  if s.length() <= 40 {
+    return s
+  }
+  if s.has_prefix("#(") {
+    let fields = parse_named_tuple_type_str_fields(s)
+    if fields.length() > 2 {
+      return "#(\{fields[0].0}, \{fields[1].0}, ..)"
+    }
+  }
+  truncate_utf16_safe(s, 37)
+}
+
+///|
+fn format_named_tuple_hint_label(fields : Array[(String, String)]) -> (
+  String,
+  String,
+) {
+  let full = format_named_tuple_fields(fields)
+  if full.length() <= 40 || fields.length() <= 2 {
+    (full, full)
+  } else {
+    ("#(\{fields[0].0}, \{fields[1].0}, ..)", full)
+  }
+}
+
+///|
+priv struct ImplicitGroup {
+  pos : Pos[Src, Zero]
+  prefix : String
+  is_fallback : Bool
+  pad_right : Bool
+  witnesses : Array[(String, String, Json?)]
+}
+
+///|
+fn append_info_inlay_hints(
+  db : LspDb,
+  st : DocState,
+  parsed : @cst.CstParseResult,
+  orig_range : SpanRange[Src, Zero]?,
+  vp_start : Int32,
+  vp_end : Int32,
+  seen : Map[String, Bool],
+  out : Array[Json],
+) -> Unit {
+  let mt_candidates : Array[MatchTypeHintCandidate] = []
+  let implicit_groups : Array[ImplicitGroup] = []
+  let implicit_group_idx : Map[String, Int32] = Map([])
+  for item in st.info_index.query_range(vp_start, vp_end) {
+    if !info_entry_matches_doc(item.entry, st.path) {
+      continue
+    }
+    let pos_0 = coppice_offset_to_pos(st.src_coppice_index, src_off(item.start))
+    match item.entry.kind {
+      ImplicitInject(wname, ty) => {
+        if wname == "_given" ||
+          is_synthesized_symbol(wname) ||
+          ty_has_unsolved_meta_or_error(ty) {
+          continue
+        }
+        let ty_s = canonical_ty_display(ty)
+        if ty_s.contains("<error>") {
+          continue
+        }
+        let loc_opt = find_given_loc_with_db(
+          db,
+          parsed,
+          st.uri,
+          wname,
+          @coppice.TextSize::from_int(item.start),
+        )
+        let (ins_pos, prefix, is_fallback, pad_right) : (
+          Pos[Src, Zero],
+          String,
+          Bool,
+          Bool,
+        ) = match find_call_using_insert_pos(parsed, st.text, item.start) {
+          Some((ins_off, pref, pr)) =>
+            (
+              coppice_offset_to_pos(st.src_coppice_index, src_off(ins_off)),
+              pref,
+              false,
+              pr,
+            )
+          None => {
+            let end_off = if item.end > item.start {
+              item.end
+            } else {
+              item.start
+            }
+            (
+              coppice_offset_to_pos(st.src_coppice_index, src_off(end_off)),
+              "using ",
+              true,
+              true,
+            )
+          }
+        }
+        if !pos_in_viewport(ins_pos, orig_range) {
+          continue
+        }
+        let gkey = "imp:\{ins_pos.line}:\{ins_pos.col}:\{is_fallback}"
+        let wdedup = "\{gkey}:\{wname}"
+        if seen.contains(wdedup) {
+          continue
+        }
+        seen[wdedup] = true
+        match implicit_group_idx.get(gkey) {
+          Some(gi) => implicit_groups[gi].witnesses.push((wname, ty_s, loc_opt))
+          None => {
+            implicit_group_idx[gkey] = implicit_groups.length()
+            implicit_groups.push(
+              {
+                pos: ins_pos,
+                prefix,
+                is_fallback,
+                pad_right,
+                witnesses: [(wname, ty_s, loc_opt)],
+              },
+            )
+          }
+        }
+      }
+      MatchTypeEval(orig~, reduced~) => {
+        if ty_has_unreduced_type_fn(reduced) {
+          continue
+        }
+        let os = canonical_ty_display(orig)
+        let rs = canonical_ty_display(reduced)
+        if os == rs || os.contains("<error>") || rs.contains("<error>") {
+          continue
+        }
+        let is_point = !item.is_ranged || item.end <= item.start
+        if is_point && !is_type_position_offset(parsed, item.start) {
+          continue
+        }
+        let end_off = if item.end > item.start { item.end } else { item.start }
+        let end_pos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(end_off),
+        )
+        if !pos_in_viewport(end_pos, orig_range) {
+          continue
+        }
+        mt_candidates.push(
+          { start: item.start, end: end_off, end_pos, os, rs, },
+        )
+      }
+      HoleSolved(_, ty) => {
+        if ty_has_unsolved_meta_or_error(ty) {
+          continue
+        }
+        let end_off = if item.end > item.start { item.end } else { item.start }
+        let end_pos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(end_off),
+        )
+        if !pos_in_viewport(end_pos, orig_range) {
+          continue
+        }
+        let s = canonical_ty_display(ty)
+        if s.contains("<error>") {
+          continue
+        }
+        let dedup = "hole:\{end_pos.line}:\{end_pos.col}:\{s}"
+        if seen.contains(dedup) {
+          continue
+        }
+        seen[dedup] = true
+        out.push(
+          lsp_inlay_hint_parts_json(
+            client_pos_json(st, end_pos, db.client_encoding),
+            [
+              lsp_inlay_hint_label_part_json(
+                ": \{s}",
+                tooltip=lsp_markup_json("Typed hole: `\{s}`"),
+              ),
+            ],
+            kind=1,
+            padding_left=true,
+          ),
+        )
+      }
+      HoleContext(hole_id=_, expected_ty~, local_bindings=_, origin~) =>
+        match origin {
+          Underscore | MacroSplice(..) if is_concrete_hole_ty(expected_ty) => {
+            let s = canonical_ty_display(expected_ty)
+            let end_pos = coppice_offset_to_pos(
+              st.src_coppice_index,
+              src_off(
+                if item.end > item.start { item.end } else { item.start },
+              ),
+            )
+            if !pos_in_viewport(end_pos, orig_range) {
+              continue
+            }
+            let dedup = "hole:\{end_pos.line}:\{end_pos.col}:\{s}"
+            if seen.contains(dedup) {
+              continue
+            }
+            seen[dedup] = true
+            out.push(
+              lsp_inlay_hint_parts_json(
+                client_pos_json(st, end_pos, db.client_encoding),
+                [
+                  lsp_inlay_hint_label_part_json(
+                    ": \{s}",
+                    tooltip=lsp_markup_json("Typed hole expected type: `\{s}`"),
+                  ),
+                ],
+                kind=1,
+                padding_left=true,
+              ),
+            )
+          }
+          _ => ()
+        }
+      Coerced(from~, to~) => {
+        if ty_has_unsolved_meta_or_error(from) ||
+          ty_has_unsolved_meta_or_error(to) {
+          continue
+        }
+        let end_off = if item.end > item.start { item.end } else { item.start }
+        let end_pos = coppice_offset_to_pos(
+          st.src_coppice_index,
+          src_off(end_off),
+        )
+        if !pos_in_viewport(end_pos, orig_range) {
+          continue
+        }
+        let fs = canonical_ty_display(from)
+        let ts = canonical_ty_display(to)
+        if fs.contains("<error>") || ts.contains("<error>") || fs == ts {
+          continue
+        }
+        let dedup = "coe:\{end_pos.line}:\{end_pos.col}:\{ts}"
+        if !seen.contains(dedup) {
+          seen[dedup] = true
+          out.push(
+            lsp_inlay_hint_parts_json(
+              client_pos_json(st, end_pos, db.client_encoding),
+              [
+                lsp_inlay_hint_label_part_json(
+                  "as \{ts}",
+                  tooltip=lsp_markup_json("`\{fs}` → `\{ts}`"),
+                ),
+              ],
+              kind=1,
+              padding_left=true,
+            ),
+          )
+        }
+      }
+      InlineMatchBranch(scrutinee~, arm_index=_, arm_pattern~) => {
+        if !pos_in_viewport(pos_0, orig_range) {
+          continue
+        }
+        let s = canonical_ty_display(scrutinee)
+        if s.contains("<error>") {
+          continue
+        }
+        let label = "⇒ \{arm_pattern}"
+        let dedup = "im:\{pos_0.line}:\{pos_0.col}:\{label}"
+        if !seen.contains(dedup) {
+          seen[dedup] = true
+          out.push(
+            lsp_inlay_hint_parts_json(
+              client_pos_json(st, pos_0, db.client_encoding),
+              [
+                lsp_inlay_hint_label_part_json(
+                  label,
+                  tooltip=lsp_markup_json(
+                    "#inline match `\{s}` ⇒ `\{arm_pattern}`",
+                  ),
+                ),
+              ],
+              kind=1,
+              padding_left=true,
+            ),
+          )
+        }
+      }
+      _ => ()
+    }
+  }
+  for grp in implicit_groups {
+    let parts : Array[Json] = [lsp_inlay_hint_label_part_json(grp.prefix)]
+    if grp.witnesses.length() == 1 {
+      let (wn, ty_s, loc_opt) = grp.witnesses[0]
+      parts.push(
+        lsp_inlay_hint_label_part_json(
+          wn,
+          location?=loc_opt,
+          tooltip=lsp_markup_json("Implicit `using` witness `\{wn} : \{ty_s}`"),
+        ),
+      )
+    } else {
+      parts.push(lsp_inlay_hint_label_part_json("("))
+      for wi in 0..<grp.witnesses.length() {
+        if wi > 0 {
+          parts.push(lsp_inlay_hint_label_part_json(", "))
+        }
+        let (wn, ty_s, loc_opt) = grp.witnesses[wi]
+        parts.push(
+          lsp_inlay_hint_label_part_json(
+            wn,
+            location?=loc_opt,
+            tooltip=lsp_markup_json(
+              "Implicit `using` witness `\{wn} : \{ty_s}`",
+            ),
+          ),
+        )
+      }
+      parts.push(lsp_inlay_hint_label_part_json(")"))
+    }
+    out.push(
+      lsp_inlay_hint_parts_json(
+        client_pos_json(st, grp.pos, db.client_encoding),
+        parts,
+        kind=2,
+        padding_left=grp.is_fallback,
+        padding_right=grp.is_fallback || grp.pad_right,
+      ),
+    )
+  }
+  // Suppress strictly-enclosed nested MatchTypeEval hints (e.g. `RouteParams[...]`
+  // inside `RouteParams[...]?`) so only the outermost resolved type renders.
+  for i in 0..<mt_candidates.length() {
+    let a = mt_candidates[i]
+    let mut enclosed = false
+    for j in 0..<mt_candidates.length() {
+      if i == j {
+        continue
+      }
+      let b = mt_candidates[j]
+      if b.end > b.start &&
+        b.start <= a.start &&
+        a.end <= b.end &&
+        (b.start < a.start || a.end < b.end) {
+        enclosed = true
+        break
+      }
+    }
+    if enclosed {
+      continue
+    }
+    let dedup = "mt:\{a.end_pos.line}:\{a.end_pos.col}:\{a.rs}"
+    if seen.contains(dedup) {
+      continue
+    }
+    seen[dedup] = true
+    let short_rs = cap_hint_type_str(a.rs)
+    out.push(
+      lsp_inlay_hint_parts_json(
+        client_pos_json(st, a.end_pos, db.client_encoding),
+        [
+          lsp_inlay_hint_label_part_json(
+            "⟹ \{short_rs}",
+            tooltip=lsp_markup_json(
+              markdown_fence("gmbt", "\{a.os} ⟹ \{a.rs}"),
+            ),
+          ),
+        ],
+        kind=1,
+        padding_left=true,
+        padding_right=true,
+      ),
+    )
+  }
+}
+
+///|
+fn append_trailing_block_param_hint(
+  pnode : @coppice.SyntaxNode,
+  orig_range : SpanRange[Src, Zero]?,
+  seen : Map[String, Bool],
+  nt_let_positions : Map[String, Bool],
+  out : Array[Json],
+) using (db : LspDb, st : DocState) -> Unit {
+  let mut ptok_opt : @coppice.SyntaxToken? = None
+  for pel in pnode.children_with_tokens() {
+    if pel is Token(t) {
+      let tk = @cst.GKind::from_raw(t.kind())
+      if tk == Colon {
+        return
+      }
+      if tk == Ident && ptok_opt is None {
+        ptok_opt = Some(t)
+      }
+    }
+  }
+  guard ptok_opt is Some(ptok) else { return }
+  let pname = ptok.text()
+  if pname.is_empty() || pname == "_" || is_synthesized_symbol(pname) {
+    return
+  }
+  let p_end_off = ptok.text_range().end().to_int()
+  let p_pos = coppice_offset_to_pos(st.src_coppice_index, src_off(p_end_off))
+  if !pos_in_viewport(p_pos, orig_range) {
+    return
+  }
+  guard resolve_param_info_ty(st, ptok) is Some(ty) &&
+    !ty_has_unsolved_meta_or_error(ty) &&
+    !ty_has_unreduced_type_fn(ty) else {
+    return
+  }
+  let full_s = canonical_ty_display(ty)
+  if full_s.is_empty() || full_s.contains("<error>") {
+    return
+  }
+  let dedup = "tbparam:\{p_pos.line}:\{p_pos.col}:\{pname}"
+  if seen.contains(dedup) {
+    return
+  }
+  seen[dedup] = true
+  nt_let_positions["\{p_pos.line}:\{p_pos.col}"] = true
+  let short_s = cap_hint_type_str(full_s)
+  out.push(
+    lsp_inlay_hint_parts_json(
+      client_pos_json(st, p_pos, db.client_encoding),
+      [
+        lsp_inlay_hint_label_part_json(
+          ": \{short_s}",
+          tooltip=lsp_markup_json(
+            markdown_fence("gmbt", "\{pname} : \{full_s}"),
+          ),
+        ),
+      ],
+      kind=1,
+      padding_left=true,
+    ),
+  )
+}
+
+///|
+fn append_graft_inlay_hints(
+  parsed : @cst.CstParseResult,
+  orig_range : SpanRange[Src, Zero]?,
+  out : Array[Json],
+) using (db : LspDb, st : DocState) -> Map[String, Bool] {
+  let (vp_start, vp_end) : (Int32, Int32) = match orig_range {
+    Some(vp) => {
+      let tr = coppice_span_range_to_text_range(st.src_coppice_index, vp)
+      (tr.start().to_int(), tr.end().to_int())
+    }
+    None => (0, st.text.length())
+  }
+  let seen : Map[String, Bool] = Map([])
+  let nt_let_positions : Map[String, Bool] = Map([])
+  append_info_inlay_hints(
+    db,
+    st,
+    parsed,
+    orig_range,
+    vp_start,
+    vp_end,
+    seen,
+    out,
+  )
+  // Unannotated `let x = ...` NamedTuple bindings and `TrailingBlock` parameters inside viewport.
+  for el in parsed.root.descendants_with_tokens() {
+    guard el is Node(node) else { continue }
+    let tr = node.text_range()
+    if tr.end().to_int() < vp_start || tr.start().to_int() > vp_end {
+      continue
+    }
+    let nk = @cst.GKind::from_raw(node.kind())
+    if nk == TrailingBlock {
+      for sub in node.children_with_tokens() {
+        match sub {
+          Token(t) =>
+            if @cst.GKind::from_raw(t.kind()) == FatArrow {
+              break
+            }
+          Node(sn) => {
+            let sk = @cst.GKind::from_raw(sn.kind())
+            if sk == Param {
+              append_trailing_block_param_hint(
+                sn,
+                orig_range,
+                seen,
+                nt_let_positions,
+                out,
+              )
+            } else if sk == ParamList {
+              for psub in sn.children() {
+                if @cst.GKind::from_raw(psub.kind()) == Param {
+                  append_trailing_block_param_hint(
+                    psub,
+                    orig_range,
+                    seen,
+                    nt_let_positions,
+                    out,
+                  )
+                }
+              }
+            } else {
+              break
+            }
+          }
+        }
+      }
+      continue
+    }
+    guard nk == LetStmt && find_let_type_annotation_node(node) is None else {
+      continue
+    }
+    guard extract_simple_let_binding(node) is Some((lname, btok)) else {
+      continue
+    }
+    let b_end_off = btok.text_range().end().to_int()
+    let b_pos = coppice_offset_to_pos(st.src_coppice_index, src_off(b_end_off))
+    if !pos_in_viewport(b_pos, orig_range) {
+      continue
+    }
+    let pos_key = "\{b_pos.line}:\{b_pos.col}"
+    let fields : Array[(String, String)] = match resolve_let_info_ty(
+      st,
+      node,
+      btok,
+    ) {
+      Some(ty) => extract_named_tuple_fields_from_ty(ty)
+      None =>
+        match find_direct_rhs_named_tuple_expr(node) {
+          Some(ne) =>
+            extract_named_tuple_fields_from_cst_expr(
+              ne,
+              fn(name) {
+                resolve_named_tuple_fields_using(name, src_off(b_end_off))
+              },
+            )
+          None => []
+        }
+    }
+    if fields.is_empty() {
+      continue
+    }
+    let dedup = "let:\{b_pos.line}:\{b_pos.col}:\{lname}"
+    if !seen.contains(dedup) {
+      seen[dedup] = true
+      nt_let_positions[pos_key] = true
+      let (short_lbl, full_lbl) = format_named_tuple_hint_label(fields)
+      out.push(
+        lsp_inlay_hint_parts_json(
+          client_pos_json(st, b_pos, db.client_encoding),
+          [
+            lsp_inlay_hint_label_part_json(
+              ": \{short_lbl}",
+              tooltip=lsp_markup_json(
+                markdown_fence("gmbt", "\{lname} : \{full_lbl}"),
+              ),
+            ),
+          ],
+          kind=1,
+          padding_left=true,
+        ),
+      )
+    }
+  }
+  nt_let_positions
+}
+
+///|
+fn inlay_hint_has_synthesized_label(obj : Map[String, Json]) -> Bool {
+  match obj.get("label") {
+    Some(String(s)) => snippet_has_synthesized_token(s)
+    Some(Array(parts)) => {
+      for p in parts {
+        if p is Object(pobj) &&
+          get_str_field(pobj, "value") is Some(v) &&
+          snippet_has_synthesized_token(v) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+///|
+fn remap_moon_inlay_hint_item(
+  st : DocState,
+  parsed : @cst.CstParseResult,
+  orig_range : SpanRange[Src, Zero]?,
+  it : Json,
+) using (db : LspDb) -> (Json, String)? {
+  guard it is Object(obj) && obj.get("position") is Some(p_j) else {
+    return None
+  }
+  if inlay_hint_has_synthesized_label(obj) {
+    return None
+  }
+  let u16_p_j = upstream_query_pos_to_utf16_json(st, p_j)
+  let out_pos_opt : Pos[Out, Zero]? = pos_from_lsp_json(u16_p_j)
+  guard out_pos_opt is Some(out_pos) else { return None }
+  let out_off = coppice_pos_to_offset(st.out_coppice_index, out_pos).val
+  guard st.segment_map.to_source_for_cap(out_off, @lower.CAP_HOVER) is Some(
+    hit
+  ) &&
+    hit.is_exact() else {
+    return None
+  }
+  if !sem_path_matches_doc(hit.src_file, st.path) ||
+    is_offset_in_opaque_macro_body(
+      parsed,
+      @coppice.TextSize::from_int(hit.offset),
+    ) {
+    return None
+  }
+  let src_pos = coppice_offset_to_pos(st.src_coppice_index, src_off(hit.offset))
+  if !pos_in_viewport(src_pos, orig_range) {
+    return None
+  }
+  let next = copy_json_map(obj)
+  next.set("position", client_pos_json(st, src_pos, db.client_encoding))
+  rewrite_inlay_hint_label_and_tooltip(obj, next, origin_out_uri=st.out_uri)
+  if obj.get("textEdits") is Some(Array(edits)) {
+    match rewrite_gmbt_edit_array_exact(
+      st.out_uri,
+      edits,
+      cap_bit=@lower.CAP_HOVER,
+    ) {
+      Some(mapped) => next.set("textEdits", Json::array(mapped))
+      None => next.remove("textEdits")
+    }
+  }
+  Some((Json::object(next), "\{src_pos.line}:\{src_pos.col}"))
+}
+
+///|
+fn merge_inlay_hints_response(
+  db : LspDb,
+  st : DocState,
+  orig_range : SpanRange[Src, Zero]?,
+  res : Json,
+) -> Json {
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let parsed = db.cst_of(st.uri)
+  let graft_hints : Array[Json] = []
+  let nt_let_positions = append_graft_inlay_hints(
+    parsed,
+    orig_range,
+    graft_hints,
+  )
+  let out : Array[Json] = []
+  if res is Array(items) {
+    for it in items {
+      if remap_moon_inlay_hint_item(st, parsed, orig_range, it) is Some(
+        (mapped, pos_key)
+      ) &&
+        !nt_let_positions.contains(pos_key) {
+        out.push(mapped)
+      }
+    }
+  }
+  for gh in graft_hints {
+    out.push(gh)
+  }
+  Json::array(out)
+}

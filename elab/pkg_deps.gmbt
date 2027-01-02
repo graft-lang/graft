@@ -1,0 +1,1797 @@
+///|
+priv struct CstSourceCtx {
+  file : String
+  line_index : @coppice.LineIndex
+}
+
+///|
+priv struct GmbtiWireState {
+  sema_env : @sema.Env
+  match_env : @sema.MatchTypeEnv
+  match_type_names : Map[String, @sema.TypeId]
+  plain_aliases : Map[@sema.TypeId, (Array[String], @sema.Ty)]
+  impl_index : @sema.PkgImplIndex
+  fn_sigs : Map[String, CstFnSig]
+  hkt_traits : Map[@sema.TraitId, Int32]
+  assoc_traits : Map[@sema.TraitId, Array[String]]
+  assoc_trait_vis : Map[@sema.TraitId, @syn.Visibility]
+  assoc_impl_rules : Array[CstAssocImplRule]
+  subset_defs : Array[(@sema.TypeId, @sema.SubsetOp)]
+  monomorph_trait_methods : Map[@sema.TraitId, Array[String]]
+  gmbti_using_by_name : Map[(String, String), Array[(String, @sema.Ty)]]
+  diagnostics : Array[Diagnostic]
+  tolerant : Bool
+}
+
+///|
+fn collect_local_type_names(
+  sibling_parsed : Array[(String, @cst.CstParseResult)],
+  file_items : Map[String, Array[FileItemEntry]],
+  parsed_files : Array[(String, String, @cst.CstParseResult)],
+) -> Map[String, Bool] {
+  let local_types : Map[String, Bool] = Map([])
+  let record_from_node = fn(item : @coppice.SyntaxNode) -> Unit {
+    let ik = @cst.GKind::from_raw(item.kind())
+    if ik == StructItem ||
+      ik == EnumItem ||
+      ik == SuberrorItem ||
+      ik == TypeAliasItem ||
+      ik == MatchTypeItem {
+      let mut saw_kw = false
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwStruct ||
+            tk == KwEnum ||
+            tk == KwSuberror ||
+            tk == KwType {
+            saw_kw = true
+          } else if saw_kw && (tk == UpperIdent || tk == Ident) {
+            local_types[tok.text()] = true
+            break
+          }
+        }
+      }
+    }
+  }
+  for entry in sibling_parsed {
+    for item in cst_child_nodes(entry.1.root) {
+      record_from_node(item)
+    }
+  }
+  for entry in parsed_files {
+    let path = entry.0
+    for fitem in file_items.get(path).unwrap_or([]) {
+      record_from_node(fitem.node)
+    }
+  }
+  local_types
+}
+
+///|
+/// Extracts the canonical top-level symbol key for duplicate collision checks (`G0706`).
+/// Methods use `"Owner::name"` so identically named methods on distinct types never collide.
+fn top_level_symbol_key(item : @coppice.SyntaxNode) -> String? {
+  let ik = @cst.GKind::from_raw(item.kind())
+  match ik {
+    FnItem => {
+      let mut saw_fn = false
+      let mut saw_cc = false
+      let mut owner = ""
+      let mut fname = ""
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwFn {
+            saw_fn = true
+          } else if saw_fn && tk == ColonColon {
+            saw_cc = true
+          } else if saw_fn && (tk == Ident || tk == UpperIdent) {
+            if saw_cc {
+              owner = fname
+              fname = tok.text()
+              break
+            } else if fname.is_empty() { fname = tok.text() } else { break }
+          } else if saw_fn && (tk == LParen || tk == LBracket || tk == LBrace) {
+            break
+          }
+        }
+      }
+      if fname.is_empty() {
+        None
+      } else if owner.is_empty() {
+        Some(fname)
+      } else {
+        Some(@graft_macros.fmt_str!("{:s}::{:s}", owner, fname))
+      }
+    }
+    StructItem
+    | EnumItem
+    | SuberrorItem
+    | TraitItem
+    | TypeAliasItem
+    | MatchTypeItem
+    | ConstItem
+    | LetItem => {
+      let mut saw_kw = false
+      for el in cst_sig_elements(item) {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk == KwStruct ||
+            tk == KwEnum ||
+            tk == KwSuberror ||
+            tk == KwTrait ||
+            tk == KwType ||
+            tk == KwConst ||
+            tk == KwLet {
+            saw_kw = true
+          } else if saw_kw && (tk == Ident || tk == UpperIdent) {
+            return Some(tok.text())
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+///|
+fn merge_const_decl_extra_meta(
+  entry : PkgDeclEntry,
+  extra_meta : Array[(String, String)],
+) -> PkgDeclEntry {
+  if extra_meta.is_empty() {
+    return entry
+  }
+  match entry {
+    Const(c) => {
+      let merged = c.meta.copy()
+      for kv in extra_meta {
+        let mut replaced = false
+        for i in 0..<merged.length() {
+          if merged[i].0 == kv.0 {
+            merged[i] = kv
+            replaced = true
+            break
+          }
+        }
+        if !replaced {
+          merged.push(kv)
+        }
+      }
+      Const({ ..c, meta: merged, })
+    }
+    other => other
+  }
+}
+
+///|
+/// Builds the stratified `PkgDeclIndex` (`Struct`, `Enum`, `Fn` headers only, `Const`,
+/// `Let`, `TypeAlias`) and `.gmbti` `exported_items` from sibling `.mbt` files, current
+/// `.gmbt` `file_items`, preserved Pass-1b-ii replaced `const` decls, and `deps_gmbti`.
+fn build_pkg_decl_index(
+  pkg_name : String,
+  imports : Array[@sema.PkgImport],
+  sibling_parsed : Array[(String, @cst.CstParseResult)],
+  parsed_files : Array[(String, String, @cst.CstParseResult)],
+  file_items : Map[String, Array[FileItemEntry]],
+  replaced_const_decls : Array[PkgDeclEntry],
+  deps_gmbti : Array[@iface.GmbtiFile],
+  include_dep_decls~ : Bool = true,
+) -> #(
+  alias_table : IdeAliasTable,
+  pkg_decls : Array[PkgDeclEntry],
+  exported_items : Array[@iface.IfaceItemMeta],
+) {
+  let local_types = collect_local_type_names(
+    sibling_parsed,
+    file_items,
+    parsed_files,
+  )
+  let alias_table = IdeAliasTable::from_imports(
+    own_pkg=pkg_name,
+    imports,
+    local_types~,
+  )
+  let pkg_decls : Array[PkgDeclEntry] = []
+  let exported_items : Array[@iface.IfaceItemMeta] = []
+  for entry in sibling_parsed {
+    for item in cst_child_nodes(entry.1.root) {
+      if extract_cst_item_decl(pkg_name, item, alias_table) is Some(d) {
+        pkg_decls.push(d)
+        if decl_to_iface_item(d, pkg_name) is Some(it) {
+          exported_items.push(it)
+        }
+      }
+    }
+  }
+  for fi, entry in parsed_files {
+    let path = entry.0
+    for fitem in file_items.get(path).unwrap_or([]) {
+      if extract_cst_item_decl(
+        pkg_name,
+        fitem.node,
+        alias_table,
+        file_id=fi,
+      ) is Some(d) {
+        pkg_decls.push(d)
+        if decl_to_iface_item(d, pkg_name) is Some(it) {
+          exported_items.push(it)
+        }
+      }
+    }
+  }
+  for cd in replaced_const_decls {
+    pkg_decls.push(cd)
+    if decl_to_iface_item(cd, pkg_name) is Some(it) {
+      exported_items.push(it)
+    }
+  }
+  if include_dep_decls {
+    for raw_gmbti in deps_gmbti {
+      let palias = gmbti_pkg_alias(raw_gmbti.pkg, imports)
+      for it in raw_gmbti.items {
+        let mut entry = decl_from_iface_item(pkg_name=raw_gmbti.pkg, it)
+        if !palias.is_empty() {
+          entry = match entry {
+            Const(c) =>
+              if c.meta.any(fn(m) { m.0 == "graft.pkg_alias" }) {
+                Const(c)
+              } else {
+                let m = c.meta.copy()
+                m.push(("graft.pkg_alias", palias))
+                Const({ ..c, meta: m, })
+              }
+            other => other
+          }
+        }
+        pkg_decls.push(entry)
+      }
+    }
+  }
+  #(alias_table~, pkg_decls~, exported_items~)
+}
+
+///|
+/// Seeds the compile-time metadata table (`(pkg, ns, key) -> value`) from all
+/// imported dependency `.gmbti` `meta_entries` before Pass 1b declaration macros run.
+fn seed_deps_gmbti_macro_meta(
+  deps_gmbti : Array[@iface.GmbtiFile],
+) -> Map[String, String] {
+  let tbl : Map[String, String] = Map([])
+  for raw_gmbti in deps_gmbti {
+    for entry in raw_gmbti.meta_entries {
+      tbl[meta_table_key(raw_gmbti.pkg, entry.0, entry.1)] = entry.2
+    }
+  }
+  tbl
+}
+
+///|
+/// Collects current-package `put_meta` entries into a canonically sorted
+/// `Array[(String, String, String)]` (`(ns, key, value)`) for `.gmbti` emission.
+fn collect_sorted_own_macro_meta(
+  own : Map[(String, String), String],
+) -> Array[(String, String, String)] {
+  let out : Array[(String, String, String)] = []
+  for nk, v in own {
+    out.push((nk.0, nk.1, v))
+  }
+  out.sort_by(fn(a, b) {
+    let c0 = a.0.compare(b.0)
+    if c0 != 0 {
+      c0
+    } else {
+      a.1.compare(b.1)
+    }
+  })
+  out
+}
+
+///|
+/// Returns whether `path` is a MoonBit/Graft test file (`*_test.gmbt` / `*_wbtest.gmbt`).
+fn is_gmbt_test_path(path : String) -> Bool {
+  path.has_suffix("_test.gmbt") ||
+  path.has_suffix("_wbtest.gmbt") ||
+  path.has_suffix("_test.mbt") ||
+  path.has_suffix("_wbtest.mbt")
+}
+
+///|
+fn gmbti_pkg_alias(
+  gmbti_pkg : String,
+  imps : Array[@sema.PkgImport],
+) -> String {
+  for imp in imps {
+    if imp.package_name == gmbti_pkg && !imp.alias_.is_empty() {
+      return imp.alias_
+    }
+  }
+  let mut last_slash : Int32 = -1
+  for i in 0..<gmbti_pkg.length() {
+    if gmbti_pkg.code_unit_at(i) == 0x2f {
+      last_slash = i
+    }
+  }
+  if last_slash >= 0 && last_slash + 1 < gmbti_pkg.length() {
+    gmbti_pkg.clamped_view(
+      start=last_slash + 1,
+      end=gmbti_pkg.length(),
+    ).to_owned()
+  } else {
+    gmbti_pkg
+  }
+}
+
+///|
+fn rebuild_pkg_sema_env(
+  pkg_name : String,
+  imports : Array[@sema.PkgImport],
+  sources : Array[@syn.SourceFile],
+  deps_mbti : Array[@syn.MbtiFile],
+  fallback : @sema.Env?,
+  tolerant : Bool,
+  diagnostics : Array[Diagnostic],
+  active_target~ : String = "native",
+) -> @sema.Env raise ElabError {
+  @sema.Env::build(
+    pkg_name~,
+    imports~,
+    sources~,
+    deps_mbti~,
+    active_target~,
+  ) catch {
+    e =>
+      if tolerant {
+        diagnostics.push(ElabError::SemaFailed(e).to_diagnostic())
+        match fallback {
+          Some(prev) => prev
+          None =>
+            @sema.Env::build(
+              pkg_name~,
+              imports~,
+              sources=[],
+              deps_mbti~,
+              active_target~,
+            ) catch {
+              _ =>
+                @sema.Env::build(active_target~) catch {
+                  e2 => raise SemaFailed(e2)
+                }
+            }
+        }
+      } else {
+        raise SemaFailed(e)
+      }
+  }
+}
+
+///|
+fn cst_extract_syn_trait(node : @coppice.SyntaxNode) using (
+  sctx : CstSourceCtx,
+) -> @syn.TraitDecl? {
+  let sp = cst_node_span(sctx.file, sctx.line_index, node)
+  let vis = cst_parse_visibility(node)
+  let mut name = ""
+  let mut saw_trait = false
+  let mut saw_colon = false
+  let supers : Array[String] = []
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwTrait {
+          saw_trait = true
+        } else if saw_trait &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        } else if !name.is_empty() && tk == Colon {
+          saw_colon = true
+        } else if saw_colon && tk == LBrace {
+          saw_colon = false
+        } else if saw_colon && (tk == UpperIdent || tk == Ident) {
+          supers.push(tok.text())
+        }
+      }
+      Node(sub) =>
+        if saw_colon && @cst.GKind::from_raw(sub.kind()) == NamedType {
+          supers.push(sub.text().trim().to_owned())
+        }
+    }
+  }
+  if name.is_empty() {
+    None
+  } else {
+    Some(
+      {
+        name,
+        supers,
+        methods: [],
+        vis,
+        attrs: cst_extract_syn_attrs(node),
+        docs: [],
+        span: sp,
+      },
+    )
+  }
+}
+
+///|
+fn cst_node_has_hkt_hole(node : @coppice.SyntaxNode) -> Bool {
+  for el in node.children_with_tokens() {
+    match el {
+      Token(tok) =>
+        if @cst.GKind::from_raw(tok.kind()) == KwUnderscore {
+          return true
+        }
+      Node(sub) => if cst_node_has_hkt_hole(sub) { return true }
+    }
+  }
+  false
+}
+
+///|
+fn cst_extract_syn_impl(node : @coppice.SyntaxNode) using (
+  sctx : CstSourceCtx,
+) -> @syn.ImplDecl? {
+  let sp = cst_node_span(sctx.file, sctx.line_index, node)
+  let vis = cst_parse_visibility(node)
+  let mut type_params : Array[@syn.TypeParam] = []
+  let mut trait_node : @coppice.SyntaxNode? = None
+  let mut self_node : @coppice.SyntaxNode? = None
+  let mut saw_impl = false
+  let mut saw_for = false
+  let mut saw_with = false
+  let mut method_name : String? = None
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwImpl {
+          saw_impl = true
+        } else if tk == KwFor && !saw_with {
+          saw_for = true
+        } else if tk == KwWith {
+          saw_with = true
+        } else if saw_with &&
+          method_name is None &&
+          tk != KwFn &&
+          tk != KwAsync &&
+          (tk == Ident || tk == UpperIdent) {
+          method_name = Some(tok.text())
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList && type_params.is_empty() && !saw_for {
+          let (tps, _, _) = cst_parse_type_param_list(sub)
+          type_params = tps
+        } else if saw_impl &&
+          !saw_for &&
+          trait_node is None &&
+          sk == NamedType {
+          trait_node = Some(sub)
+        } else if saw_for &&
+          !saw_with &&
+          self_node is None &&
+          sk != BraceGroup &&
+          sk != WhereClause {
+          self_node = Some(sub)
+        }
+      }
+    }
+  }
+  guard trait_node is Some(tn) && self_node is Some(sn) else { return None }
+  // Skip HKT impls (`for Boxed[_]`, `for Result[_, E]`, `for Result[_, _]`) and
+  // `FieldTransform[...]` (handled in `impl_index`).
+  if cst_node_has_hkt_hole(sn) {
+    return None
+  }
+  let (tp_opt, tname, targs) = cst_parse_named_type_parts(tn)
+  if tname == "FieldTransform" || !targs.is_empty() {
+    return None
+  }
+  let trait_name = match tp_opt {
+    Some(al) => @graft_macros.fmt_str!("@{:s}.{:s}", al, tname)
+    None => tname
+  }
+  let self_ty = cst_to_syn_type_expr(sn)
+  Some(
+    {
+      type_params,
+      self_ty,
+      trait_name,
+      method_name,
+      vis,
+      attrs: cst_extract_syn_attrs(node),
+      docs: [],
+      span: sp,
+    },
+  )
+}
+
+///|
+fn cst_extract_syn_decl(item : @coppice.SyntaxNode) using (
+  sctx : CstSourceCtx,
+) -> @syn.Decl? {
+  let ik = @cst.GKind::from_raw(item.kind())
+  if ik == StructItem {
+    cst_extract_syn_struct(sctx.file, sctx.line_index, item).map(
+      fn(sd) { @syn.Decl::Struct(sd) },
+    )
+  } else if ik == EnumItem || ik == SuberrorItem {
+    cst_extract_syn_enum(sctx.file, sctx.line_index, item).map(
+      fn(ed) { @syn.Decl::Enum(ed) },
+    )
+  } else if ik == TraitItem {
+    cst_extract_syn_trait(item).map(fn(td) { @syn.Decl::Trait(td) })
+  } else if ik == ImplItem {
+    cst_extract_syn_impl(item).map(fn(im) { @syn.Decl::Impl(im) })
+  } else if ik == TypeAliasItem {
+    let attrs = cst_extract_attrs(item)
+    if attrs.any(attr_is_erased) || attrs.any(attr_is_intrinsic) {
+      return None
+    }
+    let #(
+      name~,
+      vis~,
+      tp_list_node~,
+      has_eq~,
+      has_newtype_payload~,
+      ..
+    ) = type_alias_item_parts(item)
+    if has_newtype_payload || name.is_empty() {
+      return None
+    }
+    let tp_names : Array[String] = match tp_list_node {
+      Some(tpl) => {
+        let (tps, _, _) = cst_parse_type_param_list(tpl)
+        tps.map(fn(tp) { tp.name })
+      }
+      None => []
+    }
+    let sp = cst_node_span(sctx.file, sctx.line_index, item)
+    if has_eq {
+      let mut saw_eq = false
+      let mut rhs_node : @coppice.SyntaxNode? = None
+      for el in cst_sig_elements(item) {
+        match el {
+          Token(tok) if @cst.GKind::from_raw(tok.kind()) == Eq => saw_eq = true
+          Node(sub) if saw_eq => {
+            let sk = @cst.GKind::from_raw(sub.kind())
+            if sk != DeriveClause && sk != ErrorNode {
+              rhs_node = Some(sub)
+              break
+            }
+          }
+          _ => ()
+        }
+      }
+      if rhs_node is Some(rn) && cst_is_plain_syn_type(rn) {
+        return Some(
+          @syn.Decl::TypeAlias(
+            {
+              name,
+              type_params: tp_names,
+              target: cst_to_syn_type_expr(rn),
+              vis,
+              attrs: cst_extract_syn_attrs(item),
+              docs: [],
+              span: sp,
+            },
+          ),
+        )
+      }
+      return None
+    }
+    Some(
+      @syn.Decl::Struct(
+        {
+          name,
+          type_params: tp_names,
+          kind:.Abstract,
+          vis,
+          attrs: cst_extract_syn_attrs(item),
+          docs: [],
+          span: sp,
+        },
+      ),
+    )
+  } else {
+    None
+  }
+}
+
+///|
+fn cst_is_plain_syn_type(node : @coppice.SyntaxNode) -> Bool {
+  match @cst.GKind::from_raw(node.kind()) {
+    NamedType => {
+      let (_, name, arg_nodes) = cst_parse_named_type_parts(node)
+      if name.is_empty() || name == "NamedTuple" || name == "TypeEq" || name == "Fn" {
+        return false
+      }
+      arg_nodes.all(cst_is_plain_syn_type)
+    }
+    OptionType => {
+      let chs = cst_child_nodes(node)
+      chs.is_empty() || cst_is_plain_syn_type(chs[0])
+    }
+    TupleType => {
+      let chs = cst_child_nodes(node)
+      chs.length() != 1 && chs.all(cst_is_plain_syn_type)
+    }
+    _ => false
+  }
+}
+
+///|
+fn extract_trait_header_info(
+  pkg_name : String,
+  node : @coppice.SyntaxNode,
+) using (sctx : CstSourceCtx) -> #(
+  name : String,
+  vis : @syn.Visibility,
+  hkt_arity : Int32,
+  hkt_decl : @sema.HktTraitDecl?,
+  assoc_names : Array[String],
+  mono_methods : Array[String],
+) {
+  let sp = cst_node_span(sctx.file, sctx.line_index, node)
+  let vis = cst_parse_visibility(node)
+  let mut name = ""
+  let mut saw_trait = false
+  let mut has_hkt_param = false
+  let mut self_arity : Int32 = 0
+  let assoc_names : Array[String] = []
+  let mono_methods : Array[String] = []
+  for el in cst_sig_elements(node) {
+    match el {
+      Token(tok) => {
+        let tk = @cst.GKind::from_raw(tok.kind())
+        if tk == KwTrait {
+          saw_trait = true
+        } else if saw_trait &&
+          name.is_empty() &&
+          (tk == UpperIdent || tk == Ident) {
+          name = tok.text()
+        }
+      }
+      Node(sub) => {
+        let sk = @cst.GKind::from_raw(sub.kind())
+        if sk == TypeParamList {
+          let (_, hkts, _) = cst_parse_type_param_list(sub)
+          if !hkts.is_empty() {
+            has_hkt_param = true
+          }
+        } else if sk == WhereClause {
+          let holes = cst_parse_where_self_hkt_arity(sub)
+          if holes > 0 {
+            self_arity = holes
+          }
+        } else if sk == AssocTypeDecl {
+          for ael in cst_sig_elements(sub) {
+            if ael is Token(atok) {
+              let atk = @cst.GKind::from_raw(atok.kind())
+              if atk != KwType && (atk == UpperIdent || atk == Ident) {
+                assoc_names.push(atok.text())
+                break
+              }
+            }
+          }
+        } else if sk == TraitMethodDecl {
+          let mattrs = cst_extract_attrs(sub)
+          if mattrs.any(fn(a) { @attr.is_graft_directive(a, "monomorph") }) {
+            for mel in cst_sig_elements(sub) {
+              if mel is Token(mtok) {
+                let mtk = @cst.GKind::from_raw(mtok.kind())
+                if mtk != KwFn &&
+                  mtk != KwAsync &&
+                  (mtk == Ident || mtk == UpperIdent) {
+                  let mn = mtok.text()
+                  if !mn.is_empty() && !mono_methods.contains(mn) {
+                    mono_methods.push(mn)
+                  }
+                  break
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let hkt_decl : @sema.HktTraitDecl? = if self_arity > 0 {
+    Some(
+      {
+        id: { pkg: pkg_name, name, },
+        arity: self_arity,
+        methods: [],
+        span: sp,
+      },
+    )
+  } else {
+    None
+  }
+  let hkt_arity : Int32 = if self_arity > 0 {
+    self_arity
+  } else if has_hkt_param { -1 } else { 0 }
+  #(name~, vis~, hkt_arity~, hkt_decl~, assoc_names~, mono_methods~)
+}
+
+///|
+fn parse_iface_const_atom(raw : String) -> @sema.Ty {
+  let s = raw.trim().to_owned()
+  if s == "true" {
+    return .ConstBool(true)
+  }
+  if s == "false" {
+    return .ConstBool(false)
+  }
+  match cst_parse_int64_text(s) {
+    Some(n) => .ConstInt(n)
+    None => .Param(s)
+  }
+}
+
+///|
+fn parse_iface_const_guard(expr : String) -> CoreWhereBound? {
+  let ops : Array[(String, String)] = [
+    ("==", "=="),
+    ("!=", "ConstNe"),
+    ("<=", "ConstIntLe"),
+    (">=", "ConstIntGe"),
+    ("<", "ConstIntLt"),
+    (">", "ConstIntGt"),
+  ]
+  for pair in ops {
+    let (tok, op_name) = pair
+    if expr.find(tok) is Some(idx) {
+      let lhs_s = expr.clamped_view(start=0, end=idx).to_owned()
+      let rhs_s = expr.clamped_view(
+        start=idx + tok.length(),
+        end=expr.length(),
+      ).to_owned()
+      let l_ty = parse_iface_const_atom(lhs_s)
+      let r_ty = parse_iface_const_atom(rhs_s)
+      if op_name == "==" {
+        return Some(ConstEq(lhs=l_ty, rhs=r_ty))
+      }
+      return Some(
+        ConstEq(
+          lhs=cst_fold_const_bin_ty(op_name, l_ty, r_ty),
+          rhs=ConstBool(true),
+        ),
+      )
+    }
+  }
+  None
+}
+
+///|
+fn parse_iface_gat_assoc(raw_assoc : String) -> (String, Array[@sema.Ty]) {
+  match raw_assoc.find("[") {
+    Some(idx) if raw_assoc.has_suffix("]") => {
+      let nm = raw_assoc.clamped_view(start=0, end=idx).trim().to_owned()
+      let inner = raw_assoc.clamped_view(
+        start=idx + 1,
+        end=raw_assoc.length() - 1,
+      ).to_owned()
+      let args : Array[@sema.Ty] = []
+      if !inner.trim().is_empty() {
+        for part in inner.split(",") {
+          let ps = part.trim().to_owned()
+          if !ps.is_empty() {
+            args.push(parse_iface_const_atom(ps))
+          }
+        }
+      }
+      (nm, args)
+    }
+    _ => (raw_assoc, [])
+  }
+}
+
+///|
+fn iface_where_to_core(w : @iface.IfaceWhereClause) -> CoreWhereBound? {
+  match w {
+    All(target~, trait_id~) => Some(All(target~, trait_id~))
+    AllDistinct(target~) => Some(AllDistinct(target~))
+    ConstEq(lhs~, rhs~) => Some(ConstEq(lhs~, rhs~))
+    ConstGuard(expr~) => parse_iface_const_guard(expr)
+    AssocBound(base~, trait_id~, assoc~, bound~) => {
+      let proj : @sema.Ty = if assoc.is_empty() && trait_id is None {
+        base
+      } else {
+        let tid : @sema.TypeId? = match trait_id {
+          Some(t) => Some({ pkg: t.pkg, name: t.name, })
+          None => None
+        }
+        let (aname, aargs) = parse_iface_gat_assoc(assoc)
+        let eff_args = if aargs.is_empty() && !bound.args.is_empty() {
+          bound.args
+        } else {
+          aargs
+        }
+        AssocProj(base~, trait_id=tid, assoc=aname, args=eff_args)
+      }
+      Some(AssocBound(proj~, trait_id=bound.trait_id))
+    }
+    AssocEq(base~, trait_id~, assoc~, ty~) => {
+      let proj : @sema.Ty = if assoc.is_empty() && trait_id is None {
+        base
+      } else {
+        let tid : @sema.TypeId? = match trait_id {
+          Some(t) => Some({ pkg: t.pkg, name: t.name, })
+          None => None
+        }
+        let (aname, aargs) = parse_iface_gat_assoc(assoc)
+        AssocProj(base~, trait_id=tid, assoc=aname, args=aargs)
+      }
+      Some(AssocEq(proj~, rhs=ty))
+    }
+    MultiParamBound(trait_id~, args~) =>
+      if args.length() == 1 {
+        Some(AssocBound(proj=args[0], trait_id~))
+      } else if args.length() > 1 {
+        Some(AssocBound(proj=Tuple(args), trait_id~))
+      } else {
+        None
+      }
+  }
+}
+
+///|
+fn iface_param_kind_to_core(p : @iface.IfaceParam) -> CoreParamKind {
+  let dummy_default = fn() -> CoreParamKind {
+    .Defaulted(
+      CoreExpr::Lit(Unit, ty=@sema.Ty::Prim(Unit), span=@syn.Span::empty()),
+    )
+  }
+  match p.kind {
+    Positional => .Positional
+    Labelled => if p.default_val is Some(_) { dummy_default() } else { .Labelled }
+    Optional => if p.default_val is Some(_) { dummy_default() } else { .Optional }
+  }
+}
+
+///|
+fn iface_trait_bound_to_str(b : @iface.IfaceTraitBound) -> String {
+  if b.trait_id.pkg.is_empty() {
+    b.trait_id.name
+  } else {
+    @graft_macros.fmt_str!("@{:s}.{:s}", b.trait_id.pkg, b.trait_id.name)
+  }
+}
+
+///|
+fn iface_tparams_to_syn(
+  tps : Array[@iface.IfaceTypeParam],
+) -> Array[@syn.TypeParam] {
+  let out : Array[@syn.TypeParam] = []
+  for tp in tps {
+    match tp {
+      Plain(name~, bounds~) | Hkt(name~, bounds~, ..) =>
+        out.push({ name, constraints: bounds.map(iface_trait_bound_to_str), })
+      Const(name~, ..) => out.push({ name, constraints: [], })
+    }
+  }
+  out
+}
+
+///|
+fn register_imported_mono_sig(
+  decl : CoreDecl,
+  aliases_for_pkg : Array[String],
+  gmbti_using_by_name : Map[(String, String), Array[(String, @sema.Ty)]],
+) using (ctx : BodyElabCtx) -> Unit {
+  guard decl is Func(
+    owner~,
+    name~,
+    type_params~,
+    where_bounds~,
+    params~,
+    ret~,
+    err~,
+    is_async~,
+    is_nocancel~,
+    attrs~,
+    ..
+  ) else {
+    return
+  }
+  let full_key = match owner {
+    Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+    None => name
+  }
+  let mut using_params : Array[(String, @sema.Ty)] = []
+  for al in aliases_for_pkg {
+    if gmbti_using_by_name.get(("@" + al, full_key)) is Some(up) {
+      using_params = up
+      break
+    }
+  }
+  if using_params.is_empty() {
+    using_params = gmbti_using_by_name.get(("", full_key)).unwrap_or([])
+  }
+  let normal_len = if !using_params.is_empty() &&
+    params.length() >= using_params.length() {
+    params.length() - using_params.length()
+  } else {
+    params.length()
+  }
+  let param_names : Array[String] = []
+  let param_tys : Array[@sema.Ty] = []
+  let param_kinds : Array[CoreParamKind] = []
+  for i in 0..<normal_len {
+    param_names.push(params[i].id.hint())
+    param_tys.push(params[i].ty)
+    param_kinds.push(params[i].kind)
+  }
+  let hkt_bounds : Array[(String, @sema.TraitId)] = []
+  for tp in type_params {
+    for c in tp.constraints {
+      let tid = ctx.resolve_trait_ref(c)
+      if ctx.hkt_traits.contains(tid) {
+        hkt_bounds.push((tp.name, tid))
+      }
+    }
+  }
+  let sig : CstFnSig = {
+    name,
+    type_params,
+    hkt_bounds,
+    param_names,
+    param_tys,
+    param_kinds,
+    using_params,
+    where_bounds,
+    ret_ty: ret,
+    err,
+    is_async,
+    is_nocancel,
+    is_mono: true,
+    has_mono_attr: attrs.any(
+      fn(a) { @attr.is_graft_directive(a, "monomorph") },
+    ),
+    from_gmbti: true,
+    intrinsic: cst_extract_graft_string_arg(attrs, "intrinsic"),
+    monomorph_body: None,
+  }
+  match owner {
+    Some(ow) => {
+      let mkey = @graft_macros.fmt_str!("{:s}::{:s}", ow, name)
+      for al in aliases_for_pkg {
+        let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, mkey)
+        if !ctx.fn_sigs.contains(qk) {
+          ctx.fn_sigs[qk] = sig
+        }
+      }
+      if aliases_for_pkg.is_empty() && !ctx.fn_sigs.contains(mkey) {
+        ctx.fn_sigs[mkey] = sig
+      }
+    }
+    None => {
+      for al in aliases_for_pkg {
+        let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, name)
+        if !ctx.fn_sigs.contains(qk) {
+          ctx.fn_sigs[qk] = sig
+        }
+      }
+      if aliases_for_pkg.is_empty() && !ctx.fn_sigs.contains(name) {
+        ctx.fn_sigs[name] = sig
+      }
+    }
+  }
+}
+
+///|
+fn parse_graft_macro_attr(attr_raw : String) -> #(
+  alias_ : String,
+  name : String,
+  raw_args : String,
+)? {
+  let s = attr_raw.trim().to_owned()
+  if !s.has_prefix("#@") {
+    return None
+  }
+  let rest = s.clamped_view(start=2, end=s.length()).to_owned()
+  let lparen = rest.find("(")
+  let head = match lparen {
+    Some(i) => rest.clamped_view(start=0, end=i).to_owned()
+    None => rest
+  }
+  let raw_args = match lparen {
+    Some(i) =>
+      if rest.has_suffix(")") && i + 1 < rest.length() {
+        rest.clamped_view(
+          start=i + 1,
+          end=rest.length() - 1,
+        ).to_owned().trim().to_owned()
+      } else {
+        ""
+      }
+    None => ""
+  }
+  guard head.find(".") is Some(dot) else { return None }
+  let alias_ = head.clamped_view(start=0, end=dot).to_owned()
+  let name = head.clamped_view(start=dot + 1, end=head.length()).to_owned()
+  if alias_.is_empty() || name.is_empty() || alias_ == "graft" {
+    return None
+  }
+  Some(#(alias_~, name~, raw_args~))
+}
+
+///|
+fn sema_err_to_syn_err_kind(err : @sema.ErrTy?) -> @syn.ErrorKind {
+  match err {
+    None | Some(None) => .None
+    Some(DefaultError) => .DefaultError
+    Some(Noraise) => .Noraise
+    Some(Typed(t)) => .Typed(sema_ty_to_syn_type_expr(t))
+    Some(MaybeError(t)) => .MaybeError(sema_ty_to_syn_type_expr(t))
+  }
+}
+
+///|
+fn sema_ty_to_syn_type_expr(ty : @sema.Ty) -> @syn.TypeExpr {
+  match ty {
+    Option(inner) => .Option(sema_ty_to_syn_type_expr(inner))
+    Tuple(items) => .Tuple(items.map(sema_ty_to_syn_type_expr))
+    Named(def~, args~) =>
+      .Name(
+        pkg=if def.pkg.is_empty() { None } else { Some(def.pkg) },
+        name=def.name,
+        args=args.map(sema_ty_to_syn_type_expr),
+      )
+    Param(name) => .Name(pkg=None, name~, args=[])
+    TraitObj(def=tid) =>
+      .TraitObject(
+        pkg=if tid.pkg.is_empty() { None } else { Some(tid.pkg) },
+        name=tid.name,
+      )
+    Arrow(params~, ret~, err~, is_async~, is_nocancel~, ..) =>
+      .Arrow(
+        params=params.map(sema_ty_to_syn_type_expr),
+        ret=sema_ty_to_syn_type_expr(ret),
+        err=sema_err_to_syn_err_kind(Some(err)),
+        is_async~,
+        is_nocancel~,
+      )
+    _ => .Name(pkg=None, name=ty.to_display_source(), args=[])
+  }
+}
+
+///|
+fn iface_method_sig_to_syn(m : @iface.IfaceMethodSig) -> @syn.TraitMethodDecl {
+  let params : Array[@syn.ParamDecl] = m.params.map(
+    fn(p) -> @syn.ParamDecl {
+      let kind : @syn.ParamKind = match p.kind {
+        Positional => .Positional
+        Labelled => if p.default_val is Some(_) { .Defaulted } else { .Labelled }
+        Optional =>
+          if p.default_val is Some(_) { .Defaulted } else { .Optional }
+      }
+      {
+        name: if p.name.is_empty() { None } else { Some(p.name) },
+        ty: Some(sema_ty_to_syn_type_expr(p.ty)),
+        kind,
+      }
+    },
+  )
+  {
+    name: m.name,
+    type_params: iface_tparams_to_syn(m.type_params),
+    params,
+    ret: Some(sema_ty_to_syn_type_expr(m.ret_ty)),
+    err: sema_err_to_syn_err_kind(m.err),
+    is_async: m.is_async,
+    is_nocancel: m.is_nocancel,
+    has_default: m.has_default,
+    attrs: [],
+  }
+}
+
+///|
+fn expand_wire_plain_aliases(
+  ty : @sema.Ty,
+  plain_aliases : Map[@sema.TypeId, (Array[String], @sema.Ty)],
+  sema_env : @sema.Env,
+  depth~ : Int32 = 0,
+) -> @sema.Ty {
+  if depth >= 64 {
+    return ty
+  }
+  match ty {
+    Named(def~, args~) => {
+      let exp_args = args.map(
+        fn(a) { expand_wire_plain_aliases(a, plain_aliases, sema_env, depth=depth + 1) },
+      )
+      match plain_aliases.get(def) {
+        Some((tparams, target)) if tparams.length() == exp_args.length() => {
+          let subst : Map[String, @sema.Ty] = Map([])
+          for i, tp in tparams {
+            subst[tp] = exp_args[i]
+          }
+          return expand_wire_plain_aliases(
+            target.subst(subst),
+            plain_aliases,
+            sema_env,
+            depth=depth + 1,
+          )
+        }
+        _ => ()
+      }
+      match sema_env.expand_alias_app(def, exp_args) {
+        Some(expanded) if expanded != Named(def~, args=exp_args) =>
+          expand_wire_plain_aliases(
+            expanded,
+            plain_aliases,
+            sema_env,
+            depth=depth + 1,
+          )
+        _ => Named(def~, args=exp_args)
+      }
+    }
+    Option(inner) =>
+      Option(expand_wire_plain_aliases(inner, plain_aliases, sema_env, depth=depth + 1))
+    Tuple(items) =>
+      Tuple(
+        items.map(
+          fn(a) { expand_wire_plain_aliases(a, plain_aliases, sema_env, depth=depth + 1) },
+        ),
+      )
+    NamedTuple(fields) =>
+      NamedTuple(
+        fields.map(
+          fn(f) {
+            (
+              f.0,
+              expand_wire_plain_aliases(f.1, plain_aliases, sema_env, depth=depth + 1),
+            )
+          },
+        ),
+      )
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) =>
+      Arrow(
+        params=params.map(
+          fn(p) { expand_wire_plain_aliases(p, plain_aliases, sema_env, depth=depth + 1) },
+        ),
+        using_tys=using_tys.map(
+          fn(u) { expand_wire_plain_aliases(u, plain_aliases, sema_env, depth=depth + 1) },
+        ),
+        ret=expand_wire_plain_aliases(ret, plain_aliases, sema_env, depth=depth + 1),
+        err~,
+        is_async~,
+        is_nocancel~,
+      )
+    _ => ty
+  }
+}
+
+///|
+fn record_wire_sema_err(
+  e : @sema.SemaError,
+) using (wire : GmbtiWireState) -> Unit raise ElabError {
+  if wire.tolerant {
+    wire.diagnostics.push(ElabError::SemaFailed(e).to_diagnostic())
+  } else {
+    raise SemaFailed(e)
+  }
+}
+
+///|
+fn wire_imported_gmbti_deps(
+  deps_gmbti : Array[@iface.GmbtiFile],
+  imports : Array[@sema.PkgImport],
+  own_pkg~ : String = "",
+) using (wire : GmbtiWireState) -> Unit raise ElabError {
+  let seen_pkgs : Map[String, Bool] = Map([])
+  let entries : Array[(@iface.GmbtiFile, Bool, Array[String])] = []
+  for raw_gmbti in deps_gmbti {
+    if !raw_gmbti.pkg.is_empty() {
+      if seen_pkgs.contains(raw_gmbti.pkg) {
+        continue
+      }
+      seen_pkgs[raw_gmbti.pkg] = true
+    }
+    let gmbti = @iface.qualify_file(raw_gmbti)
+    let is_own = !own_pkg.is_empty() && gmbti.pkg == own_pkg
+    let aliases_for_g : Array[String] = []
+    for imp in imports {
+      if imp.package_name == gmbti.pkg {
+        aliases_for_g.push(imp.alias_)
+      }
+    }
+    if aliases_for_g.is_empty() && !gmbti.pkg.is_empty() {
+      let mut last_slash = -1
+      for i in 0..<gmbti.pkg.length() {
+        if gmbti.pkg.code_unit_at(i) == 0x2f {
+          last_slash = i
+        }
+      }
+      let seg = if last_slash >= 0 && last_slash + 1 < gmbti.pkg.length() {
+        gmbti.pkg.clamped_view(
+          start=last_slash + 1,
+          end=gmbti.pkg.length(),
+        ).to_owned()
+      } else {
+        gmbti.pkg
+      }
+      if !seg.is_empty() {
+        aliases_for_g.push(seg)
+      }
+    }
+    entries.push((gmbti, is_own, aliases_for_g))
+  }
+  // Pass 1: register types, match types, aliases, assoc traits, and HKT traits before impls.
+  for entry in entries {
+    let (gmbti, is_own, aliases_for_g) = entry
+    for et in gmbti.erased_types {
+      let params : Array[@sema.ErasedTypeParam] = et.params.map(
+        fn(p) -> @sema.ErasedTypeParam {
+          let kind : @sema.ErasedTypeParamKind = match p.kind {
+            Any => .Any
+            Label => .Label
+            Tuple => .Tuple
+            NamedTuple => .NamedTuple
+            ConstInt => .ConstInt
+            ConstBool => .ConstBool
+          }
+          { name: p.name, kind, }
+        },
+      )
+      let vis : @syn.Visibility = if et.is_pub {
+        .PubReadonly
+      } else {
+        .Private
+      }
+      wire.sema_env.register_erased_type(
+        {
+          id: { pkg: gmbti.pkg, name: et.name, },
+          vis,
+          params,
+          span: @syn.Span::empty(),
+        },
+      )
+    }
+    for mt in gmbti.match_types {
+      let mt_decl = mt.to_sema_decl(pkg=gmbti.pkg)
+      wire.sema_env.suppress_mbti_alias(mt_decl.id)
+      wire.match_env.register(mt_decl) catch {
+        _ => ()
+      }
+      for al in aliases_for_g {
+        wire.match_type_names[@graft_macros.fmt_str!(
+          "@{:s}.{:s}",
+          al,
+          mt.name,
+        )] = mt_decl.id
+      }
+      if is_own && !cst_is_builtin_generic_name(mt.name) {
+        wire.match_type_names[mt.name] = mt_decl.id
+      }
+      if gmbti.pkg == "graft-lang/std/tuple" {
+        if mt.fast_path is Some(fp) {
+          match fp {
+            "concat" => wire.match_env.register_fast_path(concat_id=mt_decl.id)
+            "map" => wire.match_env.register_fast_path(map_id=mt_decl.id)
+            "size" => wire.match_env.register_fast_path(size_id=mt_decl.id)
+            "has_key" =>
+              wire.match_env.register_fast_path(has_key_id=mt_decl.id)
+            "field_type" =>
+              wire.match_env.register_fast_path(field_type_id=mt_decl.id)
+            "canonical" =>
+              wire.match_env.register_fast_path(canonical_id=mt_decl.id)
+            _ => ()
+          }
+        }
+      }
+      if mt.subset_op is Some(sop) {
+        if parse_subset_op_name(sop) is Some(op) &&
+          (!(op is Canonical) || gmbti.pkg == "graft-lang/std/tuple") &&
+          !wire.subset_defs.any(fn(pair) { pair.0 == mt_decl.id }) {
+          wire.subset_defs.push((mt_decl.id, op))
+        }
+      }
+    }
+    for ta in gmbti.type_aliases {
+      let tid : @sema.TypeId = { pkg: gmbti.pkg, name: ta.name, }
+      let tp_names = ta.type_params.map(fn(tp) { tp.name() })
+      if ty_requires_monomorph(ta.target, []) {
+        wire.sema_env.suppress_mbti_alias(tid)
+        let scrut : @sema.Ty = if tp_names.is_empty() {
+          .Prim(Unit)
+        } else {
+          .Param(tp_names[0])
+        }
+        wire.match_env.register(
+          {
+            id: tid,
+            type_params: tp_names,
+            scrutinee: scrut,
+            arms: [
+              { pat:.Wildcard, rhs: ta.target, span: @syn.Span::empty(), },
+            ],
+            origin:.UserDeclared,
+            span: @syn.Span::empty(),
+          },
+        ) catch {
+          _ => ()
+        }
+        for al in aliases_for_g {
+          wire.match_type_names[@graft_macros.fmt_str!(
+            "@{:s}.{:s}",
+            al,
+            ta.name,
+          )] = tid
+        }
+      } else {
+        wire.sema_env.register_gmbt_alias(
+          tid,
+          type_params=tp_names,
+          target=ta.target,
+        )
+        wire.plain_aliases[tid] = (tp_names, ta.target)
+      }
+    }
+    for at in gmbti.assoc_traits {
+      let atid : @sema.TraitId = { pkg: gmbti.pkg, name: at.name, }
+      wire.assoc_traits[atid] = at.assoc_types.map(fn(a) { a.name })
+      let syn_vis : @syn.Visibility = match at.vis {
+        Pub => PubReadonly
+        PubAll => PubAll
+        PubOpen => PubOpen
+      }
+      wire.assoc_trait_vis[atid] = syn_vis
+    }
+    for ht in gmbti.hkt_traits {
+      let htid : @sema.TraitId = { pkg: gmbti.pkg, name: ht.name, }
+      wire.hkt_traits[htid] = ht.arity
+      let syn_vis : @syn.Visibility = match ht.vis {
+        Pub => PubReadonly
+        PubAll => PubAll
+        PubOpen => PubOpen
+      }
+      wire.impl_index.register_hkt_trait(
+        {
+          id: htid,
+          arity: ht.arity,
+          methods: ht.methods.map(iface_method_sig_to_syn),
+          span: @syn.Span::empty(),
+        },
+        vis=syn_vis,
+      )
+    }
+  }
+  // Pass 2: register assoc/HKT impls (enforcing overlap & sealed traits) and function sigs.
+  for entry in entries {
+    let (gmbti, is_own, aliases_for_g) = entry
+    for ai in gmbti.assoc_impls {
+      let rule_tps = ai.type_params.map(fn(tp) { tp.name() })
+      let param_bounds : Array[(String, @sema.TraitId)] = []
+      for tp in ai.type_params {
+        match tp {
+          Plain(name~, bounds~) | Hkt(name~, bounds~, ..) =>
+            for b in bounds {
+              param_bounds.push((name, b.trait_id))
+            }
+          Const(..) => ()
+        }
+      }
+      let where_all : Array[@sema.AllConstraint] = []
+      for wc in ai.where_clauses {
+        if wc is All(target~, trait_id~) {
+          where_all.push({ target, trait_id, })
+        }
+      }
+      let expanded_target = expand_wire_plain_aliases(
+        ai.target,
+        wire.plain_aliases,
+        wire.sema_env,
+      )
+      if !ai.trait_id.pkg.is_empty() && ai.trait_id.pkg != gmbti.pkg {
+        if wire.assoc_trait_vis.get(ai.trait_id) is Some(tvis) &&
+          !(tvis is PubOpen) {
+          record_wire_sema_err(
+            SealedTraitImpl(
+              trait_id=ai.trait_id,
+              span=@syn.Span::empty(),
+            ),
+          )
+        }
+      }
+      let defs = ai.assoc_defs.map(fn(d) { (d.name, d.target) })
+      let assoc_params : Map[String, Array[String]] = Map([])
+      for d in ai.assoc_defs {
+        if !d.type_params.is_empty() {
+          assoc_params[d.name] = d.type_params
+        }
+      }
+      wire.assoc_impl_rules.push(
+        {
+          trait_id: ai.trait_id,
+          type_params: rule_tps,
+          self_ty: expanded_target,
+          assoc_defs: defs,
+          assoc_params,
+        },
+      )
+      wire.match_env.register_assoc_impl_checked(
+        trait_id=ai.trait_id,
+        type_params=rule_tps,
+        param_bounds~,
+        where_all~,
+        self_ty=expanded_target,
+        assoc_defs=defs,
+        assoc_params~,
+        env=wire.sema_env,
+      ) catch {
+        e => record_wire_sema_err(e)
+      }
+      let impl_rule : @sema.ImplRule = {
+        pkg: gmbti.pkg,
+        type_params: iface_tparams_to_syn(ai.type_params),
+        self_ty: expanded_target,
+        trait_id: ai.trait_id,
+        span: @syn.Span::empty(),
+      }
+      wire.sema_env.register_impl(impl_rule)
+      wire.impl_index.register(
+        impl_rule,
+        env=wire.sema_env,
+        enforce_orphan=false,
+      ) catch {
+        e => record_wire_sema_err(e)
+      }
+    }
+    for hi in gmbti.hkt_impls {
+      let syn_tps = iface_tparams_to_syn(hi.type_params)
+      let expanded_template = expand_wire_plain_aliases(
+        hi.template,
+        wire.plain_aliases,
+        wire.sema_env,
+      )
+      let arity = @sema.count_hkt_holes(expanded_template)
+      wire.impl_index.register_hkt_impl(
+        {
+          pkg: gmbti.pkg,
+          type_params: syn_tps,
+          trait_id: hi.trait_id,
+          template: expanded_template,
+          arity: if arity > 0 { arity } else { 1 },
+          span: @syn.Span::empty(),
+        },
+        env=wire.sema_env,
+        enforce_orphan=false,
+      ) catch {
+        e => record_wire_sema_err(e)
+      }
+    }
+    for f in gmbti.funcs {
+      let wbounds : Array[CoreWhereBound] = []
+      for wc in f.where_clauses {
+        if iface_where_to_core(wc) is Some(wb) {
+          wbounds.push(wb)
+        }
+      }
+      let hkt_bounds : Array[(String, @sema.TraitId)] = []
+      for tp in f.type_params {
+        match tp {
+          Hkt(name~, bounds~, ..) =>
+            for b in bounds {
+              hkt_bounds.push((name, b.trait_id))
+            }
+          Plain(name~, bounds~) =>
+            for b in bounds {
+              if wire.hkt_traits.contains(b.trait_id) {
+                hkt_bounds.push((name, b.trait_id))
+              }
+            }
+          Const(..) => ()
+        }
+      }
+      let syn_tparams = iface_tparams_to_syn(f.type_params)
+      let owner_ty_opt : @sema.Ty? = match f.owner {
+        Some(ow) => {
+          let owner_tp_names : Array[String] = match wire.sema_env.lookup_struct(
+            ow,
+          ) {
+            Some(sd) => sd.type_params
+            None =>
+              match wire.sema_env.lookup_enum(ow) {
+                Some(ed) => ed.type_params
+                None => []
+              }
+          }
+          let owner_args : Array[@sema.Ty] = []
+          for i in 0..<owner_tp_names.length() {
+            let nm = if i < syn_tparams.length() {
+              syn_tparams[i].name
+            } else {
+              owner_tp_names[i]
+            }
+            owner_args.push(@sema.Ty::Param(nm))
+          }
+          Some(@sema.Ty::Named(def=ow, args=owner_args))
+        }
+        None => None
+      }
+      let sub_self = fn(ty : @sema.Ty) -> @sema.Ty {
+        match owner_ty_opt {
+          Some(oty) => cst_subst_self_ty(ty, oty)
+          None => ty
+        }
+      }
+      let eff_using_params = f.using_params.map(fn(u) { (u.0, sub_self(u.1)) })
+      let eff_wbounds = match owner_ty_opt {
+        Some(oty) => wbounds.map(fn(wb) { cst_subst_self_where_bound(wb, oty) })
+        None => wbounds
+      }
+      let eff_err = match owner_ty_opt {
+        Some(oty) => cst_subst_self_err_ty(f.err.unwrap_or(None), oty)
+        None => f.err.unwrap_or(None)
+      }
+      let sig : CstFnSig = {
+        name: f.name,
+        type_params: syn_tparams,
+        hkt_bounds,
+        param_names: f.params.map(fn(p) { p.name }),
+        param_tys: f.params.map(fn(p) { sub_self(p.ty) }),
+        param_kinds: f.params.map(iface_param_kind_to_core),
+        using_params: eff_using_params,
+        where_bounds: eff_wbounds,
+        ret_ty: sub_self(f.ret_ty),
+        err: eff_err,
+        is_async: f.is_async,
+        is_nocancel: f.is_nocancel,
+        is_mono: f.is_monomorph,
+        has_mono_attr: f.is_monomorph,
+        from_gmbti: true,
+        intrinsic: None,
+        monomorph_body: f.monomorph_body,
+      }
+      match f.owner {
+        Some(ow) => {
+          if f.is_monomorph {
+            let tid : @sema.TraitId = { pkg: ow.pkg, name: ow.name, }
+            match wire.monomorph_trait_methods.get(tid) {
+              Some(arr) => if !arr.contains(f.name) { arr.push(f.name) }
+              None => wire.monomorph_trait_methods[tid] = [f.name]
+            }
+          }
+          let mkey = @graft_macros.fmt_str!("{:s}::{:s}", ow.name, f.name)
+          if !f.using_params.is_empty() {
+            wire.gmbti_using_by_name[(gmbti.pkg, mkey)] = f.using_params
+            for al in aliases_for_g {
+              wire.gmbti_using_by_name[("@" + al, mkey)] = f.using_params
+            }
+          }
+          for al in aliases_for_g {
+            wire.fn_sigs[@graft_macros.fmt_str!("@{:s}.{:s}", al, mkey)] = sig
+          }
+          if !gmbti.pkg.is_empty() {
+            wire.fn_sigs[@graft_macros.fmt_str!(
+              "{:s}::{:s}",
+              gmbti.pkg,
+              mkey,
+            )] = sig
+          }
+          if is_own {
+            wire.fn_sigs[mkey] = sig
+          }
+        }
+        None => {
+          if !f.using_params.is_empty() {
+            wire.gmbti_using_by_name[(gmbti.pkg, f.name)] = f.using_params
+            for al in aliases_for_g {
+              wire.gmbti_using_by_name[("@" + al, f.name)] = f.using_params
+            }
+          }
+          for al in aliases_for_g {
+            wire.fn_sigs[@graft_macros.fmt_str!("@{:s}.{:s}", al, f.name)] = sig
+          }
+          if !gmbti.pkg.is_empty() {
+            wire.fn_sigs[@graft_macros.fmt_str!(
+              "{:s}::{:s}",
+              gmbti.pkg,
+              f.name,
+            )] = sig
+          }
+          if is_own {
+            wire.fn_sigs[f.name] = sig
+          }
+        }
+      }
+    }
+  }
+  // Pass 3: wire `gmbti.re_exports` (`pub using @src { ... }`) to a bounded fixpoint
+  // so transitive re-export chains (`C -> B -> A`) and re-exported Match Types resolve regardless of order.
+  let by_pkg : Map[String, @iface.GmbtiFile] = Map([])
+  for entry in entries {
+    let (gmbti, _, _) = entry
+    if !gmbti.pkg.is_empty() {
+      by_pkg[gmbti.pkg] = gmbti
+    }
+  }
+  let max_reexport_iters = if entries.length() < 1 {
+    1
+  } else {
+    entries.length() + 2
+  }
+  for _ in 0..<max_reexport_iters {
+    let mut changed = false
+    for entry in entries {
+      let (gmbti, is_own, aliases_for_g) = entry
+      if gmbti.re_exports.is_empty() {
+        continue
+      }
+      for re in gmbti.re_exports {
+        guard by_pkg.get(re.source_pkg) is Some(src_gmbti) else { continue }
+        for ent in re.entries {
+          let exp_name = ent.alias_.unwrap_or(ent.name)
+          match ent.kind {
+            Type => {
+              let src_tid : @sema.TypeId = { pkg: src_gmbti.pkg, name: ent.name, }
+              let re_tid : @sema.TypeId = { pkg: gmbti.pkg, name: exp_name, }
+              if wire.match_env.lookup(src_tid) is Some(src_decl) {
+                if !gmbti.pkg.is_empty() && wire.match_env.lookup(re_tid) is None {
+                  wire.match_env.register({ ..src_decl, id: re_tid, }) catch {
+                    _ => ()
+                  }
+                  if wire.match_env.lookup(re_tid) is Some(_) {
+                    changed = true
+                  }
+                }
+                for al in aliases_for_g {
+                  let qk = @graft_macros.fmt_str!("@{:s}.{:s}", al, exp_name)
+                  if !wire.match_type_names.contains(qk) {
+                    wire.match_type_names[qk] = src_decl.id
+                    changed = true
+                  }
+                }
+                if is_own &&
+                  !cst_is_builtin_generic_name(exp_name) &&
+                  !wire.match_type_names.contains(exp_name) {
+                  wire.match_type_names[exp_name] = src_decl.id
+                  changed = true
+                }
+              }
+              if wire.plain_aliases.get(src_tid) is Some((tps, target)) {
+                if !wire.plain_aliases.contains(re_tid) {
+                  wire.sema_env.register_gmbt_alias(
+                    re_tid,
+                    type_params=tps,
+                    target~,
+                  )
+                  wire.plain_aliases[re_tid] = (tps, target)
+                  changed = true
+                }
+              }
+              if wire.sema_env.lookup_erased_type(re_tid) is None {
+                if wire.sema_env.lookup_erased_type(src_tid) is Some(src_er) {
+                  wire.sema_env.register_erased_type({ ..src_er, id: re_tid, })
+                  let tp_names = src_er.params.map(fn(p) { p.name })
+                  let tp_args = tp_names.map(fn(n) { @sema.Ty::Param(n) })
+                  let canonical_target : @sema.Ty = match
+                    wire.sema_env.expand_alias_app(src_tid, tp_args) {
+                    Some(t) => t
+                    None => Named(def=src_tid, args=tp_args)
+                  }
+                  wire.sema_env.register_gmbt_alias(
+                    re_tid,
+                    type_params=tp_names,
+                    target=canonical_target,
+                  )
+                  changed = true
+                } else {
+                  for et in src_gmbti.erased_types {
+                    if et.name == ent.name {
+                      let params : Array[@sema.ErasedTypeParam] = et.params.map(
+                        fn(p) -> @sema.ErasedTypeParam {
+                          let kind : @sema.ErasedTypeParamKind = match p.kind {
+                            Any => .Any
+                            Label => .Label
+                            Tuple => .Tuple
+                            NamedTuple => .NamedTuple
+                            ConstInt => .ConstInt
+                            ConstBool => .ConstBool
+                          }
+                          { name: p.name, kind, }
+                        },
+                      )
+                      wire.sema_env.register_erased_type(
+                        {
+                          id: re_tid,
+                          vis: if et.is_pub { .PubReadonly } else { .Private },
+                          params,
+                          span: @syn.Span::empty(),
+                        },
+                      )
+                      let tp_names = params.map(fn(p) { p.name })
+                      let tp_args = tp_names.map(fn(n) { @sema.Ty::Param(n) })
+                      wire.sema_env.register_gmbt_alias(
+                        re_tid,
+                        type_params=tp_names,
+                        target=Named(def=src_tid, args=tp_args),
+                      )
+                      changed = true
+                    }
+                  }
+                }
+              }
+            }
+            Trait => {
+              let src_tr : @sema.TraitId = { pkg: src_gmbti.pkg, name: ent.name, }
+              let re_tr : @sema.TraitId = { pkg: gmbti.pkg, name: exp_name, }
+              if wire.assoc_traits.get(src_tr) is Some(assocs) &&
+                !wire.assoc_traits.contains(re_tr) {
+                wire.assoc_traits[re_tr] = assocs
+                changed = true
+              }
+              if wire.assoc_trait_vis.get(src_tr) is Some(vis) &&
+                !wire.assoc_trait_vis.contains(re_tr) {
+                wire.assoc_trait_vis[re_tr] = vis
+                changed = true
+              }
+              if wire.hkt_traits.get(src_tr) is Some(ar) &&
+                !wire.hkt_traits.contains(re_tr) {
+                wire.hkt_traits[re_tr] = ar
+                changed = true
+              }
+            }
+            Value => {
+              let src_key = @graft_macros.fmt_str!(
+                "{:s}::{:s}",
+                src_gmbti.pkg,
+                ent.name,
+              )
+              if wire.fn_sigs.get(src_key) is Some(src_sig) {
+                let re_sig = { ..src_sig, name: exp_name, }
+                for al in aliases_for_g {
+                  let ak = @graft_macros.fmt_str!("@{:s}.{:s}", al, exp_name)
+                  if !wire.fn_sigs.contains(ak) {
+                    wire.fn_sigs[ak] = re_sig
+                    changed = true
+                  }
+                }
+                if !gmbti.pkg.is_empty() {
+                  let qk = @graft_macros.fmt_str!(
+                    "{:s}::{:s}",
+                    gmbti.pkg,
+                    exp_name,
+                  )
+                  if !wire.fn_sigs.contains(qk) {
+                    wire.fn_sigs[qk] = re_sig
+                    changed = true
+                  }
+                }
+                if is_own && !wire.fn_sigs.contains(exp_name) {
+                  wire.fn_sigs[exp_name] = re_sig
+                  changed = true
+                }
+              }
+              if wire.gmbti_using_by_name.get((src_gmbti.pkg, ent.name))
+                is Some(up) {
+                if !wire.gmbti_using_by_name.contains((gmbti.pkg, exp_name)) {
+                  wire.gmbti_using_by_name[(gmbti.pkg, exp_name)] = up
+                  changed = true
+                }
+                for al in aliases_for_g {
+                  if !wire.gmbti_using_by_name.contains(("@" + al, exp_name)) {
+                    wire.gmbti_using_by_name[("@" + al, exp_name)] = up
+                    changed = true
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if !changed {
+      break
+    }
+  }
+}

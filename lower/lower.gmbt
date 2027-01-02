@@ -1,0 +1,2590 @@
+///|
+/// Rendered MoonBit source string paired with emit-time UTF-16 `output_spans`,
+/// lowering `diagnostics` (populated under `tolerant=true`), and specialization
+/// `info_entries`.
+#derive(Eq, Debug)
+pub(all) struct LowerResult {
+  code : String
+  output_spans : Array[OutputSpan]
+  diagnostics : Array[@elab.Diagnostic]
+  info_entries : Array[@elab.InfoEntry]
+}
+
+///|
+pub extend LowerResult with Eq::{equal, not_equal}
+
+///|
+pub extend LowerResult with Debug::{to_repr}
+
+///|
+/// Builds an O(log N) UTF-16 `SegmentMap` from this lowering result, preserving
+/// `Exact` (`RawBlock` / `Passthrough`), `Projected`, and `Synthesized(origin~)`
+/// segments directly from emit-time UTF-16 output spans.
+pub fn LowerResult::segment_map(
+  self : LowerResult,
+  src_texts~ : Map[String, String] = Map([]),
+) -> SegmentMap {
+  if src_texts.is_empty() || self.output_spans.is_empty() {
+    return SegmentMap::empty()
+  }
+  let src_indices : Map[String, LineIndex] = Map([])
+  for fpath, text in src_texts {
+    src_indices[fpath] = LineIndex::new(text)
+  }
+  SegmentMap::from_output_spans(self.output_spans, src_indices)
+}
+
+///|
+/// Per-stage nanosecond timing breakdown populated by `lower_gmbt_package` when
+/// both `timings?` and `now_ns?` are provided.
+#derive(Eq, Debug)
+pub(all) struct LowerTimings {
+  mut setup_ns : Int64
+  mut tuple_lower_ns : Int64
+  mut simplify_ns : Int64
+  mut owned_infer_ns : Int64
+  mut doc_emit_ns : Int64
+  mut validate_ns : Int64
+  mut smap_ns : Int64
+  mut gmbti_ns : Int64
+}
+
+///|
+pub extend LowerTimings with Eq::{equal, not_equal}
+
+///|
+pub extend LowerTimings with Debug::{to_repr}
+
+///|
+pub fn LowerTimings::zero() -> LowerTimings {
+  {
+    setup_ns: 0L,
+    tuple_lower_ns: 0L,
+    simplify_ns: 0L,
+    owned_infer_ns: 0L,
+    doc_emit_ns: 0L,
+    validate_ns: 0L,
+    smap_ns: 0L,
+    gmbti_ns: 0L,
+  }
+}
+
+///|
+fn now_opt(now_ns : (() -> Int64)?) -> Int64 {
+  match now_ns {
+    Some(f) => f()
+    None => 0L
+  }
+}
+
+///|
+fn is_erased_graft_bound(bound : String, ahe~ : AssocHktEnv? = None) -> Bool {
+  let clean = bound.trim().to_owned()
+  if clean == "Tuple" ||
+    clean == "NamedTuple" ||
+    clean == "Label" ||
+    clean.has_suffix(".Tuple") ||
+    clean.has_suffix(".NamedTuple") ||
+    clean.has_suffix(".Label") {
+    return true
+  }
+  if ahe is Some(env) {
+    let base = match clean.find("[") {
+      Some(idx) => clean.clamped_view(start=0, end=idx).trim().to_owned()
+      None => clean
+    }
+    if base.has_prefix("@") {
+      if split_qualified_global_name(base) is Some(#(pkg_alias~, fn_name~)) {
+        let canon_pkg_opt : String? = match env.alias_to_pkg.get(pkg_alias) {
+          Some(p) => Some(p)
+          None =>
+            match env.sema_env {
+              Some(senv) =>
+                senv.resolve_pkg_alias_opt(env.current_pkg, pkg_alias)
+              None => None
+            }
+        }
+        match canon_pkg_opt {
+          Some(canon_pkg) => {
+            let qk = "\{canon_pkg}::\{fn_name}"
+            if env.assoc_traits.contains(qk) || env.hkt_traits.contains(qk) {
+              return true
+            }
+          }
+          None => {
+            let qk = "\{pkg_alias}::\{fn_name}"
+            if env.assoc_traits.contains(qk) || env.hkt_traits.contains(qk) {
+              return true
+            }
+          }
+        }
+      }
+    } else if env.local_erased_traits.contains(base) {
+      return true
+    } else if !env.current_pkg.is_empty() {
+      let qk = "\{env.current_pkg}::\{base}"
+      if env.assoc_traits.contains(qk) || env.hkt_traits.contains(qk) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+///|
+fn filter_erased_type_params(
+  params : Array[@syn.TypeParam],
+  ahe~ : AssocHktEnv? = None,
+) -> Array[@syn.TypeParam] {
+  params.map(
+    fn(tp) {
+      {
+        ..tp,
+        constraints: tp.constraints.filter(
+          fn(c) { !is_erased_graft_bound(c, ahe~) },
+        ),
+      }
+    },
+  )
+}
+
+///|
+fn format_type_params(
+  params : Array[@syn.TypeParam],
+  ahe~ : AssocHktEnv? = None,
+) -> String {
+  if params.is_empty() {
+    return ""
+  }
+  let sb = StringBuilder()
+  sb.write_char('[')
+  for i, tp in params {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    let kept = tp.constraints.filter(fn(c) { !is_erased_graft_bound(c, ahe~) })
+    if kept.is_empty() {
+      @graft_macros.sb_fmt!(sb, "{:s}", tp.name)
+    } else {
+      @graft_macros.sb_fmt!(sb, "{:s} : {:s}", tp.name, kept.join(" + "))
+    }
+  }
+  sb.write_char(']')
+  sb.to_string()
+}
+
+///|
+fn format_plain_type_params(params : Array[String]) -> String {
+  if params.is_empty() {
+    ""
+  } else {
+    @graft_macros.fmt_str!("[{:s}]", params.join(", "))
+  }
+}
+
+///|
+fn default_priv_vis_prefix(vis : @syn.Visibility) -> String {
+  match vis {
+    Private | Default => ""
+    other => @graft_macros.fmt_str!("{:s} ", other.to_source())
+  }
+}
+
+///|
+fn fn_vis_prefix(vis : @syn.Visibility) -> String {
+  match vis {
+    Private | Default => ""
+    _ => "pub "
+  }
+}
+
+///|
+fn advance_line_col_pos(
+  start_line : Int32,
+  start_col : Int32,
+  text : String,
+) -> #(line : Int32, col : Int32) {
+  let mut line = start_line
+  let mut col = start_col
+  let n = text.length()
+  let mut i = 0
+  while i < n {
+    let cu = text.code_unit_at(i)
+    if cu == 0x0a {
+      line += 1
+      col = 1
+      i += 1
+    } else if cu == 0x0d {
+      line += 1
+      col = 1
+      if i + 1 < n && text.code_unit_at(i + 1) == 0x0a {
+        i += 2
+      } else {
+        i += 1
+      }
+    } else {
+      col += 1
+      i += 1
+    }
+  }
+  #(line~, col~)
+}
+
+///|
+fn advance_line_col(start_line : Int32, start_col : Int32, text : String) -> (
+  Int32,
+  Int32,
+) {
+  let pos = advance_line_col_pos(start_line, start_col, text)
+  (pos.line, pos.col)
+}
+
+///|
+fn leading_ws_len(s : String) -> Int32 {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if cu == 0x20 || cu == 0x09 || cu == 0x0a || cu == 0x0d {
+      i += 1
+    } else {
+      break
+    }
+  }
+  i
+}
+
+///|
+priv struct TrackedBlock {
+  span : @syn.Span
+  kind : EmitSpanKind
+  navigable_synthesized : Bool
+  trimmed : String
+  leading_trim : Int32
+  mark_metas : Array[MarkMeta]
+  mark_spans : Array[@emit.MarkSpan]
+}
+
+///|
+fn parse_block_parse_err_line_col(msg : String) -> (Int32, Int32)? {
+  let n = msg.length()
+  let mut i : Int32 = 0
+  let mut line : Int32 = 0
+  let mut saw_l = false
+  while i < n {
+    let cu = msg.code_unit_at(i).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      line = line * 10 + (cu - 0x30)
+      saw_l = true
+      i += 1
+    } else {
+      break
+    }
+  }
+  if !saw_l || i >= n || msg.code_unit_at(i) != 0x3a {
+    return None
+  }
+  i += 1
+  let mut col : Int32 = 0
+  let mut saw_c = false
+  while i < n {
+    let cu = msg.code_unit_at(i).to_int()
+    if cu >= 0x30 && cu <= 0x39 {
+      col = col * 10 + (cu - 0x30)
+      saw_c = true
+      i += 1
+    } else {
+      break
+    }
+  }
+  if !saw_c || i >= n || msg.code_unit_at(i) != 0x3a {
+    return None
+  }
+  Some((line, col))
+}
+
+///|
+fn map_block_parse_span(base : @syn.Span, msg : String) -> @syn.Span {
+  if !base.is_valid() {
+    return base
+  }
+  match parse_block_parse_err_line_col(msg) {
+    Some((rel_line, rel_col)) if rel_line >= 1 && rel_col >= 1 => {
+      let abs_line = base.line + rel_line - 1
+      let abs_col = if rel_line == 1 {
+        let bc = if base.col > 0 { base.col } else { 1 }
+        bc + rel_col - 1
+      } else {
+        rel_col
+      }
+      @syn.Span::point(base.file, abs_line, abs_col)
+    }
+    _ => base
+  }
+}
+
+///|
+fn strip_leading_line_col_prefix(msg : String) -> String {
+  match msg.find(": ") {
+    Some(idx) => {
+      let head = msg.clamped_view(start=0, end=idx).to_owned()
+      if parse_block_parse_err_line_col(head + ":") is Some(_) {
+        let rest = msg.clamped_view(start=idx + 2).to_owned()
+        if !rest.is_empty() {
+          return rest
+        }
+      }
+      msg
+    }
+    None => msg
+  }
+}
+
+///|
+fn suggest_moonbit_syntax_hint(source : String) -> String? {
+  if source.contains("impl ") &&
+    source.contains(" for ") &&
+    source.contains("{") &&
+    source.contains("fn ") &&
+    !source.contains(" with ") {
+    return Some(
+      "in MoonBit, trait impls use `with` syntax: `impl Trait for Type with method(self) { ... }`",
+    )
+  }
+  None
+}
+
+///|
+fn tuple_lower_error_span(err : TupleLowerError) -> @syn.Span? {
+  match err {
+    InlineMatchNoBranch(span~, ..)
+    | CompileError(span~, ..)
+    | ArityLimitExceeded(span~, ..) => .Some(span)
+    SemaFailed(se) =>
+      match se {
+        UnresolvedType(span~, ..)
+        | UnknownPackageAlias(span~, ..)
+        | AliasCycle(span~, ..)
+        | ArityMismatch(span~, ..)
+        | DuplicateType(span~, ..)
+        | AbstractIntrospect(span~, ..)
+        | RowDuplicateLabel(span~, ..)
+        | SealedTraitImpl(span~, ..)
+        | ImplOverlap(span~, ..)
+        | OrphanImpl(span~, ..)
+        | HktKindMismatch(span~, ..)
+        | HktImplOverlap(span~, ..)
+        | HktOrphanImpl(span~, ..)
+        | FromStructOpaque(span~, ..)
+        | FnArgsNotTuple(span~, ..)
+        | MatchTyOpenTrait(span~, ..)
+        | MatchTyNonlinear(span~, ..)
+        | MatchTyGrowthCycle(span~, ..)
+        | MatchTyBudget(span~, ..)
+        | MatchTyNoBranch(span~, ..)
+        | CompileErrorDiag(span~, ..) => .Some(span)
+      }
+  }
+}
+
+///|
+fn resolve_block_source_end(
+  tb : TrackedBlock,
+  src_sc : Int32,
+  src_text : String?,
+  src_index_opt : LineIndex?,
+) -> #(line : Int32, col : Int32) {
+  if tb.kind is Exact {
+    return advance_line_col_pos(tb.span.line, src_sc, tb.trimmed)
+  }
+  // Compute real source end line/col from original source text
+  // (or max child mark source line), never from emitted `tb.trimmed` line count.
+  let base : #(line : Int32, col : Int32) = match (src_text, src_index_opt) {
+    (Some(st), Some(sidx)) =>
+      match find_source_decl_end(st, sidx, tb.span) {
+        Some((el, ec)) => #(line = el, col = ec)
+        None => advance_line_col_pos(tb.span.line, src_sc, tb.trimmed)
+      }
+    _ => advance_line_col_pos(tb.span.line, src_sc, tb.trimmed)
+  }
+  let mut best_el = base.line
+  let mut best_ec = base.col
+  for mm in tb.mark_metas {
+    if mm.span.file == tb.span.file {
+      let cand_line = if mm.src_end_line > mm.span.line {
+        mm.src_end_line
+      } else {
+        mm.span.line
+      }
+      if cand_line > best_el {
+        best_el = cand_line
+        best_ec = if mm.src_end_col > 0 { mm.src_end_col } else { 10000 }
+      }
+    }
+  }
+  #(line = best_el, col = best_ec)
+}
+
+///|
+fn filter_using_decl(
+  vis : @syn.Visibility,
+  upkg : String,
+  items : Array[(String, Bool)],
+  attrs : Array[String],
+  docs : Array[String],
+  span : @syn.Span,
+  current_pkg : String,
+  sema_env : @sema.Env?,
+  mono_fns : Map[String, MonoFnTemplate],
+  match_env~ : @sema.MatchTypeEnv? = None,
+) using (ahe : AssocHktEnv) -> @elab.CoreDecl? {
+  let clean_upkg = if upkg.has_prefix("@") {
+    upkg.clamped_view(start=1, end=upkg.length()).to_owned()
+  } else {
+    upkg
+  }
+  let resolved_upkg = match sema_env {
+    Some(senv) =>
+      senv.resolve_pkg_alias_opt(current_pkg, clean_upkg).unwrap_or(clean_upkg)
+    None => clean_upkg
+  }
+  let kept : Array[(String, Bool)] = []
+  for it in items {
+    let raw = it.0.trim().to_owned()
+    let is_trait = raw.has_prefix("trait ")
+    let rest = if is_trait {
+      raw.clamped_view(start=6, end=raw.length()).trim().to_owned()
+    } else if raw.has_prefix("type ") {
+      raw.clamped_view(start=5, end=raw.length()).trim().to_owned()
+    } else {
+      raw
+    }
+    let sym = match rest.find(" as ") {
+      Some(i) => rest.clamped_view(start=0, end=i).trim().to_owned()
+      None => rest
+    }
+    let is_graft_only = if is_trait {
+      let in_mbt_traits = match sema_env {
+        Some(senv) =>
+          senv.lookup_trait({ pkg: resolved_upkg, name: sym, }) is Some(_)
+        None => false
+      }
+      let has_synth_dict = match sema_env {
+        Some(senv) =>
+          senv.lookup_struct(
+            { pkg: resolved_upkg, name: "\{sym}Dict", },
+          ) is Some(_)
+        None => false
+      }
+      !in_mbt_traits &&
+      (ahe.assoc_traits.contains(sym) ||
+        ahe.hkt_traits.contains(sym) ||
+        (match ahe.impl_index {
+          Some(idx) =>
+            idx.lookup_hkt_trait({ pkg: resolved_upkg, name: sym, }) is Some(
+              _
+            ) ||
+              !idx.impls_for({ pkg: resolved_upkg, name: sym, }).is_empty()
+          None => false
+        }) ||
+        has_synth_dict)
+    } else {
+      let is_erased = match sema_env {
+        Some(senv) =>
+          type_id_erased_escape(
+            { pkg: resolved_upkg, name: sym, },
+            senv,
+            current_pkg,
+            match_env~,
+          ) is Some(_)
+        None => false
+      }
+      let in_mbt_fn = match sema_env {
+        Some(senv) => !senv.lookup_funcs(sym, pkg=resolved_upkg).is_empty()
+        None => false
+      }
+      is_erased ||
+      (!in_mbt_fn &&
+        (mono_fns.contains(sym) ||
+          mono_fns.contains(
+            @graft_macros.fmt_str!("@{:s}.{:s}", clean_upkg, sym),
+          )))
+    }
+    if !is_graft_only {
+      kept.push(it)
+    }
+  }
+  if kept.is_empty() {
+    .None
+  } else {
+    .Some(.Using(vis~, pkg=upkg, items=kept, attrs~, docs~, span~))
+  }
+}
+
+///|
+/// Lowers an array of `CoreDecl`s through the ANF `TupleElems` β-reducer, `InlineMatch`
+/// inliner, assoc/HKT/specialize/export_mbt lowerer, and CoreIR simplification pass,
+/// emitting validated MoonBit source under `style` paired with exact UTF-16 `output_spans`.
+pub fn lower_decls_with_env(
+  decls : Array[@elab.CoreDecl],
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+  tolerant~ : Bool = false,
+  macro_decl_indices~ : Array[Int32] = [],
+) -> LowerResult raise LowerError {
+  lower_decls_internal(
+    decls,
+    mono_fns~,
+    match_env?,
+    sema_env?,
+    current_pkg~,
+    pkg_aliases~,
+    blackbox_pkg_alias="",
+    blackbox_base_pkg="",
+    local_types=Map([]),
+    header~,
+    style~,
+    path~,
+    validate~,
+    tolerant~,
+    macro_decl_indices~,
+  )
+}
+
+///|
+fn collect_idents_in_code(code : String, out : Map[String, Bool]) -> Unit {
+  let n = code.length()
+  let mut i = 0
+  while i < n {
+    if is_ident_start_cu(code.code_unit_at(i)) {
+      let start = i
+      i += 1
+      while i < n && is_ident_cont_cu(code.code_unit_at(i)) {
+        i += 1
+      }
+      out[code.clamped_view(start~, end=i).to_owned()] = true
+    } else {
+      i += 1
+    }
+  }
+}
+
+///|
+fn collect_referenced_globals_expr(
+  expr : @elab.CoreExpr,
+  out : Map[String, Bool],
+) -> Unit {
+  match expr {
+    Global(name~, ..) => out[name] = true
+    Passthrough(code~, ..) | Raw(code~, ..) => collect_idents_in_code(code, out)
+    _ => ()
+  }
+  visit_core_expr_children(
+    expr,
+    fn(c) { collect_referenced_globals_expr(c, out) },
+  )
+}
+
+///|
+fn collect_referenced_globals_decl(
+  decl : @elab.CoreDecl,
+  out : Map[String, Bool],
+) -> Unit {
+  match decl {
+    Func(params~, body~, ..) | Impl(params~, body~, ..) => {
+      for p in params {
+        if p.kind is Defaulted(de) {
+          collect_referenced_globals_expr(de, out)
+        }
+      }
+      collect_referenced_globals_expr(body, out)
+    }
+    Const(value~, ..) | Let(value~, ..) | Test(body=value, ..) =>
+      collect_referenced_globals_expr(value, out)
+    RawBlock(code~, ..) => collect_idents_in_code(code, out)
+    _ => ()
+  }
+}
+
+///|
+fn collect_referenced_types_ty(ty : @sema.Ty, out : Map[String, Bool]) -> Unit {
+  match ty {
+    Named(def~, ..) | MatchTypeApp(def~, ..) =>
+      if !def.name.is_empty() {
+        out[def.name] = true
+      }
+    TraitObj(def~) =>
+      if !def.name.is_empty() {
+        out[def.name] = true
+      }
+    _ => ()
+  }
+  visit_ty_children(ty, fn(c) { collect_referenced_types_ty(c, out) })
+}
+
+///|
+fn collect_referenced_types_err(
+  err : @sema.ErrTy,
+  out : Map[String, Bool],
+) -> Unit {
+  match err {
+    Typed(t) | MaybeError(t) => collect_referenced_types_ty(t, out)
+    _ => ()
+  }
+}
+
+///|
+fn collect_referenced_types_pat(
+  pat : @elab.CorePat,
+  out : Map[String, Bool],
+) -> Unit {
+  match pat {
+    Bind(_, ty~) | Alias(ty~, ..) => collect_referenced_types_ty(ty, out)
+    Record(def~, ..) | Ctor(def~, ..) =>
+      if !def.name.is_empty() {
+        out[def.name] = true
+      }
+    _ => ()
+  }
+  visit_core_pat_children(pat, fn(p) { collect_referenced_types_pat(p, out) })
+}
+
+///|
+fn collect_referenced_types_expr(
+  expr : @elab.CoreExpr,
+  out : Map[String, Bool],
+) -> Unit {
+  collect_referenced_types_ty(expr.ty(), out)
+  match expr {
+    Record(def~, ..)
+    | RecordUpdate(def~, ..)
+    | Ctor(def~, ..)
+    | MethodRef(owner=def, ..) =>
+      if !def.name.is_empty() {
+        out[def.name] = true
+      }
+    Ascribe(target_ty~, ..) => collect_referenced_types_ty(target_ty, out)
+    AsTrait(trait_id~, ..) =>
+      if !trait_id.name.is_empty() {
+        out[trait_id.name] = true
+      }
+    Let(ty~, ..) => collect_referenced_types_ty(ty, out)
+    LetPat(pat~, ..) | IsPat(pat~, ..) => collect_referenced_types_pat(pat, out)
+    LetFn(params~, ret~, err~, ..) => {
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+      }
+      collect_referenced_types_ty(ret, out)
+      if err is Some(e) {
+        collect_referenced_types_err(e, out)
+      }
+    }
+    Lambda(params~, ..) =>
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+      }
+    Match(arms~, ..) =>
+      for a in arms {
+        collect_referenced_types_pat(a.pat, out)
+      }
+    For(inits~, ..) =>
+      for it in inits {
+        collect_referenced_types_ty(it.1, out)
+      }
+    ForEach(pats~, ..) =>
+      for p in pats {
+        collect_referenced_types_pat(p, out)
+      }
+    Try(catch_~, noraise_~, ..) => {
+      for a in catch_ {
+        collect_referenced_types_pat(a.pat, out)
+      }
+      if noraise_ is Some(nr) {
+        for a in nr {
+          collect_referenced_types_pat(a.pat, out)
+        }
+      }
+    }
+    Passthrough(code~, ..) | Raw(code~, ..) => collect_idents_in_code(code, out)
+    _ => ()
+  }
+  visit_core_expr_children(
+    expr,
+    fn(c) { collect_referenced_types_expr(c, out) },
+  )
+}
+
+///|
+fn collect_referenced_types_decl(
+  decl : @elab.CoreDecl,
+  out : Map[String, Bool],
+) -> Unit {
+  match decl {
+    Func(owner~, params~, ret~, err~, body~, ..) => {
+      if owner is Some(ow) && !ow.is_empty() {
+        out[ow] = true
+      }
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+        if p.kind is Defaulted(de) {
+          collect_referenced_types_expr(de, out)
+        }
+      }
+      collect_referenced_types_ty(ret, out)
+      collect_referenced_types_err(err, out)
+      collect_referenced_types_expr(body, out)
+    }
+    Impl(self_ty~, params~, err~, body~, ..) => {
+      collect_referenced_types_ty(self_ty, out)
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+        if p.kind is Defaulted(de) {
+          collect_referenced_types_expr(de, out)
+        }
+      }
+      if err is Some(e) {
+        collect_referenced_types_err(e, out)
+      }
+      collect_referenced_types_expr(body, out)
+    }
+    ExternFunc(params~, ret~, ..) => {
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+      }
+      collect_referenced_types_ty(ret, out)
+    }
+    Struct(fields~, ..) =>
+      for f in fields {
+        collect_referenced_types_ty(f.ty, out)
+      }
+    TupleStruct(elems~, ..) =>
+      for e in elems {
+        collect_referenced_types_ty(e, out)
+      }
+    Enum(variants~, ..) =>
+      for v in variants {
+        for p in v.params {
+          collect_referenced_types_ty(p.ty, out)
+        }
+      }
+    TypeAlias(target~, ..) => collect_referenced_types_ty(target, out)
+    Const(ty~, value~, ..) => {
+      collect_referenced_types_ty(ty, out)
+      collect_referenced_types_expr(value, out)
+    }
+    Let(ty~, value~, ..) => {
+      if ty is Some(t) {
+        collect_referenced_types_ty(t, out)
+      }
+      collect_referenced_types_expr(value, out)
+    }
+    Test(params~, err~, body~, ..) => {
+      for p in params {
+        collect_referenced_types_ty(p.ty, out)
+      }
+      if err is Some(e) {
+        collect_referenced_types_err(e, out)
+      }
+      collect_referenced_types_expr(body, out)
+    }
+    RawBlock(code~, ..) => collect_idents_in_code(code, out)
+    _ => ()
+  }
+}
+
+///|
+priv struct PlainFastPathIndex {
+  mono_or_spec_globals : Map[String, Bool]
+  mono_or_impl_methods : Map[String, Bool]
+}
+
+///|
+fn PlainFastPathIndex::build(
+  mono_fns : Map[String, MonoFnTemplate],
+  ahe : AssocHktEnv,
+) -> PlainFastPathIndex {
+  let mono_or_spec_globals : Map[String, Bool] = Map([])
+  let mono_or_impl_methods : Map[String, Bool] = Map([])
+  for k, tmpl in mono_fns {
+    let (_, bare_tmpl) = split_pkg_qualified_key(tmpl.name)
+    let (_, bare_k) = split_pkg_qualified_key(k)
+    if tmpl.owner is Some(_) {
+      mono_or_impl_methods[bare_tmpl] = true
+      mono_or_impl_methods[tmpl.name] = true
+    } else {
+      mono_or_spec_globals[bare_tmpl] = true
+      mono_or_spec_globals[tmpl.name] = true
+      if !bare_k.is_empty() && !bare_k.contains("::") {
+        mono_or_spec_globals[bare_k] = true
+      }
+    }
+  }
+  for _, entry in ahe.specialize_fns {
+    mono_or_spec_globals[entry.fn_name] = true
+  }
+  for imp in ahe.assoc_impls {
+    for mn in imp.method_names {
+      mono_or_impl_methods[mn] = true
+    }
+  }
+  for imp in ahe.hkt_impls {
+    for mn, _ in imp.method_fns {
+      mono_or_impl_methods[mn] = true
+    }
+  }
+  { mono_or_spec_globals, mono_or_impl_methods, }
+}
+
+///|
+/// Tier A plain-declaration fast-path predicate: returns `false` ONLY when a
+/// `Func` / `Impl` / `Test` / `Let` declaration is pure MoonBit with zero Graft
+/// types, zero monomorph/specialize/assoc/HKT calls, zero tuple/row lowering
+/// constructs, and zero ANF/hoist triggers so it can bypass `lower_tuple_decl_internal`,
+/// `simplify_core_decl`, and `hoist_interleaved_destruct_decl` completely.
+fn decl_needs_tuple_lower(
+  raw_d : @elab.CoreDecl,
+  mono_fns : Map[String, MonoFnTemplate],
+  match_env : @sema.MatchTypeEnv?,
+  ahe : AssocHktEnv,
+  fast_idx? : PlainFastPathIndex,
+) -> Bool {
+  let idx = match fast_idx {
+    Some(i) => i
+    None => PlainFastPathIndex::build(mono_fns, ahe)
+  }
+  fn ty_needs(ty : @sema.Ty) -> Bool {
+    match ty {
+      MatchTypeApp(..)
+      | AssocProj(..)
+      | TupleSpine(_)
+      | RowSpine(_)
+      | FromStructApp(_)
+      | FnFromTuple(..)
+      | CompileError(_)
+      | LabelEqApp(_, _)
+      | LabelLtApp(_, _)
+      | LabelConcatApp(_, _)
+      | LabelStripPrefixApp(_, _)
+      | LabelSplitOnceApp(_, _)
+      | Label(_)
+      | ConstInt(_)
+      | ConstBool(_)
+      | NamedTuple(_) => true
+      Tuple(items) =>
+        items.length() <= 1 || items.length() > 16 || items.any(ty_needs)
+      Named(def~, args~) => {
+        let resolved_def : @sema.TypeId? = if def.pkg.is_empty() {
+          if !ahe.current_pkg.is_empty() {
+            Some({ pkg: ahe.current_pkg, name: def.name, })
+          } else {
+            None
+          }
+        } else {
+          let raw_al = if def.pkg.has_prefix("@") {
+            def.pkg.clamped_view(start=1).to_owned()
+          } else {
+            def.pkg
+          }
+          let canon_pkg = match ahe.alias_to_pkg.get(raw_al) {
+            Some(cp) if !cp.is_empty() => cp
+            _ =>
+              match ahe.sema_env {
+                Some(senv) =>
+                  senv
+                    .resolve_pkg_alias_opt(ahe.current_pkg, raw_al)
+                    .unwrap_or(raw_al)
+                None => raw_al
+              }
+          }
+          if canon_pkg != def.pkg {
+            Some({ pkg: canon_pkg, name: def.name, })
+          } else {
+            None
+          }
+        }
+        if match_env is Some(menv) {
+          if menv.lookup(def) is Some(_) {
+            return true
+          }
+          if resolved_def is Some(rdef) && menv.lookup(rdef) is Some(_) {
+            return true
+          }
+        }
+        if ahe.sema_env is Some(senv) {
+          if senv.is_alias(def) {
+            return true
+          }
+          if resolved_def is Some(rdef) && senv.is_alias(rdef) {
+            return true
+          }
+        }
+        args.any(ty_needs)
+      }
+      _ => any_ty_children(ty, ty_needs)
+    }
+  }
+  fn err_needs(err : @sema.ErrTy) -> Bool {
+    match err {
+      Typed(t) | MaybeError(t) => ty_needs(t)
+      _ => false
+    }
+  }
+  fn pat_needs(pat : @elab.CorePat) -> Bool {
+    match pat {
+      NamedTuple(..) => true
+      Tuple(ps) => ps.length() <= 1 || ps.length() > 16 || ps.any(pat_needs)
+      Bind(_, ty~) => ty_needs(ty)
+      Alias(pat=inner, ty~, ..) => ty_needs(ty) || pat_needs(inner)
+      _ => any_core_pat_children(pat, pat_needs)
+    }
+  }
+  fn expr_needs(expr : @elab.CoreExpr) -> Bool {
+    if ty_needs(expr.ty()) {
+      return true
+    }
+    match expr {
+      InlineMatch(..)
+      | TuplePrim(..)
+      | NamedTuple(..)
+      | NamedTupleUpdate(..)
+      | NamedTupleField(..)
+      | ConstValue(..)
+      | MethodRef(..)
+      | TupleIndex(..) => return true
+      Tuple(elems~, ..) =>
+        if elems.length() <= 1 || elems.length() > 16 {
+          return true
+        }
+      If(cond=Lit(Bool(_), ..), ..) => return true
+      Let(binder~, ty~, ..) =>
+        if binder.hint().has_prefix("__") || ty_needs(ty) {
+          return true
+        }
+      LetPat(pat~, ..) | IsPat(pat~, ..) =>
+        if pat_needs(pat) {
+          return true
+        }
+      LetFn(params~, ret~, err~, ..) => {
+        if params.any(fn(p) { ty_needs(p.ty) }) || ty_needs(ret) {
+          return true
+        }
+        if err is Some(e) && err_needs(e) {
+          return true
+        }
+      }
+      Lambda(params~, ..) =>
+        if params.any(fn(p) { ty_needs(p.ty) }) {
+          return true
+        }
+      Match(arms~, ..) =>
+        if arms.any(fn(a) { pat_needs(a.pat) }) {
+          return true
+        }
+      For(inits~, ..) =>
+        if inits.any(fn(it) { ty_needs(it.1) }) {
+          return true
+        }
+      ForEach(pats~, ..) =>
+        if pats.any(pat_needs) {
+          return true
+        }
+      Try(catch_~, noraise_~, ..) => {
+        if catch_.any(fn(a) { pat_needs(a.pat) }) {
+          return true
+        }
+        if noraise_ is Some(nr) && nr.any(fn(a) { pat_needs(a.pat) }) {
+          return true
+        }
+      }
+      Ascribe(target_ty~, ..) =>
+        if ty_needs(target_ty) {
+          return true
+        }
+      Call(callee~, ..) =>
+        match callee {
+          Lambda(..) | MethodRef(..) => return true
+          Global(name~, ..) => {
+            let (_, bare) = split_pkg_qualified_key(name)
+            if idx.mono_or_spec_globals.contains(bare) ||
+              idx.mono_or_spec_globals.contains(name) {
+              return true
+            }
+          }
+          _ => ()
+        }
+      MethodCall(name~, ..) =>
+        if idx.mono_or_impl_methods.contains(name) {
+          return true
+        }
+      Interp(parts~, ..) =>
+        for p in parts {
+          if p is Expr(e) && expr_needs_interp_hoist(e) {
+            return true
+          }
+        }
+      _ => ()
+    }
+    any_core_expr_children(expr, expr_needs)
+  }
+  let param_needs = fn(p : @elab.CoreParam) -> Bool {
+    ty_needs(p.ty) ||
+    (match p.kind {
+      Defaulted(de) => expr_needs(de)
+      _ => false
+    })
+  }
+  match raw_d {
+    Func(
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      body~,
+      attrs~,
+      ..
+    ) =>
+      !where_bounds.is_empty() ||
+        has_doc_hidden_attr(attrs) ||
+        name.has_prefix("_gmbt_") ||
+        mono_fns.contains(fn_owner_key(owner, name)) ||
+        type_params.any(
+          fn(tp) {
+            tp.constraints.any(fn(c) { is_erased_graft_bound(c, ahe=Some(ahe)) })
+          },
+        ) ||
+        params.any(param_needs) ||
+        ty_needs(ret) ||
+        err_needs(err) ||
+        expr_needs(body)
+    Impl(type_params~, where_bounds~, self_ty~, params~, err~, body~, ..) =>
+      !where_bounds.is_empty() ||
+        is_erased_tuple_impl_target(self_ty, type_params, ahe.sema_env) ||
+        ty_needs(self_ty) ||
+        params.any(param_needs) ||
+        (match err {
+          Some(e) => err_needs(e)
+          None => false
+        }) ||
+        expr_needs(body)
+    Test(params~, err~, body~, ..) =>
+      params.any(param_needs) ||
+        (match err {
+          Some(e) => err_needs(e)
+          None => false
+        }) ||
+        expr_needs(body)
+    Let(ty~, value~, ..) =>
+      (match ty {
+        Some(t) => ty_needs(t)
+        None => false
+      }) ||
+        expr_needs(value)
+    _ => true
+  }
+}
+
+///|
+fn synth_impl_decl_name(decl : @elab.CoreDecl) -> String? {
+  match decl {
+    Const(name~, ..) | Let(name~, ..) | Func(name~, ..) => Some(name)
+    _ => None
+  }
+}
+
+///|
+fn collect_local_impl_witness_types(
+  ahe : AssocHktEnv,
+  current_pkg : String,
+  blackbox_base_pkg : String,
+) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map([])
+  fn mark_ty(ty : @sema.Ty) -> Unit {
+    match normalize_spine_for_lower(ty) {
+      Named(def~, ..) =>
+        if !def.name.is_empty() &&
+          (def.pkg.is_empty() ||
+            def.pkg == current_pkg ||
+            (!blackbox_base_pkg.is_empty() && def.pkg == blackbox_base_pkg)) {
+          out[def.name] = true
+        }
+      _ => ()
+    }
+  }
+  for imp in ahe.assoc_impls {
+    if imp.origin_pkg_prefix.is_empty() {
+      mark_ty(imp.self_ty)
+    }
+  }
+  for imp in ahe.hkt_impls {
+    if imp.origin_pkg_prefix.is_empty() {
+      mark_ty(imp.template)
+    }
+  }
+  out
+}
+
+///|
+fn extract_moonc_warnings_payload(attr : String) -> String? {
+  let trimmed = attr.trim().to_owned()
+  if !trimmed.has_prefix("#warnings(") || !trimmed.has_suffix(")") {
+    return None
+  }
+  let inner = trimmed
+    .clamped_view(start=10, end=trimmed.length() - 1)
+    .trim()
+    .to_owned()
+  if inner.length() >= 2 && inner.has_prefix("\"") && inner.has_suffix("\"") {
+    Some(inner.clamped_view(start=1, end=inner.length() - 1).to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn split_moonc_warning_tokens(payload : String) -> Array[String] {
+  let out : Array[String] = []
+  let n = payload.length()
+  let mut tok_start : Int32 = -1
+  for i in 0..<n {
+    let cu = payload.code_unit_at(i)
+    if cu == 0x2d || cu == 0x2b || cu == 0x40 {
+      if tok_start >= 0 && i > tok_start {
+        let tok = payload.clamped_view(start=tok_start, end=i).trim().to_owned()
+        if !tok.is_empty() {
+          out.push(tok)
+        }
+      }
+      tok_start = i
+    }
+  }
+  if tok_start >= 0 && tok_start < n {
+    let tok = payload.clamped_view(start=tok_start, end=n).trim().to_owned()
+    if !tok.is_empty() {
+      out.push(tok)
+    }
+  }
+  out
+}
+
+///|
+fn moonc_warning_base(tok : String) -> String {
+  if tok.length() > 0 {
+    let cu = tok.code_unit_at(0)
+    if cu == 0x2d || cu == 0x2b || cu == 0x40 {
+      return tok.clamped_view(start=1, end=tok.length()).trim().to_owned()
+    }
+  }
+  tok.trim().to_owned()
+}
+
+///|
+fn merge_moonc_warnings_core(
+  attrs : Array[String],
+  clean_mnemonics : Array[String],
+) -> Array[String] {
+  let out : Array[String] = []
+  let last_tok_by_base : Map[String, String] = Map([])
+  let buf = StringBuilder()
+  let mut first_warn_idx : Int32 = -1
+  for a in attrs {
+    match extract_moonc_warnings_payload(a) {
+      Some(payload) => {
+        if first_warn_idx < 0 {
+          first_warn_idx = out.length()
+          out.push("")
+        }
+        let toks = split_moonc_warning_tokens(payload)
+        if toks.is_empty() {
+          let ptrim = payload.trim().to_owned()
+          if !ptrim.is_empty() {
+            buf.write_string(ptrim)
+          }
+        } else {
+          for tok in toks {
+            let base = moonc_warning_base(tok)
+            if last_tok_by_base.get(base) != Some(tok) {
+              if (base == "all" || base == "a") && !tok.has_prefix("-") {
+                last_tok_by_base.clear()
+              }
+              last_tok_by_base[base] = tok
+              buf.write_string(tok)
+            }
+          }
+        }
+      }
+      None => out.push(a)
+    }
+  }
+  for m in clean_mnemonics {
+    let base = moonc_warning_base(m)
+    if last_tok_by_base.get(base) != Some(m) {
+      if (base == "all" || base == "a") && !m.has_prefix("-") {
+        last_tok_by_base.clear()
+      }
+      last_tok_by_base[base] = m
+      buf.write_string(m)
+    }
+  }
+  let merged_attr = @graft_macros.fmt_str!("#warnings(\"{:s}\")", buf.to_string())
+  if first_warn_idx >= 0 {
+    out[first_warn_idx] = merged_attr
+  } else {
+    out.push(merged_attr)
+  }
+  out
+}
+
+///|
+/// Coalesces multiple `#warnings(...)` attributes in `attrs` into a single
+/// OCaml-concatenated `#warnings("...")` string, preventing `moonc` `[0043]`.
+fn coalesce_moonc_warnings(attrs : Array[String]) -> Array[String] {
+  let mut warn_count = 0
+  for a in attrs {
+    if extract_moonc_warnings_payload(a) is Some(_) {
+      warn_count += 1
+    }
+  }
+  if warn_count <= 1 {
+    return attrs
+  }
+  merge_moonc_warnings_core(attrs, [])
+}
+
+///|
+/// Merges `mnemonics` (e.g. `["-unused_type_variable"]`) into `attrs` using
+/// MoonBit's single-attribute OCaml concatenation syntax
+/// (`#warnings("-unused_field-unused_type_variable")`), preventing both
+/// `[0043]` (duplicate `#warnings`) and `[3021]` (invalid comma/colon syntax).
+/// Preserves last-flag-wins semantics when an existing `#warnings` re-enables
+/// a mnemonic (e.g. `"-unused_type_variable+unused_type_variable"`).
+fn merge_moonc_warnings(
+  attrs : Array[String],
+  mnemonics : Array[String],
+) -> Array[String] {
+  let clean_mnemonics : Array[String] = []
+  for m in mnemonics {
+    let t = m.trim().to_owned()
+    if !t.is_empty() {
+      clean_mnemonics.push(t)
+    }
+  }
+  if clean_mnemonics.is_empty() {
+    return coalesce_moonc_warnings(attrs)
+  }
+  merge_moonc_warnings_core(attrs, clean_mnemonics)
+}
+
+///|
+fn attach_decl_warning_attrs(
+  decl : @elab.CoreDecl,
+  witness_types : Map[String, Bool],
+  phantom_type_params : Map[String, Array[String]],
+) -> @elab.CoreDecl {
+  if witness_types.is_empty() && phantom_type_params.is_empty() {
+    return decl
+  }
+  fn mnemonics_for(vis : @syn.Visibility, name : String) -> Array[String] {
+    let ms : Array[String] = []
+    if (vis is Private || vis is Default) && witness_types.contains(name) {
+      ms.push("-unused_type_declaration")
+    }
+    if phantom_type_params.get(name) is Some(ps) && !ps.is_empty() {
+      ms.push("-unused_type_variable")
+    }
+    ms
+  }
+  match decl {
+    Struct(vis~, name~, type_params~, fields~, attrs~, docs~, span~) => {
+      let ms = mnemonics_for(vis, name)
+      if ms.is_empty() {
+        decl
+      } else {
+        .Struct(
+          vis~,
+          name~,
+          type_params~,
+          fields~,
+          attrs=merge_moonc_warnings(attrs, ms),
+          docs~,
+          span~,
+        )
+      }
+    }
+    TupleStruct(vis~, name~, type_params~, elems~, attrs~, docs~, span~) => {
+      let ms = mnemonics_for(vis, name)
+      if ms.is_empty() {
+        decl
+      } else {
+        .TupleStruct(
+          vis~,
+          name~,
+          type_params~,
+          elems~,
+          attrs=merge_moonc_warnings(attrs, ms),
+          docs~,
+          span~,
+        )
+      }
+    }
+    Enum(
+      vis~,
+      name~,
+      type_params~,
+      variants~,
+      is_error~,
+      attrs~,
+      docs~,
+      span~,
+    ) => {
+      let ms = mnemonics_for(vis, name)
+      if ms.is_empty() {
+        decl
+      } else {
+        .Enum(
+          vis~,
+          name~,
+          type_params~,
+          variants~,
+          is_error~,
+          attrs=merge_moonc_warnings(attrs, ms),
+          docs~,
+          span~,
+        )
+      }
+    }
+    _ => decl
+  }
+}
+
+///|
+fn attach_unused_value_warning(decl : @elab.CoreDecl) -> @elab.CoreDecl {
+  match decl {
+    Func(
+      vis~,
+      owner~,
+      name~,
+      type_params~,
+      where_bounds~,
+      params~,
+      ret~,
+      err~,
+      is_async~,
+      is_nocancel~,
+      body~,
+      attrs~,
+      docs~,
+      span~,
+    ) =>
+      .Func(
+        vis~,
+        owner~,
+        name~,
+        type_params~,
+        where_bounds~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        body~,
+        attrs=merge_moonc_warnings(attrs, ["-unused_value"]),
+        docs~,
+        span~,
+      )
+    Const(vis~, name~, ty~, value~, attrs~, docs~, span~) =>
+      .Const(
+        vis~,
+        name~,
+        ty~,
+        value~,
+        attrs=merge_moonc_warnings(attrs, ["-unused_value"]),
+        docs~,
+        span~,
+      )
+    Let(vis~, name~, ty~, value~, attrs~, docs~, span~) =>
+      .Let(
+        vis~,
+        name~,
+        ty~,
+        value~,
+        attrs=merge_moonc_warnings(attrs, ["-unused_value"]),
+        docs~,
+        span~,
+      )
+    other => other
+  }
+}
+
+///|
+priv struct LoweredCoreItem {
+  decl : @elab.CoreDecl
+  is_macro : Bool
+  infer_owned : Bool
+  exp_idx : Int32
+  originally_used : Map[Int32, Bool]
+  skip_simplify : Bool
+}
+
+///|
+priv struct LoweredFileCore {
+  items : Array[LoweredCoreItem]
+  synth_private_impl_names : Map[Int32, String]
+  synth_private_impl_method_names : Map[Int32, String]
+  synth_private_dict_structs : Map[Int32, String]
+  diagnostics : Array[@elab.Diagnostic]
+  info_entries : Array[@elab.InfoEntry]
+  ahe : AssocHktEnv
+}
+
+///|
+/// Phase 1 of file lowering: expands high-level Graft declarations (`AssocTrait`,
+/// `AssocImpl`, `HktTrait`, `HktImpl`, `#graft.specialize`, `#graft.export_mbt`)
+/// and lowers bodies through `lower_tuple_decl_internal` (with Tier A plain-decl
+/// fast path when enabled), enqueueing out-of-line specializations into the
+/// caller-owned `pending_specs` worklist.
+fn lower_decls_to_core(
+  decls : Array[@elab.CoreDecl],
+  pending_specs : Map[String, PendingMonoSpec],
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  assoc_hkt_env? : AssocHktEnv,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  exported_names~ : Map[String, Bool] = Map([]),
+  tolerant~ : Bool = false,
+  macro_decl_indices~ : Array[Int32] = [],
+  prelowered_consts~ : Map[
+    String,
+    (@elab.CoreDecl, Array[@elab.InfoEntry]),
+  ] = Map([]),
+  spec_owner_file~ : String = "",
+  enable_plain_fast_path~ : Bool = false,
+  plain_fast_idx? : PlainFastPathIndex,
+) -> LoweredFileCore raise LowerError {
+  let lower_diags : Array[@elab.Diagnostic] = []
+  let lower_info : Array[@elab.InfoEntry] = []
+  let ahe = match assoc_hkt_env {
+    Some(e) => e
+    None => AssocHktEnv::collect_from_decls(decls, sema_env?)
+  }
+  given ahe_ctx : AssocHktEnv = ahe
+  let macro_decl_set : Map[Int32, Bool] = Map([])
+  for mi in macro_decl_indices {
+    macro_decl_set[mi] = true
+  }
+  let expanded_decls : Array[@elab.CoreDecl] = []
+  let expanded_is_macro : Array[Bool] = []
+  let expanded_infer_owned : Array[Bool] = []
+  let expanded_impl_inline_keys : Map[Int32, String] = Map([])
+  let synth_private_impl_names : Map[Int32, String] = Map([])
+  let synth_private_impl_method_names : Map[Int32, String] = Map([])
+  let synth_private_dict_structs : Map[Int32, String] = Map([])
+  for raw_idx, raw_d in decls {
+    let raw_is_macro = macro_decl_set.contains(raw_idx)
+    match raw_d {
+      AssocTrait(vis~, name~, assoc_types~, methods~, docs~, span~, ..) =>
+        for d in lower_assoc_trait_decl(
+          vis,
+          name,
+          assoc_types,
+          methods,
+          docs,
+          span,
+        ) {
+          if (vis is Private || vis is Default) && d is Struct(name=dname, ..) {
+            synth_private_dict_structs[expanded_decls.length()] = dname
+          }
+          expanded_decls.push(d)
+          expanded_is_macro.push(raw_is_macro)
+          expanded_infer_owned.push(false)
+        }
+      AssocImpl(
+        vis~,
+        type_params~,
+        where_bounds~,
+        trait_id~,
+        self_ty~,
+        assoc_bindings~,
+        methods~,
+        attrs~,
+        docs~,
+        span~,
+      ) => {
+        let dict_ctor = assoc_dict_ctor_name(
+          trait_id.name,
+          self_ty,
+          trait_pkg=trait_id.pkg,
+        )
+        let method_inline_keys : Array[String] = []
+        let method_bare_names : Array[String] = []
+        for m in methods {
+          if m is Func(name=mname, ..) {
+            method_bare_names.push(mname)
+            method_inline_keys.push(
+              @graft_macros.fmt_str!(
+                "assoc::{:s}::{:s}::{:s}::{:s}",
+                trait_id.pkg,
+                trait_id.name,
+                dict_ctor,
+                mname,
+              ),
+            )
+          }
+        }
+        for i, d in lower_assoc_impl_decl(
+          vis,
+          type_params,
+          where_bounds,
+          trait_id,
+          self_ty,
+          assoc_bindings,
+          methods,
+          attrs,
+          docs,
+          span,
+        ) {
+          if (vis is Private || vis is Default) &&
+            synth_impl_decl_name(d) is Some(sname) {
+            synth_private_impl_names[expanded_decls.length()] = sname
+            if i < method_bare_names.length() {
+              synth_private_impl_method_names[expanded_decls.length()] = method_bare_names[i]
+            }
+          }
+          if i < method_inline_keys.length() {
+            expanded_impl_inline_keys[expanded_decls.length()] = method_inline_keys[i]
+          }
+          expanded_decls.push(d)
+          expanded_is_macro.push(raw_is_macro)
+          expanded_infer_owned.push(d is Func(..))
+        }
+      }
+      HktTrait(..) => ()
+      HktImpl(
+        vis~,
+        type_params~,
+        trait_id~,
+        template~,
+        methods~,
+        attrs~,
+        docs~,
+        span~,
+        ..
+      ) => {
+        let mangled = mangle_ty_fragment(template)
+        let method_inline_keys : Array[String] = []
+        let method_bare_names : Array[String] = []
+        for m in methods {
+          if m is Func(name=mname, ..) {
+            method_bare_names.push(mname)
+            let fn_name = hkt_method_fn_name(
+              trait_id.name,
+              mangled,
+              mname,
+              trait_pkg=trait_id.pkg,
+            )
+            method_inline_keys.push(
+              @graft_macros.fmt_str!(
+                "hkt::{:s}::{:s}::{:s}",
+                trait_id.pkg,
+                fn_name,
+                mname,
+              ),
+            )
+          }
+        }
+        for i, d in lower_hkt_impl_decl(
+          vis,
+          type_params,
+          trait_id,
+          template,
+          methods,
+          attrs,
+          docs,
+          span,
+        ) {
+          if (vis is Private || vis is Default) &&
+            synth_impl_decl_name(d) is Some(sname) {
+            synth_private_impl_names[expanded_decls.length()] = sname
+            if i < method_bare_names.length() {
+              synth_private_impl_method_names[expanded_decls.length()] = method_bare_names[i]
+            }
+          }
+          if i < method_inline_keys.length() {
+            expanded_impl_inline_keys[expanded_decls.length()] = method_inline_keys[i]
+          }
+          expanded_decls.push(d)
+          expanded_is_macro.push(raw_is_macro)
+          expanded_infer_owned.push(true)
+        }
+      }
+      Func(attrs~, ..) if has_graft_attr(attrs, "monomorph") ||
+        has_graft_attr(attrs, "specialize") ||
+        has_graft_attr(attrs, "export_mbt") => {
+        let exp_list = expand_func_specialize_and_export(
+          raw_d,
+          mono_fns,
+          match_env,
+          sema_env,
+          ahe,
+          pending_specs,
+          exported_names,
+          current_pkg,
+          pkg_aliases,
+          spec_owner_file~,
+        ) catch {
+          err =>
+            if tolerant {
+              lower_diags.push(err.to_diagnostic())
+              []
+            } else {
+              raise err
+            }
+        }
+        for d in exp_list {
+          let elig = match d {
+            Func(name=dn, attrs=da, ..) =>
+              has_doc_hidden_attr(da) || exported_names.contains(dn)
+            _ => false
+          }
+          expanded_decls.push(d)
+          expanded_is_macro.push(raw_is_macro)
+          expanded_infer_owned.push(elig)
+        }
+      }
+      Using(vis~, pkg=upkg, items~, attrs~, docs~, span~) =>
+        if filter_using_decl(
+          vis,
+          upkg,
+          items,
+          attrs,
+          docs,
+          span,
+          current_pkg,
+          sema_env,
+          mono_fns,
+          match_env~,
+        ) is Some(kept_decl) {
+          expanded_decls.push(kept_decl)
+          expanded_is_macro.push(raw_is_macro)
+          expanded_infer_owned.push(false)
+        }
+      _ => {
+        expanded_decls.push(raw_d)
+        expanded_is_macro.push(raw_is_macro)
+        expanded_infer_owned.push(false)
+      }
+    }
+  }
+
+  let eff_fast_idx : PlainFastPathIndex? = if enable_plain_fast_path {
+    match plain_fast_idx {
+      Some(_) => plain_fast_idx
+      None => Some(PlainFastPathIndex::build(mono_fns, ahe))
+    }
+  } else {
+    None
+  }
+  let lowered_items : Array[LoweredCoreItem] = []
+  for exp_i, raw_d in expanded_decls {
+    let decl_used : Map[Int32, Bool] = Map([])
+    let is_plain_fast = enable_plain_fast_path &&
+      (raw_d is Func(..) || raw_d is Impl(..) || raw_d is Test(..) ||
+        raw_d is Let(..)) &&
+      expanded_impl_inline_keys.get(exp_i) is None &&
+      !decl_needs_tuple_lower(
+        raw_d,
+        mono_fns,
+        match_env,
+        ahe,
+        fast_idx?=eff_fast_idx,
+      )
+    let lowered_opt : @elab.CoreDecl? = if is_plain_fast {
+      Some(raw_d)
+    } else if raw_d is Const(
+        vis=raw_vis,
+        name~,
+        attrs=raw_attrs,
+        docs=raw_docs,
+        span=raw_sp,
+        ..,
+      ) &&
+      prelowered_consts.get(name) is Some((Const(ty=cty, value=cval, ..), cached_info)) {
+      for inf in cached_info {
+        lower_info.push(inf)
+      }
+      Some(
+        .Const(
+          vis=raw_vis,
+          name~,
+          ty=cty,
+          value=cval,
+          attrs=raw_attrs,
+          docs=raw_docs,
+          span=raw_sp,
+        ),
+      )
+    } else {
+      let call_site_span_out : Ref[@syn.Span?] = { val: None, }
+      Some(
+        lower_tuple_decl_internal(
+          raw_d,
+          mono_fns~,
+          match_env?,
+          sema_env?,
+          assoc_hkt_env=ahe,
+          pending_specs~,
+          current_pkg~,
+          pkg_aliases~,
+          blackbox_pkg_alias~,
+          blackbox_base_pkg~,
+          info_sink=lower_info,
+          originally_used_out=decl_used,
+          error_call_site_out=call_site_span_out,
+          enclosing_impl_inline_key=expanded_impl_inline_keys.get(exp_i),
+          spec_owner_file~,
+        ),
+      ) catch {
+        err => {
+          let decl_sp = raw_d.span()
+          let raw_sp_opt = tuple_lower_error_span(err)
+          let direct_sp : @syn.Span? = match raw_sp_opt {
+            Some(sp) =>
+              if !sp.file.is_empty() &&
+                sp.line > 0 &&
+                (decl_sp.file.is_empty() || sp.file == decl_sp.file) {
+                .Some(sp)
+              } else {
+                .None
+              }
+            None => .None
+          }
+          let resolved_sp : @syn.Span? = match direct_sp {
+            Some(_) => direct_sp
+            None =>
+              match call_site_span_out.val {
+                Some(call_sp) => .Some(call_sp)
+                None =>
+                  if !decl_sp.file.is_empty() && decl_sp.line > 0 {
+                    .Some(decl_sp)
+                  } else {
+                    raw_sp_opt
+                  }
+              }
+          }
+          let diag_sp = resolved_sp.unwrap_or_else(fn() { decl_sp })
+          if tolerant {
+            lower_diags.push(
+              LowerError::TupleLowerFailed(err~, span=diag_sp).to_diagnostic(),
+            )
+            None
+          } else {
+            match err {
+              CompileError(message~, ..)
+              | SemaFailed(CompileErrorDiag(message~, ..)) =>
+                raise CompileErrorDiag(message~, span=diag_sp)
+              _ => raise TupleLowerFailed(err~, span=diag_sp)
+            }
+          }
+        }
+      }
+    }
+    guard lowered_opt is Some(lowered_d) else { continue }
+    let is_macro_decl = exp_i < expanded_is_macro.length() &&
+      expanded_is_macro[exp_i]
+    let base_infer_owned = exp_i < expanded_infer_owned.length() &&
+      expanded_infer_owned[exp_i]
+    let erased_impl_synth = raw_d is Impl(..) &&
+      (match lowered_d {
+        Func(name~, attrs~, ..) =>
+          name.has_prefix("_gmbt_") && has_doc_hidden_attr(attrs)
+        _ => false
+      })
+    lowered_items.push(
+      {
+        decl: lowered_d,
+        is_macro: is_macro_decl,
+        infer_owned: base_infer_owned || erased_impl_synth,
+        exp_idx: exp_i,
+        originally_used: decl_used,
+        skip_simplify: is_plain_fast,
+      },
+    )
+  }
+  {
+    items: lowered_items,
+    synth_private_impl_names,
+    synth_private_impl_method_names,
+    synth_private_dict_structs,
+    diagnostics: lower_diags,
+    info_entries: lower_info,
+    ahe,
+  }
+}
+
+///|
+/// Closes `used_globals` and `used_types` transitively across synthesized private
+/// impl wrappers, dict constructors, and `*Dict` structs in `cores`.
+fn propagate_synth_priv_reachability(
+  cores : Array[LoweredFileCore],
+  used_globals : Map[String, Bool],
+  used_types : Map[String, Bool],
+) -> Unit {
+  let visited_impl : Map[(Int32, Int32), Bool] = Map([])
+  let visited_dict : Map[(Int32, Int32), Bool] = Map([])
+  let mut changed = true
+  while changed {
+    changed = false
+    for ci, core in cores {
+      if core.synth_private_impl_names.is_empty() &&
+        core.synth_private_dict_structs.is_empty() {
+        continue
+      }
+      for item in core.items {
+        if core.synth_private_impl_names.get(item.exp_idx) is Some(sname) &&
+          used_globals.contains(sname) &&
+          !visited_impl.contains((ci, item.exp_idx)) {
+          visited_impl[(ci, item.exp_idx)] = true
+          let before_g = used_globals.length()
+          let before_t = used_types.length()
+          collect_referenced_globals_decl(item.decl, used_globals)
+          collect_referenced_types_decl(item.decl, used_types)
+          if used_globals.length() > before_g || used_types.length() > before_t {
+            changed = true
+          }
+        } else if core.synth_private_dict_structs.get(item.exp_idx) is Some(
+            dname,
+          ) &&
+          used_types.contains(dname) &&
+          !visited_dict.contains((ci, item.exp_idx)) {
+          visited_dict[(ci, item.exp_idx)] = true
+          let before_t = used_types.length()
+          collect_referenced_types_decl(item.decl, used_types)
+          if used_types.length() > before_t {
+            changed = true
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Computes package-wide or single-file reachability over `cores` + drained
+/// `spec_decls` for pruning unreferenced synthesized `priv` `*Dict` structs,
+/// `*_D_dict_*` constructors, and `*_M*` method wrappers.
+fn compute_synth_priv_reachability(
+  cores : Array[LoweredFileCore],
+  spec_decls : Array[DrainedMonoSpec],
+  used_globals : Map[String, Bool],
+  used_types : Map[String, Bool],
+) -> Unit {
+  let has_any_synth_priv = cores.any(
+    fn(c) {
+      !c.synth_private_impl_names.is_empty() ||
+      !c.synth_private_dict_structs.is_empty()
+    },
+  )
+  if !has_any_synth_priv {
+    return
+  }
+  for core in cores {
+    for item in core.items {
+      if !core.synth_private_impl_names.contains(item.exp_idx) &&
+        !core.synth_private_dict_structs.contains(item.exp_idx) {
+        collect_referenced_globals_decl(item.decl, used_globals)
+        collect_referenced_types_decl(item.decl, used_types)
+      }
+    }
+  }
+  for sd in spec_decls {
+    collect_referenced_globals_decl(sd.decl, used_globals)
+    collect_referenced_types_decl(sd.decl, used_types)
+  }
+  propagate_synth_priv_reachability(cores, used_globals, used_types)
+}
+
+///|
+/// Phase 2 of file lowering: prunes unreferenced `priv` synthesized dicts/wrappers,
+/// simplifies/optimizes kept declarations + owned out-of-line specializations,
+/// checks erased-type escapes, renders validated MoonBit source, and builds UTF-16
+/// `output_spans`.
+fn emit_lowered_file_core(
+  core : LoweredFileCore,
+  spec_decls : Array[DrainedMonoSpec],
+  used_globals : Map[String, Bool],
+  used_types : Map[String, Bool],
+  warn_keep_globals~ : Map[String, Bool] = Map([]),
+  warn_keep_types~ : Map[String, Bool] = Map([]),
+  preserve_all_synth_priv~ : Bool = false,
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  src_text? : String,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  local_types~ : Map[String, Bool] = Map([]),
+  hidden_decls~ : Map[String, Bool] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+  tolerant~ : Bool = false,
+  pkg_consts~ : Map[String, (@sema.Ty, @elab.CoreExpr)] = Map([]),
+  phantom_type_params~ : Map[String, Array[String]] = Map([]),
+  timings? : LowerTimings,
+  now_ns? : () -> Int64,
+) -> LowerResult raise LowerError {
+  let fb = @emit.FileBuilder::new()
+  let mut tracked : Array[TrackedBlock] = []
+  let lower_diags = core.diagnostics.copy()
+  let lower_info = core.info_entries
+  let is_compact = style is Compact
+  let ahe = core.ahe
+  given bb_ctx : BlackboxQualCtx = {
+    pkg_alias: blackbox_pkg_alias,
+    base_pkg: blackbox_base_pkg,
+    current_pkg,
+    local_types,
+  }
+  let impl_witness_types = collect_local_impl_witness_types(
+    ahe,
+    current_pkg,
+    blackbox_base_pkg,
+  )
+  let raw_consts : Map[String, (@sema.Ty, @elab.CoreExpr)] = Map([])
+  for k, v in pkg_consts {
+    raw_consts[k] = v
+  }
+  for item in core.items {
+    if item.decl is Const(name~, ty~, value~, ..) {
+      raw_consts[name] = (ty, value)
+    }
+  }
+  let local_consts = build_local_const_env(raw_consts, sema_env)
+
+  let emit_one_decl = fn(
+    lowered_d : @elab.CoreDecl,
+    is_macro_decl : Bool,
+    infer_owned : Bool,
+    originally_used : Map[Int32, Bool],
+    skip_simplify : Bool,
+  ) -> Unit raise LowerError {
+    let t_simp0 = now_opt(now_ns)
+    let post_sim = if skip_simplify {
+      lowered_d
+    } else {
+      hoist_interleaved_destruct_decl(
+        simplify_core_decl(
+          lowered_d,
+          sema_env,
+          originally_used~,
+          local_consts~,
+        ),
+      )
+    }
+    let t_simp1 = now_opt(now_ns)
+    if timings is Some(tm) {
+      tm.simplify_ns += t_simp1 - t_simp0
+    }
+    let with_owned = if infer_owned {
+      infer_owned_attrs_decl(post_sim)
+    } else {
+      post_sim
+    }
+    let with_locals = infer_locals_attr_decl(with_owned)
+    let t_own1 = now_opt(now_ns)
+    if timings is Some(tm) {
+      tm.owned_infer_ns += t_own1 - t_simp1
+    }
+    let simplified_d = attach_decl_warning_attrs(
+      with_locals,
+      impl_witness_types,
+      phantom_type_params,
+    )
+    // Compile-time type aliases targeting `#graft.erased` types live in `.gmbti`
+    // and `@sema.Env`, never in lowered runtime `.mbt`.
+    if simplified_d is TypeAlias(target~, ..) &&
+      sema_env is Some(senv) &&
+      find_erased_type_in_ty(target, senv, current_pkg, match_env~) is Some(_) {
+      return
+    }
+    if check_decl_erased_escape(
+      simplified_d,
+      sema_env,
+      current_pkg,
+      match_env~,
+    ) is Some((erased_def, err_sp)) {
+      let msg = erased_escape_message(erased_def.name)
+      let eff_sp = if err_sp.is_valid() { err_sp } else { simplified_d.span() }
+      if tolerant {
+        lower_diags.push(
+          LowerError::EmitFailed(code="G0406", message=msg, span=eff_sp).to_diagnostic(),
+        )
+        return
+      } else {
+        raise EmitFailed(code="G0406", message=msg, span=eff_sp)
+      }
+    }
+    let d = if !blackbox_pkg_alias.is_empty() {
+      qualify_blackbox_decl(simplified_d)
+    } else {
+      simplified_d
+    }
+    let emitted_blocks = emit_decl_docs(
+      d,
+      current_pkg,
+      pkg_aliases,
+      sema_env,
+      is_compact,
+      hidden_decls~,
+      assoc_hkt_env=Some(ahe),
+    )
+    for eb in emitted_blocks {
+      let rendered_doc = eb.doc.render(style~)
+      if !eb.builder.render_errors.is_empty() {
+        if tolerant {
+          for re in eb.builder.render_errors {
+            let (err_code, err_msg, raw_sp) = re
+            let err_sp = if raw_sp.is_valid() { raw_sp } else { eb.span }
+            lower_diags.push(
+              LowerError::EmitFailed(
+                code=err_code,
+                message=err_msg,
+                span=err_sp,
+              ).to_diagnostic(),
+            )
+          }
+          continue
+        } else {
+          let (err_code, err_msg, raw_sp) = eb.builder.render_errors[0]
+          let err_sp = if raw_sp.is_valid() { raw_sp } else { eb.span }
+          raise EmitFailed(code=err_code, message=err_msg, span=err_sp)
+        }
+      }
+      let trimmed = rendered_doc.code.trim().to_owned()
+      if !trimmed.is_empty() {
+        let ltrim = leading_ws_len(rendered_doc.code)
+        fb.add_block(trimmed)
+        let eff_kind : EmitSpanKind = if is_macro_decl &&
+          !(eb.kind is Synthesized) {
+          Synthesized
+        } else {
+          eb.kind
+        }
+        let nav_synth = is_macro_decl && !(eb.kind is Synthesized)
+        tracked.push(
+          {
+            span: eb.span,
+            kind: eff_kind,
+            navigable_synthesized: nav_synth,
+            trimmed,
+            leading_trim: ltrim,
+            mark_metas: eb.builder.marks,
+            mark_spans: rendered_doc.marks,
+          },
+        )
+      }
+    }
+    let t_doc1 = now_opt(now_ns)
+    if timings is Some(tm) {
+      tm.doc_emit_ns += t_doc1 - t_own1
+    }
+  }
+
+  for item in core.items {
+    if core.synth_private_dict_structs.get(item.exp_idx) is Some(dname) {
+      if !used_types.contains(dname) {
+        if warn_keep_types.contains(dname) || preserve_all_synth_priv {
+          let guarded_d = match item.decl {
+            Struct(vis~, name~, type_params~, fields~, attrs~, docs~, span~) =>
+              @elab.CoreDecl::Struct(
+                vis~,
+                name~,
+                type_params~,
+                fields~,
+                attrs=merge_moonc_warnings(attrs, ["-unused_type_declaration"]),
+                docs~,
+                span~,
+              )
+            other => other
+          }
+          emit_one_decl(
+            guarded_d,
+            item.is_macro,
+            item.infer_owned,
+            item.originally_used,
+            item.skip_simplify,
+          )
+        }
+        continue
+      }
+      emit_one_decl(
+        item.decl,
+        item.is_macro,
+        item.infer_owned,
+        item.originally_used,
+        item.skip_simplify,
+      )
+      continue
+    }
+    if core.synth_private_impl_names.get(item.exp_idx) is Some(sname) &&
+      !used_globals.contains(sname) {
+      if warn_keep_globals.contains(sname) || preserve_all_synth_priv {
+        emit_one_decl(
+          attach_unused_value_warning(item.decl),
+          item.is_macro,
+          item.infer_owned,
+          item.originally_used,
+          item.skip_simplify,
+        )
+      }
+      continue
+    }
+    emit_one_decl(
+      item.decl,
+      item.is_macro,
+      item.infer_owned,
+      item.originally_used,
+      item.skip_simplify,
+    )
+  }
+  for sd in spec_decls {
+    emit_one_decl(sd.decl, false, true, sd.originally_used, false)
+  }
+
+  let t_val0 = now_opt(now_ns)
+  let (code, block_ranges) = fb.render_tracked(
+    header~,
+    style~,
+    path~,
+    validate~,
+  ) catch {
+    err =>
+      if tolerant && validate {
+        // Recover per-block: retain all syntactically valid declarations so LSP gets
+        // fresh `_gmbt_*.mbt` + accurate `SegmentMap` while reporting invalid blocks.
+        let bad_blocks : Map[Int32, String] = Map([])
+        for failure in fb.validate_blocks(path~) {
+          bad_blocks[failure.0] = failure.1
+        }
+        let ok_fb = @emit.FileBuilder::new()
+        let ok_tracked : Array[TrackedBlock] = []
+        for idx, tb in tracked {
+          if bad_blocks.get(idx) is Some(msg) {
+            let diag = if tb.kind is Exact || tb.kind is Projected {
+              let mapped_sp = map_block_parse_span(tb.span, msg)
+              let clean_msg = sanitize_lower_diag_text(
+                strip_leading_line_col_prefix(msg),
+              )
+              let eff_help = match suggest_moonbit_syntax_hint(tb.trimmed) {
+                Some(h) if !h.is_empty() => h
+                _ =>
+                  "check MoonBit syntax around this location (e.g. delimiters, `with` in trait impls, and type annotations)"
+              }
+              @elab.Diagnostic::error(
+                span=mapped_sp,
+                code="G0402",
+                message=clean_msg,
+                primary_label="lowered declaration failed syntax validation",
+                help=eff_help,
+              )
+            } else {
+              let blk_err = @quote.QuoteError::ParseFailed(
+                path~,
+                msg~,
+                block_index=Some(idx),
+                source=tb.trimmed,
+              )
+              @elab.Diagnostic::error(
+                span=tb.span,
+                code="G0402",
+                message=sanitize_lower_diag_text(blk_err.to_string()),
+                primary_label="lowered declaration failed syntax validation",
+                help="check syntax around this declaration or report if valid .gmbt failed lowering",
+              )
+            }
+            lower_diags.push(diag)
+          } else {
+            ok_fb.add_block(tb.trimmed)
+            ok_tracked.push(tb)
+          }
+        }
+        tracked = ok_tracked
+        ok_fb.render_tracked(header~, style~, path~, validate=false) catch {
+          e2 => raise ValidationFailed(err=e2, span=@syn.Span::empty())
+        }
+      } else {
+        match err {
+          @quote.QuoteError::ParseFailed(
+            block_index=Some(idx),
+            msg~,
+            source~,
+            ..
+          ) if idx >= 0 && idx < tracked.length() => {
+            let tb = tracked[idx]
+            if tb.kind is Exact || tb.kind is Projected {
+              let mapped_sp = map_block_parse_span(tb.span, msg)
+              let clean_msg = strip_leading_line_col_prefix(msg)
+              let hint = suggest_moonbit_syntax_hint(source)
+              raise UserSyntaxFailed(
+                span=mapped_sp,
+                message=clean_msg,
+                help=hint,
+              )
+            } else {
+              raise ValidationFailed(err~, span=tb.span)
+            }
+          }
+          _ => raise ValidationFailed(err~, span=@syn.Span::empty())
+        }
+      }
+  }
+  let t_val1 = now_opt(now_ns)
+  if timings is Some(tm) {
+    tm.validate_ns += t_val1 - t_val0
+  }
+  let output_spans : Array[OutputSpan] = []
+  let src_index_opt : LineIndex? = src_text.map(LineIndex::new)
+
+  for blk_i, tb in tracked {
+    let (blk_start, blk_end) = block_ranges[blk_i]
+    if !tb.span.file.is_empty() && tb.span.line > 0 {
+      let src_sc = if tb.span.col > 0 { tb.span.col } else { 1 }
+      let src_end = resolve_block_source_end(
+        tb,
+        src_sc,
+        src_text,
+        src_index_opt,
+      )
+      let mut src_el = src_end.line
+      let mut src_ec = src_end.col
+      if !(tb.kind is Exact) {
+        for next_i in (blk_i + 1)..<tracked.length() {
+          let next_tb = tracked[next_i]
+          if next_tb.span.file == tb.span.file &&
+            next_tb.span.line > tb.span.line {
+            if src_el >= next_tb.span.line {
+              src_el = next_tb.span.line - 1
+              src_ec = 10000
+            }
+            break
+          }
+        }
+      }
+      let tb_caps = match tb.kind {
+        Exact | Projected => SegmentCaps::full()
+        Synthesized =>
+          if tb.navigable_synthesized {
+            SegmentCaps::new(
+              verify=true,
+              complete=false,
+              hover=false,
+              navigate=true,
+              semantic=false,
+            )
+          } else {
+            SegmentCaps::verify_only()
+          }
+      }
+      output_spans.push(
+        {
+          src: tb.span,
+          src_end_line: src_el,
+          src_end_col: src_ec,
+          src_utf16_len: if tb.kind is Exact { tb.trimmed.length() } else { 0 },
+          out_range: TextRange::new(blk_start, blk_end),
+          kind: tb.kind,
+          caps: tb_caps,
+        },
+      )
+    }
+    if tb.kind is Synthesized {
+      continue
+    }
+    for ms in tb.mark_spans {
+      if ms.id < 0 || ms.id >= tb.mark_metas.length() {
+        continue
+      }
+      let mm = tb.mark_metas[ms.id]
+      let adj_s = ms.start - tb.leading_trim
+      let adj_e = ms.end - tb.leading_trim
+      let out_s = blk_start + (if adj_s < 0 { 0 } else { adj_s })
+      let raw_out_e = blk_start + (if adj_e < 0 { 0 } else { adj_e })
+      let out_e = if raw_out_e > blk_end { blk_end } else { raw_out_e }
+      if out_e <= out_s {
+        continue
+      }
+      let mm_caps = match mm.kind {
+        Exact | Projected => SegmentCaps::full()
+        Synthesized => SegmentCaps::verify_only()
+      }
+      if mm.kind is Projected && mm.src_end_line == 0 {
+        if (src_text, src_index_opt) is (Some(st), Some(sidx)) &&
+          !mm.span.file.is_empty() &&
+          mm.span.line > 0 &&
+          (tb.span.file.is_empty() || mm.span.file == tb.span.file) {
+          let src_col = if mm.span.col > 0 { mm.span.col } else { 1 }
+          let src_s = sidx.line_col_to_offset(mm.span.line, src_col)
+          let out_slice = code.clamped_view(start=out_s, end=out_e).to_owned()
+          let out_len = out_slice.length()
+          if src_s + out_len <= st.length() &&
+            st.clamped_view(start=src_s, end=src_s + out_len) ==
+              out_slice.clamped_view(start=0, end=out_len) {
+            let (el, ec) = sidx.offset_to_line_col(src_s + out_len)
+            output_spans.push(
+              {
+                src: mm.span,
+                src_end_line: el,
+                src_end_col: ec,
+                src_utf16_len: out_len,
+                out_range: TextRange::new(out_s, out_e),
+                kind: Exact,
+                caps: SegmentCaps::full(),
+              },
+            )
+            continue
+          }
+          if match_ws_normalized_end(st, src_s, out_slice) is Some(src_e) {
+            let (el, ec) = sidx.offset_to_line_col(src_e)
+            output_spans.push(
+              {
+                src: mm.span,
+                src_end_line: el,
+                src_end_col: ec,
+                src_utf16_len: 0,
+                out_range: TextRange::new(out_s, out_e),
+                kind: Projected,
+                caps: SegmentCaps::full(),
+              },
+            )
+            if out_slice.contains("\n") {
+              emit_exact_line_subspans(
+                output_spans,
+                st,
+                sidx,
+                mm.span.file,
+                src_s,
+                src_e,
+                code,
+                out_s,
+                out_e,
+              )
+            }
+            continue
+          }
+          if mm.expr_chain_steps == -2 &&
+            find_source_lambda_end(st, src_s) is Some(src_e) {
+            let (el, ec) = sidx.offset_to_line_col(src_e)
+            output_spans.push(
+              {
+                src: mm.span,
+                src_end_line: el,
+                src_end_col: ec,
+                src_utf16_len: 0,
+                out_range: TextRange::new(out_s, out_e),
+                kind: Projected,
+                caps: SegmentCaps::full(),
+              },
+            )
+            continue
+          }
+          if mm.expr_chain_steps >= 0 &&
+            find_source_expr_end(st, src_s, mm.expr_chain_steps) is Some(
+              raw_src_e
+            ) {
+            let mut src_e = raw_src_e
+            if mm.trailing_span.is_valid() &&
+              mm.trailing_span.file == mm.span.file {
+              let tb_col = if mm.trailing_span.col > 0 {
+                mm.trailing_span.col
+              } else {
+                1
+              }
+              let tb_s = sidx.line_col_to_offset(mm.trailing_span.line, tb_col)
+              if tb_s >= src_e &&
+                tb_s < st.length() &&
+                st.code_unit_at(tb_s) == 0x7b {
+                let after_tb = scan_balanced_delim(st, tb_s)
+                if after_tb > src_e {
+                  src_e = after_tb
+                }
+              }
+            }
+            let (el, ec) = sidx.offset_to_line_col(src_e)
+            output_spans.push(
+              {
+                src: mm.span,
+                src_end_line: el,
+                src_end_col: ec,
+                src_utf16_len: 0,
+                out_range: TextRange::new(out_s, out_e),
+                kind: Projected,
+                caps: SegmentCaps::full(),
+              },
+            )
+            continue
+          }
+        }
+      }
+      output_spans.push(
+        {
+          src: mm.span,
+          src_end_line: mm.src_end_line,
+          src_end_col: mm.src_end_col,
+          src_utf16_len: mm.src_utf16_len,
+          out_range: TextRange::new(out_s, out_e),
+          kind: mm.kind,
+          caps: mm_caps,
+        },
+      )
+    }
+  }
+  let t_sm1 = now_opt(now_ns)
+  if timings is Some(tm) {
+    tm.smap_ns += t_sm1 - t_val1
+  }
+  { code, output_spans, diagnostics: lower_diags, info_entries: lower_info, }
+}
+
+///|
+fn lower_decls_internal(
+  decls : Array[@elab.CoreDecl],
+  mono_fns~ : Map[String, MonoFnTemplate] = Map([]),
+  match_env? : @sema.MatchTypeEnv,
+  sema_env? : @sema.Env,
+  assoc_hkt_env? : AssocHktEnv,
+  src_text? : String,
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  blackbox_pkg_alias~ : String = "",
+  blackbox_base_pkg~ : String = "",
+  local_types~ : Map[String, Bool] = Map([]),
+  hidden_decls~ : Map[String, Bool] = Map([]),
+  exported_names~ : Map[String, Bool] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+  tolerant~ : Bool = false,
+  macro_decl_indices~ : Array[Int32] = [],
+  pkg_consts~ : Map[String, (@sema.Ty, @elab.CoreExpr)] = Map([]),
+  prelowered_consts~ : Map[
+    String,
+    (@elab.CoreDecl, Array[@elab.InfoEntry]),
+  ] = Map([]),
+  phantom_type_params~ : Map[String, Array[String]] = Map([]),
+) -> LowerResult raise LowerError {
+  let pending_specs : Map[String, PendingMonoSpec] = Map([])
+  let core = lower_decls_to_core(
+    decls,
+    pending_specs,
+    mono_fns~,
+    match_env?,
+    sema_env?,
+    assoc_hkt_env?,
+    current_pkg~,
+    pkg_aliases~,
+    blackbox_pkg_alias~,
+    blackbox_base_pkg~,
+    exported_names~,
+    tolerant~,
+    macro_decl_indices~,
+    prelowered_consts~,
+  )
+  let spec_decls : Array[DrainedMonoSpec] = if !pending_specs.is_empty() {
+    drain_mono_spec_worklist(
+      pending_specs,
+      mono_fns,
+      match_env,
+      sema_env,
+      .Some(core.ahe),
+      current_pkg,
+      pkg_aliases,
+      blackbox_pkg_alias~,
+      blackbox_base_pkg~,
+    ) catch {
+      err => {
+        let sp = tuple_lower_error_span(err).unwrap_or(@syn.Span::empty())
+        if tolerant {
+          core.diagnostics.push(
+            LowerError::TupleLowerFailed(err~, span=sp).to_diagnostic(),
+          )
+          []
+        } else {
+          match err {
+            CompileError(message~, ..)
+            | SemaFailed(CompileErrorDiag(message~, ..)) =>
+              raise CompileErrorDiag(message~, span=sp)
+            _ => raise TupleLowerFailed(err~, span=sp)
+          }
+        }
+      }
+    }
+  } else {
+    []
+  }
+  let used_globals : Map[String, Bool] = Map([])
+  let used_types : Map[String, Bool] = Map([])
+  compute_synth_priv_reachability([core], spec_decls, used_globals, used_types)
+  emit_lowered_file_core(
+    core,
+    spec_decls,
+    used_globals,
+    used_types,
+    match_env?,
+    sema_env?,
+    src_text?,
+    current_pkg~,
+    pkg_aliases~,
+    blackbox_pkg_alias~,
+    blackbox_base_pkg~,
+    local_types~,
+    hidden_decls~,
+    header~,
+    style~,
+    path~,
+    validate~,
+    tolerant~,
+    pkg_consts~,
+    phantom_type_params~,
+  )
+}
+
+///|
+/// Lowers an array of `CoreDecl`s into validated, precedence-safe, hygienically-renamed MoonBit source
+/// paired with emit-time UTF-16 `output_spans`.
+pub fn lower_decls(
+  decls : Array[@elab.CoreDecl],
+  current_pkg~ : String = "",
+  pkg_aliases~ : Map[String, String] = Map([]),
+  header~ : String = @emit.default_generated_header,
+  style~ : @emit.EmitStyle = @emit.EmitStyle::pretty(),
+  path~ : String = "<generated>",
+  validate~ : Bool = true,
+  tolerant~ : Bool = false,
+) -> LowerResult raise LowerError {
+  lower_decls_with_env(
+    decls,
+    current_pkg~,
+    pkg_aliases~,
+    header~,
+    style~,
+    path~,
+    validate~,
+    tolerant~,
+  )
+}

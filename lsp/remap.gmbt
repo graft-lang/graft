@@ -1,0 +1,931 @@
+///|
+/// Bidirectional LSP request/response proxy rewriter over `moon lsp`,
+/// enforcing split UTF-32/UTF-16 encoding and zero internal leaks.
+
+///|
+pub(all) enum RewriteDecision {
+  Forward(Json, RewriteMeta)
+  ShortCircuit(Json)
+}
+
+///|
+struct RewriteMeta {
+  is_gmbt : Bool
+  orig_uri : String
+  orig_line : Int32
+  orig_col : Int32
+  orig_end_line : Int32
+  orig_range : SpanRange[Src, Zero]?
+  orig_prev_result_id : String
+  context_only : Array[String]?
+}
+
+///|
+pub fn RewriteMeta::is_gmbt(self : RewriteMeta) -> Bool {
+  self.is_gmbt
+}
+
+///|
+fn RewriteMeta::new(
+  is_gmbt~ : Bool = false,
+  orig_uri~ : String = "",
+  orig_line~ : Int32 = 0,
+  orig_col~ : Int32 = 0,
+  orig_end_line~ : Int32 = 0,
+  orig_range? : SpanRange[Src, Zero],
+  orig_prev_result_id~ : String = "",
+  context_only? : Array[String],
+) -> RewriteMeta {
+  {
+    is_gmbt,
+    orig_uri,
+    orig_line,
+    orig_col,
+    orig_end_line,
+    orig_range,
+    orig_prev_result_id,
+    context_only,
+  }
+}
+
+///|
+fn get_str_field(obj : Map[String, Json], key : String) -> String? {
+  obj.get(key).bind(FromLspJson::from_lsp_json)
+}
+
+///|
+fn extract_string_array_lossy(items : Array[Json]) -> Array[String] {
+  let out : Array[String] = []
+  for tt in items {
+    if tt is String(s) {
+      out.push(s)
+    }
+  }
+  out
+}
+
+///|
+fn remap_src_range_to_upstream_json(
+  st : DocState,
+  range_j : Json,
+  cap_bit~ : UInt32 = @lower.CAP_NAVIGATE,
+) using (db : LspDb) -> Json? {
+  guard range_from_lsp_json(range_j) is Some(rr) else { return None }
+  let sr = convert_range_pair(
+    st.text,
+    st.src_coppice_index,
+    rr,
+    db.client_encoding,
+    Utf16,
+  )
+  given cur_st : DocState = st
+  map_src_range_to_out(sr, cap_bit~).map(
+    fn(r) { out_range_utf16_to_upstream_json(st, r) },
+  )
+}
+
+///|
+fn remap_bg_src_range_to_upstream_json(
+  out_uri : String,
+  range_j : Json,
+  cap_bit~ : UInt32 = @lower.CAP_VERIFY,
+) using (db : LspDb) -> Json? {
+  guard db.get_bg_segment_map(out_uri) is Some((bg_gmbt_uri, seg, sidx, oidx)) else {
+    return None
+  }
+  if seg.is_empty() {
+    return None
+  }
+  guard range_from_lsp_json(range_j) is Some(rr) else { return None }
+  let sr = match db.bg_doc_texts.get(normalize_uri(bg_gmbt_uri)) {
+    Some((stxt, _)) =>
+      convert_range_pair(stxt, sidx, rr, db.client_encoding, Utf16)
+    None =>
+      if db.client_encoding is Utf16 {
+        rr
+      } else {
+        return None
+      }
+  }
+  let bg_path = uri_to_path(bg_gmbt_uri)
+  let s_off = coppice_pos_to_offset(sidx, sr.start).val
+  let e_off = coppice_pos_to_offset(sidx, sr.end).val
+  guard seg.to_output_for_cap(s_off, cap_bit, src_file=bg_path) is Some(sh) &&
+    seg.to_output_for_cap(e_off, cap_bit, src_file=bg_path) is Some(eh) else {
+    return None
+  }
+  let s_pos = coppice_offset_to_pos(oidx, out_off(sh.offset))
+  let e_pos = coppice_offset_to_pos(oidx, out_off(eh.offset))
+  let src_empty = sr.start.line == sr.end.line && sr.start.col == sr.end.col
+  let out_lt = s_pos.line < e_pos.line ||
+    (s_pos.line == e_pos.line && s_pos.col < e_pos.col)
+  let out_eq = s_pos.line == e_pos.line && s_pos.col == e_pos.col
+  if !(out_lt || (src_empty && out_eq)) {
+    return None
+  }
+  let out_r = SpanRange::new(s_pos, e_pos)
+  let enc_r = match db.bg_out_texts.get(normalize_uri(out_uri)) {
+    Some((otxt, _)) => out_range_utf16_to_upstream_query(otxt, oidx, out_r)
+    None =>
+      if oidx.is_ascii_only() {
+        out_r
+      } else {
+        return None
+      }
+  }
+  Some(to_lsp_range_json(enc_r))
+}
+
+///|
+fn remap_incoming_code_action_diag(
+  uri : String,
+  st_opt : DocState?,
+  d : Json,
+) using (db : LspDb) -> Json? {
+  guard d is Object(dobj) else { return Some(d) }
+  let nd = copy_json_map(dobj)
+  if dobj.get("range") is Some(r_j) {
+    match st_opt {
+      Some(st) =>
+        match remap_src_range_to_upstream_json(
+          st,
+          r_j,
+          cap_bit=@lower.CAP_VERIFY,
+        ) {
+          Some(up) => nd.set("range", up)
+          None => return None
+        }
+      None =>
+        nd.set("range", convert_range_client_to_upstream_query(db, uri, r_j))
+    }
+  }
+  if dobj.get("relatedInformation") is Some(Array(rels)) {
+    let kept_rels : Array[Json] = []
+    for rel in rels {
+      guard rel is Object(robj) &&
+        robj.get("location") is Some(loc) &&
+        loc is Object(lobj) &&
+        decode_row[#(uri : String)](loc) is Some(#(uri = luri)) else {
+        kept_rels.push(rel)
+        continue
+      }
+      let nl = copy_json_map(lobj)
+      if is_gmbt_uri(luri) {
+        match db.get_by_uri(luri) {
+          Some(lst) => {
+            nl.set("uri", Json::string(lst.out_uri))
+            if lobj.get("range") is Some(lr) {
+              match remap_src_range_to_upstream_json(
+                lst,
+                lr,
+                cap_bit=@lower.CAP_VERIFY,
+              ) {
+                Some(up) => nl.set("range", up)
+                None => continue
+              }
+            }
+          }
+          None => {
+            let out_uri = gmbt_uri_to_mbt_uri(luri)
+            if lobj.get("range") is Some(lr) {
+              match remap_bg_src_range_to_upstream_json(
+                out_uri,
+                lr,
+                cap_bit=@lower.CAP_VERIFY,
+              ) {
+                Some(up) => {
+                  nl.set("uri", Json::string(out_uri))
+                  nl.set("range", up)
+                }
+                None => continue
+              }
+            } else if db.get_bg_segment_map(out_uri) is Some(_) {
+              nl.set("uri", Json::string(out_uri))
+            } else {
+              continue
+            }
+          }
+        }
+      } else if lobj.get("range") is Some(lr) {
+        nl.set("range", convert_range_client_to_upstream_query(db, luri, lr))
+      }
+      let nr = copy_json_map(robj)
+      nr.set("location", Json::object(nl))
+      kept_rels.push(Json::object(nr))
+    }
+    nd.set("relatedInformation", Json::array(kept_rels))
+  }
+  Some(Json::object(nd))
+}
+
+///|
+fn short_circuit_unmapped_gmbt_pos(
+  method_name : String,
+  st : DocState,
+  p_u16 : Pos[Src, Zero],
+  params_obj : Map[String, Json],
+) using (db : LspDb) -> RewriteDecision {
+  let c_col = client_col_for_doc(st, p_u16.line, p_u16.col)
+  let res : Json = match method_name {
+    "textDocument/hover" =>
+      merge_hover_response(db, st, p_u16.line, p_u16.col, Json::null())
+    "textDocument/definition" =>
+      handle_native_definition(db, st.uri, p_u16.line, c_col).unwrap_or(
+        Json::array([]),
+      )
+    "textDocument/completion" =>
+      merge_completion_response(db, st, p_u16.line, p_u16.col, Json::array([]))
+    "textDocument/signatureHelp" =>
+      merge_signature_help_response(db, st, p_u16.line, p_u16.col, Json::null())
+    "textDocument/documentHighlight" =>
+      handle_document_highlight(db, st.uri, p_u16.line, c_col)
+    "textDocument/prepareRename" =>
+      handle_native_prepare_rename(db, st.uri, p_u16.line, c_col).unwrap_or(
+        Json::null(),
+      )
+    "textDocument/rename" => {
+      let new_name = get_str_field(params_obj, "newName").unwrap_or("")
+      if new_name.is_empty() { Json::null() } else {
+        handle_native_rename(db, st.uri, p_u16.line, c_col, new_name).unwrap_or(
+          Json::null(),
+        )
+      }
+    }
+    "textDocument/declaration" => Json::array([])
+    "textDocument/typeDefinition" => Json::array([])
+    "textDocument/implementation" => Json::array([])
+    "textDocument/references" =>
+      handle_native_references(db, st.uri, p_u16.line, c_col)
+    "textDocument/prepareCallHierarchy" => Json::array([])
+    "textDocument/prepareTypeHierarchy" => Json::array([])
+    _ => Json::null()
+  }
+  ShortCircuit(res)
+}
+
+///|
+fn rewrite_hierarchy_request(obj : Map[String, Json]) using (
+  db : LspDb,
+) -> RewriteDecision {
+  guard obj.get("item") is Some(item_j) &&
+    item_j is Object(item_obj) &&
+    decode_row[#(uri : String)](item_j) is Some(#(uri~)) else {
+    return Forward(Json::object(obj), RewriteMeta::new())
+  }
+  let next_item = copy_json_map(item_obj)
+  if !is_gmbt_uri(uri) {
+    for k in ["range", "selectionRange"] {
+      if item_obj.get(k) is Some(r) {
+        next_item.set(k, convert_range_client_to_upstream_query(db, uri, r))
+      }
+    }
+    let next_obj = copy_json_map(obj)
+    next_obj.set("item", Json::object(next_item))
+    return Forward(Json::object(next_obj), RewriteMeta::new(orig_uri=uri))
+  }
+  guard db.get_by_uri(uri) is Some(st) else {
+    return ShortCircuit(Json::array([]))
+  }
+  next_item.set("uri", Json::string(st.out_uri))
+  for k in ["range", "selectionRange"] {
+    if item_obj.get(k) is Some(r) {
+      match remap_src_range_to_upstream_json(
+        st,
+        r,
+        cap_bit=@lower.CAP_NAVIGATE,
+      ) {
+        Some(up_r) => next_item.set(k, up_r)
+        None => return ShortCircuit(Json::array([]))
+      }
+    }
+  }
+  let next_obj = copy_json_map(obj)
+  next_obj.set("item", Json::object(next_item))
+  Forward(Json::object(next_obj), RewriteMeta::new(is_gmbt=true, orig_uri=uri))
+}
+
+///|
+fn rewrite_passthrough_client_request(
+  method_name : String,
+  uri : String,
+  obj : Map[String, Json],
+) using (db : LspDb) -> RewriteDecision {
+  let next = copy_json_map(obj)
+  if obj.get("position") is Some(p) {
+    next.set("position", convert_pos_client_to_upstream_query(db, uri, p))
+  }
+  if obj.get("range") is Some(r) {
+    next.set("range", convert_range_client_to_upstream_query(db, uri, r))
+  }
+  if method_name == "textDocument/codeAction" &&
+    obj.get("context") is Some(Object(ctx)) {
+    let next_ctx = copy_json_map(ctx)
+    if ctx.get("diagnostics") is Some(Array(diags)) {
+      let remapped_diags : Array[Json] = []
+      for d in diags {
+        if remap_incoming_code_action_diag(uri, None, d) is Some(rd) {
+          remapped_diags.push(rd)
+        }
+      }
+      next_ctx.set("diagnostics", Json::array(remapped_diags))
+    }
+    next.set("context", Json::object(next_ctx))
+  }
+  if method_name == "textDocument/selectionRange" &&
+    obj.get("positions") is Some(Array(ps)) {
+    next.set(
+      "positions",
+      Json::array(
+        ps.map(fn(p) { convert_pos_client_to_upstream_query(db, uri, p) }),
+      ),
+    )
+  }
+  Forward(Json::object(next), RewriteMeta::new(orig_uri=uri))
+}
+
+///|
+/// Rewrites client requests into upstream `moon lsp` query coordinates (UTF-32),
+/// short-circuiting destructive `.gmbt` formatting hooks and unmapped erased cursors.
+pub fn rewrite_client_request(
+  db : LspDb,
+  method_name : String,
+  params : Json,
+) -> RewriteDecision {
+  given db : LspDb = db
+  guard params is Object(obj) else {
+    return Forward(params, RewriteMeta::new())
+  }
+  if method_name == "callHierarchy/incomingCalls" ||
+    method_name == "callHierarchy/outgoingCalls" ||
+    method_name == "typeHierarchy/supertypes" ||
+    method_name == "typeHierarchy/subtypes" {
+    return rewrite_hierarchy_request(obj)
+  }
+  if method_name == "completionItem/resolve" ||
+    method_name == "codeAction/resolve" ||
+    method_name == "codeLens/resolve" ||
+    method_name == "inlayHint/resolve" ||
+    method_name == "documentLink/resolve" ||
+    method_name == "workspaceSymbol/resolve" ||
+    method_name == "workspace/diagnostic" {
+    guard rewrite_resolve_params_to_upstream(method_name, params) is Some(
+      (rw, is_gmbt, orig_uri)
+    ) else {
+      return ShortCircuit(Json::null())
+    }
+    return Forward(rw, RewriteMeta::new(is_gmbt~, orig_uri~))
+  }
+  guard obj.get("textDocument") is Some(td_j) &&
+    td_j is Object(td) &&
+    decode_row[#(uri : String)](td_j) is Some(#(uri~)) else {
+    return Forward(params, RewriteMeta::new())
+  }
+  if !is_gmbt_uri(uri) {
+    return rewrite_passthrough_client_request(method_name, uri, obj)
+  }
+  if method_name == "textDocument/onTypeFormatting" ||
+    method_name == "textDocument/willSaveWaitUntil" {
+    return ShortCircuit(Json::array([]))
+  }
+  let st_opt = db.get_by_uri(uri)
+  let target_uri = match st_opt {
+    Some(st) => st.out_uri
+    None => gmbt_uri_to_mbt_uri(uri)
+  }
+  let next_obj = copy_json_map(obj)
+  let next_td = copy_json_map(td)
+  next_td.set("uri", Json::string(target_uri))
+  next_obj.set("textDocument", Json::object(next_td))
+  let mut orig_line : Int32 = 0
+  let mut orig_col : Int32 = 0
+  let mut orig_end_line : Int32 = 0
+  let mut orig_range : SpanRange[Src, Zero]? = None
+  let mut orig_prev_result_id = ""
+  let mut context_only : Array[String]? = None
+  if obj.get("position") is Some(pos_j) &&
+    pos_from_lsp_json(pos_j) is Some(rp) {
+    let p : Pos[Src, Zero] = match st_opt {
+      Some(st) =>
+        convert_pos_pair(
+          st.text,
+          st.src_coppice_index,
+          rp,
+          db.client_encoding,
+          Utf16,
+        )
+      None => rp
+    }
+    orig_line = p.line
+    orig_col = p.col
+    if st_opt is Some(st) {
+      given cur_st : DocState = st
+      let cap_bit = lsp_method_cap_bit(method_name)
+      let is_comp = method_name == "textDocument/completion" ||
+        method_name == "textDocument/signatureHelp"
+      match map_src_pos_to_out_for_cap(p, cap_bit, is_comp) {
+        Some(out_p) =>
+          next_obj.set("position", out_pos_utf16_to_upstream_json(st, out_p))
+        None => return short_circuit_unmapped_gmbt_pos(method_name, st, p, obj)
+      }
+    }
+  }
+  if method_name == "textDocument/semanticTokens/full/delta" {
+    orig_prev_result_id = get_str_field(obj, "previousResultId").unwrap_or("")
+    next_obj.remove("previousResultId")
+  }
+  if method_name == "textDocument/semanticTokens/range" {
+    if obj.get("range") is Some(r_j) &&
+      st_opt is Some(st) &&
+      range_from_lsp_json(r_j) is Some(rr) {
+      let sr = convert_range_pair(
+        st.text,
+        st.src_coppice_index,
+        rr,
+        db.client_encoding,
+        Utf16,
+      )
+      orig_line = sr.start.line
+      orig_col = sr.start.col
+      orig_end_line = sr.end.line
+      orig_range = Some(sr)
+    }
+    next_obj.remove("range")
+  }
+  if method_name == "textDocument/inlayHint" ||
+    method_name == "textDocument/codeAction" {
+    if method_name == "textDocument/codeAction" &&
+      obj.get("context") is Some(Object(ctx)) {
+      if ctx.get("only") is Some(Array(only_arr)) {
+        context_only = Some(extract_string_array_lossy(only_arr))
+      }
+      let next_ctx = copy_json_map(ctx)
+      if ctx.get("diagnostics") is Some(Array(diags)) {
+        let remapped_diags : Array[Json] = []
+        for d in diags {
+          if remap_incoming_code_action_diag(uri, st_opt, d) is Some(rd) {
+            remapped_diags.push(rd)
+          }
+        }
+        next_ctx.set("diagnostics", Json::array(remapped_diags))
+      }
+      next_obj.set("context", Json::object(next_ctx))
+    }
+    if obj.get("range") is Some(r_j) &&
+      st_opt is Some(st) &&
+      range_from_lsp_json(r_j) is Some(rr) {
+      let sr = convert_range_pair(
+        st.text,
+        st.src_coppice_index,
+        rr,
+        db.client_encoding,
+        Utf16,
+      )
+      orig_line = sr.start.line
+      orig_col = sr.start.col
+      orig_end_line = sr.end.line
+      orig_range = Some(sr)
+      given cur_st : DocState = st
+      let range_cap = lsp_method_cap_bit(method_name)
+      match map_src_range_to_out(sr, cap_bit=range_cap) {
+        Some(out_r) =>
+          next_obj.set("range", out_range_utf16_to_upstream_json(st, out_r))
+        None => {
+          // If the viewport overlaps any mapped non-opaque output segment,
+          // forward its tight output bounding range (reverse `SegmentCaps`
+          // strictly filters opaque interiors); short-circuit only when the
+          // entire requested range is opaque/unmapped.
+          let sr_tr = coppice_span_range_to_text_range(st.src_coppice_index, sr)
+          let (s_off, e_off) = (sr_tr.start().to_int(), sr_tr.end().to_int())
+          let parsed = db.cst_of(st.uri)
+          let fully_opaque_macro = match opaque_macro_enclosing_range(
+            parsed,
+            sr_tr.start(),
+          ) {
+            Some((ms, me)) => s_off >= ms && e_off <= me
+            None => false
+          }
+          let mut enclosing_opaque_len : Int32 = 2147483647
+          let mut enclosing_open_len : Int32 = 2147483647
+          let mut has_inner_open = false
+          let segs = if !fully_opaque_macro &&
+            !st.out_text.is_empty() &&
+            !st.segment_map.is_empty() {
+            st.segment_map.output_segments_for_source_range(
+              @lower.TextRange::new(s_off, e_off),
+              src_file=st.path,
+            )
+          } else {
+            []
+          }
+          for seg in segs {
+            let sl = seg.src_range.length()
+            let is_open = seg.caps.has(range_cap) &&
+              !(seg.kind is @lower.SegmentKind::Synthesized(..)) &&
+              seg.out_range.end >= seg.out_range.start
+            if seg.src_range.start <= s_off && e_off <= seg.src_range.end {
+              if is_open {
+                if sl < enclosing_open_len {
+                  enclosing_open_len = sl
+                }
+              } else if !seg.caps.has(range_cap) && sl < enclosing_opaque_len {
+                enclosing_opaque_len = sl
+              }
+            } else if is_open {
+              has_inner_open = true
+            }
+          }
+          let fully_opaque_seg = enclosing_opaque_len < enclosing_open_len &&
+            !has_inner_open
+          let mut min_out : Int32 = 2147483647
+          let mut max_out : Int32 = -1
+          if !fully_opaque_macro && !fully_opaque_seg {
+            for seg in segs {
+              if seg.caps.has(range_cap) &&
+                !(seg.kind is @lower.SegmentKind::Synthesized(..)) &&
+                seg.out_range.end >= seg.out_range.start {
+                if seg.out_range.start < min_out {
+                  min_out = seg.out_range.start
+                }
+                if seg.out_range.end > max_out {
+                  max_out = seg.out_range.end
+                }
+              }
+            }
+          }
+          if max_out >= min_out && min_out >= 0 {
+            let olen = st.out_text.length()
+            let cs = if min_out > olen { olen } else { min_out }
+            let ce = if max_out > olen { olen } else { max_out }
+            let out_r = SpanRange::new(
+              coppice_offset_to_pos(st.out_coppice_index, out_off(cs)),
+              coppice_offset_to_pos(st.out_coppice_index, out_off(ce)),
+            )
+            next_obj.set("range", out_range_utf16_to_upstream_json(st, out_r))
+          } else {
+            return match method_name {
+              "textDocument/inlayHint" =>
+                ShortCircuit(
+                  merge_inlay_hints_response(db, st, Some(sr), Json::array([])),
+                )
+              "textDocument/codeAction" =>
+                ShortCircuit(
+                  merge_code_actions_response(
+                    db,
+                    st,
+                    Some(sr),
+                    context_only,
+                    Json::array([]),
+                  ),
+                )
+              _ => ShortCircuit(Json::array([]))
+            }
+          }
+        }
+      }
+    }
+  }
+  if method_name == "textDocument/selectionRange" &&
+    obj.get("positions") is Some(Array(positions)) {
+    let raw_pairs : Array[(Int32, Int32)] = []
+    for pos_j in positions {
+      let rp_opt : Pos[Src, Zero]? = pos_from_lsp_json(pos_j)
+      if rp_opt is Some(rp) {
+        raw_pairs.push((rp.line, rp.col))
+      }
+    }
+    return ShortCircuit(handle_selection_range(db, uri, raw_pairs))
+  }
+  Forward(
+    Json::object(next_obj),
+    RewriteMeta::new(
+      is_gmbt=true,
+      orig_uri=uri,
+      orig_line~,
+      orig_col~,
+      orig_end_line~,
+      orig_range?,
+      orig_prev_result_id~,
+      context_only?,
+    ),
+  )
+}
+
+///|
+fn capture_semantic_token_legend(init_result : Json) using (
+  db : LspDb,
+) -> Unit {
+  let #(types = names, modifiers = mods) = match init_result {
+    Object(root) =>
+      match root.get("capabilities") {
+        Some(Object(caps)) =>
+          match caps.get("semanticTokensProvider") {
+            Some(Object(stp)) => extract_legend_arrays(stp)
+            _ => #(types = [], modifiers = [])
+          }
+        _ => #(types = [], modifiers = [])
+      }
+    _ => #(types = [], modifiers = [])
+  }
+  db.set_semantic_token_legend(
+    merge_semantic_token_legend(names),
+    token_modifiers=merge_semantic_token_modifiers(mods),
+  )
+}
+
+///|
+/// Rewrites a plain `.mbt` `CodeAction` so cross-file edits/commands/diagnostics
+/// targeting `_gmbt_*.mbt` are remapped atomically with zero leaks.
+fn rewrite_plain_mbt_code_action(uri : String, item : Json) using (
+  db : LspDb,
+) -> Json? {
+  guard item is Object(obj) else { return Some(item) }
+  let next = copy_json_map(obj)
+  if get_str_field(obj, "title") is Some(t) {
+    next.set("title", Json::string(sanitize_emitted_string(t)))
+  }
+  if obj.get("command") is Some(cmd) {
+    match rewrite_command_json_opt(db, cmd) {
+      Some(safe_cmd) => next.set("command", safe_cmd)
+      None => next.remove("command")
+    }
+  }
+  if obj.get("edit") is Some(ed) {
+    match rewrite_workspace_edit(db, ed) {
+      Some(safe_ed) => next.set("edit", safe_ed)
+      None =>
+        if next.get("command") is Some(Object(_)) {
+          next.remove("edit")
+        } else {
+          return None
+        }
+    }
+  }
+  if obj.get("diagnostics") is Some(Array(diags)) {
+    next.set(
+      "diagnostics",
+      Json::array(diags.map(fn(d) { rewrite_plain_mbt_diag(uri, d).0 })),
+    )
+  }
+  Some(Json::object(next))
+}
+
+///|
+/// Rewrites a plain `.mbt` `InlayHint` so clickable locations to `.gmbt` defs,
+/// tooltips, labels, and commands never leak `_gmbt_*.mbt` URIs and coordinates
+/// convert UTF-32 -> client.
+fn rewrite_plain_mbt_inlay_hint(uri : String, item : Json) using (
+  db : LspDb,
+) -> Json {
+  guard item is Object(obj) else { return item }
+  let next = copy_json_map(obj)
+  if obj.get("position") is Some(p) {
+    next.set("position", convert_pos_upstream_to_client(db, uri, p))
+  }
+  rewrite_inlay_hint_label_and_tooltip(obj, next, origin_out_uri=uri)
+  if obj.get("textEdits") is Some(Array(edits)) {
+    next.set(
+      "textEdits",
+      Json::array(edits.map(fn(e) { convert_text_edit_upstream(db, uri, e) })),
+    )
+  }
+  Json::object(next)
+}
+
+///|
+/// Rewrites responses coming back from `moon lsp` back to `.gmbt` & client encoding.
+pub fn rewrite_server_response(
+  db : LspDb,
+  method_name : String,
+  meta : RewriteMeta,
+  result : Json,
+) -> Json {
+  given db : LspDb = db
+  match method_name {
+    "initialize" => {
+      capture_semantic_token_legend(result)
+      augment_initialize_result(result, encoding=db.client_encoding())
+    }
+    "textDocument/definition" =>
+      rewrite_nav_locations_response(method_name, meta, result)
+    "textDocument/declaration" =>
+      rewrite_nav_locations_response(method_name, meta, result)
+    "textDocument/typeDefinition" =>
+      rewrite_nav_locations_response(method_name, meta, result)
+    "textDocument/implementation" =>
+      rewrite_nav_locations_response(method_name, meta, result)
+    "textDocument/references" =>
+      rewrite_nav_locations_response(method_name, meta, result)
+    "textDocument/semanticTokens/full" =>
+      if !meta.is_gmbt {
+        reencode_passthrough_semantic_tokens(db, meta.orig_uri, result)
+      } else {
+        guard db.get_by_uri(meta.orig_uri) is Some(st) else { return result }
+        rewrite_semantic_tokens_response(db, st, result)
+      }
+    "textDocument/semanticTokens/full/delta" =>
+      if !meta.is_gmbt {
+        reencode_passthrough_semantic_tokens_delta(db, meta.orig_uri, result)
+      } else {
+        guard db.get_by_uri(meta.orig_uri) is Some(st) else { return result }
+        rewrite_semantic_tokens_delta_response(
+          db,
+          st,
+          meta.orig_prev_result_id,
+          result,
+        )
+      }
+    "textDocument/semanticTokens/range" =>
+      if !meta.is_gmbt {
+        reencode_passthrough_semantic_tokens(
+          db,
+          meta.orig_uri,
+          result,
+          is_range=true,
+        )
+      } else {
+        guard db.get_by_uri(meta.orig_uri) is Some(st) else { return result }
+        let line_range : (Int32, Int32)? = match meta.orig_range {
+          Some(r) => Some((r.start.line, r.end.line))
+          None =>
+            Some(
+              (
+                meta.orig_line,
+                if meta.orig_end_line >= meta.orig_line {
+                  meta.orig_end_line
+                } else {
+                  meta.orig_line
+                },
+              ),
+            )
+        }
+        rewrite_semantic_tokens_response(
+          db,
+          st,
+          result,
+          line_range?=line_range,
+          cache_full=true,
+        )
+      }
+    "textDocument/hover" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        merge_hover_response(db, st, meta.orig_line, meta.orig_col, result)
+      } else if result is Object(obj) && obj.get("range") is Some(r) {
+        let next = copy_json_map(obj)
+        next.set(
+          "range",
+          convert_range_upstream_to_client(db, meta.orig_uri, r),
+        )
+        Json::object(next)
+      } else {
+        result
+      }
+    "textDocument/completion" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        merge_completion_response(db, st, meta.orig_line, meta.orig_col, result)
+      } else {
+        convert_completion_response_upstream(db, meta.orig_uri, result)
+      }
+    "textDocument/inlayHint" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        merge_inlay_hints_response(db, st, meta.orig_range, result)
+      } else if result is Array(items) {
+        Json::array(
+          items.map(fn(it) { rewrite_plain_mbt_inlay_hint(meta.orig_uri, it) }),
+        )
+      } else {
+        result
+      }
+    "textDocument/signatureHelp" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        merge_signature_help_response(
+          db,
+          st,
+          meta.orig_line,
+          meta.orig_col,
+          result,
+        )
+      } else {
+        result
+      }
+    "workspace/symbol" => rewrite_workspace_symbol_response(result)
+    "textDocument/prepareRename" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        remap_prepare_rename_response(
+          db,
+          st,
+          meta.orig_line,
+          meta.orig_col,
+          result,
+        )
+      } else if result is Object(obj) {
+        if obj.get("range") is Some(r) {
+          let next = copy_json_map(obj)
+          next.set(
+            "range",
+            convert_range_upstream_to_client(db, meta.orig_uri, r),
+          )
+          Json::object(next)
+        } else if obj.contains("defaultBehavior") {
+          result
+        } else {
+          convert_range_upstream_to_client(db, meta.orig_uri, result)
+        }
+      } else {
+        result
+      }
+    "textDocument/rename" =>
+      rewrite_workspace_edit(db, result).unwrap_or(Json::null())
+    "textDocument/documentHighlight" =>
+      rewrite_document_highlight_response(meta, result)
+    "textDocument/selectionRange" =>
+      rewrite_selection_range_response(meta, result)
+    "textDocument/codeLens" => rewrite_code_lens_response(meta, result)
+    "textDocument/prepareCallHierarchy" =>
+      rewrite_call_hierarchy_response(method_name, meta, result)
+    "callHierarchy/incomingCalls" =>
+      rewrite_call_hierarchy_response(method_name, meta, result)
+    "callHierarchy/outgoingCalls" =>
+      rewrite_call_hierarchy_response(method_name, meta, result)
+    "textDocument/prepareTypeHierarchy" =>
+      rewrite_type_hierarchy_response(result)
+    "typeHierarchy/supertypes" => rewrite_type_hierarchy_response(result)
+    "typeHierarchy/subtypes" => rewrite_type_hierarchy_response(result)
+    "textDocument/codeAction" =>
+      if meta.is_gmbt && db.get_by_uri(meta.orig_uri) is Some(st) {
+        merge_code_actions_response(
+          db,
+          st,
+          meta.orig_range,
+          meta.context_only,
+          result,
+        )
+      } else if result is Array(items) {
+        let kept : Array[Json] = []
+        for it in items {
+          if rewrite_plain_mbt_code_action(meta.orig_uri, it) is Some(m) {
+            kept.push(m)
+          }
+        }
+        Json::array(kept)
+      } else {
+        result
+      }
+    "textDocument/documentLink" => rewrite_document_link_response(meta, result)
+    "textDocument/linkedEditingRange" =>
+      rewrite_linked_editing_range_response(meta, result)
+    "textDocument/formatting" => rewrite_formatting_response(meta, result)
+    "textDocument/rangeFormatting" => rewrite_formatting_response(meta, result)
+    "textDocument/onTypeFormatting" => rewrite_formatting_response(meta, result)
+    "textDocument/documentSymbol" =>
+      rewrite_passthrough_document_symbol_response(meta, result)
+    "textDocument/diagnostic" =>
+      rewrite_pull_diagnostic_report(meta.orig_uri, meta.is_gmbt, result)
+    "workspace/diagnostic" =>
+      match result {
+        Object(obj) =>
+          match obj.get("items") {
+            Some(Array(items)) => {
+              let next = copy_json_map(obj)
+              next.set(
+                "items",
+                Json::array(
+                  items.map(
+                    fn(rep) {
+                      guard rep is Object(robj) &&
+                        get_str_field(robj, "uri") is Some(u) else {
+                        return rep
+                      }
+                      match resolve_out_mapping(u) {
+                        Some(m) => {
+                          let nr = copy_json_map(robj)
+                          nr.set("uri", Json::string(m.gmbt_uri))
+                          rewrite_pull_diagnostic_report(
+                            m.gmbt_uri,
+                            true,
+                            Json::object(nr),
+                          )
+                        }
+                        None => rewrite_pull_diagnostic_report(u, false, rep)
+                      }
+                    },
+                  ),
+                ),
+              )
+              Json::object(next)
+            }
+            _ => result
+          }
+        _ => result
+      }
+    "completionItem/resolve" =>
+      rewrite_resolve_response(method_name, meta, result)
+    "codeAction/resolve" => rewrite_resolve_response(method_name, meta, result)
+    "codeLens/resolve" => rewrite_resolve_response(method_name, meta, result)
+    "inlayHint/resolve" => rewrite_resolve_response(method_name, meta, result)
+    "documentLink/resolve" =>
+      rewrite_resolve_response(method_name, meta, result)
+    "workspaceSymbol/resolve" =>
+      rewrite_resolve_response(method_name, meta, result)
+    _ => result
+  }
+}

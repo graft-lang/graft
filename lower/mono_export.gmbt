@@ -1,0 +1,1759 @@
+///|
+/// Reachability analysis for exported `#graft.monomorph` functions, HKT impl
+/// methods, and Match Types:
+/// - Finds all local private `#graft.monomorph` helper templates transitively
+///   called by exported templates so `pkg.generated.gmbti` is self-contained.
+/// - Finds all local private runtime declarations (`fn`, `extern`, `const`/`let`,
+///   `struct`, `enum`, `type`) directly referenced by exported template bodies
+///   (plus private types in promoted signatures) so `lower_gmbt_package`
+///   automatically emits them with `#doc(hidden) pub` / `#doc(hidden) pub(all)`.
+priv struct MonoExportReach {
+  priv_mono_keys : Map[String, Bool]
+  runtime_vals : Map[String, Bool]
+  pub_all_types : Map[String, Bool]
+  constructed_types : Map[String, Bool]
+  accessed_fields : Map[String, Map[String, Bool]]
+  mutated_fields : Map[String, Map[String, Bool]]
+  pub_types : Map[String, Bool]
+  priv_erased_types : Map[String, Bool]
+}
+
+///|
+fn record_accessed_field(
+  accessed_fields : Map[String, Map[String, Bool]],
+  type_name : String,
+  field_name : String,
+) -> Unit {
+  if type_name.is_empty() || field_name.is_empty() {
+    return
+  }
+  match accessed_fields.get(type_name) {
+    Some(m) => m[field_name] = true
+    None => accessed_fields[type_name] = Map([(field_name, true)])
+  }
+}
+
+///|
+fn is_local_pkg(def_pkg : String, current_pkg : String) -> Bool {
+  def_pkg.is_empty() || def_pkg == current_pkg
+}
+
+///|
+fn is_private_vis(vis : @syn.Visibility) -> Bool {
+  vis is Private || vis is Default
+}
+
+///|
+/// For `struct`/`enum` in MoonBit, bare `Default` visibility is already abstract public;
+/// only `priv` (`Private`) is package-private.
+fn is_private_type_vis(vis : @syn.Visibility) -> Bool {
+  vis is Private
+}
+
+///|
+fn is_public_vis(vis : @syn.Visibility) -> Bool {
+  @iface.PubVis::from_syn(vis) is Some(_)
+}
+
+///|
+fn with_doc_hidden_attr(attrs : Array[String]) -> Array[String] {
+  if has_doc_hidden_attr(attrs) {
+    return attrs
+  }
+  let out = attrs.copy()
+  out.push("#doc(hidden)")
+  out
+}
+
+///|
+priv struct LocalShadowSet {
+  types : Map[String, Bool]
+  vals : Map[String, Bool]
+}
+
+///|
+fn is_unshadowed_builtin_type_ref(
+  def_pkg : String,
+  def_name : String,
+) using (shadows : LocalShadowSet) -> Bool {
+  if def_pkg == "moonbitlang/core/builtin" {
+    return true
+  }
+  if !def_pkg.is_empty() {
+    return false
+  }
+  if shadows.types.contains(def_name) {
+    return false
+  }
+  is_moonbit_builtin_type(def_name) || @iface.is_builtin_type_name(def_name)
+}
+
+///|
+fn is_unshadowed_builtin_fn_ref(name : String) using (
+  shadows : LocalShadowSet,
+) -> Bool {
+  !shadows.vals.contains(name) && is_moonbit_builtin_fn(name)
+}
+
+///|
+/// Collects all local type / Match Type names referenced anywhere inside `ty`.
+fn collect_ty_local_refs(
+  ty : @sema.Ty,
+  pkg : String,
+  out : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  match ty {
+    Named(def~, args~) | MatchTypeApp(def~, args~) => {
+      if !def.name.is_empty() &&
+        !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+        is_local_pkg(def.pkg, pkg) {
+        out[def.name] = true
+      }
+      for a in args {
+        collect_ty_local_refs(a, pkg, out)
+      }
+    }
+    Option(inner) | FromStructApp(inner) =>
+      collect_ty_local_refs(inner, pkg, out)
+    Tuple(items) =>
+      for it in items {
+        collect_ty_local_refs(it, pkg, out)
+      }
+    NamedTuple(fields) =>
+      for f in fields {
+        collect_ty_local_refs(f.1, pkg, out)
+      }
+    TupleSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Elem(t) | Splice(t) => collect_ty_local_refs(t, pkg, out)
+          Mapped(f, t) => {
+            collect_ty_local_refs(f, pkg, out)
+            collect_ty_local_refs(t, pkg, out)
+          }
+        }
+      }
+    RowSpine(segs) =>
+      for seg in segs {
+        match seg {
+          Field(k, v) => {
+            collect_ty_local_refs(k, pkg, out)
+            collect_ty_local_refs(v, pkg, out)
+          }
+          Splice(t) => collect_ty_local_refs(t, pkg, out)
+          Mapped(f, t) => {
+            collect_ty_local_refs(f, pkg, out)
+            collect_ty_local_refs(t, pkg, out)
+          }
+        }
+      }
+    Arrow(params~, using_tys~, ret~, err~, ..) => {
+      for p in params {
+        collect_ty_local_refs(p, pkg, out)
+      }
+      for u in using_tys {
+        collect_ty_local_refs(u, pkg, out)
+      }
+      collect_ty_local_refs(ret, pkg, out)
+      collect_err_local_refs(err, pkg, out)
+    }
+    FnFromTuple(args~, ret~, err~, ..) => {
+      collect_ty_local_refs(args, pkg, out)
+      collect_ty_local_refs(ret, pkg, out)
+      collect_err_local_refs(err, pkg, out)
+    }
+    AssocProj(base~, trait_id~, args~, ..) => {
+      collect_ty_local_refs(base, pkg, out)
+      if trait_id is Some(tid) &&
+        !tid.name.is_empty() &&
+        !is_unshadowed_builtin_type_ref(tid.pkg, tid.name) &&
+        is_local_pkg(tid.pkg, pkg) {
+        out[tid.name] = true
+      }
+      for a in args {
+        collect_ty_local_refs(a, pkg, out)
+      }
+    }
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) => {
+      collect_ty_local_refs(a, pkg, out)
+      collect_ty_local_refs(b, pkg, out)
+    }
+    CompileError(parts) =>
+      for p in parts {
+        if p is Type(t) {
+          collect_ty_local_refs(t, pkg, out)
+        }
+      }
+    TraitObj(def~) =>
+      if !def.name.is_empty() &&
+        !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+        is_local_pkg(def.pkg, pkg) {
+        out[def.name] = true
+      }
+    Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | Param(_)
+    | Skolem(..)
+    | Quant(_)
+    | Meta(_)
+    | Error => ()
+  }
+}
+
+///|
+fn collect_err_local_refs(
+  err : @sema.ErrTy,
+  pkg : String,
+  out : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  match err {
+    Typed(t) | MaybeError(t) => collect_ty_local_refs(t, pkg, out)
+    None | DefaultError | Noraise => ()
+  }
+}
+
+///|
+fn collect_match_pat_local_refs(
+  pat : @sema.MatchTyPat,
+  pkg : String,
+  out : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  match pat {
+    Nominal(def~, args~) => {
+      if !def.name.is_empty() &&
+        !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+        is_local_pkg(def.pkg, pkg) {
+        out[def.name] = true
+      }
+      for a in args {
+        collect_match_pat_local_refs(a, pkg, out)
+      }
+    }
+    Option(inner) => collect_match_pat_local_refs(inner, pkg, out)
+    TupleCons(head~, tail~) => {
+      collect_match_pat_local_refs(head, pkg, out)
+      collect_match_pat_local_refs(tail, pkg, out)
+    }
+    TupleExact(items) =>
+      for it in items {
+        collect_match_pat_local_refs(it, pkg, out)
+      }
+    NamedCons(key~, val~, rest~) => {
+      collect_match_pat_local_refs(key, pkg, out)
+      collect_match_pat_local_refs(val, pkg, out)
+      collect_match_pat_local_refs(rest, pkg, out)
+    }
+    NamedExact(fields) =>
+      for f in fields {
+        collect_match_pat_local_refs(f.1, pkg, out)
+      }
+    Wildcard
+    | Var(..)
+    | Prim(_)
+    | Label(_)
+    | ConstBool(_)
+    | ConstInt(_)
+    | TupleEmpty
+    | NamedEmpty => ()
+  }
+}
+
+///|
+fn collect_where_local_refs(
+  wb : @elab.CoreWhereBound,
+  pkg : String,
+  out : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  match wb {
+    All(target~, ..) | AllDistinct(target~) =>
+      collect_ty_local_refs(target, pkg, out)
+    ConstEq(lhs~, rhs~) => {
+      collect_ty_local_refs(lhs, pkg, out)
+      collect_ty_local_refs(rhs, pkg, out)
+    }
+    AssocBound(proj~, ..) => collect_ty_local_refs(proj, pkg, out)
+    AssocEq(proj~, rhs~) => {
+      collect_ty_local_refs(proj, pkg, out)
+      collect_ty_local_refs(rhs, pkg, out)
+    }
+  }
+}
+
+///|
+fn collect_pat_local_refs(
+  pat : @elab.CorePat,
+  pkg : String,
+  ctor_to_enum : Map[String, String],
+  pub_all_types : Map[String, Bool],
+  accessed_fields : Map[String, Map[String, Bool]],
+  ty_names : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  match pat {
+    Wildcard | Lit(_) => ()
+    Bind(_, ty~) => collect_ty_local_refs(ty, pkg, ty_names)
+    Tuple(ps) =>
+      for p in ps {
+        collect_pat_local_refs(
+          p,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+    NamedTuple(fields~, ..) =>
+      for f in fields {
+        collect_pat_local_refs(
+          f.1,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+    Array(prefix~, suffix~, ..) => {
+      for p in prefix {
+        collect_pat_local_refs(
+          p,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+      for p in suffix {
+        collect_pat_local_refs(
+          p,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+    }
+    Range(lhs~, rhs~, ..) => {
+      collect_pat_local_refs(
+        lhs,
+        pkg,
+        ctor_to_enum,
+        pub_all_types,
+        accessed_fields,
+        ty_names,
+      )
+      collect_pat_local_refs(
+        rhs,
+        pkg,
+        ctor_to_enum,
+        pub_all_types,
+        accessed_fields,
+        ty_names,
+      )
+    }
+    Ctor(def~, name~, args~) => {
+      if is_local_pkg(def.pkg, pkg) {
+        if !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) {
+          pub_all_types[def.name] = true
+          ty_names[def.name] = true
+        } else if !name.is_empty() &&
+          (!is_prelude_ctor_name(name) || ctor_to_enum.contains(name)) {
+          if ctor_to_enum.get(name) is Some(ename) {
+            pub_all_types[ename] = true
+            ty_names[ename] = true
+          }
+        }
+      }
+      for a in args {
+        collect_pat_local_refs(
+          a.1,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+    }
+    Record(def~, fields~, ..) => {
+      if !def.name.is_empty() &&
+        !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+        is_local_pkg(def.pkg, pkg) {
+        pub_all_types[def.name] = true
+        ty_names[def.name] = true
+        for f in fields {
+          record_accessed_field(accessed_fields, def.name, f.0)
+        }
+      }
+      for f in fields {
+        collect_pat_local_refs(
+          f.1,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+      }
+    }
+    Or(a, b) => {
+      collect_pat_local_refs(
+        a,
+        pkg,
+        ctor_to_enum,
+        pub_all_types,
+        accessed_fields,
+        ty_names,
+      )
+      collect_pat_local_refs(
+        b,
+        pkg,
+        ctor_to_enum,
+        pub_all_types,
+        accessed_fields,
+        ty_names,
+      )
+    }
+    Alias(pat=inner, ty~, ..) => {
+      collect_ty_local_refs(ty, pkg, ty_names)
+      collect_pat_local_refs(
+        inner,
+        pkg,
+        ctor_to_enum,
+        pub_all_types,
+        accessed_fields,
+        ty_names,
+      )
+    }
+  }
+}
+
+///|
+fn resolve_local_alias_name(
+  name : String,
+  pkg : String,
+  local_type_aliases : Map[String, @sema.Ty],
+) -> String {
+  let mut cur = name
+  let visited : Map[String, Bool] = Map([])
+  for _ in 0..<16 {
+    if visited.contains(cur) {
+      break
+    }
+    visited[cur] = true
+    match local_type_aliases.get(cur) {
+      Some(target) =>
+        match normalize_spine_for_lower(target) {
+          Named(def~, ..) if !def.name.is_empty() && is_local_pkg(def.pkg, pkg) =>
+            cur = def.name
+          _ => break
+        }
+      None => break
+    }
+  }
+  cur
+}
+
+///|
+/// Walks a `CoreExpr` to collect:
+/// - local callable / value symbol names (`val_refs`)
+/// - local nominal types constructed/matched/field-accessed (`pub_all_types`, `constructed_types`, `accessed_fields`, `mutated_fields`)
+/// - all local type / Match Type names in any embedded `@sema.Ty` (`ty_names`)
+fn collect_expr_local_refs(
+  expr : @elab.CoreExpr,
+  pkg : String,
+  local_enums : Map[String, Bool],
+  local_tuple_structs : Map[String, Bool],
+  local_struct_fields : Map[String, Array[String]],
+  local_type_aliases : Map[String, @sema.Ty],
+  ctor_to_enum : Map[String, String],
+  val_refs : Map[String, Bool],
+  pub_all_types : Map[String, Bool],
+  constructed_types : Map[String, Bool],
+  accessed_fields : Map[String, Map[String, Bool]],
+  mutated_fields : Map[String, Map[String, Bool]],
+  ty_names : Map[String, Bool],
+) using (shadows : LocalShadowSet) -> Unit {
+  let mark_struct_fields_all = fn(sname : String) -> Unit {
+    if local_struct_fields.get(sname) is Some(fnames) {
+      for fname in fnames {
+        record_accessed_field(accessed_fields, sname, fname)
+      }
+    }
+  }
+  fn visit(e : @elab.CoreExpr) -> Unit {
+    collect_ty_local_refs(e.ty(), pkg, ty_names)
+    match e {
+      Global(name~, ..) =>
+        if !name.is_empty() &&
+          !name.has_prefix("@") &&
+          !is_unshadowed_builtin_fn_ref(name) {
+          val_refs[name] = true
+          if name.find("::") is Some(cc) {
+            let head = name.clamped_view(start=0, end=cc).to_owned()
+            let rhead = resolve_local_alias_name(head, pkg, local_type_aliases)
+            if local_enums.contains(rhead) {
+              pub_all_types[rhead] = true
+              constructed_types[rhead] = true
+              ty_names[rhead] = true
+            }
+          } else if !is_prelude_ctor_name(name) || ctor_to_enum.contains(name) {
+            if ctor_to_enum.get(name) is Some(ename) {
+              pub_all_types[ename] = true
+              constructed_types[ename] = true
+              ty_names[ename] = true
+            }
+          }
+        }
+      MethodRef(owner~, name~, ..) =>
+        if is_local_pkg(owner.pkg, pkg) &&
+          !owner.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(owner.pkg, owner.name) {
+          val_refs["\{owner.name}::\{name}"] = true
+          ty_names[owner.name] = true
+          let rhead = resolve_local_alias_name(
+            owner.name,
+            pkg,
+            local_type_aliases,
+          )
+          if local_enums.contains(rhead) {
+            pub_all_types[rhead] = true
+            constructed_types[rhead] = true
+            ty_names[rhead] = true
+          }
+        }
+      Ctor(def~, name~, args~, ..) => {
+        if is_local_pkg(def.pkg, pkg) {
+          if !def.name.is_empty() &&
+            !is_unshadowed_builtin_type_ref(def.pkg, def.name) {
+            let target = resolve_local_alias_name(
+              def.name,
+              pkg,
+              local_type_aliases,
+            )
+            pub_all_types[target] = true
+            constructed_types[target] = true
+            ty_names[def.name] = true
+            ty_names[target] = true
+          } else if !name.is_empty() &&
+            (!is_prelude_ctor_name(name) || ctor_to_enum.contains(name)) {
+            if ctor_to_enum.get(name) is Some(ename) {
+              pub_all_types[ename] = true
+              constructed_types[ename] = true
+              ty_names[ename] = true
+            }
+          }
+        }
+        for a in args {
+          visit(a.1)
+        }
+      }
+      Record(def~, fields~, ..) => {
+        if !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          pub_all_types[target] = true
+          constructed_types[target] = true
+          ty_names[def.name] = true
+          ty_names[target] = true
+          for f in fields {
+            record_accessed_field(accessed_fields, target, f.0)
+          }
+        }
+        for f in fields {
+          visit(f.1)
+        }
+      }
+      RecordUpdate(base~, def~, fields~, ..) => {
+        if !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          pub_all_types[target] = true
+          constructed_types[target] = true
+          ty_names[def.name] = true
+          ty_names[target] = true
+          for f in fields {
+            record_accessed_field(accessed_fields, target, f.0)
+          }
+        }
+        visit(base)
+        for f in fields {
+          visit(f.1)
+        }
+      }
+      DotVariant(expected_enum~, args~, ..) => {
+        if expected_enum is Some(def) &&
+          !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          pub_all_types[target] = true
+          constructed_types[target] = true
+          ty_names[def.name] = true
+          ty_names[target] = true
+        }
+        for a in args {
+          visit(a.1)
+        }
+      }
+      Field(record~, name~, ..) => {
+        if normalize_spine_for_lower(record.ty()) is Named(def~, ..) &&
+          !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          pub_all_types[target] = true
+          record_accessed_field(accessed_fields, target, name)
+          ty_names[def.name] = true
+          ty_names[target] = true
+        }
+        visit(record)
+      }
+      MethodCall(receiver~, name~, args~, ..) => {
+        if receiver.ty() is Named(def~, ..) &&
+          !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          val_refs["\{def.name}::\{name}"] = true
+          ty_names[def.name] = true
+        }
+        visit(receiver)
+        for a in args {
+          visit(a.1)
+        }
+      }
+      InlineMatch(scrutinee~, arms~, ..) => {
+        collect_ty_local_refs(scrutinee, pkg, ty_names)
+        for a in arms {
+          collect_match_pat_local_refs(a.pat, pkg, ty_names)
+          visit(a.body)
+        }
+      }
+      TuplePrim(op~, ..) =>
+        match op {
+          SplitHead(expr=x) | ToTuple(expr=x) | Untuple(callee=x) => visit(x)
+          FromTuple(names~, values=x) => {
+            collect_ty_local_refs(names, pkg, ty_names)
+            visit(x)
+          }
+          FromStruct(struct_ty~, expr=x) => {
+            collect_ty_local_refs(struct_ty, pkg, ty_names)
+            let eff_ty = if ty_contains_error(struct_ty) {
+              x.ty()
+            } else {
+              struct_ty
+            }
+            if normalize_spine_for_lower(eff_ty) is Named(def~, ..) &&
+              !def.name.is_empty() &&
+              !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+              is_local_pkg(def.pkg, pkg) {
+              let target = resolve_local_alias_name(
+                def.name,
+                pkg,
+                local_type_aliases,
+              )
+              pub_all_types[target] = true
+              ty_names[def.name] = true
+              ty_names[target] = true
+              mark_struct_fields_all(target)
+            }
+            visit(x)
+          }
+          ToStruct(struct_ty~, expr=x) => {
+            collect_ty_local_refs(struct_ty, pkg, ty_names)
+            if normalize_spine_for_lower(struct_ty) is Named(def~, ..) &&
+              !def.name.is_empty() &&
+              !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+              is_local_pkg(def.pkg, pkg) {
+              let target = resolve_local_alias_name(
+                def.name,
+                pkg,
+                local_type_aliases,
+              )
+              pub_all_types[target] = true
+              constructed_types[target] = true
+              ty_names[def.name] = true
+              ty_names[target] = true
+              mark_struct_fields_all(target)
+            }
+            visit(x)
+          }
+          ConsHead(head~, tail~, label~) => {
+            if label is Some(lt) {
+              collect_ty_local_refs(lt, pkg, ty_names)
+            }
+            visit(head)
+            visit(tail)
+          }
+          CallTupled(callee~, args~) => {
+            visit(callee)
+            visit(args)
+          }
+          LabelName(label~) => collect_ty_local_refs(label, pkg, ty_names)
+          FieldGet(expr=x, label~) => {
+            collect_ty_local_refs(label, pkg, ty_names)
+            visit(x)
+          }
+          CompileError(..) => ()
+        }
+      ConstValue(ty=cty, ..) => collect_ty_local_refs(cty, pkg, ty_names)
+      Ascribe(expr=inner, target_ty~, ..) => {
+        collect_ty_local_refs(target_ty, pkg, ty_names)
+        visit(inner)
+      }
+      AsTrait(expr=inner, trait_id~, ..) => {
+        if !trait_id.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(trait_id.pkg, trait_id.name) &&
+          is_local_pkg(trait_id.pkg, pkg) {
+          ty_names[trait_id.name] = true
+        }
+        visit(inner)
+      }
+      IsPat(expr=inner, pat~, ..) => {
+        collect_pat_local_refs(
+          pat,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+        visit(inner)
+      }
+      TupleIndex(tuple=inner, ..) => {
+        if normalize_spine_for_lower(inner.ty()) is Named(def~, ..) &&
+          !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          if local_tuple_structs.contains(target) {
+            pub_all_types[target] = true
+            ty_names[def.name] = true
+            ty_names[target] = true
+          }
+        }
+        visit(inner)
+      }
+      Unary(expr=inner, ..)
+      | NamedTupleField(record=inner, ..)
+      | TryBang(body=inner, ..)
+      | Raise(value=inner, ..) => visit(inner)
+      Binary(lhs~, rhs~, ..) | Index(target=lhs, index=rhs, ..) => {
+        visit(lhs)
+        visit(rhs)
+      }
+      Call(callee~, args~, ..) => {
+        visit(callee)
+        for a in args {
+          visit(a.1)
+        }
+      }
+      Tuple(elems~, ..) | Array(elems~, ..) | Continue(args=elems, ..) =>
+        for el in elems {
+          visit(el)
+        }
+      NamedTuple(fields~, ..) =>
+        for f in fields {
+          visit(f.1)
+        }
+      NamedTupleUpdate(base~, updates~, ..) => {
+        visit(base)
+        for u in updates {
+          visit(u.1)
+        }
+      }
+      Lambda(params~, body~, ..) => {
+        for p in params {
+          collect_ty_local_refs(p.ty, pkg, ty_names)
+          if p.kind is Defaulted(de) {
+            visit(de)
+          }
+        }
+        visit(body)
+      }
+      Let(ty=bty, val~, body~, ..) => {
+        collect_ty_local_refs(bty, pkg, ty_names)
+        visit(val)
+        visit(body)
+      }
+      LetPat(pat~, val~, body~, ..) => {
+        collect_pat_local_refs(
+          pat,
+          pkg,
+          ctor_to_enum,
+          pub_all_types,
+          accessed_fields,
+          ty_names,
+        )
+        visit(val)
+        visit(body)
+      }
+      LetFn(params~, ret~, err~, fn_body~, body~, ..) => {
+        for p in params {
+          collect_ty_local_refs(p.ty, pkg, ty_names)
+          if p.kind is Defaulted(de) {
+            visit(de)
+          }
+        }
+        collect_ty_local_refs(ret, pkg, ty_names)
+        if err is Some(er) {
+          collect_err_local_refs(er, pkg, ty_names)
+        }
+        visit(fn_body)
+        visit(body)
+      }
+      Assign(target~, value~, ..) => {
+        if target is Field(record~, name~, ..) &&
+          normalize_spine_for_lower(record.ty()) is Named(def~, ..) &&
+          !def.name.is_empty() &&
+          !is_unshadowed_builtin_type_ref(def.pkg, def.name) &&
+          is_local_pkg(def.pkg, pkg) {
+          let target_name = resolve_local_alias_name(
+            def.name,
+            pkg,
+            local_type_aliases,
+          )
+          record_accessed_field(mutated_fields, target_name, name)
+        }
+        visit(target)
+        visit(value)
+      }
+      Seq(stmts~, last~, ..) | Block(stmts~, last~, ..) => {
+        for s in stmts {
+          visit(s)
+        }
+        visit(last)
+      }
+      Guard(cond~, otherwise~, body~, ..) => {
+        visit(cond)
+        if otherwise is Some(o) {
+          visit(o)
+        }
+        visit(body)
+      }
+      Defer(expr=d, body~, ..) | While(cond=d, body~, ..) => {
+        visit(d)
+        visit(body)
+      }
+      If(cond~, then_~, else_~, ..) => {
+        visit(cond)
+        visit(then_)
+        if else_ is Some(el) {
+          visit(el)
+        }
+      }
+      Match(scrut~, arms~, ..) => {
+        visit(scrut)
+        for a in arms {
+          collect_pat_local_refs(
+            a.pat,
+            pkg,
+            ctor_to_enum,
+            pub_all_types,
+            accessed_fields,
+            ty_names,
+          )
+          if a.guard_ is Some(g) {
+            visit(g)
+          }
+          visit(a.body)
+        }
+      }
+      Try(body~, catch_~, noraise_~, ..) => {
+        visit(body)
+        for a in catch_ {
+          collect_pat_local_refs(
+            a.pat,
+            pkg,
+            ctor_to_enum,
+            pub_all_types,
+            accessed_fields,
+            ty_names,
+          )
+          if a.guard_ is Some(g) {
+            visit(g)
+          }
+          visit(a.body)
+        }
+        if noraise_ is Some(nr) {
+          for a in nr {
+            collect_pat_local_refs(
+              a.pat,
+              pkg,
+              ctor_to_enum,
+              pub_all_types,
+              accessed_fields,
+              ty_names,
+            )
+            if a.guard_ is Some(g) {
+              visit(g)
+            }
+            visit(a.body)
+          }
+        }
+      }
+      Slice(target~, start~, end~, ..) => {
+        visit(target)
+        if start is Some(s) {
+          visit(s)
+        }
+        if end is Some(ee) {
+          visit(ee)
+        }
+      }
+      MapLit(entries~, ..) =>
+        for pair in entries {
+          visit(pair.1)
+        }
+      Interp(parts~, ..) =>
+        for p in parts {
+          if p is Expr(pe) {
+            visit(pe)
+          }
+        }
+      For(inits~, cond~, steps~, body~, else_~, ..) => {
+        for it in inits {
+          collect_ty_local_refs(it.1, pkg, ty_names)
+          visit(it.2)
+        }
+        if cond is Some(c) {
+          visit(c)
+        }
+        for st in steps {
+          visit(st.1)
+        }
+        visit(body)
+        if else_ is Some(el) {
+          visit(el)
+        }
+      }
+      ForEach(pats~, iter~, body~, else_~, ..) => {
+        for p in pats {
+          collect_pat_local_refs(
+            p,
+            pkg,
+            ctor_to_enum,
+            pub_all_types,
+            accessed_fields,
+            ty_names,
+          )
+        }
+        visit(iter)
+        visit(body)
+        if else_ is Some(el) {
+          visit(el)
+        }
+      }
+      Return(value~, ..) | Break(value~, ..) => if value is Some(v) { visit(v) }
+      Lit(_, ..) | Local(_, ..) | Hole(..) | Passthrough(..) | Raw(..) => ()
+    }
+  }
+  visit(expr)
+}
+
+///|
+/// Computes the full transitive export reachability closure of all public
+/// `#graft.monomorph` templates and public `HktImpl`/`AssocImpl` method bodies in `elab_pkg`.
+fn compute_mono_export_reach(
+  elab_pkg : @elab.ElabPackageResult,
+) -> MonoExportReach {
+  let pkg = elab_pkg.pkg_name
+  let local_non_test_paths : Map[String, Bool] = Map([])
+  let local_enums : Map[String, Bool] = Map([])
+  let local_tuple_structs : Map[String, Bool] = Map([])
+  let local_struct_fields : Map[String, Array[String]] = Map([])
+  let local_type_aliases : Map[String, @sema.Ty] = Map([])
+  let ctor_to_enum : Map[String, String] = Map([])
+  let local_runtime_decls : Array[@elab.CoreDecl] = []
+  let pub_hkt_bodies : Array[@elab.CoreExpr] = []
+
+  let local_shadow_types : Map[String, Bool] = Map([])
+  let local_shadow_vals : Map[String, Bool] = Map([])
+  for file in elab_pkg.files {
+    if file.is_test_file {
+      continue
+    }
+    local_non_test_paths[file.path] = true
+    for d in file.decls {
+      local_runtime_decls.push(d)
+      match d {
+        Struct(name~, fields~, ..) => {
+          local_shadow_types[name] = true
+          local_struct_fields[name] = fields.map(fn(f) { f.name })
+        }
+        TypeAlias(name~, target~, ..) => {
+          local_shadow_types[name] = true
+          local_type_aliases[name] = target
+        }
+        AssocTrait(name~, ..) | HktTrait(name~, ..) =>
+          local_shadow_types[name] = true
+        TupleStruct(name~, ..) => {
+          local_shadow_types[name] = true
+          local_tuple_structs[name] = true
+          ctor_to_enum[name] = name
+        }
+        Enum(name~, variants~, ..) => {
+          local_enums[name] = true
+          local_shadow_types[name] = true
+          for v in variants {
+            ctor_to_enum[v.name] = name
+          }
+        }
+        Func(owner=None, name~, ..)
+        | ExternFunc(name~, ..)
+        | Const(name~, ..)
+        | Let(name~, ..) => local_shadow_vals[name] = true
+        HktImpl(vis~, methods~, ..) | AssocImpl(vis~, methods~, ..) if is_public_vis(
+          vis,
+        ) =>
+          for m in methods {
+            if m is Func(params~, body~, ..) {
+              for p in params {
+                if p.kind is Defaulted(de) {
+                  pub_hkt_bodies.push(de)
+                }
+              }
+              pub_hkt_bodies.push(body)
+            }
+          }
+        _ => ()
+      }
+    }
+  }
+  for id in elab_pkg.match_env.decl_ids() {
+    if is_local_pkg(id.pkg, pkg) && !id.name.is_empty() {
+      local_shadow_types[id.name] = true
+    }
+  }
+
+  let local_mono_by_key : Map[String, @elab.CoreDecl] = Map([])
+  let worklist : Array[@elab.CoreDecl] = []
+  let visited_mono : Map[String, Bool] = Map([])
+  for mt in elab_pkg.mono_templates {
+    let mt_file = mt.span().file
+    if !elab_pkg.files.is_empty() &&
+      !mt_file.is_empty() &&
+      !local_non_test_paths.contains(mt_file) {
+      continue
+    }
+    if mt is Func(vis~, owner~, name~, type_params~, attrs~, ..) {
+      let fk = fn_owner_key(owner, name)
+      local_mono_by_key[fk] = mt
+      if owner is None {
+        local_shadow_vals[name] = true
+      }
+      let is_exported_template = is_public_vis(vis) &&
+        (has_graft_attr(attrs, "monomorph") || !type_params.is_empty())
+      if is_exported_template && !visited_mono.contains(fk) {
+        visited_mono[fk] = true
+        worklist.push(mt)
+      }
+    }
+  }
+  given shadows : LocalShadowSet = {
+    types: local_shadow_types,
+    vals: local_shadow_vals,
+  }
+
+  let priv_mono_keys : Map[String, Bool] = Map([])
+  let runtime_vals : Map[String, Bool] = Map([])
+  let pub_all_types : Map[String, Bool] = Map([])
+  let constructed_types : Map[String, Bool] = Map([])
+  let accessed_fields : Map[String, Map[String, Bool]] = Map([])
+  let mutated_fields : Map[String, Map[String, Bool]] = Map([])
+  let pub_types : Map[String, Bool] = Map([])
+
+  let impl_constructed_types : Map[String, Bool] = Map([])
+  let impl_accessed_fields : Map[String, Map[String, Bool]] = Map([])
+  let impl_mutated_fields : Map[String, Map[String, Bool]] = Map([])
+
+  // Helper to scan a single expression and enqueue newly discovered private monomorph helpers.
+  let scan_expr_into = fn(
+    expr : @elab.CoreExpr,
+    dst_constructed : Map[String, Bool],
+    dst_accessed : Map[String, Map[String, Bool]],
+    dst_mutated : Map[String, Map[String, Bool]],
+  ) -> Unit {
+    let val_refs : Map[String, Bool] = Map([])
+    collect_expr_local_refs(
+      expr,
+      pkg,
+      local_enums,
+      local_tuple_structs,
+      local_struct_fields,
+      local_type_aliases,
+      ctor_to_enum,
+      val_refs,
+      pub_all_types,
+      dst_constructed,
+      dst_accessed,
+      dst_mutated,
+      pub_types,
+    )
+    for vname, _ in val_refs {
+      match local_mono_by_key.get(vname) {
+        Some(callee_decl) => {
+          if callee_decl is Func(vis~, ..) && is_private_vis(vis) {
+            priv_mono_keys[vname] = true
+          }
+          if !visited_mono.contains(vname) {
+            visited_mono[vname] = true
+            worklist.push(callee_decl)
+          }
+        }
+        None => runtime_vals[vname] = true
+      }
+    }
+  }
+  let scan_template_expr = fn(expr : @elab.CoreExpr) -> Unit {
+    scan_expr_into(expr, constructed_types, accessed_fields, mutated_fields)
+  }
+
+  let encap_info = build_local_encap_info(local_runtime_decls)
+  for hb in pub_hkt_bodies {
+    if expr_uses_encapsulated_local_type(
+      hb,
+      pkg,
+      elab_pkg.sema_env,
+      encap_info,
+    ) {
+      continue
+    }
+    scan_expr_into(
+      hb,
+      impl_constructed_types,
+      impl_accessed_fields,
+      impl_mutated_fields,
+    )
+  }
+
+  let mut wi = 0
+  while wi < worklist.length() {
+    let decl = worklist[wi]
+    wi += 1
+    if decl is Func(owner~, where_bounds~, params~, ret~, err~, body~, ..) {
+      if owner is Some(o) && !is_unshadowed_builtin_type_ref("", o) {
+        pub_types[o] = true
+      }
+      for wb in where_bounds {
+        collect_where_local_refs(wb, pkg, pub_types)
+      }
+      for p in params {
+        collect_ty_local_refs(p.ty, pkg, pub_types)
+        if p.kind is Defaulted(de) {
+          scan_template_expr(de)
+        }
+      }
+      collect_ty_local_refs(ret, pkg, pub_types)
+      collect_err_local_refs(err, pkg, pub_types)
+      scan_template_expr(body)
+    }
+  }
+
+  // Expand local `TypeAlias` targets into `pub_all_types`, `constructed_types`,
+  // `accessed_fields`, and `mutated_fields` (covers patterns and direct alias uses).
+  let pub_all_keys : Array[String] = []
+  for k, _ in pub_all_types {
+    pub_all_keys.push(k)
+  }
+  for k in pub_all_keys {
+    let t = resolve_local_alias_name(k, pkg, local_type_aliases)
+    if t != k {
+      pub_all_types[t] = true
+      pub_types[t] = true
+    }
+  }
+  let constructed_keys : Array[String] = []
+  for k, _ in constructed_types {
+    constructed_keys.push(k)
+  }
+  for k in constructed_keys {
+    let t = resolve_local_alias_name(k, pkg, local_type_aliases)
+    if t != k {
+      constructed_types[t] = true
+      pub_all_types[t] = true
+      pub_types[t] = true
+    }
+  }
+  let accessed_entries : Array[(String, Map[String, Bool])] = []
+  for k, fs in accessed_fields {
+    accessed_entries.push((k, fs))
+  }
+  for entry in accessed_entries {
+    let t = resolve_local_alias_name(entry.0, pkg, local_type_aliases)
+    if t != entry.0 {
+      pub_all_types[t] = true
+      pub_types[t] = true
+      for fname, _ in entry.1 {
+        record_accessed_field(accessed_fields, t, fname)
+      }
+    }
+  }
+  let mutated_entries : Array[(String, Map[String, Bool])] = []
+  for k, fs in mutated_fields {
+    mutated_entries.push((k, fs))
+  }
+  for entry in mutated_entries {
+    let t = resolve_local_alias_name(entry.0, pkg, local_type_aliases)
+    if t != entry.0 {
+      pub_all_types[t] = true
+      pub_types[t] = true
+      for fname, _ in entry.1 {
+        record_accessed_field(mutated_fields, t, fname)
+      }
+    }
+  }
+
+  // Fixed-point closure over signatures of promoted private runtime declarations:
+  // MoonBit requires every type mentioned in a `pub` signature (or `pub(all)` struct/enum
+  // field/variant) to also be `pub`.
+  let mut changed = true
+  while changed {
+    changed = false
+    let before_count = pub_types.length()
+    for d in local_runtime_decls {
+      match d {
+        Func(
+          vis~,
+          owner~,
+          name~,
+          where_bounds~,
+          params~,
+          ret~,
+          err~,
+          ..
+        ) if is_private_vis(vis) &&
+          runtime_vals.contains(fn_owner_key(owner, name)) => {
+          if owner is Some(o) && !is_unshadowed_builtin_type_ref("", o) {
+            pub_types[o] = true
+          }
+          for wb in where_bounds {
+            collect_where_local_refs(wb, pkg, pub_types)
+          }
+          for p in params {
+            collect_ty_local_refs(p.ty, pkg, pub_types)
+          }
+          collect_ty_local_refs(ret, pkg, pub_types)
+          collect_err_local_refs(err, pkg, pub_types)
+        }
+        ExternFunc(vis~, name~, params~, ret~, ..) if is_private_vis(vis) &&
+          runtime_vals.contains(name) => {
+          for p in params {
+            collect_ty_local_refs(p.ty, pkg, pub_types)
+          }
+          collect_ty_local_refs(ret, pkg, pub_types)
+        }
+        Const(vis~, name~, ty~, ..) if is_private_vis(vis) &&
+          runtime_vals.contains(name) =>
+          collect_ty_local_refs(ty, pkg, pub_types)
+        Let(vis~, name~, ty~, value~, ..) if is_private_vis(vis) &&
+          runtime_vals.contains(name) =>
+          match ty {
+            Some(t) => collect_ty_local_refs(t, pkg, pub_types)
+            None => collect_ty_local_refs(value.ty(), pkg, pub_types)
+          }
+        TypeAlias(vis~, name~, target~, ..) if is_private_vis(vis) &&
+          (pub_types.contains(name) || pub_all_types.contains(name)) =>
+          collect_ty_local_refs(target, pkg, pub_types)
+        Struct(vis~, name~, fields~, ..) if is_private_vis(vis) &&
+          pub_all_types.contains(name) =>
+          for f in fields {
+            collect_ty_local_refs(f.ty, pkg, pub_types)
+          }
+        TupleStruct(vis~, name~, elems~, ..) if is_private_vis(vis) &&
+          pub_all_types.contains(name) =>
+          for e in elems {
+            collect_ty_local_refs(e, pkg, pub_types)
+          }
+        Enum(vis~, name~, variants~, ..) if is_private_vis(vis) &&
+          pub_all_types.contains(name) =>
+          for v in variants {
+            for p in v.params {
+              collect_ty_local_refs(p.ty, pkg, pub_types)
+            }
+          }
+        _ => ()
+      }
+    }
+    if pub_types.length() > before_count {
+      changed = true
+    }
+  }
+
+  let priv_erased_types : Map[String, Bool] = Map([])
+  let erased_pub_types : Array[String] = []
+  let erased_pub_all_types : Array[String] = []
+  for name, _ in pub_types {
+    if lookup_erased_type_id({ pkg, name, }, elab_pkg.sema_env, pkg) is Some(et) {
+      erased_pub_types.push(name)
+      if !et.is_pub() {
+        priv_erased_types[name] = true
+      }
+    }
+  }
+  for name, _ in pub_all_types {
+    if lookup_erased_type_id({ pkg, name, }, elab_pkg.sema_env, pkg) is Some(et) {
+      erased_pub_all_types.push(name)
+      if !et.is_pub() {
+        priv_erased_types[name] = true
+      }
+    }
+  }
+  for name in erased_pub_types {
+    pub_types.remove(name)
+  }
+  for name in erased_pub_all_types {
+    pub_all_types.remove(name)
+  }
+
+  {
+    priv_mono_keys,
+    runtime_vals,
+    pub_all_types,
+    constructed_types,
+    accessed_fields,
+    mutated_fields,
+    pub_types,
+    priv_erased_types,
+  }
+}
+
+///|
+/// Auto-promotes private runtime declarations in a non-test `.gmbt` file that are
+/// transitively required by exported `#graft.monomorph` / HKT / AssocImpl templates to
+/// `#doc(hidden) pub` (or `#doc(hidden) pub(all)` for package-private types WITHOUT
+/// explicit `priv` fields).
+/// NEVER strips explicit `priv` fields or widens `PubReadonly` (`pub struct`/`pub enum`)
+/// or structs with explicit `priv` fields to `pub(all)`; emits `E-MONO-VISIBILITY`
+/// diagnostics instead to preserve encapsulation.
+fn promote_decls_for_mono_export(
+  decls : Array[@elab.CoreDecl],
+  reach : MonoExportReach,
+  sema_env : @sema.Env,
+  current_pkg : String,
+) -> #(
+  decls : Array[@elab.CoreDecl],
+  hidden_decls : Map[String, Bool],
+  errors : Array[LowerError],
+) {
+  let out : Array[@elab.CoreDecl] = []
+  let hidden_decls : Map[String, Bool] = Map([])
+  let errors : Array[LowerError] = []
+  let is_erased = fn(name : String) -> Bool {
+    is_erased_type_id({ pkg: current_pkg, name, }, sema_env, current_pkg)
+  }
+  for d in decls {
+    let promoted : @elab.CoreDecl = match d {
+      Func(
+        vis~,
+        owner~,
+        name~,
+        type_params~,
+        where_bounds~,
+        params~,
+        ret~,
+        err~,
+        is_async~,
+        is_nocancel~,
+        body~,
+        attrs~,
+        docs~,
+        span~,
+      ) if is_private_vis(vis) &&
+        reach.runtime_vals.contains(fn_owner_key(owner, name)) =>
+        @elab.CoreDecl::Func(
+          vis=@syn.Visibility::PubReadonly,
+          owner~,
+          name~,
+          type_params~,
+          where_bounds~,
+          params~,
+          ret~,
+          err~,
+          is_async~,
+          is_nocancel~,
+          body~,
+          attrs=with_doc_hidden_attr(attrs),
+          docs~,
+          span~,
+        )
+      ExternFunc(
+        vis~,
+        abi~,
+        name~,
+        params~,
+        ret~,
+        symbol~,
+        attrs~,
+        docs~,
+        span~
+      ) if is_private_vis(vis) && reach.runtime_vals.contains(name) => {
+        hidden_decls[name] = true
+        @elab.CoreDecl::ExternFunc(
+          vis=@syn.Visibility::PubReadonly,
+          abi~,
+          name~,
+          params~,
+          ret~,
+          symbol~,
+          attrs~,
+          docs~,
+          span~,
+        )
+      }
+      Const(vis~, name~, ty~, value~, attrs~, docs~, span~) if is_private_vis(
+        vis,
+      ) &&
+        reach.runtime_vals.contains(name) => {
+        hidden_decls[name] = true
+        @elab.CoreDecl::Const(
+          vis=@syn.Visibility::PubReadonly,
+          name~,
+          ty~,
+          value~,
+          attrs~,
+          docs~,
+          span~,
+        )
+      }
+      Let(vis~, name~, ty~, value~, attrs~, docs~, span~) if is_private_vis(
+        vis,
+      ) &&
+        reach.runtime_vals.contains(name) => {
+        hidden_decls[name] = true
+        @elab.CoreDecl::Let(
+          vis=@syn.Visibility::PubReadonly,
+          name~,
+          ty~,
+          value~,
+          attrs~,
+          docs~,
+          span~,
+        )
+      }
+      TypeAlias(
+        vis~,
+        name~,
+        type_params~,
+        target~,
+        attrs~,
+        docs~,
+        span~
+      ) if is_private_vis(vis) &&
+        !is_erased(name) &&
+        find_erased_type_in_ty(target, sema_env, current_pkg) is None &&
+        (reach.pub_types.contains(name) ||
+          reach.pub_all_types.contains(name)) => {
+        hidden_decls[name] = true
+        @elab.CoreDecl::TypeAlias(
+          vis=@syn.Visibility::PubReadonly,
+          name~,
+          type_params~,
+          target~,
+          attrs~,
+          docs~,
+          span~,
+        )
+      }
+      Struct(
+        vis~,
+        name~,
+        type_params~,
+        fields~,
+        attrs~,
+        docs~,
+        span~
+      ) if !is_erased(name) => {
+        let priv_field_names : Map[String, Bool] = Map([])
+        for f in fields {
+          if f.vis is Private {
+            priv_field_names[f.name] = true
+          }
+        }
+        let has_priv_field = !priv_field_names.is_empty()
+        let mut accessed_priv_field : String? = None
+        if reach.accessed_fields.get(name) is Some(af) {
+          for fname, _ in af {
+            if priv_field_names.contains(fname) {
+              accessed_priv_field = Some(fname)
+              break
+            }
+          }
+        }
+        let mut mutated_field : String? = None
+        if reach.mutated_fields.get(name) is Some(mf) {
+          for fname, _ in mf {
+            if mutated_field is None {
+              mutated_field = Some(fname)
+            }
+            if accessed_priv_field is None && priv_field_names.contains(fname) {
+              accessed_priv_field = Some(fname)
+            }
+          }
+        }
+        let is_constructed = reach.constructed_types.contains(name)
+        if is_private_type_vis(vis) && reach.pub_all_types.contains(name) {
+          if has_priv_field {
+            errors.push(
+              EmitFailed(
+                code="E-MONO-VISIBILITY",
+                message=@graft_macros.fmt_str!(
+                  "public monomorphized body accesses or constructs struct '{:s}' which has explicit `priv` fields; encapsulate access in a helper function instead of exposing private fields across packages",
+                  name,
+                ),
+                span~,
+              ),
+            )
+            d
+          } else {
+            @elab.CoreDecl::Struct(
+              vis=@syn.Visibility::PubAll,
+              name~,
+              type_params~,
+              fields~,
+              attrs=with_doc_hidden_attr(attrs),
+              docs~,
+              span~,
+            )
+          }
+        } else if is_private_type_vis(vis) && reach.pub_types.contains(name) {
+          @elab.CoreDecl::Struct(
+            vis=@syn.Visibility::Default,
+            name~,
+            type_params~,
+            fields~,
+            attrs=with_doc_hidden_attr(attrs),
+            docs~,
+            span~,
+          )
+        } else if vis is Default && reach.pub_all_types.contains(name) {
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body constructs or accesses abstract `struct {:s}` across packages; declare `pub(all) struct` or delegate to a `pub` helper function",
+                name,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else if vis is PubReadonly &&
+          (is_constructed ||
+          accessed_priv_field is Some(_) ||
+          mutated_field is Some(_)) {
+          let detail = match accessed_priv_field {
+            Some(pf) =>
+              @graft_macros.fmt_str!(
+                "accesses `priv` field '{:s}' of `pub struct {:s}`",
+                pf,
+                name,
+              )
+            None =>
+              match mutated_field {
+                Some(mf) =>
+                  @graft_macros.fmt_str!(
+                    "mutates field '{:s}' of read-only `pub struct {:s}`",
+                    mf,
+                    name,
+                  )
+                None =>
+                  @graft_macros.fmt_str!(
+                    "constructs read-only `pub struct {:s}`",
+                    name,
+                  )
+              }
+          }
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body {:s} across packages; declare `pub(all) struct` or delegate to a `pub` helper function",
+                detail,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else if vis is PubAll &&
+          ((is_constructed && has_priv_field) || accessed_priv_field is Some(_)) {
+          let detail = match accessed_priv_field {
+            Some(pf) =>
+              @graft_macros.fmt_str!(
+                "accesses `priv` field '{:s}' of `struct {:s}`",
+                pf,
+                name,
+              )
+            None =>
+              @graft_macros.fmt_str!(
+                "constructs `struct {:s}` which has `priv` fields",
+                name,
+              )
+          }
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body {:s} across packages; delegate to a `pub` helper function",
+                detail,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else {
+          d
+        }
+      }
+      TupleStruct(
+        vis~,
+        name~,
+        type_params~,
+        elems~,
+        attrs~,
+        docs~,
+        span~
+      ) if !is_erased(name) =>
+        if is_private_type_vis(vis) && reach.pub_all_types.contains(name) {
+          @elab.CoreDecl::TupleStruct(
+            vis=@syn.Visibility::PubAll,
+            name~,
+            type_params~,
+            elems~,
+            attrs=with_doc_hidden_attr(attrs),
+            docs~,
+            span~,
+          )
+        } else if is_private_type_vis(vis) && reach.pub_types.contains(name) {
+          @elab.CoreDecl::TupleStruct(
+            vis=@syn.Visibility::Default,
+            name~,
+            type_params~,
+            elems~,
+            attrs=with_doc_hidden_attr(attrs),
+            docs~,
+            span~,
+          )
+        } else if vis is Default && reach.pub_all_types.contains(name) {
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body constructs or accesses abstract `struct {:s}` across packages; declare `pub(all) struct` or delegate to a `pub` helper function",
+                name,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else if vis is PubReadonly && reach.constructed_types.contains(name) {
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body constructs read-only `pub struct {:s}` across packages; declare `pub(all) struct` or delegate to a `pub` helper function",
+                name,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else {
+          d
+        }
+      Enum(
+        vis~,
+        name~,
+        type_params~,
+        variants~,
+        is_error~,
+        attrs~,
+        docs~,
+        span~
+      ) if !is_erased(name) =>
+        if is_private_type_vis(vis) && reach.pub_all_types.contains(name) {
+          @elab.CoreDecl::Enum(
+            vis=@syn.Visibility::PubAll,
+            name~,
+            type_params~,
+            variants~,
+            is_error~,
+            attrs=with_doc_hidden_attr(attrs),
+            docs~,
+            span~,
+          )
+        } else if is_private_type_vis(vis) && reach.pub_types.contains(name) {
+          @elab.CoreDecl::Enum(
+            vis=@syn.Visibility::Default,
+            name~,
+            type_params~,
+            variants~,
+            is_error~,
+            attrs=with_doc_hidden_attr(attrs),
+            docs~,
+            span~,
+          )
+        } else if vis is Default && reach.pub_all_types.contains(name) {
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body constructs or pattern-matches abstract `enum {:s}` across packages; declare `pub(all) enum` or delegate to a `pub` helper function",
+                name,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else if vis is PubReadonly && reach.constructed_types.contains(name) {
+          errors.push(
+            EmitFailed(
+              code="E-MONO-VISIBILITY",
+              message=@graft_macros.fmt_str!(
+                "public monomorphized body constructs read-only `pub enum {:s}` across packages; declare `pub(all) enum` or delegate to a `pub` helper function",
+                name,
+              ),
+              span~,
+            ),
+          )
+          d
+        } else {
+          d
+        }
+      other => other
+    }
+    out.push(promoted)
+  }
+  #(decls = out, hidden_decls~, errors~)
+}

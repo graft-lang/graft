@@ -1,0 +1,1145 @@
+///|
+/// Graft-native go-to-definition (`handle_native_definition`):
+/// 1. Macro `#@pkg.attr`, `@pkg.expr!`, `@pkg.tag$|` definitions
+/// 2. Erased `#graft.monomorph` free functions & inherent `Owner::method` templates
+/// 3. Local Match Type arm binders, type params, and cross-file Match Type / TypeAlias defs
+/// 4. NamedTuple `.field` definitions across arbitrary dot chains, sibling aliases, and `#(..base)` spreads
+/// 5. `using` / `given` implicit witness definitions (both `GivenStmt` and enclosing `UsingClause` params)
+
+///|
+/// Finds the defining field token for `field_name` inside a `NamedTupleType` or
+/// `NamedTupleExpr` node using `@cst.extract_named_tuple_type_fields` /
+/// `@cst.extract_named_tuple_expr_fields` (never matching value references).
+fn find_named_tuple_field_token_in(
+  node : @coppice.SyntaxNode,
+  field_name : String,
+) -> @coppice.SyntaxToken? {
+  let nk = @cst.GKind::from_raw(node.kind())
+  let target_range : @coppice.TextRange? = if nk == NamedTupleType {
+    let mut hit : @coppice.TextRange? = None
+    for f in @cst.extract_named_tuple_type_fields(node) {
+      if !f.is_splice && f.name == field_name {
+        hit = Some(f.name_range)
+        break
+      }
+    }
+    hit
+  } else if nk == NamedTupleExpr {
+    let mut hit : @coppice.TextRange? = None
+    for f in @cst.extract_named_tuple_expr_fields(node) {
+      if !f.is_splice && f.name == field_name {
+        hit = Some(f.name_range)
+        break
+      }
+    }
+    hit
+  } else {
+    None
+  }
+  guard target_range is Some(tr) else { return None }
+  for el in node.descendants_with_tokens() {
+    if el is Token(tok) && tok.text_range() == tr {
+      return Some(tok)
+    }
+  }
+  None
+}
+
+///|
+/// Finds a field definition inside a `type Alias = #(...)` declaration in the
+/// current package, following `..BaseAlias` spreads with cycle protection.
+fn find_field_in_pkg_type_alias(
+  parsed : @cst.CstParseResult,
+  alias_name : String,
+  field_name : String,
+  visited : Map[String, Bool],
+) using (db : LspDb, st : DocState) -> Json? {
+  if visited.contains(alias_name) {
+    return None
+  }
+  visited[alias_name] = true
+  guard find_type_alias_item_in_pkg(parsed, alias_name) is Some(
+    #(uri = def_uri, line_index = def_lidx, node~, def_tok = _)
+  ) else {
+    return None
+  }
+  guard find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) else {
+    return None
+  }
+  if find_named_tuple_field_token_in(nt, field_name) is Some(ftok) {
+    return Some(token_client_loc_json(def_uri, ftok, def_lidx))
+  }
+  for f in @cst.extract_named_tuple_type_fields(nt) {
+    if f.is_splice {
+      let base_alias = trim_cst_text(f.ty_text)
+      if !base_alias.is_empty() &&
+        find_field_in_pkg_type_alias(
+          parsed,
+          base_alias,
+          field_name,
+          visited,
+        ) is Some(loc) {
+        return Some(loc)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Follows `#(..base)` spreads inside a `NamedTupleExpr` to find the defining
+/// field token of `field_name` in the enclosing item (with cycle protection).
+fn find_field_in_named_tuple_expr_or_spreads(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  nt_expr : @coppice.SyntaxNode,
+  field_name : String,
+  offset : @coppice.TextSize,
+  visited_vars : Map[String, Bool],
+) using (db : LspDb, st : DocState) -> Json? {
+  if find_named_tuple_field_token_in(nt_expr, field_name) is Some(ftok) {
+    return Some(token_client_loc_json(uri, ftok, parsed.line_index))
+  }
+  for f in @cst.extract_named_tuple_expr_fields(nt_expr) {
+    if f.is_splice && f.value_node is Some(vnode) {
+      if @cst.GKind::from_raw(vnode.kind()) == NamedTupleExpr {
+        if find_field_in_named_tuple_expr_or_spreads(
+          parsed,
+          uri,
+          vnode,
+          field_name,
+          offset,
+          visited_vars,
+        ) is Some(loc) {
+          return Some(loc)
+        }
+      } else if extract_single_ident_from_node(vnode) is Some(base_var) {
+        if find_named_tuple_var_field_def(
+          parsed,
+          uri,
+          base_var,
+          field_name,
+          offset,
+          visited_vars,
+        ) is Some(loc) {
+          return Some(loc)
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+fn find_field_in_type_node_or_spreads(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  nt : @coppice.SyntaxNode,
+  field_name : String,
+  visited : Map[String, Bool],
+) using (db : LspDb, st : DocState) -> Json? {
+  if find_named_tuple_field_token_in(nt, field_name) is Some(ftok) {
+    return Some(token_client_loc_json(uri, ftok, parsed.line_index))
+  }
+  for f in @cst.extract_named_tuple_type_fields(nt) {
+    if f.is_splice {
+      let base_alias = trim_cst_text(f.ty_text)
+      if !base_alias.is_empty() &&
+        find_field_in_pkg_type_alias(
+          parsed,
+          base_alias,
+          field_name,
+          visited,
+        ) is Some(loc) {
+        return Some(loc)
+      }
+    }
+  }
+  None
+}
+
+///|
+fn extract_plain_type_alias_from_param(node : @coppice.SyntaxNode) -> String? {
+  let mut saw_colon = false
+  let mut name : String? = None
+  for el in node.descendants_with_tokens() {
+    if el is Token(tok) && !@cst.GKind::from_raw(tok.kind()).is_trivia() {
+      let tk = @cst.GKind::from_raw(tok.kind())
+      if !saw_colon {
+        if tk == Colon {
+          saw_colon = true
+        } else if tk == Eq {
+          return None
+        }
+        continue
+      }
+      if tk == LBracket || tk == Eq || tk == Comma || tk == RParen {
+        return if tk == LBracket { None } else { name }
+      }
+      if name is None && tk == UpperIdent {
+        name = Some(tok.text())
+      }
+    }
+  }
+  name
+}
+
+///|
+fn find_field_in_type_str_or_alias(
+  parsed : @cst.CstParseResult,
+  ty_str : String,
+  field_name : String,
+  visited : Map[String, Bool],
+) using (db : LspDb, st : DocState) -> Json? {
+  if extract_owner_type_name_from_str(ty_str) is Some(tname) &&
+    !ty_str.contains("[") {
+    return find_field_in_pkg_type_alias(parsed, tname, field_name, visited)
+  }
+  None
+}
+
+///|
+/// Resolves the defining field token for `recv_name.field_name` strictly via
+/// `recv_name`'s lexical declaration (`Param`, `LetStmt`), its `#(..base)` spreads,
+/// or its same-package `type Alias = #(...)`. Never jumps to unrelated NamedTuples.
+fn find_named_tuple_var_field_def(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  recv_name : String,
+  field_name : String,
+  offset : @coppice.TextSize,
+  visited_vars : Map[String, Bool],
+) using (db : LspDb, st : DocState) -> Json? {
+  if visited_vars.contains(recv_name) {
+    return None
+  }
+  visited_vars[recv_name] = true
+  guard find_enclosing_item(parsed.root, offset) is Some(item) else {
+    return None
+  }
+  let mut best_loc : Json? = None
+  let mut alias_hint : String? = None
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    let nk = @cst.GKind::from_raw(node.kind())
+    if nk == Param && !is_fn_type_using_param(node) {
+      let mut pname = ""
+      let mut ptok_opt : @coppice.SyntaxToken? = None
+      for cel in node.children_with_tokens() {
+        if cel is Token(t) && @cst.GKind::from_raw(t.kind()) == Ident {
+          pname = t.text()
+          ptok_opt = Some(t)
+          break
+        }
+      }
+      if pname == recv_name {
+        if find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) {
+          if find_field_in_type_node_or_spreads(
+            parsed,
+            uri,
+            nt,
+            field_name,
+            Map([]),
+          ) is Some(loc) {
+            best_loc = Some(loc)
+            alias_hint = None
+          } else {
+            best_loc = None
+            alias_hint = None
+          }
+        } else if extract_plain_type_alias_from_param(node) is Some(tname) {
+          best_loc = None
+          alias_hint = Some(tname)
+        } else if ptok_opt is Some(ptok) &&
+          resolve_param_info_ty(st, ptok) is Some(Named(def~, ..)) &&
+          !def.name.is_empty() {
+          best_loc = None
+          alias_hint = Some(def.name)
+        } else {
+          best_loc = None
+          alias_hint = None
+        }
+      }
+    } else if nk == LetStmt {
+      if extract_simple_let_binding(node) is Some((lname, btok)) &&
+        lname == recv_name {
+        let pat_end = btok.text_range().end()
+        if node.text_range().contains(offset) && offset > pat_end {
+          continue
+        }
+        let mut found_here : Json? = None
+        if find_let_type_annotation_node(node) is Some(an) &&
+          @cst.GKind::from_raw(an.kind()) == NamedTupleType {
+          found_here = find_field_in_type_node_or_spreads(
+            parsed,
+            uri,
+            an,
+            field_name,
+            Map([]),
+          )
+        }
+        if found_here is None &&
+          find_direct_rhs_named_tuple_expr(node) is Some(ne) {
+          found_here = find_field_in_named_tuple_expr_or_spreads(
+            parsed,
+            uri,
+            ne,
+            field_name,
+            offset,
+            visited_vars,
+          )
+        }
+        if found_here is Some(loc) {
+          best_loc = Some(loc)
+          alias_hint = None
+        } else if find_let_type_alias_name(node) is Some(tname) {
+          best_loc = None
+          alias_hint = Some(tname)
+        } else {
+          best_loc = None
+          alias_hint = None
+        }
+      }
+    }
+  }
+  if best_loc is Some(loc) {
+    return Some(loc)
+  }
+  if alias_hint is Some(tname) {
+    return find_field_in_pkg_type_alias(parsed, tname, field_name, Map([]))
+  }
+  None
+}
+
+///|
+fn find_field_def_in_indexed_elem(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  base_node : @coppice.SyntaxNode,
+  field_name : String,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> Json? {
+  let btr = base_node.text_range()
+  if query_best_receiver_info(
+    st,
+    btr.start().to_int(),
+    btr.end().to_int(),
+    extract_indexed_elem_ty,
+  ) is Some(elem_ty) &&
+    extract_named_ty_alias(elem_ty) is Some(aname) {
+    if find_field_in_pkg_type_alias(parsed, aname, field_name, Map([])) is Some(
+      loc
+    ) {
+      return Some(loc)
+    }
+  }
+  guard extract_single_ident_from_node(base_node) is Some(vname) else {
+    return None
+  }
+  let mut best : Json? = None
+  walk_visible_value_decls(
+    parsed.root,
+    offset,
+    fn(pname, node, _) {
+      if pname != vname {
+        return
+      }
+      if find_first_descendant_of_kind(node, NamedTupleType) is Some(nt) {
+        if find_field_in_type_node_or_spreads(
+          parsed,
+          uri,
+          nt,
+          field_name,
+          Map([]),
+        ) is Some(loc) {
+          best = Some(loc)
+        }
+      } else if extract_indexed_elem_type_str_from_node(node) is Some(estr) &&
+        find_field_in_type_str_or_alias(
+          parsed,
+          estr,
+          field_name,
+          Map([]),
+        ) is Some(loc) {
+        best = Some(loc)
+      }
+    },
+    fn(_, _) { () },
+    fn(lname, node, btok) {
+      if lname != vname {
+        return
+      }
+      if node.text_range().contains(offset) &&
+        offset > btok.text_range().end() {
+        return
+      }
+      if find_let_type_annotation_node(node) is Some(an) &&
+        find_first_descendant_of_kind(an, NamedTupleType) is Some(nt) {
+        if find_field_in_type_node_or_spreads(
+          parsed,
+          uri,
+          nt,
+          field_name,
+          Map([]),
+        ) is Some(loc) {
+          best = Some(loc)
+        }
+      } else if extract_indexed_elem_type_str_from_node(node) is Some(estr) &&
+        find_field_in_type_str_or_alias(
+          parsed,
+          estr,
+          field_name,
+          Map([]),
+        ) is Some(loc) {
+        best = Some(loc)
+      }
+    },
+  )
+  best
+}
+
+///|
+/// Resolves `.field` definition for an arbitrary CST receiver node (`p.x`, `p\n .x`,
+/// `#(x = 1).x`, `a.b.x`, `arr[0].x`, or sibling alias).
+fn find_named_tuple_field_def_for_receiver(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  recv_node : @coppice.SyntaxNode,
+  field_name : String,
+  offset : @coppice.TextSize,
+) using (db : LspDb, st : DocState) -> Json? {
+  let rk = @cst.GKind::from_raw(recv_node.kind())
+  if rk == NamedTupleExpr {
+    return find_field_in_named_tuple_expr_or_spreads(
+      parsed,
+      uri,
+      recv_node,
+      field_name,
+      offset,
+      Map([]),
+    )
+  }
+  if rk == ParenExpr {
+    if first_child_node(recv_node) is Some(inner) {
+      return find_named_tuple_field_def_for_receiver(
+        parsed,
+        uri,
+        inner,
+        field_name,
+        offset,
+      )
+    }
+  }
+  if rk == IndexExpr {
+    if first_child_node(recv_node) is Some(base) {
+      return find_field_def_in_indexed_elem(
+        parsed,
+        uri,
+        base,
+        field_name,
+        offset,
+      )
+    }
+  }
+  if rk == FieldExpr && split_field_expr(recv_node) is Some((ir, mid_field)) {
+    for f in resolve_named_tuple_fields_for_node(parsed, ir) {
+      if f.0 == mid_field {
+        if find_field_in_type_str_or_alias(
+          parsed,
+          f.1,
+          field_name,
+          Map([]),
+        ) is Some(loc) {
+          return Some(loc)
+        }
+      }
+    }
+  }
+  if extract_single_ident_from_node(recv_node) is Some(recv_name) {
+    return find_named_tuple_var_field_def(
+      parsed,
+      uri,
+      recv_name,
+      field_name,
+      offset,
+      Map([]),
+    )
+  }
+  None
+}
+
+///|
+/// Locates the defining `given <witness_name>` statement OR enclosing `FnItem`'s
+/// `using (<witness_name> : ...)` parameter in lexical scope at `offset`.
+fn find_enclosing_given_location(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  witness_name : String,
+  offset : @coppice.TextSize,
+) using (db : LspDb) -> Json? {
+  guard find_enclosing_item(parsed.root, offset) is Some(item) else {
+    return None
+  }
+  let mut best_tok : @coppice.SyntaxToken? = None
+  // Check enclosing `FnItem` `UsingClause` parameters first (outermost item scope).
+  for child in item.children() {
+    if @cst.GKind::from_raw(child.kind()) == UsingClause {
+      for pnode in child.children() {
+        if @cst.GKind::from_raw(pnode.kind()) == Param {
+          for el in pnode.children_with_tokens() {
+            if el is Token(tok) && @cst.GKind::from_raw(tok.kind()) == Ident {
+              if tok.text() == witness_name {
+                best_tok = Some(tok)
+              }
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  // Innermost lexically visible `GivenStmt` or nested `UsingClause` param
+  // (e.g. `fn(...) using (c : C) { ... }` or local `fn`) shadows outer `UsingClause` params.
+  for el in item.descendants_with_tokens() {
+    guard el is Node(node) && is_lexically_visible_at(node, offset, item) else {
+      continue
+    }
+    let nk = @cst.GKind::from_raw(node.kind())
+    if nk == GivenStmt {
+      for cel in node.children_with_tokens() {
+        if cel is Token(tok) && @cst.GKind::from_raw(tok.kind()) == Ident {
+          if tok.text() == witness_name {
+            best_tok = Some(tok)
+          }
+          break
+        }
+      }
+    } else if nk == Param &&
+      !is_fn_type_using_param(node) &&
+      node.parent() is Some(p) &&
+      @cst.GKind::from_raw(p.kind()) == UsingClause {
+      for cel in node.children_with_tokens() {
+        if cel is Token(tok) && @cst.GKind::from_raw(tok.kind()) == Ident {
+          if tok.text() == witness_name {
+            best_tok = Some(tok)
+          }
+          break
+        }
+      }
+    }
+  }
+  match best_tok {
+    Some(tok) => Some(token_client_loc_json(uri, tok, parsed.line_index))
+    None => None
+  }
+}
+
+///|
+/// Resolves `using` / `given` implicit witness definition at `offset` via O(log N)
+/// `st.info_index`, strictly requiring `entry` to overlap the cursor token so callee
+/// go-to-definition is never hijacked.
+fn find_implicit_inject_loc(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  offset : @coppice.TextSize,
+  tok_opt : @coppice.SyntaxToken?,
+) using (db : LspDb, st : DocState) -> Json? {
+  let (q_start, q_end) : (Int32, Int32) = match tok_opt {
+    Some(tok) =>
+      (tok.text_range().start().to_int(), tok.text_range().end().to_int())
+    None => (offset.to_int(), offset.to_int())
+  }
+  for item in st.info_index.query_range(q_start, q_end) {
+    if !info_entry_matches_doc(item.entry, st.path) {
+      continue
+    }
+    if item.entry.kind is ImplicitInject(witness_name, _) {
+      if item.start >= q_start && item.start <= q_end {
+        if find_enclosing_given_location(
+          parsed,
+          uri,
+          witness_name,
+          offset,
+        ) is Some(loc) {
+          return Some(loc)
+        }
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Finds a named member declaration token (`FieldDecl`, `VariantDecl`,
+/// `TraitMethodDecl`, `AssocTypeDecl`) inside a nominal CST item node.
+fn find_member_token_in_item(
+  item_node : @coppice.SyntaxNode,
+  item_kind : @cst.GKind,
+  member_name : String,
+) -> @coppice.SyntaxToken? {
+  if member_name.is_empty() {
+    return None
+  }
+  if item_kind == StructItem {
+    for field in item_node.children_of_kind(@cst.FieldDecl.to_raw()) {
+      for el in field.children_with_tokens() {
+        if el is Token(tok) {
+          let tk = @cst.GKind::from_raw(tok.kind())
+          if tk.is_trivia() || tk == DocComment || tk == KwMut || tk == KwPub {
+            continue
+          }
+          if tk == Ident || tk == UpperIdent {
+            if tok.text() == member_name {
+              return Some(tok)
+            }
+            break
+          }
+          if tk == Colon {
+            break
+          }
+        }
+      }
+    }
+  } else if item_kind == EnumItem || item_kind == SuberrorItem {
+    for variant in item_node.children_of_kind(@cst.VariantDecl.to_raw()) {
+      if first_decl_ident_token(variant) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+    }
+  } else if item_kind == TraitItem {
+    for sub in item_node.children() {
+      let sk = @cst.GKind::from_raw(sub.kind())
+      if sk == TraitMethodDecl &&
+        first_decl_ident_token(sub) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+      if sk == AssocTypeDecl &&
+        first_decl_ident_token(sub, after_kw=KwType) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+    }
+  } else if item_kind == ImplItem {
+    for sub in item_node.children() {
+      let sk = @cst.GKind::from_raw(sub.kind())
+      if sk == FnItem &&
+        first_decl_ident_token(sub) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+      if sk == AssocTypeDef &&
+        first_decl_ident_token(sub, after_kw=KwType) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+    }
+  } else if item_kind == ExtendItem {
+    for sub in item_node.children() {
+      if @cst.GKind::from_raw(sub.kind()) == FnItem &&
+        first_decl_ident_token(sub) is Some(tok) &&
+        tok.text() == member_name {
+        return Some(tok)
+      }
+    }
+  }
+  None
+}
+
+///|
+/// Locates the exact CST declaration range for `(target_item, target_member)`
+/// inside a single file's CST root (`StructItem`, `EnumItem`, `SuberrorItem`,
+/// `TraitItem`, `TypeAliasItem`, `MatchTypeItem`, `ConstItem`, `FnItem`, `LetItem`).
+fn find_item_or_member_range_in_cst(
+  root : @coppice.SyntaxNode,
+  target_item : String,
+  target_member : String,
+) -> @coppice.TextRange? {
+  if target_item.is_empty() {
+    return None
+  }
+  let nodes_by_range : Map[@coppice.TextRange, @coppice.SyntaxNode] = Map([])
+  for child in root.children() {
+    nodes_by_range[child.text_range()] = child
+  }
+  let method_target = if target_member.is_empty() {
+    ""
+  } else {
+    "\{target_item}::\{target_member}"
+  }
+  for sym in @cst.outline_symbols(root) {
+    if !method_target.is_empty() &&
+      sym.kind == FnItem &&
+      sym.name == method_target {
+      return Some(sym.selection_range)
+    }
+    if sym.name != target_item {
+      continue
+    }
+    if target_member.is_empty() {
+      return Some(sym.selection_range)
+    }
+    if nodes_by_range.get(sym.range) is Some(node) &&
+      find_member_token_in_item(node, sym.kind, target_member) is Some(mtok) {
+      return Some(mtok.text_range())
+    }
+  }
+  None
+}
+
+///|
+fn pkg_item_loc_to_client_json(loc : PkgItemLocation) using (
+  db : LspDb,
+) -> Json {
+  let raw = src_range_zero(
+    loc.start_line,
+    loc.start_col,
+    loc.end_line,
+    loc.end_col,
+  )
+  let r_json = if db.client_encoding is Utf16 {
+    to_lsp_range_json(raw)
+  } else {
+    match doc_text_and_coppice(db, loc.uri) {
+      Some((txt, idx)) =>
+        src_range_to_client_json(txt, idx, raw, db.client_encoding)
+      None => to_lsp_range_json(raw)
+    }
+  }
+  lsp_location_json(loc.uri, r_json)
+}
+
+///|
+fn lookup_pkg_item_location(
+  pkg_dir : String,
+  target_pkg : String,
+  target_item : String,
+  target_member : String,
+) using (db : LspDb) -> Json? {
+  if target_pkg.is_empty() {
+    // Same-package items stored under `pkg_dir` (exclude external dep entries sharing `pkg_item_locs[pkg_dir]`).
+    let own_pkg = db.pkg_name_for_dir(pkg_dir)
+    if db.pkg_item_locs.get(pkg_dir) is Some(locs) {
+      for loc in locs {
+        let same_pkg = loc.pkg.is_empty() ||
+          (own_pkg is Some(p) && loc.pkg == p) ||
+          path_parent_dir(uri_to_path(loc.uri)) == pkg_dir
+        if same_pkg &&
+          loc.item == target_item &&
+          loc.member_name == target_member {
+          return Some(pkg_item_loc_to_client_json(loc))
+        }
+      }
+    }
+    return None
+  }
+  let resolved_pkg = db.resolve_pkg_alias(pkg_dir, target_pkg)
+  let probe = fn(locs : Array[PkgItemLocation]) -> Json? {
+    for loc in locs {
+      if (loc.pkg == resolved_pkg || loc.pkg == target_pkg) &&
+        loc.item == target_item &&
+        loc.member_name == target_member {
+        return Some(pkg_item_loc_to_client_json(loc))
+      }
+    }
+    None
+  }
+  if db.pkg_item_locs.get(resolved_pkg) is Some(locs) &&
+    probe(locs) is Some(hit) {
+    return Some(hit)
+  }
+  if db.pkg_item_locs.get(pkg_dir) is Some(locs) && probe(locs) is Some(hit) {
+    return Some(hit)
+  }
+  None
+}
+
+///|
+/// Cross-file `MacroSymbolRef` resolver shared by compile-time
+/// `handle_native_definition` and on-demand `#graft.ide_elab(Definition)`:
+/// - Same-package CSTs (`target_pkg == ""`): open `docs_by_uri` + `bg_doc_texts` in `pkg_dir`
+/// - Same-package plain `.mbt` (`target_pkg == ""`): cached `pkg_item_locs`
+/// - External packages (`target_pkg != ""`): `pkg_item_locs` (never jumps to a same-named local item)
+pub fn resolve_macro_symbol_ref_loc(
+  db : LspDb,
+  uri : String,
+  target_pkg : String,
+  target_item : String,
+  target_member : String,
+) -> Json? {
+  if target_item.is_empty() {
+    return None
+  }
+  given cur_db : LspDb = db
+  let norm_uri = normalize_uri(uri)
+  let pkg_dir = path_parent_dir(uri_to_path(norm_uri))
+  if target_pkg.is_empty() {
+    // Same-package CST search (current doc -> open docs -> bg docs).
+    let parsed = db.cst_of(norm_uri)
+    if find_item_or_member_range_in_cst(
+      parsed.root,
+      target_item,
+      target_member,
+    ) is Some(tr) {
+      let sr = coppice_range_to_span_range(parsed.line_index, tr)
+      return Some(
+        lsp_location_json(
+          norm_uri,
+          convert_src_range_to_client_json(db, norm_uri, sr),
+        ),
+      )
+    }
+    let dir = uri_dir_prefix(norm_uri)
+    if !dir.is_empty() {
+      for sib_uri, sib_st in db.docs_by_uri {
+        if sib_uri != norm_uri &&
+          uri_dir_prefix(sib_uri) == dir &&
+          sib_st.text.contains(target_item) {
+          let sib_cst = db.cst_of(sib_uri)
+          if find_item_or_member_range_in_cst(
+            sib_cst.root,
+            target_item,
+            target_member,
+          ) is Some(tr) {
+            let sr = coppice_range_to_span_range(sib_cst.line_index, tr)
+            return Some(
+              lsp_location_json(
+                sib_uri,
+                convert_src_range_to_client_json(db, sib_uri, sr),
+              ),
+            )
+          }
+        }
+      }
+      for sib_uri, entry in db.bg_doc_texts {
+        if sib_uri != norm_uri &&
+          !db.docs_by_uri.contains(sib_uri) &&
+          uri_dir_prefix(sib_uri) == dir &&
+          entry.0.contains(target_item) {
+          let sib_cst = db.cst_of(sib_uri)
+          if find_item_or_member_range_in_cst(
+            sib_cst.root,
+            target_item,
+            target_member,
+          ) is Some(tr) {
+            let sr = coppice_range_to_span_range(sib_cst.line_index, tr)
+            return Some(
+              lsp_location_json(
+                sib_uri,
+                convert_src_range_to_client_json(db, sib_uri, sr),
+              ),
+            )
+          }
+        }
+      }
+    }
+    // Same-package plain `.mbt` / cached `pkg_item_locs`.
+    return lookup_pkg_item_location(pkg_dir, "", target_item, target_member)
+  }
+  // External package lookup (never falls back to same-named local item).
+  lookup_pkg_item_location(pkg_dir, target_pkg, target_item, target_member)
+}
+
+///|
+fn is_token_in_type_position(tok : @coppice.SyntaxToken) -> Bool {
+  for anc in tok.ancestors() {
+    match @cst.GKind::from_raw(anc.kind()) {
+      NamedType
+      | OptionType
+      | TupleType
+      | NamedTupleType
+      | FnType
+      | TraitObjType
+      | AssocProjType
+      | ConstArgType
+      | MatchType
+      | LabelType
+      | ConstLitType
+      | SpliceType
+      | ParenType
+      | ReturnType
+      | TypeAliasItem
+      | MatchTypeItem
+      | TypeParamList
+      | UsingClause => return true
+      CallExpr
+      | MethodCallExpr
+      | PathExpr
+      | BlockExpr
+      | TrailingBlock
+      | MatchExpr
+      | InlineMatchExpr
+      | CtorPat
+      | VariantDecl
+      | RecordExpr
+      | ArrayExpr
+      | MapExpr => return false
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
+fn is_param_inside_trailing_block(node : @coppice.SyntaxNode) -> Bool {
+  match node.parent() {
+    Some(p) => {
+      let pk = @cst.GKind::from_raw(p.kind())
+      if pk == TrailingBlock {
+        true
+      } else if pk == ParamList {
+        match p.parent() {
+          Some(gp) => @cst.GKind::from_raw(gp.kind()) == TrailingBlock
+          None => false
+        }
+      } else {
+        false
+      }
+    }
+    None => false
+  }
+}
+
+///|
+fn find_trailing_block_param_def_loc(
+  parsed : @cst.CstParseResult,
+  uri : String,
+  tok : @coppice.SyntaxToken,
+  offset : @coppice.TextSize,
+) using (db : LspDb) -> Json? {
+  if @cst.GKind::from_raw(tok.kind()) != Ident {
+    return None
+  }
+  if prev_non_trivia_token(tok) is Some(prev) {
+    let pk = @cst.GKind::from_raw(prev.kind())
+    if pk == Dot || pk == At || pk == ColonColon {
+      return None
+    }
+  }
+  if is_non_ref_ident_position(tok) {
+    return None
+  }
+  guard find_enclosing_item(parsed.root, offset) is Some(item) else {
+    return None
+  }
+  let name = tok.text()
+  let mut best_tok : @coppice.SyntaxToken? = None
+  let mut best_is_tb = false
+  walk_visible_value_decls(
+    parsed.root,
+    offset,
+    fn(pname, pnode, ptok) {
+      if pname == name {
+        best_tok = Some(ptok)
+        best_is_tb = is_param_inside_trailing_block(pnode)
+      }
+    },
+    fn(pname, ptok) {
+      if pname == name {
+        best_tok = Some(ptok)
+        best_is_tb = false
+      }
+    },
+    fn(lname, lnode, btok) {
+      if lname == name {
+        let on_own_rhs = lnode.text_range().contains(offset) &&
+          offset > btok.text_range().end()
+        if !on_own_rhs {
+          best_tok = Some(btok)
+          best_is_tb = false
+        }
+      }
+    },
+  )
+  // Also allow shadowing by inner `GivenStmt`.
+  if best_is_tb && best_tok is Some(bt) {
+    let mut shadowed_by_given = false
+    for el in item.descendants_with_tokens() {
+      if el is Node(node) &&
+        @cst.GKind::from_raw(node.kind()) == GivenStmt &&
+        is_lexically_visible_at(node, offset, item) &&
+        node.text_range().start() > bt.text_range().start() {
+        for cel in node.children_with_tokens() {
+          if cel is Token(gt) && @cst.GKind::from_raw(gt.kind()) == Ident {
+            if gt.text() == name {
+              shadowed_by_given = true
+            }
+            break
+          }
+        }
+      }
+    }
+    if !shadowed_by_given {
+      return Some(token_client_loc_json(uri, bt, parsed.line_index))
+    }
+  }
+  None
+}
+
+///|
+fn handle_native_definition_at(
+  pos : Pos[Src, Zero],
+  priority_only : Bool,
+) using (db : LspDb, st : DocState) -> Json? {
+  let uri = st.uri
+  let parsed = db.cst_of(uri)
+  let offset = parsed.line_index.offset_clamped(
+    @coppice.LineCol::new(pos.line, pos.col),
+  )
+  // Declarative `MacroSymbolRef` navigation (works even if `moonc` has errors).
+  let sym_refs = find_macro_symbol_refs_at(offset.to_int())
+  if !sym_refs.is_empty() {
+    let locs : Array[Json] = []
+    let seen : Map[String, Bool] = Map([])
+    for sref in sym_refs {
+      if resolve_macro_symbol_ref_loc(
+        db,
+        uri,
+        sref.target_pkg,
+        sref.target_item,
+        sref.target_member,
+      ) is Some(loc) {
+        let k = loc.stringify()
+        if !seen.contains(k) {
+          seen[k] = true
+          locs.push(loc)
+        }
+      }
+    }
+    if locs.length() == 1 {
+      return Some(locs[0])
+    } else if locs.length() > 1 {
+      return Some(Json::array(locs))
+    }
+  }
+  // Macro attribute / expr / tagged-string definition (qualified or unqualified).
+  if detect_macro_ref_at(parsed, offset) is Some(#(kind~, alias_~, name~)) {
+    let defs = find_macro_defs(st.macro_defs, kind, alias_, name)
+    if defs.length() == 1 {
+      return Some(macro_def_loc_json(defs[0]))
+    } else if defs.length() > 1 {
+      return Some(Json::array(defs.map(fn(md) { macro_def_loc_json(md) })))
+    }
+  }
+  // `#graft.monomorph` free template or inherent `Owner::method` definition.
+  if detect_monomorph_ref_at(parsed, offset) is Some(#(alias_~, name~)) {
+    if find_monomorph_def(st.macro_defs, alias_, name) is Some(md) {
+      return Some(macro_def_loc_json(md))
+    }
+  } else if detect_monomorph_method_ref_at(parsed, offset) is Some((_, _, md)) {
+    return Some(macro_def_loc_json(md))
+  }
+  let tok_opt = pick_ident_or_right_token(parsed, offset)
+  // Local type pattern binder / erased type param / phantom attr param, or pkg Match Type / TypeAlias / ErasedType.
+  if tok_opt is Some(tok) && @cst.GKind::from_raw(tok.kind()) == UpperIdent {
+    match resolve_local_type_binding(parsed.root, tok) {
+      Some(binding) =>
+        if binding.is_pattern_binder ||
+          binding.is_hkt ||
+          is_token_in_erased_type_context(tok) ||
+          is_token_in_phantom_attr(tok) {
+          return Some(
+            token_client_loc_json(uri, binding.def_tok, parsed.line_index),
+          )
+        }
+      None =>
+        if is_token_in_type_position(tok) {
+          if !is_qualified_type_token(tok) {
+            if find_match_type_item_in_pkg(parsed, tok.text()) is Some(
+              #(uri = def_uri, line_index = def_lidx, node = _, def_tok~)
+            ) {
+              return Some(token_client_loc_json(def_uri, def_tok, def_lidx))
+            }
+            let in_erased = is_token_in_erased_type_context(tok)
+            if find_type_alias_item_in_pkg(parsed, tok.text()) is Some(
+              #(uri = def_uri, line_index = def_lidx, node~, def_tok~)
+            ) &&
+              (is_erased_item_node(node) || in_erased) {
+              return Some(token_client_loc_json(def_uri, def_tok, def_lidx))
+            }
+            if in_erased &&
+              find_nominal_type_item_in_pkg(parsed, tok.text()) is Some(
+                #(uri = def_uri, line_index = def_lidx, node = _, def_tok~)
+              ) {
+              return Some(token_client_loc_json(def_uri, def_tok, def_lidx))
+            }
+          } else if extract_qualified_type_pkg_alias(tok) is Some(pkg_alias) {
+            let pkg_dir = path_parent_dir(st.path)
+            if db.lookup_dep_erased_type(pkg_dir, pkg_alias, tok.text()) is Some(
+              (dep_pkg, _)
+            ) {
+              if lookup_pkg_item_location(pkg_dir, dep_pkg, tok.text(), "") is Some(
+                loc
+              ) {
+                return Some(loc)
+              }
+              if pkg_alias != dep_pkg &&
+                lookup_pkg_item_location(pkg_dir, pkg_alias, tok.text(), "") is Some(
+                  loc
+                ) {
+                return Some(loc)
+              }
+            }
+          }
+        }
+    }
+  }
+  // NamedTuple `.field` access across arbitrary dot-chain receivers (incl. multiline `p\n .x`).
+  if tok_opt is Some(ftok) && @cst.GKind::from_raw(ftok.kind()) == Ident {
+    if prev_non_trivia_token(ftok) is Some(dot_tok) &&
+      @cst.GKind::from_raw(dot_tok.kind()) == Dot &&
+      find_field_expr_receiver(ftok, dot_tok) is Some(recv_node) {
+      let field_name = ftok.text()
+      let fields = resolve_named_tuple_fields_for_node(parsed, recv_node)
+      if fields.any(fn(f) { f.0 == field_name }) {
+        if find_named_tuple_field_def_for_receiver(
+          parsed,
+          uri,
+          recv_node,
+          field_name,
+          offset,
+        ) is Some(loc) {
+          return Some(loc)
+        }
+      }
+    }
+  }
+  if priority_only {
+    return None
+  }
+  // `using` / `given` implicit witness navigation.
+  if find_implicit_inject_loc(parsed, uri, offset, tok_opt) is Some(loc) {
+    return Some(loc)
+  }
+  // TrailingBlock parameter definition (`{ item => ... item ... }`).
+  match tok_opt {
+    Some(tok) => find_trailing_block_param_def_loc(parsed, uri, tok, offset)
+    None => None
+  }
+}
+
+///|
+/// Answers `textDocument/definition` natively for Graft constructs (`line`/`col`
+/// in `db.client_encoding()`), returning client-encoded `Location` JSON or `None`.
+pub fn handle_native_definition(
+  db : LspDb,
+  uri : String,
+  line : Int32,
+  col : Int32,
+  priority_only~ : Bool = false,
+) -> Json? {
+  guard db.get_by_uri(uri) is Some(st) else { return None }
+  given cur_db : LspDb = db
+  given cur_st : DocState = st
+  let col_u16 = col_client_to_utf16(
+    st.text,
+    st.src_coppice_index,
+    line,
+    col,
+    db.client_encoding,
+  )
+  handle_native_definition_at(src_pos_zero(line, col_u16), priority_only)
+}

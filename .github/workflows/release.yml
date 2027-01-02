@@ -1,0 +1,342 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run bootstrap, publish preflight, and 4-platform binary builds without uploading to mooncakes or GitHub Release"
+        type: boolean
+        required: true
+        default: true
+      tag:
+        description: "Optional GitHub Release tag (e.g. v0.2.2) for prebuilt binaries and Stage 0 snapshot"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version and tag
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          GRAFT_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' moon.mod)
+          CLI_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' cli/moon.mod)
+          test -n "$GRAFT_VER"
+          if [ "$GRAFT_VER" != "$CLI_VER" ]; then
+            echo "Error: moon.mod ($GRAFT_VER) != cli/moon.mod ($CLI_VER)." >&2
+            exit 1
+          fi
+          if [ -n "$TAG" ] && [ "$TAG" != "v$GRAFT_VER" ]; then
+            echo "Error: release tag '$TAG' does not match moon.mod version 'v$GRAFT_VER'." >&2
+            exit 1
+          fi
+          echo "version=$GRAFT_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install MoonBit
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install Stage 0 graft (prebuilt binary with Mooncakes fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE0_DIR="$RUNNER_TEMP/stage0"
+          mkdir -p "$STAGE0_DIR"
+          URL="https://github.com/graft-lang/graft/releases/latest/download/graft-linux-x86_64.tar.gz"
+          if curl -fsSL "$URL" -o "$RUNNER_TEMP/stage0.tar.gz" && \
+             tar -xzf "$RUNNER_TEMP/stage0.tar.gz" -C "$STAGE0_DIR" && \
+             test -x "$STAGE0_DIR/graft"; then
+            echo "Using prebuilt Stage 0 binary from GitHub Releases:"
+            "$STAGE0_DIR/graft" --version
+            echo "STAGE0_BIN=$STAGE0_DIR/graft" >> "$GITHUB_ENV"
+          else
+            echo "Prebuilt binary unavailable; falling back to moon install graft-lang/graft_cli..."
+            moon install graft-lang/graft_cli --bin "$STAGE0_DIR"
+            echo "STAGE0_BIN=$STAGE0_DIR/graft_cli" >> "$GITHUB_ENV"
+          fi
+
+      - name: 3-stage bootstrap, tests, and pure-.mbt Stage 0 snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > moon.work <<'EOF'
+          members = [
+            ".",
+            "cli",
+          ]
+          EOF
+          trap 'rm -f moon.work' EXIT
+          moon update
+          moon check --no-mbti --target native >/dev/null 2>&1 || true
+          moon run --deny-warn scripts/bootstrap.mbtx -- \
+            --stage0 "$STAGE0_BIN" \
+            --test \
+            --snapshot "$RUNNER_TEMP/graft-stage0-mbt.tar.gz"
+          cp _build/bootstrap/stage2/graft "$RUNNER_TEMP/graft"
+          chmod +x "$RUNNER_TEMP/graft"
+
+      - name: Upload Stage 0 snapshot artifact for multi-platform binary builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-snapshot
+          path: ${{ runner.temp }}/graft-stage0-mbt.tar.gz
+          retention-days: 1
+
+      - name: Configure Mooncakes credentials
+        if: ${{ !inputs.dry_run }}
+        shell: bash
+        env:
+          MOONCAKES_TOKEN: ${{ secrets.MOONCAKES_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$MOONCAKES_TOKEN"
+          mkdir -p "$HOME/.moon"
+          printf '{"token":"%s"}\n' "$MOONCAKES_TOKEN" > "$HOME/.moon/credentials.json"
+          chmod 600 "$HOME/.moon/credentials.json"
+
+      - name: Publish graft and graft_cli to Mooncakes
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRAFT="$RUNNER_TEMP/graft"
+          REPO_ROOT="$PWD"
+          CLI_STAGE="$RUNNER_TEMP/graft_cli_publish"
+          # Stage cli/ outside the repo root so root .moonignore's `cli/` rule
+          # does not exclude cli/'s files when `moon publish` / dry-run walks parent dirs.
+          stage_cli() {
+            rm -rf "$CLI_STAGE"
+            mkdir -p "$CLI_STAGE"
+            tar -C cli \
+              --exclude='_build' \
+              --exclude='.mooncakes' \
+              --exclude='_gmbt_*.mbt' \
+              --exclude='pkg.generated.gmbti' \
+              -cf - . | tar -C "$CLI_STAGE" -xf -
+          }
+
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            "$GRAFT" publish --dry-run --target native
+            stage_cli
+            REPO_REL=$(realpath --relative-to="$RUNNER_TEMP" "$REPO_ROOT")
+            cat > "$RUNNER_TEMP/moon.work" <<EOF
+          members = [
+            "graft_cli_publish",
+            "$REPO_REL",
+          ]
+          EOF
+            trap 'rm -f "$RUNNER_TEMP/moon.work"' EXIT
+            (
+              cd "$CLI_STAGE"
+              moon check --no-mbti --target native >/dev/null 2>&1 || true
+              "$GRAFT" publish --dry-run --target native
+            )
+          else
+            GRAFT_VER="${{ steps.meta.outputs.version }}"
+            CLI_VER="${{ steps.meta.outputs.version }}"
+            GRAFT_IDX="$HOME/.moon/registry/index/user/graft-lang/graft.index"
+            CLI_IDX="$HOME/.moon/registry/index/user/graft-lang/graft_cli.index"
+
+            moon update
+            if [ -f "$GRAFT_IDX" ] && grep -q "\"version\":\"$GRAFT_VER\"" "$GRAFT_IDX"; then
+              echo "graft-lang/graft@$GRAFT_VER is already published on Mooncakes; skipping."
+            else
+              "$GRAFT" publish --target native
+              PUBLISHED=false
+              for i in 1 2 3 4 5 6 7 8 9 10; do
+                moon update || true
+                if [ -f "$GRAFT_IDX" ] && grep -q "\"version\":\"$GRAFT_VER\"" "$GRAFT_IDX"; then
+                  PUBLISHED=true
+                  break
+                fi
+                sleep 5
+              done
+              if [ "$PUBLISHED" != "true" ]; then
+                echo "Error: graft-lang/graft@$GRAFT_VER not found in $GRAFT_IDX after polling." >&2
+                exit 1
+              fi
+            fi
+
+            if [ -f "$CLI_IDX" ] && grep -q "\"version\":\"$CLI_VER\"" "$CLI_IDX"; then
+              echo "graft-lang/graft_cli@$CLI_VER is already published on Mooncakes; skipping."
+            else
+              stage_cli
+              (
+                cd "$CLI_STAGE"
+                moon check --no-mbti --target native >/dev/null 2>&1 || true
+                test -d .mooncakes/graft-lang/graft/internal/macros
+                "$GRAFT" publish --target native
+              )
+            fi
+          fi
+
+  build-binaries:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            archive: graft-linux-x86_64.tar.gz
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            archive: graft-linux-aarch64.tar.gz
+          - target: darwin-aarch64
+            os: macos-latest
+            archive: graft-darwin-aarch64.tar.gz
+          - target: windows-x86_64
+            os: windows-latest
+            archive: graft-windows-x86_64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Download Stage 0 pure-.mbt snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: stage0-snapshot
+          path: stage0
+
+      - name: Setup MSVC toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install MoonBit (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Install MoonBit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          irm https://cli.moonbitlang.com/install/powershell.ps1 | iex
+          "$env:USERPROFILE\.moon\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build and package prebuilt binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          EXPECTED_VER: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          tar -xzf stage0/graft-stage0-mbt.tar.gz
+          cd graft
+          cat > moon.work <<'EOF'
+          members = [
+            ".",
+            "cli",
+          ]
+          EOF
+          moon update
+          moon build cli --target native --release
+          BIN="_build/native/release/build/graft-lang/graft_cli/graft_cli.exe"
+          test -f "$BIN"
+          mkdir -p ../dist
+          cp "$BIN" ../dist/graft
+          chmod +x ../dist/graft
+          if [ "$(uname -s)" = "Darwin" ]; then
+            strip -x ../dist/graft
+          else
+            strip ../dist/graft
+            MAX_GLIBC=$(readelf -V ../dist/graft | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true)
+            echo "Max required GLIBC version: ${MAX_GLIBC:-none}"
+            if [ -n "$MAX_GLIBC" ] && [ "$(printf '%s\nGLIBC_2.39\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "GLIBC_2.39" ]; then
+              echo "Error: binary requires $MAX_GLIBC (> GLIBC_2.39), breaking Ubuntu 24.04 compatibility." >&2
+              exit 1
+            fi
+          fi
+          ln -sf graft ../dist/graft_cli
+          VER_OUT=$(../dist/graft --version)
+          echo "$VER_OUT"
+          echo "$VER_OUT" | grep -Fq "graft $EXPECTED_VER"
+          ../dist/graft_cli --version | grep -Fq "graft $EXPECTED_VER"
+          tar -C ../dist -czf "../$ARCHIVE" graft graft_cli
+          ls -lh "../$ARCHIVE"
+
+      - name: Build and package prebuilt binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+          EXPECTED_VER: ${{ needs.release.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          tar -xzf stage0/graft-stage0-mbt.tar.gz
+          Push-Location graft
+          @"
+          members = [
+            ".",
+            "cli",
+          ]
+          "@ | Set-Content -Path moon.work -Encoding utf8
+          moon update
+          moon build cli --target native --release
+          $bin = "_build\native\release\build\graft-lang\graft_cli\graft_cli.exe"
+          if (-not (Test-Path $bin)) { throw "Missing built binary: $bin" }
+          New-Item -ItemType Directory -Force -Path ..\dist | Out-Null
+          Copy-Item $bin ..\dist\graft.exe
+          Copy-Item $bin ..\dist\graft_cli.exe
+          $verOut = (& ..\dist\graft.exe --version) -join "`n"
+          Write-Host $verOut
+          if (-not $verOut.Contains("graft $env:EXPECTED_VER")) {
+            throw "Unexpected version output: $verOut"
+          }
+          Pop-Location
+          Compress-Archive -Path dist\graft.exe, dist\graft_cli.exe -DestinationPath $env:ARCHIVE -Force
+          Get-Item $env:ARCHIVE | Select-Object Name, Length
+
+      - name: Upload prebuilt binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: ${{ matrix.archive }}
+          retention-days: 1
+
+  publish-github-release:
+    needs: [release, build-binaries]
+    if: ${{ !inputs.dry_run && inputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          LC_ALL=C sha256sum graft-*.tar.gz graft-*.zip > SHA256SUMS
+          cat SHA256SUMS
+          ASSETS=(graft-*.tar.gz graft-*.zip SHA256SUMS)
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" "${ASSETS[@]}" \
+              --target "${{ github.sha }}" \
+              --title "Graft $TAG" \
+              --notes "Prebuilt native binaries (Linux x86_64/ARM64, macOS Apple Silicon, Windows x86_64) and Stage 0 pure-.mbt offline bootstrap snapshot for Graft $TAG."
+          fi

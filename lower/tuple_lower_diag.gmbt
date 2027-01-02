@@ -1,0 +1,965 @@
+///|
+/// Generic `#graft.monomorph` function template carrying its `CoreIR` body for
+/// structurally-decreasing `#inline match` inlining and ANF β-reduction.
+#derive(Eq, Debug)
+pub(all) struct MonoFnTemplate {
+  owner : String?
+  name : String
+  type_params : Array[String]
+  params : Array[@elab.CoreParam]
+  ret : @sema.Ty
+  err : @sema.ErrTy
+  is_async : Bool
+  is_nocancel : Bool
+  where_bounds : Array[@elab.CoreWhereBound]
+  body : @elab.CoreExpr
+  attrs : Array[String]
+  origin_pkg : String
+  symbol_refs : Array[@iface.IfaceSymbolRef]
+  type_param_constraints : Map[String, Array[String]]
+}
+
+///|
+/// Defaulted constructor for `MonoFnTemplate`.
+pub fn MonoFnTemplate::new(
+  owner? : String,
+  name~ : String,
+  type_params~ : Array[String],
+  params~ : Array[@elab.CoreParam],
+  ret~ : @sema.Ty,
+  err~ : @sema.ErrTy =.None,
+  is_async~ : Bool = false,
+  is_nocancel~ : Bool = false,
+  where_bounds~ : Array[@elab.CoreWhereBound] = [],
+  body~ : @elab.CoreExpr,
+  attrs~ : Array[String] = [],
+  origin_pkg~ : String = "",
+  symbol_refs~ : Array[@iface.IfaceSymbolRef] = [],
+  type_param_constraints~ : Map[String, Array[String]] = Map([]),
+) -> MonoFnTemplate {
+  {
+    owner,
+    name,
+    type_params,
+    params,
+    ret,
+    err,
+    is_async,
+    is_nocancel,
+    where_bounds,
+    body,
+    attrs,
+    origin_pkg,
+    symbol_refs,
+    type_param_constraints,
+  }
+}
+
+///|
+fn MonoFnTemplate::key(self : MonoFnTemplate) -> String {
+  match self.owner {
+    Some(ow) => @graft_macros.fmt_str!("{:s}::{:s}", ow, self.name)
+    None => self.name
+  }
+}
+
+///|
+pub extend MonoFnTemplate with Eq::{equal, not_equal}
+
+///|
+pub extend MonoFnTemplate with Debug::{to_repr}
+
+///|
+/// Structured errors raised by `lower_decls`, `lower_decls_with_env`, and
+/// `lower_gmbt_package` (preserving compile-error messages, error codes, and source spans).
+#derive(Eq, Debug)
+pub(all) suberror LowerError {
+  CompileErrorDiag(message~ : String, span~ : @syn.Span)
+  TupleLowerFailed(err~ : TupleLowerError, span~ : @syn.Span)
+  EmitFailed(code~ : String, message~ : String, span~ : @syn.Span)
+  ExportMbtFailed(code~ : String, message~ : String, span~ : @syn.Span)
+  UserSyntaxFailed(span~ : @syn.Span, message~ : String, help~ : String?)
+  ValidationFailed(err~ : @quote.QuoteError, span~ : @syn.Span)
+}
+
+///|
+pub extend LowerError with Eq::{equal, not_equal}
+
+///|
+pub extend LowerError with Debug::{to_repr}
+
+///|
+pub fn LowerError::span(self : LowerError) -> @syn.Span? {
+  match self {
+    CompileErrorDiag(span~, ..)
+    | TupleLowerFailed(span~, ..)
+    | EmitFailed(span~, ..)
+    | ExportMbtFailed(span~, ..) =>
+      if !span.file.is_empty() && span.line > 0 { .Some(span) } else { .None }
+    ValidationFailed(span~, ..) =>
+      if span.is_valid() { .Some(span) } else { .None }
+    UserSyntaxFailed(span~, ..) =>
+      if span.is_valid() { .Some(span) } else { .None }
+  }
+}
+
+///|
+pub fn LowerError::code(self : LowerError) -> String {
+  match self {
+    CompileErrorDiag(..) => "E-COMPILE-ERROR"
+    TupleLowerFailed(err~, ..) =>
+      match err {
+        InlineMatchNoBranch(..) => "E-MATCH-TY-NO-BRANCH"
+        CompileError(..) => "E-COMPILE-ERROR"
+        ArityLimitExceeded(..) => "E-TUPLE-ARITY-LIMIT"
+        SemaFailed(se) => se.code()
+      }
+    EmitFailed(code~, ..) | ExportMbtFailed(code~, ..) => code
+    UserSyntaxFailed(..) => "G0103"
+    ValidationFailed(..) => "G0901"
+  }
+}
+
+///|
+fn is_diag_ident_cu(cu : Int32) -> Bool {
+  (cu >= 0x61 && cu <= 0x7a) ||
+  (cu >= 0x41 && cu <= 0x5a) ||
+  (cu >= 0x30 && cu <= 0x39) ||
+  cu == 0x5f
+}
+
+///|
+fn is_all_ascii_digits(s : String, start : Int32, end : Int32) -> Bool {
+  if end <= start {
+    return false
+  }
+  for i in start..<end {
+    let cu = s.code_unit_at(i).to_int()
+    if cu < 0x30 || cu > 0x39 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn strip_synthetic_mt_name(name : String) -> String? {
+  if !name.has_prefix("__mt_") || name.length() <= 6 {
+    return None
+  }
+  let mut last_us : Int32 = -1
+  for i in 5..<name.length() {
+    if name.code_unit_at(i) == 0x5f {
+      last_us = i
+    }
+  }
+  if last_us > 5 && is_all_ascii_digits(name, last_us + 1, name.length()) {
+    Some(name.clamped_view(start=5, end=last_us).to_owned())
+  } else {
+    None
+  }
+}
+
+///|
+fn sanitize_lower_ident_name(name : String) -> String {
+  if name.has_prefix("__graft_") && name.length() > 8 {
+    return name.clamped_view(start=8).to_owned()
+  }
+  if name == "__graft" {
+    return "<internal>"
+  }
+  if strip_synthetic_mt_name(name) is Some(owner) {
+    return owner
+  }
+  if name.has_prefix("__t") && is_all_ascii_digits(name, 3, name.length()) {
+    return "<temp>"
+  }
+  if name.has_prefix("__pipe_lhs_") &&
+    is_all_ascii_digits(name, 11, name.length()) {
+    return "<pipe value>"
+  }
+  if name.has_suffix("__Dict") && name.length() > 6 {
+    return name.clamped_view(start=0, end=name.length() - 6).to_owned()
+  }
+  name
+}
+
+///|
+fn sanitize_lower_type_id(def : @sema.TypeId) -> @sema.TypeId {
+  let pkg = if def.pkg == "__graft" { "" } else { def.pkg }
+  let name = if def.pkg == "__graft" &&
+    def.name.has_suffix("Dict") &&
+    def.name.length() > 4 {
+    def.name.clamped_view(start=0, end=def.name.length() - 4).to_owned()
+  } else {
+    sanitize_lower_ident_name(def.name)
+  }
+  { pkg, name, }
+}
+
+///|
+fn sanitize_lower_trait_id(def : @sema.TraitId) -> @sema.TraitId {
+  let pkg = if def.pkg == "__graft" { "" } else { def.pkg }
+  let name = if def.pkg == "__graft" &&
+    def.name.has_suffix("Dict") &&
+    def.name.length() > 4 {
+    def.name.clamped_view(start=0, end=def.name.length() - 4).to_owned()
+  } else {
+    sanitize_lower_ident_name(def.name)
+  }
+  { pkg, name, }
+}
+
+///|
+fn sanitize_lower_err_ty(err : @sema.ErrTy) -> @sema.ErrTy {
+  match err {
+    Typed(t) => .Typed(sanitize_lower_display_ty(t))
+    MaybeError(t) => .MaybeError(sanitize_lower_display_ty(t))
+    other => other
+  }
+}
+
+///|
+fn sanitize_lower_display_ty(ty : @sema.Ty) -> @sema.Ty {
+  match ty {
+    Meta(_) => .Param("_")
+    Named(def~, args~) =>
+      .Named(
+        def=sanitize_lower_type_id(def),
+        args=args.map(sanitize_lower_display_ty),
+      )
+    Tuple(elems) => .Tuple(elems.map(sanitize_lower_display_ty))
+    NamedTuple(fields) =>
+      .NamedTuple(fields.map(fn(f) { (f.0, sanitize_lower_display_ty(f.1)) }))
+    TupleSpine(segs) =>
+      .TupleSpine(
+        segs.map(
+          fn(seg) {
+            match seg {
+              Elem(t) => .Elem(sanitize_lower_display_ty(t))
+              Splice(t) => .Splice(sanitize_lower_display_ty(t))
+              Mapped(a, b) =>
+                .Mapped(
+                  sanitize_lower_display_ty(a),
+                  sanitize_lower_display_ty(b),
+                )
+            }
+          },
+        ),
+      )
+    RowSpine(segs) =>
+      .RowSpine(
+        segs.map(
+          fn(seg) {
+            match seg {
+              Field(k, v) =>
+                .Field(
+                  sanitize_lower_display_ty(k),
+                  sanitize_lower_display_ty(v),
+                )
+              Splice(t) => .Splice(sanitize_lower_display_ty(t))
+              Mapped(a, b) =>
+                .Mapped(
+                  sanitize_lower_display_ty(a),
+                  sanitize_lower_display_ty(b),
+                )
+            }
+          },
+        ),
+      )
+    Option(inner) => .Option(sanitize_lower_display_ty(inner))
+    Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) =>
+      .Arrow(
+        params=params.map(sanitize_lower_display_ty),
+        using_tys=using_tys.map(sanitize_lower_display_ty),
+        ret=sanitize_lower_display_ty(ret),
+        err=sanitize_lower_err_ty(err),
+        is_async~,
+        is_nocancel~,
+      )
+    FnFromTuple(args~, ret~, err~, is_async~, is_nocancel~) =>
+      .FnFromTuple(
+        args=sanitize_lower_display_ty(args),
+        ret=sanitize_lower_display_ty(ret),
+        err=sanitize_lower_err_ty(err),
+        is_async~,
+        is_nocancel~,
+      )
+    AssocProj(base~, trait_id~, assoc~, args~) =>
+      .AssocProj(
+        base=sanitize_lower_display_ty(base),
+        trait_id=trait_id.map(sanitize_lower_type_id),
+        assoc~,
+        args=args.map(sanitize_lower_display_ty),
+      )
+    MatchTypeApp(def~, args~) =>
+      .MatchTypeApp(
+        def=sanitize_lower_type_id(def),
+        args=args.map(sanitize_lower_display_ty),
+      )
+    FromStructApp(inner) => .FromStructApp(sanitize_lower_display_ty(inner))
+    LabelEqApp(a, b) =>
+      .LabelEqApp(sanitize_lower_display_ty(a), sanitize_lower_display_ty(b))
+    LabelLtApp(a, b) =>
+      .LabelLtApp(sanitize_lower_display_ty(a), sanitize_lower_display_ty(b))
+    LabelConcatApp(a, b) =>
+      .LabelConcatApp(
+        sanitize_lower_display_ty(a),
+        sanitize_lower_display_ty(b),
+      )
+    LabelStripPrefixApp(a, b) =>
+      .LabelStripPrefixApp(
+        sanitize_lower_display_ty(a),
+        sanitize_lower_display_ty(b),
+      )
+    LabelSplitOnceApp(a, b) =>
+      .LabelSplitOnceApp(
+        sanitize_lower_display_ty(a),
+        sanitize_lower_display_ty(b),
+      )
+    CompileError(parts) =>
+      .CompileError(
+        parts.map(
+          fn(p) {
+            match p {
+              Type(t) => .Type(sanitize_lower_display_ty(t))
+              other => other
+            }
+          },
+        ),
+      )
+    TraitObj(def~) => .TraitObj(def=sanitize_lower_trait_id(def))
+    other => other
+  }
+}
+
+///|
+/// Formats a semantic type for user-facing lowering diagnostics without leaking
+/// internal metavariables (`?mN`), synthetic `__mt_*` / `__graft` names, or raw `Int32`.
+fn format_lower_display_ty(ty : @sema.Ty) -> String {
+  sanitize_lower_display_ty(ty).to_display_source()
+}
+
+///|
+/// Sanitizes internal metavariables (`?mN`) and compiler-synthesized prefixes
+/// (`__graft::`, `__graft_*`, `__mt_*`, `__tN`, `__pipe_lhs_N`) out of lowered
+/// diagnostic messages.
+fn sanitize_lower_diag_text(msg : String) -> String {
+  let needs_scan = msg.contains("?m") ||
+    msg.contains("__graft") ||
+    msg.contains("__mt_") ||
+    msg.contains("__t") ||
+    msg.contains("__pipe_lhs_")
+  if !needs_scan {
+    return msg
+  }
+  let len = msg.length()
+  let buf = StringBuilder()
+  let mut i : Int32 = 0
+  let mut verbatim_start : Int32 = 0
+  while i < len {
+    let cu = msg.code_unit_at(i).to_int()
+    if cu == 0x3f && i + 2 < len && msg.code_unit_at(i + 1) == 0x6d {
+      let mut j = i + 2
+      while j < len {
+        let d = msg.code_unit_at(j).to_int()
+        if d >= 0x30 && d <= 0x39 {
+          j += 1
+        } else {
+          break
+        }
+      }
+      if j > i + 2 &&
+        (j >= len || !is_diag_ident_cu(msg.code_unit_at(j).to_int())) {
+        if i > verbatim_start {
+          buf.write_view(msg.clamped_view(start=verbatim_start, end=i))
+        }
+        buf.write_char('_')
+        i = j
+        verbatim_start = j
+        continue
+      }
+    }
+    if cu == 0x5f &&
+      i + 9 <= len &&
+      msg.clamped_view(start=i, end=i + 9) == "__graft::" {
+      if i > verbatim_start {
+        buf.write_view(msg.clamped_view(start=verbatim_start, end=i))
+      }
+      i += 9
+      verbatim_start = i
+      continue
+    }
+    if is_diag_ident_cu(cu) {
+      let mut j = i + 1
+      while j < len && is_diag_ident_cu(msg.code_unit_at(j).to_int()) {
+        j += 1
+      }
+      let has_ext = (j + 5 <= len &&
+        msg.clamped_view(start=j, end=j + 5) == ".gmbt") ||
+        (j + 4 <= len && msg.clamped_view(start=j, end=j + 4) == ".mbt")
+      if !has_ext {
+        let tok = msg.clamped_view(start=i, end=j).to_owned()
+        let clean = sanitize_lower_ident_name(tok)
+        if clean != tok {
+          if i > verbatim_start {
+            buf.write_view(msg.clamped_view(start=verbatim_start, end=i))
+          }
+          buf.write_string(clean)
+          verbatim_start = j
+        }
+      }
+      i = j
+      continue
+    }
+    i += 1
+  }
+  if verbatim_start < len {
+    buf.write_view(msg.clamped_view(start=verbatim_start, end=len))
+  }
+  buf.to_string()
+}
+
+///|
+priv struct LowerDiagHint {
+  label : String
+  help : String
+}
+
+///|
+fn extract_first_backtick_ident(s : String) -> String? {
+  let n = s.length()
+  let mut start : Int32 = -1
+  for i in 0..<n {
+    if s.code_unit_at(i) == 0x60 {
+      if start < 0 {
+        start = i + 1
+      } else {
+        if i > start {
+          return Some(s.clamped_view(start~, end=i).to_owned())
+        }
+        return None
+      }
+    }
+  }
+  None
+}
+
+///|
+fn emit_failed_label_and_help(code : String, message : String) -> LowerDiagHint {
+  if code == "G0406" {
+    let name = extract_first_backtick_ident(message).unwrap_or("T")
+    return {
+      label: "erased type `\{name}` escapes into lowered runtime code",
+      help: "if `\{name}` is a runtime phantom marker, remove `#graft.erased` and declare `pub enum \{name} {}`",
+    }
+  }
+  if message.contains("E-LOWER-INLINE-MATCH") {
+    let kw = "#" + "inline match"
+    {
+      label: "unlowered `\{kw}` cannot be emitted directly",
+      help: "annotate the enclosing function with `#graft.monomorph` so `\{kw}` specializes at call sites",
+    }
+  } else if message.contains("E-LOWER-NAMED-PAT-") {
+    {
+      label: "invalid named tuple pattern",
+      help: "check field names against the expected named tuple type or add `..` to ignore extra fields",
+    }
+  } else if message.contains("E-ASYNC-RAISE-POLY") {
+    {
+      label: "unsupported `async` + `raise?` combination",
+      help: "replace `raise?` with explicit `raise` or `noraise` on `async` functions",
+    }
+  } else if message.contains("E-FN-ARGS-NOT-TUPLE") {
+    {
+      label: "expected a positional tuple type here",
+      help: "convert the named tuple with `to_tuple(...)` or pass a positional tuple `(A, B)`",
+    }
+  } else if message.contains("E-LOWER-UNTUPLE") ||
+    message.contains("E-LOWER-SPLIT-HEAD") ||
+    message.contains("E-LOWER-CONS-HEAD") ||
+    message.contains("E-LOWER-NAMED-UPDATE") ||
+    message.contains("E-LOWER-LABEL-NAME") ||
+    message.contains("E-LOWER-CONST-VALUE") {
+    {
+      label: "requires concrete type arguments during lowering",
+      help: "annotate the enclosing generic function with `#graft.monomorph` or supply concrete type arguments",
+    }
+  } else if message.contains("from_struct") || message.contains("to_struct") {
+    {
+      label: "cannot lower struct-to-tuple conversion without a concrete struct type",
+      help: "annotate the value with its concrete `struct` type or mark the helper `#graft.monomorph`",
+    }
+  } else {
+    {
+      label: "cannot emit lowered MoonBit code for this construct",
+      help: "provide concrete type annotations or mark generic tuple/row helpers with `#graft.monomorph`",
+    }
+  }
+}
+
+///|
+fn export_mbt_label_and_help(code : String) -> LowerDiagHint {
+  match code {
+    "E-EXPORT-MBT-NON-FN" =>
+      {
+        label: "methods cannot use `#graft.export_mbt`",
+        help: "move the exported entry point to a top-level `pub fn`",
+      }
+    "E-EXPORT-MBT-VIS" =>
+      {
+        label: "exported function must be `pub fn`",
+        help: "add `pub` visibility to this function declaration",
+      }
+    "E-EXPORT-MBT-ATTR" =>
+      {
+        label: "missing `#graft.monomorph` or `#graft.specialize`",
+        help: "pair `#graft.export_mbt(...)` with `#graft.monomorph` or `#graft.specialize`",
+      }
+    "E-EXPORT-MBT-PARTIAL" =>
+      {
+        label: "incomplete or non-concrete export type arguments",
+        help: "provide a concrete type for every type parameter in `#graft.export_mbt(...)`",
+      }
+    "E-EXPORT-MBT-COLLISION" =>
+      {
+        label: "exported name collides with an existing symbol",
+        help: "choose a unique export name after `as` in `#graft.export_mbt(Type as unique_name)`",
+      }
+    "E-EXPORT-MBT-COMPAT" =>
+      {
+        label: "exported signature is not pure-MoonBit compatible",
+        help: "avoid Graft-only types (`#(...)`, `*Dict`, `raise?`) in the exported function signature",
+      }
+    "E-EXPORT-MBT-SYNTAX" =>
+      {
+        label: "invalid `#graft.export_mbt(...)` specification",
+        help: "use `#graft.export_mbt(ConcreteType as exported_fn_name)` syntax",
+      }
+    _ =>
+      {
+        label: "invalid `#graft.export_mbt` export",
+        help: "ensure `#graft.export_mbt(ConcreteType as name)` targets a concrete pure-MoonBit `pub fn`",
+      }
+  }
+}
+
+///|
+fn inline_match_no_branch_diag(
+  scrutinee : @sema.Ty,
+  span : @syn.Span,
+) -> @elab.Diagnostic {
+  let ty_s = format_lower_display_ty(scrutinee)
+  let kw = "#" + "inline match"
+  @elab.Diagnostic::error(
+    span~,
+    code="E-MATCH-TY-NO-BRANCH",
+    message="no matching `\{kw}` arm for `\{ty_s}`",
+    primary_label="no `\{kw}` arm matches `\{ty_s}`",
+    help="add a matching arm for `\{ty_s}` or a fallback `_ => @graft.compile_error!(\"...\")`",
+  )
+}
+
+///|
+pub fn LowerError::to_diagnostic(self : LowerError) -> @elab.Diagnostic {
+  let sp = self.span().unwrap_or(@syn.Span::empty())
+  match self {
+    CompileErrorDiag(message~, ..) => {
+      let clean_msg = sanitize_lower_diag_text(message)
+      @elab.Diagnostic::error(
+        span=sp,
+        code="E-COMPILE-ERROR",
+        message=clean_msg,
+        primary_label="compile-time error triggered here",
+        kind=.MatchTypeError(message=clean_msg, trace=[]),
+        help="check the type arguments or constraints that triggered this compile-time error",
+      )
+    }
+    TupleLowerFailed(err~, ..) =>
+      match err {
+        SemaFailed(se) => {
+          let d = @elab.ElabError::SemaFailed(se).to_diagnostic()
+          if sp.is_valid() {
+            { ..d, span: sp, }
+          } else {
+            d
+          }
+        }
+        InlineMatchNoBranch(scrutinee~, span=sp2) => {
+          let eff_sp = if sp.is_valid() { sp } else { sp2 }
+          inline_match_no_branch_diag(scrutinee, eff_sp)
+        }
+        CompileError(message~, span=sp2) => {
+          let eff_sp = if sp.is_valid() { sp } else { sp2 }
+          let clean_msg = sanitize_lower_diag_text(message)
+          @elab.Diagnostic::error(
+            span=eff_sp,
+            code="E-COMPILE-ERROR",
+            message=clean_msg,
+            primary_label="compile-time error triggered here",
+            kind=.MatchTypeError(message=clean_msg, trace=[]),
+            help="check the type arguments or constraints that triggered this compile-time error",
+          )
+        }
+        ArityLimitExceeded(arity~, limit~, span=sp2) => {
+          let eff_sp = if sp.is_valid() { sp } else { sp2 }
+          @elab.Diagnostic::error(
+            span=eff_sp,
+            code="E-TUPLE-ARITY-LIMIT",
+            message="tuple arity \{arity} exceeds limit \{limit}",
+            primary_label="tuple has \{arity} fields (maximum is \{limit})",
+            help="split the tuple or use a nominal `struct` (maximum tuple arity is \{limit})",
+          )
+        }
+      }
+    EmitFailed(code~, message~, ..) => {
+      let clean_msg = sanitize_lower_diag_text(message)
+      let hint = emit_failed_label_and_help(code, clean_msg)
+      @elab.Diagnostic::error(
+        span=sp,
+        code~,
+        message=clean_msg,
+        primary_label=hint.label,
+        help=hint.help,
+      )
+    }
+    ExportMbtFailed(code~, message~, ..) => {
+      let clean_msg = sanitize_lower_diag_text(message)
+      let hint = export_mbt_label_and_help(code)
+      @elab.Diagnostic::error(
+        span=sp,
+        code~,
+        message=clean_msg,
+        primary_label=hint.label,
+        help=hint.help,
+      )
+    }
+    UserSyntaxFailed(message~, help~, ..) => {
+      let clean_msg = sanitize_lower_diag_text(message)
+      let eff_help = match help {
+        Some(h) if !h.is_empty() => h
+        _ =>
+          "check MoonBit syntax around this location (e.g. delimiters, `with` in trait impls, and type annotations)"
+      }
+      @elab.Diagnostic::error(
+        span=sp,
+        code="G0103",
+        message=clean_msg,
+        primary_label="invalid MoonBit syntax in lowered declaration",
+        help=eff_help,
+      )
+    }
+    ValidationFailed(err~, ..) => {
+      let clean_msg = sanitize_lower_diag_text(
+        "internal compiler error: \{err}",
+      )
+      @elab.Diagnostic::error(
+        span=sp,
+        code="G0901",
+        message=clean_msg,
+        primary_label="generated from this declaration",
+        notes=[
+          "this is a bug in graft (lowered output failed syntax validation)",
+        ],
+        help="please report this internal compiler error with a minimal `.gmbt` reproducer",
+      )
+    }
+  }
+}
+
+///|
+fn format_spanned_msg(span : @syn.Span, body : String) -> String {
+  let col = if span.col > 0 { span.col } else { 1 }
+  @graft_macros.fmt_str!("{:s}:{}:{}: {:s}", span.file, span.line, col, body)
+}
+
+///|
+pub impl Show for LowerError with fn output(self, logger) {
+  match self {
+    CompileErrorDiag(message~, span~) =>
+      if !span.file.is_empty() && span.line > 0 {
+        logger.write_string(format_spanned_msg(span, message))
+      } else {
+        logger.write_string(message)
+      }
+    TupleLowerFailed(err~, span~) =>
+      if !span.file.is_empty() && span.line > 0 {
+        logger.write_string(format_spanned_msg(span, err.to_string()))
+      } else {
+        err.output(logger)
+      }
+    EmitFailed(message~, span~, ..) | ExportMbtFailed(message~, span~, ..) =>
+      if !span.file.is_empty() && span.line > 0 {
+        logger.write_string(format_spanned_msg(span, message))
+      } else {
+        logger.write_string(message)
+      }
+    UserSyntaxFailed(span~, message~, ..) =>
+      if span.is_valid() {
+        logger.write_string(format_spanned_msg(span, message))
+      } else {
+        logger.write_string(message)
+      }
+    ValidationFailed(err~, ..) => err.output(logger)
+  }
+}
+
+///|
+pub extend LowerError with Show::{output, to_string}
+
+///|
+/// Errors raised during concrete tuple / `#inline match` lowering.
+#derive(Eq, Debug)
+pub(all) suberror TupleLowerError {
+  InlineMatchNoBranch(scrutinee~ : @sema.Ty, span~ : @syn.Span)
+  CompileError(message~ : String, span~ : @syn.Span)
+  ArityLimitExceeded(arity~ : Int32, limit~ : Int32, span~ : @syn.Span)
+  SemaFailed(@sema.SemaError)
+}
+
+///|
+pub extend TupleLowerError with Eq::{equal, not_equal}
+
+///|
+pub extend TupleLowerError with Debug::{to_repr}
+
+///|
+pub impl Show for TupleLowerError with fn output(self, logger) {
+  match self {
+    InlineMatchNoBranch(scrutinee~, ..) =>
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "E-MATCH-TY-NO-BRANCH: no matching `#inline match` arm for '{:s}'",
+          format_lower_display_ty(scrutinee),
+        ),
+      )
+    CompileError(message~, ..) =>
+      logger.write_string(sanitize_lower_diag_text(message))
+    ArityLimitExceeded(arity~, limit~, ..) =>
+      logger.write_string(
+        @graft_macros.fmt_str!(
+          "E-TUPLE-ARITY-LIMIT: tuple arity {} exceeds limit {}",
+          arity,
+          limit,
+        ),
+      )
+    SemaFailed(err) => err.output(logger)
+  }
+}
+
+///|
+pub extend TupleLowerError with Show::{output, to_string}
+
+///|
+/// Formats a deterministic lowercase 16-hex-digit FNV-1a 64-bit digest of `input`
+/// (identical across `native`, `wasm-gc`, and `js`).
+fn hash_mono_str(input : String) -> String {
+  let mut h : UInt64 = 0xcbf29ce484222325UL
+  let prime : UInt64 = 0x100000001b3UL
+  for i in 0..<input.length() {
+    let cu = input.code_unit_at(i).to_uint64()
+    h = (h ^ (cu & 0xffUL)) * prime
+    h = (h ^ ((cu >> 8) & 0xffUL)) * prime
+  }
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder()
+  let mut shift = 60
+  while shift >= 0 {
+    let nibble = ((h >> shift) & 0xfUL).to_int()
+    sb.write_char(hex.code_unit_at(nibble).to_int().unsafe_to_char())
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+///|
+/// Computes a deterministic cross-target hex hash for a canonical `@elab.MonoKey`.
+pub fn mono_key_hash(key : @elab.MonoKey) -> String {
+  let sb = StringBuilder()
+  @graft_macros.sb_fmt!(sb, "{:s}[", key.def_id)
+  for i, arg in key.concrete_args {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(arg.to_gmbt_source())
+  }
+  sb.write_string("]|")
+  for i, prov in key.trait_providers {
+    if i > 0 {
+      sb.write_char(',')
+    }
+    sb.write_string(prov)
+  }
+  hash_mono_str(sb.to_string())
+}
+
+///|
+/// Returns the canonical `#doc(hidden)` mangled `.mbt` function name
+/// `_gmbt_<base>__<hash>` for a monomorphized tuple/row function or trait method.
+pub fn mangle_mono_name(base : String, key_hash : String) -> String {
+  let clean_base = @quote.sanitize_ident(base)
+  let clean_hash = if key_hash.is_empty() {
+    "0"
+  } else {
+    let sb = StringBuilder()
+    for ch in key_hash {
+      if (ch >= 'a' && ch <= 'z') ||
+        (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') ||
+        ch == '_' {
+        sb.write_char(ch)
+      } else {
+        sb.write_char('_')
+      }
+    }
+    sb.to_string()
+  }
+  @graft_macros.fmt_str!("_gmbt_{:s}__{:s}", clean_base, clean_hash)
+}
+
+///|
+type ErasedTargetCtx = #(
+  type_params : Array[@syn.TypeParam],
+  sema_env : @sema.Env?,
+)
+
+///|
+fn ty_contains_graft_erased_inner(ty : @sema.Ty) using (
+  ectx : ErasedTargetCtx,
+) -> Bool {
+  let #(type_params~, sema_env~) = ectx
+  let norm = normalize_spine_for_lower(ty)
+  match norm {
+    NamedTuple(_)
+    | TupleSpine(_)
+    | RowSpine(_)
+    | Label(_)
+    | ConstInt(_)
+    | ConstBool(_)
+    | MatchTypeApp(..)
+    | FromStructApp(_)
+    | FnFromTuple(..)
+    | AssocProj(..)
+    | LabelEqApp(_, _)
+    | LabelLtApp(_, _)
+    | LabelConcatApp(_, _)
+    | LabelStripPrefixApp(_, _)
+    | LabelSplitOnceApp(_, _)
+    | CompileError(_) => true
+    Tuple(elems) =>
+      elems.length() < 2 ||
+        elems.length() > 16 ||
+        elems.any(fn(e) { ty_contains_graft_erased_inner(e) })
+    Option(inner) => ty_contains_graft_erased_inner(inner)
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(fn(p) { ty_contains_graft_erased_inner(p) }) ||
+        using_tys.any(fn(u) { ty_contains_graft_erased_inner(u) }) ||
+        ty_contains_graft_erased_inner(ret) ||
+        (match err {
+          Typed(e) | MaybeError(e) => ty_contains_graft_erased_inner(e)
+          _ => false
+        })
+    Param(name) =>
+      type_params.any(
+        fn(tp) {
+          tp.name == name &&
+          tp.constraints.any(
+            fn(c) { c == "Tuple" || c == "NamedTuple" || c == "Label" },
+          )
+        },
+      )
+    Named(def~, args~) => {
+      if args.any(fn(a) { ty_contains_graft_erased_inner(a) }) {
+        return true
+      }
+      match sema_env {
+        Some(senv) =>
+          match (senv.lookup_struct(def), senv.lookup_enum(def)) {
+            (None, None) => {
+              let resolved = senv.resolve_from_struct(norm) catch {
+                _ => @sema.Ty::Error
+              }
+              if resolved != norm && !(resolved is Error) {
+                given no_env : ErasedTargetCtx = #(
+                  type_params~,
+                  sema_env =.None,
+                )
+                ty_contains_graft_erased_inner(resolved)
+              } else {
+                false
+              }
+            }
+            _ => false
+          }
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+///|
+fn is_erased_tuple_impl_target(
+  self_ty : @sema.Ty,
+  type_params : Array[@syn.TypeParam],
+  sema_env : @sema.Env?,
+) -> Bool {
+  given ectx : ErasedTargetCtx = #(type_params~, sema_env~)
+  let norm = normalize_spine_for_lower(self_ty)
+  match norm {
+    Tuple(elems) =>
+      elems.length() < 2 ||
+        elems.length() > 16 ||
+        elems.any(fn(e) { ty_contains_graft_erased_inner(e) })
+    NamedTuple(_) | TupleSpine(_) | RowSpine(_) => true
+    Param(name) =>
+      type_params.any(
+        fn(tp) {
+          tp.name == name &&
+          tp.constraints.any(fn(c) { c == "Tuple" || c == "NamedTuple" })
+        },
+      )
+    Named(def~, args~) =>
+      match sema_env {
+        Some(senv) =>
+          match (senv.lookup_struct(def), senv.lookup_enum(def)) {
+            (None, None) =>
+              match senv.expand_alias_app(def, args) {
+                Some(expanded) if expanded != norm =>
+                  is_erased_tuple_impl_target(
+                    expand_scrut_alias_for_pat(expanded, sema_env),
+                    type_params,
+                    .None,
+                  )
+                _ => false
+              }
+            _ => false
+          }
+        None => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Computes the canonical `#doc(hidden)` standalone function name for an erased
+/// structural tuple/row `CoreDecl::Impl`, shared between `tuple_lower.gmbt` and
+/// `doc_emit_decl.gmbt`.
+fn mangle_erased_tuple_impl_name(
+  trait_name : String,
+  method_name : String,
+  self_ty : @sema.Ty,
+) -> String {
+  let key_hash = hash_mono_str(
+    @graft_macros.fmt_str!(
+      "{:s}::{:s}::{:s}",
+      trait_name,
+      method_name,
+      self_ty.to_gmbt_source(),
+    ),
+  )
+  mangle_mono_name(
+    @graft_macros.fmt_str!("{:s}_{:s}", trait_name, method_name),
+    key_hash,
+  )
+}

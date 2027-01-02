@@ -1,0 +1,1102 @@
+///|
+/// Hover note formatting, typed `HoverSection` composition, O(log N) `InfoIndex`
+/// note collection, compact lowered `.mbt` previews, `MarkedString[]` extraction,
+/// and code-fence-scoped synthesized-noise detection.
+
+///|
+priv enum HoverMergeMode {
+  Append
+  Replace
+}
+
+///|
+#derive(Eq)
+priv enum HoverSectionKind {
+  PrimaryCode
+  NamedTupleDetail
+  MacroHead
+  HoleDetail
+  InfoDetail
+  LoweredPreview
+}
+
+///|
+priv struct HoverSection {
+  kind : HoverSectionKind
+  body : String
+  priority : Int32
+}
+
+///|
+fn canonical_ty_display(ty : @sema.Ty) -> String {
+  shorten_pkg_paths(ty.to_display_source()).trim().to_owned()
+}
+
+///|
+fn inline_code_span(s : String) -> String {
+  let mut max_run : Int32 = 0
+  let mut cur : Int32 = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 0x60 {
+      cur += 1
+      if cur > max_run {
+        max_run = cur
+      }
+    } else {
+      cur = 0
+    }
+  }
+  let ticks = "`".repeat(max_run + 1)
+  if s.has_prefix("`") || s.has_suffix("`") {
+    "\{ticks} \{s} \{ticks}"
+  } else {
+    "\{ticks}\{s}\{ticks}"
+  }
+}
+
+///|
+fn markdown_fence(lang : String, body : String) -> String {
+  let mut max_run : Int32 = 2
+  let mut cur : Int32 = 0
+  for i in 0..<body.length() {
+    if body.code_unit_at(i) == 0x60 {
+      cur += 1
+      if cur > max_run {
+        max_run = cur
+      }
+    } else {
+      cur = 0
+    }
+  }
+  let fence = "`".repeat(max_run + 1)
+  "\{fence}\{lang}\n\{body}\n\{fence}"
+}
+
+///|
+fn truncate_utf16_safe(s : String, max_units : Int32) -> String {
+  if s.length() <= max_units {
+    return s
+  }
+  let mut cut = max_units
+  if cut > 0 && cut < s.length() {
+    let cu = s.code_unit_at(cut).to_int()
+    if cu >= 0xdc00 && cu <= 0xdfff {
+      cut -= 1
+    }
+  }
+  s.clamped_view(start=0, end=cut).to_owned().trim_end().to_owned() + " …"
+}
+
+///|
+fn snippet_has_synthesized_token(code : String) -> Bool {
+  if code.contains("#doc(hidden)") {
+    return true
+  }
+  for tok in @cst.lex_cst(code) {
+    if (tok.0 == Ident || tok.0 == UpperIdent) && is_synthesized_symbol(tok.1) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn ty_has_unsolved_meta_or_error(ty : @sema.Ty) -> Bool {
+  match ty {
+    Error | Meta(_) => true
+    Named(args~, ..) | MatchTypeApp(args~, ..) =>
+      args.any(ty_has_unsolved_meta_or_error)
+    Tuple(elems) => elems.any(ty_has_unsolved_meta_or_error)
+    NamedTuple(fields) =>
+      fields.any(fn(f) { ty_has_unsolved_meta_or_error(f.1) })
+    TupleSpine(segs) =>
+      segs.any(
+        fn(seg) {
+          match seg {
+            Elem(t) | Splice(t) => ty_has_unsolved_meta_or_error(t)
+            Mapped(r, f) =>
+              ty_has_unsolved_meta_or_error(r) ||
+                ty_has_unsolved_meta_or_error(f)
+          }
+        },
+      )
+    RowSpine(segs) =>
+      segs.any(
+        fn(seg) {
+          match seg {
+            Field(k, v) =>
+              ty_has_unsolved_meta_or_error(k) ||
+                ty_has_unsolved_meta_or_error(v)
+            Splice(t) => ty_has_unsolved_meta_or_error(t)
+            Mapped(r, f) =>
+              ty_has_unsolved_meta_or_error(r) ||
+                ty_has_unsolved_meta_or_error(f)
+          }
+        },
+      )
+    Option(inner) | FromStructApp(inner) => ty_has_unsolved_meta_or_error(inner)
+    Arrow(params~, using_tys~, ret~, err~, ..) =>
+      params.any(ty_has_unsolved_meta_or_error) ||
+        using_tys.any(ty_has_unsolved_meta_or_error) ||
+        ty_has_unsolved_meta_or_error(ret) ||
+        (match err {
+          Typed(et) | MaybeError(et) => ty_has_unsolved_meta_or_error(et)
+          _ => false
+        })
+    FnFromTuple(args~, ret~, err~, ..) =>
+      ty_has_unsolved_meta_or_error(args) ||
+        ty_has_unsolved_meta_or_error(ret) ||
+        (match err {
+          Typed(et) | MaybeError(et) => ty_has_unsolved_meta_or_error(et)
+          _ => false
+        })
+    AssocProj(base~, args~, ..) =>
+      ty_has_unsolved_meta_or_error(base) ||
+        args.any(ty_has_unsolved_meta_or_error)
+    LabelEqApp(a, b)
+    | LabelLtApp(a, b)
+    | LabelConcatApp(a, b)
+    | LabelStripPrefixApp(a, b)
+    | LabelSplitOnceApp(a, b) =>
+      ty_has_unsolved_meta_or_error(a) || ty_has_unsolved_meta_or_error(b)
+    _ => false
+  }
+}
+
+///|
+fn is_concrete_hole_ty(ty : @sema.Ty) -> Bool {
+  if ty_has_unsolved_meta_or_error(ty) {
+    return false
+  }
+  let s = canonical_ty_display(ty)
+  !s.is_empty() && !s.contains("<error>") && !s.has_prefix("?")
+}
+
+///|
+fn ty_matches_hole_expected(cand : @sema.Ty, expected : @sema.Ty) -> Bool {
+  if !is_concrete_hole_ty(cand) || !is_concrete_hole_ty(expected) {
+    return false
+  }
+  cand == expected ||
+  canonical_ty_display(cand) == canonical_ty_display(expected)
+}
+
+///|
+fn is_hole_visible_binding_name(name : String) -> Bool {
+  !name.is_empty() &&
+  name != "_" &&
+  !name.has_prefix("__") &&
+  !is_synthesized_symbol(name)
+}
+
+///|
+fn hole_origin_priority(origin : @elab.HoleOrigin) -> Int32 {
+  match origin {
+    Underscore => 3
+    MacroSplice(..) => 2
+    SyntaxError => 1
+    ErrorMembrane(..) => 0
+  }
+}
+
+///|
+fn is_narrower_hole_candidate(
+  is_ranged : Bool,
+  start : Int32,
+  end : Int32,
+  origin : @elab.HoleOrigin,
+  best_ranged : Bool,
+  best_len : Int32,
+  best_prio : Int32,
+) -> Bool {
+  let len = if is_ranged && end >= start { end - start } else { 2147483647 }
+  let prio = hole_origin_priority(origin)
+  if is_ranged != best_ranged {
+    return is_ranged
+  }
+  if len != best_len {
+    return len < best_len
+  }
+  prio > best_prio
+}
+
+///|
+fn matching_hole_locals(
+  expected_ty : @sema.Ty,
+  local_bindings : Array[(String, @sema.Ty)],
+  given_names~ : Map[String, Bool] = Map([]),
+) -> Array[(String, String, Bool)] {
+  let out : Array[(String, String, Bool)] = []
+  let seen : Map[String, Bool] = Map([])
+  for pair in local_bindings {
+    let (name, ty) = pair
+    if (name != "_given" && !is_hole_visible_binding_name(name)) ||
+      seen.contains(name) {
+      continue
+    }
+    if ty_matches_hole_expected(ty, expected_ty) {
+      seen[name] = true
+      let is_given = given_names.contains(name) || name == "_given"
+      out.push((name, canonical_ty_display(ty), is_given))
+    }
+  }
+  out.sort_by(
+    fn(a, b) {
+      let a_anon = a.0 == "_given"
+      let b_anon = b.0 == "_given"
+      if a_anon != b_anon {
+        return if a_anon { 1 } else { -1 }
+      }
+      a.0.compare(b.0)
+    },
+  )
+  out
+}
+
+///|
+fn format_hole_context_hover(
+  expected_ty : @sema.Ty,
+  local_bindings : Array[(String, @sema.Ty)],
+  origin : @elab.HoleOrigin,
+  given_names~ : Map[String, Bool] = Map([]),
+) -> String? {
+  let exp_s = if is_concrete_hole_ty(expected_ty) {
+    canonical_ty_display(expected_ty)
+  } else {
+    "_"
+  }
+  let header = match origin {
+    Underscore => markdown_fence("gmbt", "_ : \{exp_s}")
+    SyntaxError => markdown_fence("gmbt", "<missing> : \{exp_s}")
+    MacroSplice(macro_name~, splice_idx~) =>
+      markdown_fence("gmbt", "(\{macro_name} splice #\{splice_idx}) : \{exp_s}")
+    ErrorMembrane(actual_ty~) => {
+      let act_s = if is_concrete_hole_ty(actual_ty) {
+        canonical_ty_display(actual_ty)
+      } else {
+        "_"
+      }
+      if exp_s == "_" && act_s == "_" {
+        return None
+      }
+      markdown_fence("gmbt", "expected: \{exp_s}\nfound:    \{act_s}")
+    }
+  }
+  let fits = matching_hole_locals(expected_ty, local_bindings, given_names~)
+  if fits.is_empty() {
+    return Some(header)
+  }
+  let buf = StringBuilder()
+  buf.write_string(header)
+  buf.write_string("\n\n**In scope matching `\{exp_s}`**")
+  let limit = if fits.length() > 6 { 6 } else { fits.length() }
+  for i in 0..<limit {
+    let (fname, fty, is_given) = fits[i]
+    if is_given && fname == "_given" {
+      buf.write_string("\n- *(given)* `\{fty}`")
+    } else if is_given {
+      buf.write_string("\n- `\{fname} : \{fty}` *(given)*")
+    } else {
+      buf.write_string("\n- `\{fname} : \{fty}`")
+    }
+  }
+  if fits.length() > limit {
+    buf.write_string("\n- *… +\{fits.length() - limit} more*")
+  }
+  Some(buf.to_string())
+}
+
+///|
+fn format_err_ty_suffix(err : @sema.ErrTy) -> String {
+  match err {
+    None | Noraise => ""
+    DefaultError => " raise"
+    Typed(et) => " raise \{canonical_ty_display(et)}"
+    MaybeError(_) => " raise?"
+  }
+}
+
+///|
+fn has_balanced_delims(s : String) -> Bool {
+  let mut brace : Int32 = 0
+  let mut paren : Int32 = 0
+  let mut bracket : Int32 = 0
+  for tok in @cst.lex_cst(s) {
+    match tok.0 {
+      LBrace => brace += 1
+      RBrace => {
+        brace -= 1
+        if brace < 0 {
+          return false
+        }
+      }
+      LParen => paren += 1
+      RParen => {
+        paren -= 1
+        if paren < 0 {
+          return false
+        }
+      }
+      LBracket => bracket += 1
+      RBracket => {
+        bracket -= 1
+        if bracket < 0 {
+          return false
+        }
+      }
+      _ => ()
+    }
+  }
+  brace == 0 && paren == 0 && bracket == 0
+}
+
+///|
+/// Rewrites ONLY `_gmbt_<stem>.mbt` filenames/manglings, leaving user
+/// identifiers (`zstd_dict_load`, `My_Dict`) and `#doc(hidden)` explanations untouched.
+fn sanitize_hover_gmbt_tokens(s : String) -> String {
+  if !s.contains("_gmbt_") {
+    return s
+  }
+  let len = s.length()
+  let buf = StringBuilder()
+  let mut i : Int32 = 0
+  let mut verbatim_start : Int32 = 0
+  while i < len {
+    if i + 6 <= len && s.clamped_view(start=i, end=i + 6) == "_gmbt_" {
+      let mut j = i + 6
+      while j < len {
+        let cu = s.code_unit_at(j).to_int()
+        let ok = (cu >= 0x61 && cu <= 0x7a) ||
+          (cu >= 0x41 && cu <= 0x5a) ||
+          (cu >= 0x30 && cu <= 0x39) ||
+          cu == 0x5f ||
+          cu == 0x2d ||
+          cu == 0x2e
+        if !ok {
+          break
+        }
+        j += 1
+      }
+      while j > i + 6 && s.code_unit_at(j - 1) == 0x2e {
+        j -= 1
+      }
+      let word = s.clamped_view(start=i, end=j).to_owned()
+      if emitted_mbt_path_to_gmbt_path(word) is Some(gmbt_name) {
+        if i > verbatim_start {
+          buf.write_view(s.clamped_view(start=verbatim_start, end=i))
+        }
+        buf.write_string(gmbt_name)
+        i = j
+        verbatim_start = j
+        continue
+      }
+      if word.find("__") is Some(sep) && sep + 2 < word.length() {
+        if i > verbatim_start {
+          buf.write_view(s.clamped_view(start=verbatim_start, end=i))
+        }
+        buf.write_view(word.clamped_view(start=sep + 2, end=word.length()))
+        i = j
+        verbatim_start = j
+        continue
+      }
+    }
+    i += 1
+  }
+  if verbatim_start < len {
+    buf.write_view(s.clamped_view(start=verbatim_start, end=len))
+  }
+  buf.to_string()
+}
+
+///|
+fn format_info_section(entry : @elab.InfoEntry) -> HoverSection? {
+  match entry.kind {
+    ExtensionEmit(ext=_, detail~) =>
+      Some(
+        {
+          kind: InfoDetail,
+          body: "*Lowered:* \{inline_code_span(canonical_display_ty_str(detail))}",
+          priority: 20,
+        },
+      )
+    TermTy(ty) => {
+      if ty_has_unsolved_meta_or_error(ty) {
+        return None
+      }
+      let s = canonical_ty_display(ty)
+      if s.contains("<error>") || s.is_empty() {
+        None
+      } else {
+        Some({ kind: PrimaryCode, body: s, priority: 10, })
+      }
+    }
+    CtorTarget(_, _) => None
+    ImplicitInject(name, ty) => {
+      if is_synthesized_symbol(name) || ty_has_unsolved_meta_or_error(ty) {
+        return None
+      }
+      let s = canonical_ty_display(ty)
+      if s.contains("<error>") || s.is_empty() {
+        None
+      } else if name == "_given" {
+        Some(
+          {
+            kind: InfoDetail,
+            body: "*Implicit:* \{inline_code_span(s)} *(given)*",
+            priority: 30,
+          },
+        )
+      } else {
+        Some(
+          {
+            kind: InfoDetail,
+            body: "*Implicit:* \{inline_code_span("\{name} : \{s}")}",
+            priority: 30,
+          },
+        )
+      }
+    }
+    Coerced(from~, to~) => {
+      if ty_has_unsolved_meta_or_error(from) ||
+        ty_has_unsolved_meta_or_error(to) {
+        return None
+      }
+      let (fs, ts) = (canonical_ty_display(from), canonical_ty_display(to))
+      if fs.contains("<error>") ||
+        ts.contains("<error>") ||
+        fs.is_empty() ||
+        ts.is_empty() {
+        None
+      } else {
+        Some(
+          {
+            kind: InfoDetail,
+            body: "*Coerced:* `\{fs}` → `\{ts}`",
+            priority: 25,
+          },
+        )
+      }
+    }
+    HoleSolved(_, ty) => {
+      if ty_has_unsolved_meta_or_error(ty) {
+        return None
+      }
+      let s = canonical_ty_display(ty)
+      if s.contains("<error>") || s.is_empty() {
+        None
+      } else {
+        Some({ kind: InfoDetail, body: "*Inferred:* `\{s}`", priority: 28, })
+      }
+    }
+    HoleContext(hole_id=_, expected_ty~, local_bindings~, origin~) =>
+      format_hole_context_hover(expected_ty, local_bindings, origin).map(
+        fn(body) { { kind: HoleDetail, body, priority: 50, } },
+      )
+    MatchTypeEval(orig~, reduced~) => {
+      if ty_has_unsolved_meta_or_error(orig) ||
+        ty_has_unsolved_meta_or_error(reduced) {
+        return None
+      }
+      let (os, rs) = (canonical_ty_display(orig), canonical_ty_display(reduced))
+      if os == rs ||
+        os.contains("<error>") ||
+        rs.contains("<error>") ||
+        os.is_empty() ||
+        rs.is_empty() {
+        None
+      } else {
+        let cap_os = truncate_utf16_safe(os, 120)
+        let cap_rs = truncate_utf16_safe(rs, 160)
+        let body = if cap_os.length() + cap_rs.length() + 3 > 72 {
+          markdown_fence("gmbt", "\{cap_os}\n  = \{cap_rs}")
+        } else {
+          markdown_fence("gmbt", "\{cap_os} = \{cap_rs}")
+        }
+        Some({ kind: InfoDetail, body, priority: 40, })
+      }
+    }
+    InlineMatchBranch(scrutinee~, arm_index~, arm_pattern~) => {
+      let ss = canonical_ty_display(scrutinee)
+      if ss.contains("<error>") {
+        None
+      } else {
+        Some(
+          {
+            kind: InfoDetail,
+            body: "`#inline match` selected arm \{arm_index + 1}: \{inline_code_span(arm_pattern)}",
+            priority: 35,
+          },
+        )
+      }
+    }
+    MonoInstantiation(
+      template_name~,
+      type_args~,
+      instantiated_ty~,
+      lowered_name=_
+    ) => {
+      let args = type_args.map(canonical_ty_display)
+      if args.any(fn(a) { a.contains("<error>") }) {
+        return None
+      }
+      let targs = if args.is_empty() { "" } else { "[\{args.join(", ")}]" }
+      let sig_line = match instantiated_ty {
+        Arrow(params~, using_tys~, ret~, err~, is_async~, is_nocancel~) => {
+          let ps = params.map(canonical_ty_display)
+          let us = using_tys.map(canonical_ty_display)
+          let ret_s = canonical_ty_display(ret)
+          if ret_s.contains("<error>") ||
+            ps.any(fn(p) { p.contains("<error>") }) ||
+            us.any(fn(u) { u.contains("<error>") }) {
+            return None
+          }
+          let async_kw = if is_async { "async " } else { "" }
+          let using_part = if us.is_empty() {
+            ""
+          } else {
+            " using (\{us.join(", ")})"
+          }
+          let nocancel_kw = if is_nocancel { " nocancel" } else { "" }
+          "\{async_kw}fn \{template_name}\{targs}(\{ps.join(", ")})\{using_part} -> \{ret_s}\{format_err_ty_suffix(err)}\{nocancel_kw}"
+        }
+        _ => {
+          let ty_s = canonical_ty_display(instantiated_ty)
+          if ty_s.contains("<error>") || ty_s.is_empty() {
+            return None
+          }
+          "fn \{template_name}\{targs}(...) -> \{ty_s}"
+        }
+      }
+      Some(
+        {
+          kind: InfoDetail,
+          body: "\{markdown_fence("gmbt", sig_line)}\n\n*Specialized from* `#graft.monomorph`",
+          priority: 45,
+        },
+      )
+    }
+    MacroExpanded(alias_~, name~, kind=_, summary~) => {
+      let qual = if alias_.is_empty() { name } else { "@\{alias_}.\{name}" }
+      let clean_sum = shorten_pkg_paths(summary.trim().to_owned())
+      let noisy_sum = clean_sum.is_empty() ||
+        clean_sum.contains("\n") ||
+        clean_sum.contains("#derive(") ||
+        clean_sum.contains("#doc(hidden)") ||
+        clean_sum.length() > 96 ||
+        snippet_has_synthesized_token(clean_sum) ||
+        !has_balanced_delims(clean_sum)
+      let body = if noisy_sum {
+        "*Expanded by* \{inline_code_span(qual)}"
+      } else {
+        "*Expanded by* \{inline_code_span(qual)} — \{inline_code_span(clean_sum)}"
+      }
+      Some({ kind: InfoDetail, body, priority: 15, })
+    }
+  }
+}
+
+///|
+fn render_hover_section(sec : HoverSection) -> String {
+  match sec.kind {
+    PrimaryCode => markdown_fence("gmbt", sec.body)
+    _ => sec.body
+  }
+}
+
+///|
+fn format_info_note(entry : @elab.InfoEntry) -> String? {
+  format_info_section(entry).map(render_hover_section)
+}
+
+///|
+fn is_rich_info_kind(kind : @elab.InfoKind) -> Bool {
+  match kind {
+    MatchTypeEval(..)
+    | MonoInstantiation(..)
+    | HoleContext(..)
+    | TermTy(NamedTuple(_))
+    | TermTy(RowSpine(_)) => true
+    _ => false
+  }
+}
+
+///|
+fn is_call_callee_token(parsed : @cst.CstParseResult, offset : Int32) -> Bool {
+  guard pick_ident_or_right_token(
+    parsed,
+    @coppice.TextSize::from_int(offset),
+  ) is Some(tok) else {
+    return false
+  }
+  let parent = tok.parent()
+  let pk = @cst.GKind::from_raw(parent.kind())
+  if pk == PathExpr {
+    if parent.parent() is Some(gp) &&
+      @cst.GKind::from_raw(gp.kind()) == CallExpr &&
+      gp.text_range().start() == parent.text_range().start() {
+      return true
+    }
+  } else if pk == MethodCallExpr {
+    let tk = @cst.GKind::from_raw(tok.kind())
+    if (tk == Ident || tk == UpperIdent) &&
+      prev_non_trivia_token(tok) is Some(prev) &&
+      @cst.GKind::from_raw(prev.kind()) == Dot {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn find_info_sections_at(
+  pos : Pos[Src, Zero],
+  suppress_macro_expanded~ : Bool = false,
+  suppress_mono_emit~ : Bool = false,
+  allow_plain_term_ty~ : Bool = true,
+  hovered_tok_range? : (Int32, Int32),
+  parsed_opt? : @cst.CstParseResult,
+) using (st : DocState) -> (Array[HoverSection], Bool) {
+  let off = coppice_pos_to_offset(st.src_coppice_index, pos).val
+  let is_callee = match parsed_opt {
+    Some(p) => is_call_callee_token(p, off)
+    None => false
+  }
+  let out : Array[HoverSection] = []
+  let mut has_rich = false
+  let mut seen_term_ty = false
+  let mut best_hole : (String, Bool, Int32, Int32)? = None
+  let mut given_names_opt : Map[String, Bool]? = None
+  for item in st.info_index.query_at(off, inclusive=true) {
+    if !info_entry_matches_doc(item.entry, st.path) {
+      continue
+    }
+    if suppress_macro_expanded && item.entry.kind is MacroExpanded(..) {
+      continue
+    }
+    if suppress_mono_emit &&
+      item.entry.kind is ExtensionEmit(ext="monomorph", ..) {
+      continue
+    }
+    if item.entry.kind is TermTy(tty) {
+      let is_structural = tty is NamedTuple(_) || tty is RowSpine(_)
+      if is_callee && !(tty is Arrow(..) || tty is FnFromTuple(..)) {
+        continue
+      }
+      if item.is_ranged &&
+        hovered_tok_range is Some((ts, te)) &&
+        item.start < ts &&
+        te < item.end {
+        continue
+      }
+      if !is_structural && !allow_plain_term_ty {
+        continue
+      }
+      if seen_term_ty {
+        continue
+      }
+      seen_term_ty = true
+    }
+    if item.entry.kind is HoleContext(
+      hole_id=_,
+      expected_ty~,
+      local_bindings~,
+      origin~,
+    ) {
+      let gnames = match given_names_opt {
+        Some(gn) => gn
+        None => {
+          let gn = match parsed_opt {
+            Some(p) =>
+              collect_visible_given_names(
+                p.root,
+                @coppice.TextSize::from_int(off),
+              )
+            None => Map([])
+          }
+          given_names_opt = Some(gn)
+          gn
+        }
+      }
+      if format_hole_context_hover(
+        expected_ty,
+        local_bindings,
+        origin,
+        given_names=gnames,
+      ) is Some(note) {
+        let len = if item.is_ranged && item.end >= item.start {
+          item.end - item.start
+        } else {
+          2147483647
+        }
+        let prio = hole_origin_priority(origin)
+        let replace_best = match best_hole {
+          None => true
+          Some((_, best_ranged, best_len, best_prio)) =>
+            is_narrower_hole_candidate(
+              item.is_ranged,
+              item.start,
+              item.end,
+              origin,
+              best_ranged,
+              best_len,
+              best_prio,
+            )
+        }
+        if replace_best {
+          best_hole = Some((note, item.is_ranged, len, prio))
+        }
+      }
+      continue
+    }
+    if format_info_section(item.entry) is Some(sec) &&
+      !out.any(fn(prev) { prev.kind == sec.kind && prev.body == sec.body }) {
+      out.push(sec)
+      if is_rich_info_kind(item.entry.kind) {
+        has_rich = true
+      }
+    }
+  }
+  if best_hole is Some((hnote, _, _, _)) &&
+    !out.any(fn(prev) { prev.kind == HoleDetail && prev.body == hnote }) {
+    out.push({ kind: HoleDetail, body: hnote, priority: 50, })
+    has_rich = true
+  }
+  (out, has_rich)
+}
+
+///|
+fn render_lowered_note(snippet : String) -> String {
+  if !snippet.contains("\n") &&
+    snippet.length() <= 80 &&
+    !snippet.contains("`") {
+    return "*Lowered:* `\{snippet}`"
+  }
+  let lines : Array[String] = []
+  for part in snippet.split("\n") {
+    let line = part.trim_end().to_owned()
+    if !line.trim().is_empty() {
+      lines.push(line)
+    }
+  }
+  let body = StringBuilder()
+  if lines.length() <= 5 {
+    body.write_string(lines.join("\n"))
+  } else {
+    for i in 0..<4 {
+      body.write_string(lines[i])
+      body.write_char('\n')
+    }
+    body.write_string("// +\{lines.length() - 4} more lines")
+  }
+  "*Lowered:*\n\{markdown_fence("mbt", body.to_string())}"
+}
+
+///|
+fn sig_tokens_no_trailing_comma(s : String) -> Array[(@cst.GKind, String)] {
+  let raw : Array[(@cst.GKind, String)] = []
+  for tok in @cst.lex_cst(s) {
+    if !tok.0.is_trivia() {
+      raw.push(tok)
+    }
+  }
+  let out : Array[(@cst.GKind, String)] = Array(capacity=raw.length())
+  let n = raw.length()
+  for i in 0..<n {
+    if raw[i].0 == Comma && i + 1 < n {
+      let nk = raw[i + 1].0
+      if nk == RParen || nk == RBracket || nk == RBrace {
+        continue
+      }
+    }
+    out.push(raw[i])
+  }
+  out
+}
+
+///|
+fn ws_normalized_eq(a : String, b : String) -> Bool {
+  let ta = sig_tokens_no_trailing_comma(a)
+  let tb = sig_tokens_no_trailing_comma(b)
+  if ta.length() != tb.length() {
+    return false
+  }
+  for i in 0..<ta.length() {
+    if ta[i].0 != tb[i].0 || ta[i].1 != tb[i].1 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn build_compact_hover_preview(
+  parsed : @cst.CstParseResult,
+  st : DocState,
+  hover_pos : Pos[Src, Zero],
+  has_base_hover : Bool,
+) -> String? {
+  if st.out_text.is_empty() || st.segment_map.is_empty() {
+    return None
+  }
+  let off = coppice_pos_to_offset(st.src_coppice_index, hover_pos).val
+  let mut best : @lower.SegmentEntry? = None
+  let mut best_rank : Int32 = -1
+  let mut best_len : Int32 = 2147483647
+  for seg in st.segment_map.segments_at_source(off, src_file=st.path) {
+    let (eff, rank) = match seg.kind {
+      Exact => (seg.src_range, 2)
+      Projected => (seg.src_range, 1)
+      Synthesized(origin~) => (origin, 0)
+    }
+    if eff.length() == 0 && seg.kind is Synthesized(..) {
+      continue
+    }
+    let len = eff.end - eff.start
+    if rank > best_rank || (rank == best_rank && len < best_len) {
+      best_rank = rank
+      best_len = len
+      best = Some(seg)
+    }
+  }
+  guard best is Some(seg) && !(seg.kind is Exact) else { return None }
+  let cst_off = @coppice.TextSize::from_int(off)
+  if seg.kind is Synthesized(..) &&
+    is_offset_in_opaque_macro_body(parsed, cst_off) {
+    return None
+  }
+  let eff = match seg.kind {
+    Exact | Projected => seg.src_range
+    Synthesized(origin~) => origin
+  }
+  let snippet = st.out_text.clamped_view(
+    start=seg.out_range.start,
+    end=seg.out_range.end,
+  ).to_owned().trim().to_owned()
+  if snippet.is_empty() || snippet_has_synthesized_token(snippet) {
+    return None
+  }
+  if eff.end > eff.start {
+    let src_slice = st.text.clamped_view(
+      start=eff.start,
+      end=eff.end,
+    ).to_owned().trim().to_owned()
+    if !src_slice.is_empty() && ws_normalized_eq(snippet, src_slice) {
+      return None
+    }
+  }
+  if has_base_hover &&
+    pick_ident_or_right_token(parsed, cst_off) is Some(tok) &&
+    eff.end > eff.start {
+    let ts = tok.text_range().start().to_int()
+    let te = tok.text_range().end().to_int()
+    if eff.start < ts && te < eff.end {
+      return None
+    }
+  }
+  if has_base_hover && seg.kind is Projected {
+    let coarse = snippet.length() > 120 ||
+      snippet.has_prefix("struct ") ||
+      snippet.has_prefix("enum ") ||
+      snippet.has_prefix("pub ") ||
+      snippet.has_prefix("fn ") ||
+      snippet.has_prefix("test ") ||
+      snippet.has_prefix("trait ") ||
+      snippet.has_prefix("impl ") ||
+      snippet.has_prefix("let ")
+    if coarse {
+      return None
+    }
+  }
+  if pick_ident_or_right_token(parsed, cst_off) is Some(t) &&
+    snippet.to_lower() == t.text().to_lower() {
+    return None
+  }
+  if has_base_hover {
+    let mut nt = 0
+    let mut only_id = true
+    for t in @cst.lex_cst(snippet) {
+      if !t.0.is_trivia() {
+        nt += 1
+        if nt > 1 || (t.0 != Ident && t.0 != UpperIdent) {
+          only_id = false
+          break
+        }
+      }
+    }
+    if nt == 1 && only_id {
+      return None
+    }
+  }
+  Some(render_lowered_note(snippet))
+}
+
+///|
+fn extract_hover_contents_text(contents : Json?) -> String {
+  match contents {
+    Some(String(s)) => s
+    Some(Array(items)) =>
+      items.map(fn(it) { extract_hover_contents_text(Some(it)) }).filter(
+        fn(s) { !s.is_empty() },
+      ).join("\n\n")
+    Some(Object(obj)) =>
+      match obj.get("value") {
+        Some(String(v)) =>
+          match obj.get("language") {
+            Some(String(lang)) if !lang.is_empty() => markdown_fence(lang, v)
+            _ => v
+          }
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+fn fence_tick_len(trimmed : String) -> Int32 {
+  let mut n : Int32 = 0
+  while n < trimmed.length() && trimmed.code_unit_at(n) == 0x60 {
+    n += 1
+  }
+  if n >= 3 { n } else { 0 }
+}
+
+///|
+/// Scans ONLY fenced code blocks (never markdown prose) for `#doc(hidden)` or
+/// synthesized identifiers so doc comments mentioning `_x0` or `foo__Bar` never
+/// suppress legitimate `moon lsp` hovers.
+fn moon_hover_has_synthesized_noise(text : String) -> Bool {
+  let mut active_fence : Int32 = 0
+  let code_buf = StringBuilder()
+  let mut has_code = false
+  for part in text.split("\n") {
+    let line = part.to_owned()
+    let trimmed = line.trim_start().to_owned()
+    let ticks = fence_tick_len(trimmed)
+    if active_fence == 0 {
+      if ticks >= 3 {
+        active_fence = ticks
+        has_code = true
+      }
+    } else if ticks >= active_fence &&
+      trimmed.clamped_view(start=ticks).trim().is_empty() {
+      active_fence = 0
+      code_buf.write_char('\n')
+    } else {
+      code_buf.write_string(line)
+      code_buf.write_char('\n')
+    }
+  }
+  if !has_code {
+    return false
+  }
+  snippet_has_synthesized_token(code_buf.to_string())
+}
+
+fn is_thematic_break_line(trimmed : String) -> Bool {
+  let clean = trimmed.trim_end().to_owned()
+  if clean.length() < 3 {
+    return false
+  }
+  for i in 0..<clean.length() {
+    if clean.code_unit_at(i) != 0x2d {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Extracts doc prose from `moon lsp` hover markdown, only splitting on a
+/// standalone `---` thematic break outside code fences, and supporting both
+/// `MarkedString[]` payloads without `---` and doc-only hovers with no fence.
+fn extract_moon_hover_docs(base_text : String) -> String {
+  let lines : Array[String] = []
+  for part in base_text.split("\n") {
+    lines.push(part.to_owned())
+  }
+  // Standalone `---` thematic break strictly outside fenced code blocks.
+  let mut active_fence : Int32 = 0
+  for i in 0..<lines.length() {
+    let trimmed = lines[i].trim_start().to_owned()
+    let ticks = fence_tick_len(trimmed)
+    if active_fence == 0 {
+      if ticks >= 3 {
+        active_fence = ticks
+      } else if is_thematic_break_line(trimmed) {
+        let rest : Array[String] = []
+        for j in (i + 1)..<lines.length() {
+          rest.push(lines[j])
+        }
+        return rest.join("\n").trim().to_owned()
+      }
+    } else if ticks >= active_fence &&
+      trimmed.clamped_view(start=ticks).trim().is_empty() {
+      active_fence = 0
+    }
+  }
+  // No thematic break: skip leading blank lines and leading fenced code blocks,
+  // preserving trailing prose and doc-only hovers without a leading code fence.
+  let mut i : Int32 = 0
+  active_fence = 0
+  while i < lines.length() {
+    let trimmed = lines[i].trim_start().to_owned()
+    let ticks = fence_tick_len(trimmed)
+    if active_fence == 0 {
+      if trimmed.is_empty() {
+        i += 1
+        continue
+      }
+      if ticks >= 3 {
+        active_fence = ticks
+        i += 1
+        continue
+      }
+      break
+    } else {
+      if ticks >= active_fence &&
+        trimmed.clamped_view(start=ticks).trim().is_empty() {
+        active_fence = 0
+      }
+      i += 1
+    }
+  }
+  if i >= lines.length() {
+    return ""
+  }
+  let rest : Array[String] = []
+  while i < lines.length() {
+    rest.push(lines[i])
+    i += 1
+  }
+  rest.join("\n").trim().to_owned()
+}
+
+///|
+fn append_dedup_sections(
+  dst : Array[HoverSection],
+  src : Array[HoverSection],
+) -> Unit {
+  let has_named_tuple = dst.any(fn(s) { s.kind == NamedTupleDetail })
+  for s in src {
+    if has_named_tuple && s.kind == PrimaryCode {
+      continue
+    }
+    if !dst.any(fn(prev) { prev.kind == s.kind && prev.body == s.body }) {
+      dst.push(s)
+    }
+  }
+}
+
+///|
+fn elevate_hover_sections(
+  sections : Array[HoverSection],
+  moon_docs : String,
+) -> String {
+  let ordered = sections.copy()
+  ordered.sort_by(fn(a, b) { b.priority - a.priority })
+  let out = ordered.map(render_hover_section)
+  if !moon_docs.is_empty() && !out.any(fn(f) { f.contains(moon_docs) }) {
+    out.push("---\n\n\{moon_docs}")
+  }
+  out.join("\n\n")
+}
